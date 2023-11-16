@@ -868,27 +868,6 @@ in the :ref:`libhtp configuration section
 <suricata-yaml-configure-libhtp>` via the ``response-body-limit``
 setting.
 
-.. note:: If the HTTP body is a flash file compressed with 'deflate' or 'lzma',
-  it can be decompressed and ``file.data`` can match on the decompressed data.
-  Flash decompression must be enabled under 'libhtp' configuration:
-
-  ::
-
-    # Decompress SWF files.
-    # 2 types: 'deflate', 'lzma', 'both' will decompress deflate and lzma
-    # compress-depth:
-    # Specifies the maximum amount of data to decompress,
-    # set 0 for unlimited. The maximum is 4294967282 bytes.
-    # decompress-depth:
-    # Specifies the maximum amount of decompressed data to obtain. The
-    # output buffer grows on demand up to this limit. Set 0 to use the
-    # default limit of 50 MB. The maximum is 2147483640 bytes.
-    swf-decompression:
-      enabled: yes
-      type: both
-      compress-depth: 0
-      decompress-depth: 0
-
 .. note:: ``file.data`` replaces the previous keyword name, ``file_data``.
   ``file_data`` can still be used but it is recommended that rules be converted
   to use ``file.data``.

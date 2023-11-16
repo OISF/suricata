@@ -85,11 +85,6 @@ app-layer:\n\
       libhtp:\n\
          default-config:\n\
            response-body-limit: 4 MiB\n\
-           swf-decompression:\n\
-             enabled: yes\n\
-             type: both\n\
-             compress-depth: 2 MiB\n\
-             decompress-depth: 2 MiB\n\
     rdp:\n\
       enabled: yes\n\
     template:\n\

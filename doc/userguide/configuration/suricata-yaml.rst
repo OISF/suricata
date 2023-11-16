@@ -1811,21 +1811,6 @@ use of libhtp.
        # auto will use http-body-inline mode in IPS mode, yes or no set it statically
            http-body-inline: auto
 
-       # Decompress SWF files.
-       # 2 types: 'deflate', 'lzma', 'both' will decompress deflate and lzma
-       # compress-depth:
-       # Specifies the maximum amount of data to decompress,
-       # set 0 for unlimited. The maximum is 4294967282 bytes.
-       # decompress-depth:
-       # Specifies the maximum amount of decompressed data to obtain. The
-       # output buffer grows on demand up to this limit. Set 0 to use the
-       # default limit of 50 MB. The maximum is 2147483640 bytes.
-           swf-decompression:
-             enabled: yes
-             type: both
-             compress-depth: 0
-             decompress-depth: 0
-
        # Take a random value for inspection sizes around the specified value.
        # This lower the risk of some evasion technics but could lead
        # detection change between runs. It is set to 'yes' by default.
