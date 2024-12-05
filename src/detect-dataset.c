@@ -200,13 +200,13 @@ int DetectDatasetBufferMatch(DetectEngineThreadCtx *det_ctx,
             //PrintRawDataFp(stdout, data, data_len);
             int r = SCDatasetAdd(sd->set, data, data_len);
             if (r == 1)
-                return 1;
+                return DETECT_ENGINE_INSPECT_SIG_MATCH_MORE_BUF;
             break;
         }
         case DETECT_DATASET_CMD_UNSET: {
             int r = DatasetRemove(sd->set, data, data_len);
             if (r == 1)
-                return 1;
+                return DETECT_ENGINE_INSPECT_SIG_MATCH_MORE_BUF;
             break;
         }
         default:
