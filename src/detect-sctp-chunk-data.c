@@ -107,18 +107,24 @@ static int DetectEngineInspectSCTPChunkData(DetectEngineThreadCtx *det_ctx,
         transforms = engine->v1.transforms;
     }
 
+    uint8_t r = DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
     for (uint8_t i = 0; i < cnt; i++) {
         InspectionBuffer *buffer = GetBuffer(det_ctx, transforms, p, list_id, (uint32_t)i);
         if (buffer == NULL || buffer->inspect == NULL)
             continue;
 
-        if (DetectEngineContentInspectionBuffer(det_ctx->de_ctx, det_ctx, s, engine->smd, p,
-                    p->flow, buffer, DETECT_ENGINE_CONTENT_INSPECTION_MODE_HEADER)) {
-            return DETECT_ENGINE_INSPECT_SIG_MATCH;
+        int match = DetectEngineContentInspectionBufferMulti(
+                det_ctx->de_ctx, det_ctx, s, engine->smd, p->flow, buffer, i);
+        switch (match) {
+            case DETECT_ENGINE_INSPECT_SIG_MATCH:
+                return DETECT_ENGINE_INSPECT_SIG_MATCH;
+            case DETECT_ENGINE_INSPECT_SIG_MATCH_MORE_BUF:
+                r = DETECT_ENGINE_INSPECT_SIG_MATCH;
+                break;
         }
     }
 
-    return DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
+    return r;
 }
 
 typedef struct PrefilterMpmSCTPChunkData {
