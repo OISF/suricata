@@ -741,7 +741,7 @@ static inline int AFPSuriFailure(AFPThreadVars *ptv, union thdr h)
 
 #ifdef HAVE_PACKET_EBPF
 // from parent packet to its child
-void AFPCopyBypassContext(Packet *dst, Packet *src)
+void AFPCopyBypassContext(Packet *dst, const Packet *src)
 {
     if (SCRunmodeGet() == RUNMODE_AFP_DEV) {
         // configured tunnel child packets can be bypassed
