@@ -180,6 +180,7 @@ typedef struct AFPPacketVars_
         (afpv)->mpeer = NULL;                                                                      \
         (afpv)->v4_map_fd = -1;                                                                    \
         (afpv)->v6_map_fd = -1;                                                                    \
+        (afpv)->flags = 0;                                                                         \
     } while (0)
 #else
 #define AFPV_CLEANUP(afpv)                                                                         \
@@ -208,7 +209,7 @@ int AFPIsFanoutSupported(uint16_t cluster_id);
 
 #ifdef HAVE_PACKET_EBPF
 typedef struct Packet_ Packet;
-void AFPCopyBypassContext(Packet *dst, Packet *src);
+void AFPCopyBypassContext(Packet *dst, const Packet *src);
 #endif
 
 #endif /* SURICATA_SOURCE_AFP_H */
