@@ -232,6 +232,11 @@ Other Changes
   connecting to external Unix sockets. Allow the needed ports, such as the
   Redis output one, and sockets under ``security.landlock``. See
   :ref:`landlock`.
+- With ``threading.set-cpu-affinity`` enabled, Suricata now fails to start on a
+  ``threading.cpu-affinity`` CPU range that ends past the CPUs of the system,
+  an unknown CPU set name or a malformed CPU range, mode, priority or thread
+  count, also in the ``interface-specific-cpu-set`` of an interface that is
+  not used.
 
 Changes for Library Users and Plugin Developers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
