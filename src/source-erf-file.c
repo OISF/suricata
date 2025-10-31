@@ -142,10 +142,10 @@ TmEcode ReceiveErfFileLoop(ThreadVars *tv, void *data, void *slot)
 
         /* Make sure we have at least one packet in the packet pool,
          * to prevent us from alloc'ing packets at line rate. */
-        PacketPoolWait();
+        PacketPoolWait(tv);
 
         if (p == NULL) {
-            p = PacketGetFromQueueOrAlloc();
+            p = PacketGetFromQueueOrAlloc(tv);
         }
         if (unlikely(p == NULL)) {
             SCLogError("Failed to allocate a packet.");

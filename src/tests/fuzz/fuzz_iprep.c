@@ -39,8 +39,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
         extern uint32_t max_pending_packets;
         max_pending_packets = 128;
-        PacketPoolInit();
         th_v = ThreadVarsAlloc();
+        PacketPoolInit(th_v);
         p = UTHBuildPacket((uint8_t *)"fuzzfuzz", 8, IPPROTO_TCP);
         p->alerts.cnt = 0;
         p->action = 0;
