@@ -2411,9 +2411,6 @@ void PostRunDeinit(const int runmode, struct timeval *start_time)
 
     TmThreadsUnsealThreads();
 
-    /* needed by FlowWorkToDoCleanup */
-    PacketPoolInit();
-
     /* handle graceful shutdown of the flow engine, it's helper
      * threads and the packet threads */
     FlowDisableFlowManagerThread();
@@ -2436,8 +2433,6 @@ void PostRunDeinit(const int runmode, struct timeval *start_time)
     /* kill packet threads -- already in 'disabled' state */
     TmThreadKillThreadsFamily(TVT_PPT);
     TmThreadClearThreadsFamily(TVT_PPT);
-
-    PacketPoolDestroy();
 
     /* mgt and ppt threads killed, we can run non thread-safe
      * shutdown functions */
