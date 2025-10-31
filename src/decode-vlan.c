@@ -255,12 +255,11 @@ static int DecodeVLANtest04(void)
         0x6b, 0x50, 0x3c, 0x4c, 0x00, 0x00, 0x01, 0x01, 0x08, 0x0a, 0x00, 0x04, 0xf0, 0xc8, 0x01,
         0x99, 0xa3, 0xf3 };
 
-    Packet *p = PacketPoolGetPacket();
+    ThreadVars tv = { 0 };
+    DecodeThreadVars dtv = { 0 };
+    PacketPoolInit(&tv);
+    Packet *p = PacketPoolGetPacket(&tv);
     FAIL_IF_NULL(p);
-    ThreadVars tv;
-    DecodeThreadVars dtv;
-    memset(&tv, 0, sizeof(ThreadVars));
-    memset(&dtv, 0, sizeof(DecodeThreadVars));
 
     FAIL_IF_NOT(TM_ECODE_OK == DecodeVLAN(&tv, &dtv, p, raw_qinqinq, sizeof(raw_qinqinq)));
     FAIL_IF(p->vlan_idx != VLAN_MAX_LAYERS);
@@ -271,7 +270,7 @@ static int DecodeVLANtest04(void)
     /* Hand the packet back to the pool it came from and take a packet out
      * again: the very same slot is recycled. */
     PacketPoolReturnPacket(&tv, p);
-    Packet *recycled = PacketPoolGetPacket();
+    Packet *recycled = PacketPoolGetPacket(&tv);
     FAIL_IF_NULL(recycled);
     FAIL_IF(recycled != p);
     FAIL_IF(recycled->vlan_idx != 0);
@@ -296,6 +295,7 @@ static int DecodeVLANtest04(void)
 
     PacketFree(fresh);
     PacketPoolReturnPacket(&tv, recycled);
+    PacketPoolDestroy(&tv);
     PASS;
 }
 #endif /* UNITTESTS */

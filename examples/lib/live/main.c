@@ -131,7 +131,7 @@ static void *SimpleWorker(void *arg)
             goto done;
         }
 
-        Packet *p = PacketGetFromQueueOrAlloc();
+        Packet *p = PacketGetFromQueueOrAlloc(tv);
         if (unlikely(p == NULL)) {
             /* Memory allocation error: backoff and continue instead of stopping */
             usleep(1000); /* brief sleep to avoid tight spin */
