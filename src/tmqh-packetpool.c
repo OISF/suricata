@@ -37,17 +37,6 @@
 
 extern uint32_t max_pending_packets;
 
-/* Number of freed packet to save for one pool before freeing them. */
-#define MAX_PENDING_RETURN_PACKETS 32
-static uint32_t max_pending_return_packets = MAX_PENDING_RETURN_PACKETS;
-
-thread_local PktPool thread_pkt_pool;
-
-static inline PktPool *GetThreadPacketPool(void)
-{
-    return &thread_pkt_pool;
-}
-
 /**
  * \brief TmqhPacketpoolRegister
  * \initonly
@@ -59,30 +48,17 @@ void TmqhPacketpoolRegister (void)
     tmqh_table[TMQH_PACKETPOOL].OutHandler = TmqhOutputPacketpool;
 }
 
-static void UpdateReturnThreshold(PktPool *pool)
+void PacketPoolWait(ThreadVars *tv)
 {
-    const float perc = (float)pool->cnt / (float)max_pending_packets;
-    uint32_t threshold = (uint32_t)(perc * (float)max_pending_return_packets);
-    if (threshold != SC_ATOMIC_GET(pool->return_stack.return_threshold)) {
-        SC_ATOMIC_SET(pool->return_stack.return_threshold, threshold);
-    }
-}
-
-void PacketPoolWait(void)
-{
-    PktPool *my_pool = GetThreadPacketPool();
+    PktPool *my_pool = tv->pkt_pool;
 
     if (my_pool->head == NULL) {
-        SC_ATOMIC_SET(my_pool->return_stack.return_threshold, 1);
-
         SCMutexLock(&my_pool->return_stack.mutex);
         int rc = 0;
-        while (my_pool->return_stack.cnt == 0 && rc == 0) {
+        while (my_pool->return_stack.head == NULL && rc == 0) {
             rc = SCCondWait(&my_pool->return_stack.cond, &my_pool->return_stack.mutex);
         }
         SCMutexUnlock(&my_pool->return_stack.mutex);
-
-        UpdateReturnThreshold(my_pool);
     }
 }
 
@@ -90,9 +66,9 @@ void PacketPoolWait(void)
  *
  *  \warning Use *only* at init, not at packet runtime
  */
-static void PacketPoolStorePacket(Packet *p)
+static void PacketPoolStorePacket(ThreadVars *tv, Packet *p)
 {
-    p->pool = GetThreadPacketPool();
+    p->pool = tv->pkt_pool;
     p->ReleasePacket = PacketPoolReturnPacket;
     PacketPoolReturnPacket(p);
 }
@@ -103,63 +79,28 @@ static void PacketPoolGetReturnedPackets(PktPool *pool)
     /* Move all the packets from the locked return stack to the local stack. */
     pool->head = pool->return_stack.head;
     pool->return_stack.head = NULL;
-    pool->cnt += pool->return_stack.cnt;
-    pool->return_stack.cnt = 0;
     SCMutexUnlock(&pool->return_stack.mutex);
 }
 
 /** \brief Get a new packet from the packet pool
  *
- * Only allocates from the thread's local stack, or mallocs new packets.
- * If the local stack is empty, first move all the return stack packets to
- * the local stack.
+ * Take a packet from the local stack, refilling it from the return stack
+ * if necessary. An empty pool returns NULL; this function never allocates.
  *  \retval Packet pointer, or NULL on failure.
  */
-Packet *PacketPoolGetPacket(void)
+Packet *PacketPoolGetPacket(ThreadVars *tv)
 {
-    PktPool *pool = GetThreadPacketPool();
-    DEBUG_VALIDATE_BUG_ON(pool->initialized == 0);
-    DEBUG_VALIDATE_BUG_ON(pool->destroyed == 1);
-    if (pool->head) {
-        /* Stack is not empty. */
-        Packet *p = pool->head;
-        pool->head = p->next;
-        pool->cnt--;
-        p->pool = pool;
-        PacketReinit(p);
-
-        UpdateReturnThreshold(pool);
-        SCLogDebug("pp: %0.2f cnt:%u max:%d threshold:%u",
-                ((float)pool->cnt / (float)max_pending_packets) * (float)100, pool->cnt,
-                max_pending_packets, SC_ATOMIC_GET(pool->return_stack.return_threshold));
-        return p;
+    PktPool *pool = tv->pkt_pool;
+    if (pool->head == NULL) {
+        PacketPoolGetReturnedPackets(pool);
+        if (pool->head == NULL)
+            return NULL;
     }
 
-    /* Local Stack is empty, so check the return stack, which requires
-     * locking. */
-    PacketPoolGetReturnedPackets(pool);
-
-    /* Try to allocate again. Need to check for not empty again, since the
-     * return stack might have been empty too.
-     */
-    if (pool->head) {
-        /* Stack is not empty. */
-        Packet *p = pool->head;
-        pool->head = p->next;
-        pool->cnt--;
-        p->pool = pool;
-        PacketReinit(p);
-
-        UpdateReturnThreshold(pool);
-        SCLogDebug("pp: %0.2f cnt:%u max:%d threshold:%u",
-                ((float)pool->cnt / (float)max_pending_packets) * (float)100, pool->cnt,
-                max_pending_packets, SC_ATOMIC_GET(pool->return_stack.return_threshold));
-        return p;
-    }
-
-    /* Failed to allocate a packet, so return NULL. */
-    /* Optionally, could allocate a new packet here. */
-    return NULL;
+    Packet *p = pool->head;
+    pool->head = p->next;
+    PacketReinit(p);
+    return p;
 }
 
 /** \brief Return packet to Packet pool
@@ -167,7 +108,6 @@ Packet *PacketPoolGetPacket(void)
  */
 void PacketPoolReturnPacket(Packet *p)
 {
-    PktPool *my_pool = GetThreadPacketPool();
     PktPool *pool = p->pool;
     if (pool == NULL) {
         PacketFree(p);
@@ -176,76 +116,36 @@ void PacketPoolReturnPacket(Packet *p)
 
     PacketReleaseRefs(p);
 
-#ifdef DEBUG_VALIDATION
-    BUG_ON(pool->initialized == 0);
-    BUG_ON(pool->destroyed == 1);
-    BUG_ON(my_pool->initialized == 0);
-    BUG_ON(my_pool->destroyed == 1);
-#endif /* DEBUG_VALIDATION */
-
-    if (pool == my_pool) {
-        /* Push back onto this thread's own stack, so no locking. */
-        p->next = my_pool->head;
-        my_pool->head = p;
-        my_pool->cnt++;
-    } else {
-        PktPool *pending_pool = my_pool->pending_pool;
-        if (pending_pool == NULL || pending_pool == pool) {
-            if (pending_pool == NULL) {
-                /* No pending packet, so store the current packet. */
-                p->next = NULL;
-                my_pool->pending_pool = pool;
-                my_pool->pending_head = p;
-                my_pool->pending_tail = p;
-                my_pool->pending_count = 1;
-            } else if (pending_pool == pool) {
-                /* Another packet for the pending pool list. */
-                p->next = my_pool->pending_head;
-                my_pool->pending_head = p;
-                my_pool->pending_count++;
-            }
-
-            const uint32_t threshold = SC_ATOMIC_GET(pool->return_stack.return_threshold);
-            if (my_pool->pending_count >= threshold) {
-                /* Return the entire list of pending packets. */
-                SCMutexLock(&pool->return_stack.mutex);
-                my_pool->pending_tail->next = pool->return_stack.head;
-                pool->return_stack.head = my_pool->pending_head;
-                pool->return_stack.cnt += my_pool->pending_count;
-                SCCondSignal(&pool->return_stack.cond);
-                SCMutexUnlock(&pool->return_stack.mutex);
-                /* Clear the list of pending packets to return. */
-                my_pool->pending_pool = NULL;
-                my_pool->pending_head = NULL;
-                my_pool->pending_tail = NULL;
-                my_pool->pending_count = 0;
-            }
-        } else {
-            /* Push onto return stack for this pool */
-            SCMutexLock(&pool->return_stack.mutex);
-            p->next = pool->return_stack.head;
-            pool->return_stack.head = p;
-            pool->return_stack.cnt++;
-            SCCondSignal(&pool->return_stack.cond);
-            SCMutexUnlock(&pool->return_stack.mutex);
-        }
+    /* The initializing thread owns the local stack. Other threads return
+     * directly to the locked stack; there is no thread-local batch. */
+    if (pthread_equal(pthread_self(), pool->owner)) {
+        p->next = pool->head;
+        pool->head = p;
+        return;
     }
+
+    /* Push onto the return stack of pool that owns this packet,
+     * requires locking. The owner only waits on an empty return stack. */
+    SCMutexLock(&pool->return_stack.mutex);
+    p->next = pool->return_stack.head;
+    pool->return_stack.head = p;
+    if (p->next == NULL)
+        SCCondSignal(&pool->return_stack.cond);
+    SCMutexUnlock(&pool->return_stack.mutex);
 }
 
-void PacketPoolInit(void)
+void PacketPoolInit(ThreadVars *tv)
 {
-    PktPool *my_pool = GetThreadPacketPool();
+    DEBUG_VALIDATE_BUG_ON(tv->pkt_pool != NULL);
+    PktPool *pool = SCMallocAligned(sizeof(*pool), CLS);
+    if (pool == NULL)
+        FatalError("Failed to allocate packet pool");
+    memset(pool, 0, sizeof(*pool));
+    pool->owner = pthread_self();
+    tv->pkt_pool = pool;
 
-#ifdef DEBUG_VALIDATION
-    BUG_ON(my_pool->initialized);
-    my_pool->initialized = 1;
-    my_pool->destroyed = 0;
-#endif /* DEBUG_VALIDATION */
-
-    SCMutexInit(&my_pool->return_stack.mutex, NULL);
-    SCCondInit(&my_pool->return_stack.cond, NULL);
-    SC_ATOMIC_INIT(my_pool->return_stack.return_threshold);
-    SC_ATOMIC_SET(my_pool->return_stack.return_threshold, 32);
+    SCMutexInit(&pool->return_stack.mutex, NULL);
+    SCCondInit(&pool->return_stack.cond, NULL);
 
     /* pre allocate packets */
     SCLogDebug("preallocating packets... packet size %" PRIuMAX "",
@@ -255,51 +155,29 @@ void PacketPoolInit(void)
         if (unlikely(p == NULL)) {
             FatalError("Fatal error encountered while allocating a packet. Exiting...");
         }
-        PacketPoolStorePacket(p);
+        PacketPoolStorePacket(tv, p);
     }
 
     //SCLogInfo("preallocated %"PRIiMAX" packets. Total memory %"PRIuMAX"",
     //        max_pending_packets, (uintmax_t)(max_pending_packets*SIZE_OF_PACKET));
 }
 
-void PacketPoolDestroy(void)
+void PacketPoolDestroy(ThreadVars *tv)
 {
-    Packet *p = NULL;
-    PktPool *my_pool = GetThreadPacketPool();
-
-#ifdef DEBUG_VALIDATION
-    BUG_ON(my_pool && my_pool->destroyed);
-#endif /* DEBUG_VALIDATION */
-
-    if (my_pool && my_pool->pending_pool != NULL) {
-        p = my_pool->pending_head;
-        while (p) {
-            Packet *next_p = p->next;
-            PacketFree(p);
-            p = next_p;
-            my_pool->pending_count--;
-        }
-#ifdef DEBUG_VALIDATION
-        BUG_ON(my_pool->pending_count);
-#endif /* DEBUG_VALIDATION */
-        my_pool->pending_pool = NULL;
-        my_pool->pending_head = NULL;
-        my_pool->pending_tail = NULL;
-    }
-
-    while ((p = PacketPoolGetPacket()) != NULL) {
+    PktPool *pool = tv->pkt_pool;
+    Packet *p;
+    while ((p = PacketPoolGetPacket(tv)) != NULL) {
         PacketFree(p);
     }
-
-#ifdef DEBUG_VALIDATION
-    my_pool->initialized = 0;
-    my_pool->destroyed = 1;
-#endif /* DEBUG_VALIDATION */
+    SCMutexDestroy(&pool->return_stack.mutex);
+    SCCondDestroy(&pool->return_stack.cond);
+    SCFreeAligned(pool);
+    tv->pkt_pool = NULL;
 }
 
 Packet *TmqhInputPacketpool(ThreadVars *tv)
 {
-    return PacketPoolGetPacket();
+    return PacketPoolGetPacket(tv);
 }
 
 void TmqhOutputPacketpool(ThreadVars *t, Packet *p)
@@ -428,46 +306,49 @@ void TmqhReleasePacketsToPacketPool(PacketQueue *pq)
     }
 }
 
-/** number of packets to keep reserved when calculating the pending
- *  return packets count. This assumes we need at max 10 packets in one
- *  PacketPoolWaitForN call. The actual number is 9 now, so this has a
- *  bit of margin. */
-#define RESERVED_PACKETS 10
-
-/**
- *  \brief Set the max_pending_return_packets value
- *
- *  Set it to the max pending packets value, divided by the number
- *  of lister threads. Normally, in autofp these are the stream/detect/log
- *  worker threads.
- *
- *  The max_pending_return_packets value needs to stay below the packet
- *  pool size of the 'producers' (normally pkt capture threads but also
- *  flow timeout injection ) to avoid a deadlock where all the 'workers'
- *  keep packets in their return pools, while the capture thread can't
- *  continue because its pool is empty.
- */
+/* Keep the existing lower bound on the configured packet pool size. */
 void PacketPoolPostRunmodes(void)
 {
-    extern uint32_t max_pending_packets;
-    uint32_t pending_packets = max_pending_packets;
-    if (pending_packets < RESERVED_PACKETS) {
-        FatalError("'max-pending-packets' setting "
-                   "must be at least %d",
-                RESERVED_PACKETS);
-    }
-    uint32_t threads = TmThreadCountThreadsByTmmFlags(TM_FLAG_FLOWWORKER_TM);
-    if (threads == 0)
-        return;
-
-    uint32_t packets = (pending_packets / threads) - 1;
-    if (packets < max_pending_return_packets)
-        max_pending_return_packets = packets;
-
-    /* make sure to have a margin in the return logic */
-    if (max_pending_return_packets >= RESERVED_PACKETS)
-        max_pending_return_packets -= RESERVED_PACKETS;
-
-    SCLogDebug("detect threads %u, max packets %u, max_pending_return_packets %u",
-            threads, packets, max_pending_return_packets);
+    if (max_pending_packets < 10)
+        FatalError("'max-pending-packets' setting must be at least 10");
 }
+
+#ifdef UNITTESTS
+#include "util-unittest.h"
+
+static void *ReturnPacketFromThread(void *arg)
+{
+    PacketPoolReturnPacket(arg);
+    return NULL;
+}
+
+static int PacketPoolWorkerIsolationTest(void)
+{
+    /* Two library workers can be initialized on the same host thread. */
+    ThreadVars a = { 0 }, b = { 0 };
+    PacketPoolInit(&a);
+    PacketPoolInit(&b);
+    Packet *pa = PacketPoolGetPacket(&a);
+    Packet *pb = PacketPoolGetPacket(&b);
+    FAIL_IF_NULL(pa);
+    FAIL_IF_NULL(pb);
+    FAIL_IF(pa->pool == pb->pool);
+    PacketPoolReturnPacket(pa);
+    FAIL_IF(PacketPoolGetPacket(&a) != pa);
+    PacketPoolReturnPacket(pa);
+    PacketPoolDestroy(&a);
+
+    /* A foreign thread must return to the surviving worker's locked stack. */
+    pthread_t thread;
+    FAIL_IF(pthread_create(&thread, NULL, ReturnPacketFromThread, pb) != 0);
+    FAIL_IF(pthread_join(thread, NULL) != 0);
+    FAIL_IF(b.pkt_pool->return_stack.head != pb);
+    PacketPoolDestroy(&b);
+    PASS;
+}
+
+void PacketPoolRegisterTests(void)
+{
+    UtRegisterTest("PacketPoolWorkerIsolationTest", PacketPoolWorkerIsolationTest);
+}
+#endif

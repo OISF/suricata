@@ -32,55 +32,41 @@ typedef struct PktPoolLockedStack_{
     /* linked list of free packets. */
     SCMutex mutex;
     SCCondT cond;
-    /** number of packets in needed to trigger a sync during
-     *  the return to pool logic. Updated by pool owner based
-     *  on how full the pool is. */
-    SC_ATOMIC_DECLARE(uint32_t, return_threshold);
-    uint32_t cnt;
     Packet *head;
 } __attribute__((aligned(CLS))) PktPoolLockedStack;
 
 typedef struct PktPool_ {
+    /* Thread that initialized the pool. It owns the local stack, and is the
+     * only thread that may take packets from the pool. Written once at init
+     * and read by every thread returning a packet, so it lives on its own
+     * read-mostly cache line, away from the owner's hot head.
+     */
+    pthread_t owner;
+
     /* link listed of free packets local to this thread.
-     * No mutex is needed.
+     * No mutex is needed. Accessed only by the owner thread, so it starts
+     * its own cache line.
      */
-    Packet *head;
-    uint32_t cnt;
-
-    /* Packets waiting (pending) to be returned to the given Packet
-     * Pool. Accumulate packets for the same pool until a threshold is
-     * reached, then return them all at once.  Keep the head and tail
-     * to fast insertion of the entire list onto a return stack.
-     */
-    struct PktPool_ *pending_pool;
-    Packet *pending_head;
-    Packet *pending_tail;
-    uint32_t pending_count;
-
-#ifdef DEBUG_VALIDATION
-    int initialized;
-    int destroyed;
-#endif /* DEBUG_VALIDATION */
-
-    /* All members above this point are accessed locally by only one thread, so
-     * these should live on their own cache line.
-     */
+    Packet *head __attribute__((aligned(CLS)));
 
     /* Return stack, where other threads put packets that they free that belong
-     * to this thread.
+     * to this thread. Aligned to its own cache line.
      */
     PktPoolLockedStack return_stack;
-} PktPool;
+} __attribute__((aligned(CLS))) PktPool;
 
 Packet *TmqhInputPacketpool(ThreadVars *);
 void TmqhOutputPacketpool(ThreadVars *, Packet *);
 void TmqhReleasePacketsToPacketPool(PacketQueue *);
 void TmqhPacketpoolRegister(void);
-Packet *PacketPoolGetPacket(void);
-void PacketPoolWait(void);
+Packet *PacketPoolGetPacket(ThreadVars *);
+void PacketPoolWait(ThreadVars *);
 void PacketPoolReturnPacket(Packet *p);
-void PacketPoolInit(void);
-void PacketPoolDestroy(void);
+void PacketPoolInit(ThreadVars *);
+void PacketPoolDestroy(ThreadVars *);
 void PacketPoolPostRunmodes(void);
+#ifdef UNITTESTS
+void PacketPoolRegisterTests(void);
+#endif
 
 #endif /* SURICATA_TMQH_PACKETPOOL_H */
