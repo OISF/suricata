@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2021 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -37,6 +37,7 @@
  */
 
 #include "suricata-common.h"
+#include "util-validate.h"
 
 #include "decode.h"
 
@@ -75,6 +76,53 @@ static inline int StateIsValid(uint16_t alproto, void *alstate)
         }
     }
     return 0;
+}
+
+/** \brief byte_extract and byte_math values one signature produced on a tx
+ *
+ *  det_ctx->byte_values is indexed by local_id, and every signature numbers
+ *  its variables from 0, so values kept on the transaction have to be kept
+ *  per signature. A signature without a flow direction is inspected once per
+ *  direction, each with its own inspect state, so its values are kept per
+ *  direction too. */
+typedef struct DeStateByteVars_ {
+    struct DeStateByteVars_ *next;
+    SigIntId iid;        /**< internal id of the signature the values belong to */
+    uint16_t count;      /**< number of elements in values */
+    uint8_t direction;   /**< 0 toserver, 1 toclient; 0 for a '=>' signature */
+    uint64_t written[4]; /**< bit per local_id: the signature set this value */
+    uint64_t values[];   /**< indexed by local_id */
+} DeStateByteVars;
+
+/** \brief the direction a signature's values are kept under
+ *
+ *  A '=>' signature reads values in the direction opposite to the one that set
+ *  them, so it has one entry for both. */
+static inline uint8_t DeStateByteVarsDirection(const Signature *s, const int direction)
+{
+    return (s->flags & SIG_FLAG_TXBOTHDIR) ? 0 : (uint8_t)direction;
+}
+
+static DeStateByteVars *DeStateByteVarsFind(
+        const DetectEngineState *state, const Signature *s, const int direction)
+{
+    const uint8_t dir = DeStateByteVarsDirection(s, direction);
+    for (DeStateByteVars *bv = state->byte_vars; bv != NULL; bv = bv->next) {
+        if (bv->iid == s->iid && bv->direction == dir)
+            return bv;
+    }
+    return NULL;
+}
+
+static void DeStateByteVarsFree(DetectEngineState *state)
+{
+    DeStateByteVars *bv = state->byte_vars;
+    while (bv != NULL) {
+        DeStateByteVars *next = bv->next;
+        SCFree(bv);
+        bv = next;
+    }
+    state->byte_vars = NULL;
 }
 
 static DeStateStore *DeStateStoreAlloc(void)
@@ -170,6 +218,7 @@ void SCDetectEngineStateFree(DetectEngineState *state)
     DeStateStore *store_next;
     int i = 0;
 
+    DeStateByteVarsFree(state);
     for (i = 0; i < 2; i++) {
         store = state->dir_state[i].head;
         while (store != NULL) {
@@ -234,6 +283,87 @@ void DetectRunStoreStateTx(
     SCLogDebug("Stored for TX %"PRIu64, tx_id);
 }
 
+/**
+ * \brief Load a signature's byte variable values before it is inspected
+ *
+ * Copies the values the signature produced on this transaction during an
+ * earlier pass into det_ctx->byte_values. When there are none the signature's
+ * slots are cleared, so a consumer running ahead of its producer reads 0 rather
+ * than what another signature or transaction left behind.
+ *
+ * \param det_ctx Thread detection context
+ * \param state   The transaction's detection state, may be NULL
+ * \param s       The signature about to be inspected
+ * \param direction 0 for a toserver pass, 1 for a toclient pass
+ */
+void DetectEngineStateRestoreByteVars(DetectEngineThreadCtx *det_ctx,
+        const DetectEngineState *state, const Signature *s, const int direction)
+{
+    DEBUG_VALIDATE_BUG_ON(det_ctx->byte_values == NULL);
+
+    const DeStateByteVars *bv = state != NULL ? DeStateByteVarsFind(state, s, direction) : NULL;
+    if (bv == NULL) {
+        for (uint16_t i = 0; i < s->byte_var_count; i++) {
+            det_ctx->byte_values[i].value = 0;
+            det_ctx->byte_values[i].set = 0;
+            det_ctx->byte_values[i].writer = NULL;
+        }
+        return;
+    }
+
+    DEBUG_VALIDATE_BUG_ON(bv->count != s->byte_var_count);
+    const uint16_t count = MIN(bv->count, s->byte_var_count);
+    /* a value the signature set is marked as written by it, as the producer
+     * would have, so the per-run clear and scripts treat it alike; a value it
+     * has not set yet stays unset */
+    for (uint16_t i = 0; i < count; i++) {
+        if ((bv->written[i / 64] >> (i % 64)) & 1) {
+            det_ctx->byte_values[i].value = bv->values[i];
+            det_ctx->byte_values[i].set = 1;
+            det_ctx->byte_values[i].writer = s;
+        } else {
+            det_ctx->byte_values[i].value = 0;
+            det_ctx->byte_values[i].set = 0;
+            det_ctx->byte_values[i].writer = NULL;
+        }
+    }
+    if (count > 0 && (int32_t)count - 1 > det_ctx->byte_values_max)
+        det_ctx->byte_values_max = (int32_t)count - 1;
+}
+
+/**
+ * \brief Keep a signature's byte variable values on the transaction
+ *
+ * \param det_ctx Thread detection context holding the values
+ * \param state   The transaction's detection state
+ * \param s       The signature that produced the values
+ * \param direction 0 for a toserver pass, 1 for a toclient pass
+ */
+void DetectEngineStateSaveByteVars(const DetectEngineThreadCtx *det_ctx, DetectEngineState *state,
+        const Signature *s, const int direction)
+{
+    DeStateByteVars *bv = DeStateByteVarsFind(state, s, direction);
+    if (bv == NULL) {
+        bv = SCCalloc(1, sizeof(*bv) + s->byte_var_count * sizeof(uint64_t));
+        if (unlikely(bv == NULL)) {
+            SCLogDebug("sid %u: byte variable values not kept, allocation failed", s->id);
+            return;
+        }
+        bv->iid = s->iid;
+        bv->count = s->byte_var_count;
+        bv->direction = DeStateByteVarsDirection(s, direction);
+        bv->next = state->byte_vars;
+        state->byte_vars = bv;
+    }
+
+    const uint16_t count = MIN(bv->count, s->byte_var_count);
+    for (uint16_t i = 0; i < count; i++) {
+        bv->values[i] = det_ctx->byte_values[i].value;
+        if (det_ctx->byte_values[i].set && det_ctx->byte_values[i].writer == s)
+            bv->written[i / 64] |= 1ULL << (i % 64);
+    }
+}
+
 static inline void ResetTxState(DetectEngineState *s)
 {
     if (s) {
@@ -248,6 +378,9 @@ static inline void ResetTxState(DetectEngineState *s)
         s->dir_state[1].flags = 0;
         /* reset 'cur' back to the list head */
         s->dir_state[1].cur = s->dir_state[1].head;
+        /* signature internal ids and local_ids belong to the ruleset that
+         * produced the values */
+        DeStateByteVarsFree(s);
     }
 }
 
@@ -1458,6 +1591,295 @@ static int DeStateSigTest10(void)
     PASS;
 }
 
+/** \brief det_ctx with room for \a n byte values, all set to \a fill */
+static DetectEngineThreadCtx *DeStateByteVarsTestDetCtx(const uint32_t n, const uint64_t fill)
+{
+    DetectEngineThreadCtx *det_ctx = SCCalloc(1, sizeof(*det_ctx));
+    if (det_ctx == NULL)
+        return NULL;
+    det_ctx->byte_values = SCCalloc(n, sizeof(*det_ctx->byte_values));
+    if (det_ctx->byte_values == NULL) {
+        SCFree(det_ctx);
+        return NULL;
+    }
+    for (uint32_t i = 0; i < n; i++)
+        det_ctx->byte_values[i].value = fill;
+    return det_ctx;
+}
+
+/** \brief set slot \a id to \a value as \a s's byte_extract would */
+static void DeStateByteVarsTestWrite(
+        DetectEngineThreadCtx *det_ctx, const uint32_t id, const uint64_t value, const Signature *s)
+{
+    det_ctx->byte_values[id].value = value;
+    det_ctx->byte_values[id].set = 1;
+    det_ctx->byte_values[id].writer = s;
+}
+
+static void DeStateByteVarsTestDetCtxFree(DetectEngineThreadCtx *det_ctx)
+{
+    SCFree(det_ctx->byte_values);
+    SCFree(det_ctx);
+}
+
+/** \test values saved for a signature come back, and only into its slots */
+static int DeStateByteVarsTest01(void)
+{
+    DetectEngineState *state = DetectEngineStateAlloc();
+    FAIL_IF_NULL(state);
+    DetectEngineThreadCtx *det_ctx = DeStateByteVarsTestDetCtx(3, 0);
+    FAIL_IF_NULL(det_ctx);
+
+    Signature s;
+    memset(&s, 0, sizeof(s));
+    s.iid = 7;
+    s.byte_var_count = 2;
+
+    DeStateByteVarsTestWrite(det_ctx, 0, 11, &s);
+    DeStateByteVarsTestWrite(det_ctx, 1, 22, &s);
+    DetectEngineStateSaveByteVars(det_ctx, state, &s, 0);
+    FAIL_IF_NULL(state->byte_vars);
+
+    /* another signature or transaction used the thread's array in between */
+    det_ctx->byte_values[0].value = 99;
+    det_ctx->byte_values[1].value = 98;
+    det_ctx->byte_values[2].value = 97;
+
+    DetectEngineStateRestoreByteVars(det_ctx, state, &s, 0);
+    FAIL_IF(det_ctx->byte_values[0].value != 11);
+    FAIL_IF(det_ctx->byte_values[1].value != 22);
+    /* not one of this signature's slots */
+    FAIL_IF(det_ctx->byte_values[2].value != 97);
+
+    DeStateByteVarsTestDetCtxFree(det_ctx);
+    SCDetectEngineStateFree(state);
+    PASS;
+}
+
+/** \test a signature without an entry gets its slots cleared, with a state
+ *        that holds other entries, an empty state and no state at all */
+static int DeStateByteVarsTest02(void)
+{
+    DetectEngineState *state = DetectEngineStateAlloc();
+    FAIL_IF_NULL(state);
+    DetectEngineThreadCtx *det_ctx = DeStateByteVarsTestDetCtx(3, 55);
+    FAIL_IF_NULL(det_ctx);
+
+    Signature other;
+    memset(&other, 0, sizeof(other));
+    other.iid = 1;
+    other.byte_var_count = 1;
+    Signature s;
+    memset(&s, 0, sizeof(s));
+    s.iid = 2;
+    s.byte_var_count = 2;
+
+    /* empty state */
+    DetectEngineStateRestoreByteVars(det_ctx, state, &s, 0);
+    FAIL_IF(det_ctx->byte_values[0].value != 0 || det_ctx->byte_values[1].value != 0);
+    FAIL_IF(det_ctx->byte_values[2].value != 55);
+
+    /* state with an entry for another signature only */
+    DeStateByteVarsTestWrite(det_ctx, 0, 55, &other);
+    DetectEngineStateSaveByteVars(det_ctx, state, &other, 0);
+    det_ctx->byte_values[1].value = 55;
+    DetectEngineStateRestoreByteVars(det_ctx, state, &s, 0);
+    FAIL_IF(det_ctx->byte_values[0].value != 0 || det_ctx->byte_values[1].value != 0);
+
+    /* no state */
+    det_ctx->byte_values[0].value = 55;
+    det_ctx->byte_values[1].value = 55;
+    DetectEngineStateRestoreByteVars(det_ctx, NULL, &s, 0);
+    FAIL_IF(det_ctx->byte_values[0].value != 0 || det_ctx->byte_values[1].value != 0);
+    FAIL_IF(det_ctx->byte_values[2].value != 55);
+
+    DeStateByteVarsTestDetCtxFree(det_ctx);
+    SCDetectEngineStateFree(state);
+    PASS;
+}
+
+/** \test two signatures using local_id 0 on one transaction keep their own
+ *        value, and saving again updates the entry instead of adding one */
+static int DeStateByteVarsTest03(void)
+{
+    DetectEngineState *state = DetectEngineStateAlloc();
+    FAIL_IF_NULL(state);
+    DetectEngineThreadCtx *det_ctx = DeStateByteVarsTestDetCtx(1, 0);
+    FAIL_IF_NULL(det_ctx);
+
+    Signature a;
+    memset(&a, 0, sizeof(a));
+    a.iid = 10;
+    a.byte_var_count = 1;
+    Signature b;
+    memset(&b, 0, sizeof(b));
+    b.iid = 20;
+    b.byte_var_count = 1;
+
+    DeStateByteVarsTestWrite(det_ctx, 0, 5, &a);
+    DetectEngineStateSaveByteVars(det_ctx, state, &a, 0);
+    DeStateByteVarsTestWrite(det_ctx, 0, 99, &b);
+    DetectEngineStateSaveByteVars(det_ctx, state, &b, 0);
+
+    DetectEngineStateRestoreByteVars(det_ctx, state, &a, 0);
+    FAIL_IF(det_ctx->byte_values[0].value != 5);
+    DetectEngineStateRestoreByteVars(det_ctx, state, &b, 0);
+    FAIL_IF(det_ctx->byte_values[0].value != 99);
+
+    DeStateByteVarsTestWrite(det_ctx, 0, 6, &a);
+    DetectEngineStateSaveByteVars(det_ctx, state, &a, 0);
+    DetectEngineStateRestoreByteVars(det_ctx, state, &b, 0);
+    FAIL_IF(det_ctx->byte_values[0].value != 99);
+    DetectEngineStateRestoreByteVars(det_ctx, state, &a, 0);
+    FAIL_IF(det_ctx->byte_values[0].value != 6);
+
+    uint32_t entries = 0;
+    for (const DeStateByteVars *bv = state->byte_vars; bv != NULL; bv = bv->next)
+        entries++;
+    FAIL_IF(entries != 2);
+
+    DeStateByteVarsTestDetCtxFree(det_ctx);
+    SCDetectEngineStateFree(state);
+    PASS;
+}
+
+/** \test a ruleset reload drops the values: signature and local ids belong to
+ *        the ruleset that produced them */
+static int DeStateByteVarsTest04(void)
+{
+    DetectEngineState *state = DetectEngineStateAlloc();
+    FAIL_IF_NULL(state);
+    DetectEngineThreadCtx *det_ctx = DeStateByteVarsTestDetCtx(2, 0);
+    FAIL_IF_NULL(det_ctx);
+
+    Signature s;
+    memset(&s, 0, sizeof(s));
+    s.iid = 3;
+    s.byte_var_count = 2;
+
+    DeStateByteVarsTestWrite(det_ctx, 0, 1, &s);
+    DeStateByteVarsTestWrite(det_ctx, 1, 2, &s);
+    DetectEngineStateSaveByteVars(det_ctx, state, &s, 0);
+    FAIL_IF_NULL(state->byte_vars);
+
+    ResetTxState(state);
+    FAIL_IF_NOT_NULL(state->byte_vars);
+
+    /* the same internal id under the new ruleset starts from nothing */
+    det_ctx->byte_values[0].value = 9;
+    det_ctx->byte_values[1].value = 9;
+    DetectEngineStateRestoreByteVars(det_ctx, state, &s, 0);
+    FAIL_IF(det_ctx->byte_values[0].value != 0 || det_ctx->byte_values[1].value != 0);
+
+    /* and the state is usable again */
+    DeStateByteVarsTestWrite(det_ctx, 0, 4, &s);
+    DetectEngineStateSaveByteVars(det_ctx, state, &s, 0);
+    det_ctx->byte_values[0].value = 9;
+    DetectEngineStateRestoreByteVars(det_ctx, state, &s, 0);
+    FAIL_IF(det_ctx->byte_values[0].value != 4);
+
+    DeStateByteVarsTestDetCtxFree(det_ctx);
+    SCDetectEngineStateFree(state);
+    PASS;
+}
+
+/** \test a value the signature has not set yet comes back unset, so a Lua
+ *        script reads nil for it, while the values it set come back set */
+static int DeStateByteVarsTest05(void)
+{
+    DetectEngineState *state = DetectEngineStateAlloc();
+    FAIL_IF_NULL(state);
+    DetectEngineThreadCtx *det_ctx = DeStateByteVarsTestDetCtx(3, 0);
+    FAIL_IF_NULL(det_ctx);
+
+    Signature s;
+    memset(&s, 0, sizeof(s));
+    s.iid = 4;
+    s.byte_var_count = 3;
+    Signature other;
+    memset(&other, 0, sizeof(other));
+    other.iid = 5;
+    other.byte_var_count = 3;
+
+    /* s set slot 0; slot 1 holds another signature's value, slot 2 is unset */
+    DeStateByteVarsTestWrite(det_ctx, 0, 7, &s);
+    DeStateByteVarsTestWrite(det_ctx, 1, 8, &other);
+    det_ctx->byte_values[2].value = 9;
+    DetectEngineStateSaveByteVars(det_ctx, state, &s, 0);
+
+    DetectEngineStateRestoreByteVars(det_ctx, state, &s, 0);
+    FAIL_IF(det_ctx->byte_values[0].set != 1);
+    FAIL_IF(det_ctx->byte_values[0].writer != &s);
+    FAIL_IF(det_ctx->byte_values[0].value != 7);
+    for (int i = 1; i < 3; i++) {
+        FAIL_IF(det_ctx->byte_values[i].set != 0);
+        FAIL_IF_NOT_NULL(det_ctx->byte_values[i].writer);
+        FAIL_IF(det_ctx->byte_values[i].value != 0);
+    }
+
+    /* s sets slot 2 on this pass: the next save keeps it with slot 0 */
+    DeStateByteVarsTestWrite(det_ctx, 2, 3, &s);
+    DetectEngineStateSaveByteVars(det_ctx, state, &s, 0);
+    memset(det_ctx->byte_values, 0, 3 * sizeof(*det_ctx->byte_values));
+    DetectEngineStateRestoreByteVars(det_ctx, state, &s, 0);
+    FAIL_IF(det_ctx->byte_values[0].value != 7 || det_ctx->byte_values[0].set != 1);
+    FAIL_IF(det_ctx->byte_values[1].set != 0);
+    FAIL_IF(det_ctx->byte_values[2].value != 3 || det_ctx->byte_values[2].set != 1);
+
+    DeStateByteVarsTestDetCtxFree(det_ctx);
+    SCDetectEngineStateFree(state);
+    PASS;
+}
+
+/** \test a signature without a flow direction keeps its values per direction,
+ *        a '=>' signature has one set for both */
+static int DeStateByteVarsTest06(void)
+{
+    DetectEngineState *state = DetectEngineStateAlloc();
+    FAIL_IF_NULL(state);
+    DetectEngineThreadCtx *det_ctx = DeStateByteVarsTestDetCtx(1, 0);
+    FAIL_IF_NULL(det_ctx);
+
+    Signature s;
+    memset(&s, 0, sizeof(s));
+    s.iid = 4;
+    s.byte_var_count = 1;
+
+    DeStateByteVarsTestWrite(det_ctx, 0, 42, &s);
+    DetectEngineStateSaveByteVars(det_ctx, state, &s, 0);
+
+    /* nothing was set toclient yet */
+    DetectEngineStateRestoreByteVars(det_ctx, state, &s, 1);
+    FAIL_IF(det_ctx->byte_values[0].value != 0 || det_ctx->byte_values[0].set != 0);
+
+    DeStateByteVarsTestWrite(det_ctx, 0, 17, &s);
+    DetectEngineStateSaveByteVars(det_ctx, state, &s, 1);
+    DetectEngineStateRestoreByteVars(det_ctx, state, &s, 0);
+    FAIL_IF(det_ctx->byte_values[0].value != 42 || det_ctx->byte_values[0].set != 1);
+    DetectEngineStateRestoreByteVars(det_ctx, state, &s, 1);
+    FAIL_IF(det_ctx->byte_values[0].value != 17 || det_ctx->byte_values[0].set != 1);
+
+    Signature both;
+    memset(&both, 0, sizeof(both));
+    both.iid = 5;
+    both.byte_var_count = 1;
+    both.flags = SIG_FLAG_TXBOTHDIR;
+
+    /* set toserver, read toclient, and the other way around */
+    DeStateByteVarsTestWrite(det_ctx, 0, 7, &both);
+    DetectEngineStateSaveByteVars(det_ctx, state, &both, 0);
+    DetectEngineStateRestoreByteVars(det_ctx, state, &both, 1);
+    FAIL_IF(det_ctx->byte_values[0].value != 7 || det_ctx->byte_values[0].set != 1);
+    DeStateByteVarsTestWrite(det_ctx, 0, 8, &both);
+    DetectEngineStateSaveByteVars(det_ctx, state, &both, 1);
+    DetectEngineStateRestoreByteVars(det_ctx, state, &both, 0);
+    FAIL_IF(det_ctx->byte_values[0].value != 8 || det_ctx->byte_values[0].set != 1);
+
+    DeStateByteVarsTestDetCtxFree(det_ctx);
+    SCDetectEngineStateFree(state);
+    PASS;
+}
+
 #endif
 
 void DeStateRegisterTests(void)
@@ -1466,6 +1888,12 @@ void DeStateRegisterTests(void)
     UtRegisterTest("DeStateTest01", DeStateTest01);
     UtRegisterTest("DeStateTest02", DeStateTest02);
     UtRegisterTest("DeStateTest03", DeStateTest03);
+    UtRegisterTest("DeStateByteVarsTest01", DeStateByteVarsTest01);
+    UtRegisterTest("DeStateByteVarsTest02", DeStateByteVarsTest02);
+    UtRegisterTest("DeStateByteVarsTest03", DeStateByteVarsTest03);
+    UtRegisterTest("DeStateByteVarsTest04", DeStateByteVarsTest04);
+    UtRegisterTest("DeStateByteVarsTest05", DeStateByteVarsTest05);
+    UtRegisterTest("DeStateByteVarsTest06", DeStateByteVarsTest06);
     UtRegisterTest("DeStateSigTest01", DeStateSigTest01);
     UtRegisterTest("DeStateSigTest02", DeStateSigTest02);
     UtRegisterTest("DeStateSigTest03", DeStateSigTest03);
