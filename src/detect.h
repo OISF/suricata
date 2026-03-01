@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2025 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -647,6 +647,12 @@ typedef struct SignatureInitData_ {
     /* highest list/buffer id which holds a DETECT_CONTENT */
     uint32_t max_content_list_id;
 
+    /* next local_id to hand to a byte_extract or byte_math in this
+     * signature. Slots are unique per signature, across every buffer and
+     * both keyword types, so a value produced in one buffer is not
+     * overwritten by a producer in another. */
+    uint32_t byte_var_next_id;
+
     /* inter-signature state dependency */
     bool is_rule_state_dependant;
     uint32_t *rule_state_dependant_sids_array;
@@ -677,6 +683,9 @@ typedef struct Signature_ {
     /** inline -- action */
     uint8_t action;
     uint8_t file_flags;
+    /** number of byte_extract and byte_math variables in this signature; their
+     *  local_ids are 0 to byte_var_count - 1 */
+    uint16_t byte_var_count;
 
     /** rule protocol: can be NULL if the check can be skipped */
     DetectProto *proto;
@@ -1045,7 +1054,7 @@ typedef struct DetectEngineCtx_ {
     int32_t sgh_mpm_context_stream;
 
     /* the max local id used amongst all sigs */
-    int32_t byte_extract_max_local_id;
+    uint32_t byte_extract_max_local_id;
 
     /** version of the detect engine. The version is incremented on reloads */
     uint32_t version;
@@ -1336,6 +1345,9 @@ typedef struct DetectEngineThreadCtx_ {
     uint8_t json_content_len;
     /* true if tx_id is set */
     bool tx_id_set;
+    /** true once byte_extract or byte_math wrote byte_values for the signature
+     *  being inspected; tells DetectRunTxInspectRule the values need keeping */
+    bool byte_vars_dirty;
 
     /* counter for the filestore array below -- up here for cache reasons. */
     uint16_t filestore_cnt;
