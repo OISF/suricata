@@ -111,6 +111,8 @@ typedef struct StreamTcpThread_ {
     StatsCounterId counter_tcp_wrong_thread;
     /** ack for unseen data */
     StatsCounterId counter_tcp_ack_unseen_data;
+    /** asymmetric sessions */
+    StatsCounterId counter_tcp_asymmetric_sessions;
 
     /** tcp reassembly thread data */
     TcpReassemblyThreadCtx *ra_ctx;
