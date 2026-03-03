@@ -1202,6 +1202,16 @@ static int StreamTcpPacketIsRetransmission(TcpStream *stream, Packet *p)
     SCReturnInt(0);
 }
 
+static void StreamTcpAsymmetricSessionsIncr(ThreadVars *tv, StreamTcpThread *stt, TcpSession *ssn)
+{
+    /* We want to track asymmetric traffic session stats regardless of
+     * enabling the setting */
+    if ((ssn->flags & STREAMTCP_FLAG_ASYMMETRIC) == 0) {
+        StatsCounterIncr(&tv->stats, stt->counter_tcp_asymmetric_sessions);
+        ssn->flags |= STREAMTCP_FLAG_ASYMMETRIC;
+    }
+}
+
 /**
  *  \internal
  *  \brief  Function to handle the TCP_CLOSED or NONE state. The function handles
@@ -1264,6 +1274,7 @@ static int StreamTcpPacketStateNone(
             SCLogDebug("ssn %p: =~ ASYNC", ssn);
             ssn->flags |= STREAMTCP_FLAG_ASYNC;
         }
+        StreamTcpAsymmetricSessionsIncr(tv, stt, ssn);
 
         /** window scaling for midstream pickups, we can't do much other
          *  than assume that it's set to the max value: 14 */
@@ -1364,6 +1375,7 @@ static int StreamTcpPacketStateNone(
             SCLogDebug("ssn %p: =~ ASYNC", ssn);
             ssn->flags |= STREAMTCP_FLAG_ASYNC;
         }
+        StreamTcpAsymmetricSessionsIncr(tv, stt, ssn);
 
         /* sequence number & window */
         ssn->server.isn = TCP_GET_RAW_SEQ(tcph);
@@ -1533,6 +1545,7 @@ static int StreamTcpPacketStateNone(
             SCLogDebug("ssn %p: =~ ASYNC", ssn);
             ssn->flags |= STREAMTCP_FLAG_ASYNC;
         }
+        StreamTcpAsymmetricSessionsIncr(tv, stt, ssn);
 
         /** window scaling for midstream pickups, we can't do much other
          *  than assume that it's set to the max value: 14 */
@@ -2422,8 +2435,13 @@ static int StreamTcpPacketStateSynSent(
         /* Handle the asynchronous stream, when we receive a SYN packet
            and now instead of receiving a SYN/ACK we receive a ACK from the
            same host, which sent the SYN, this suggests the ASYNC streams.*/
-        if (!stream_config.async_oneside)
+        const bool one_sided = PKT_IS_TOSERVER(p) && ssn->server.tcp_flags == 0;
+        if (!stream_config.async_oneside) {
+            if (one_sided) {
+                StreamTcpAsymmetricSessionsIncr(tv, stt, ssn);
+            }
             return 0;
+        }
 
         /* we are in ASYNC (one side) mode now. */
 
@@ -2439,6 +2457,9 @@ static int StreamTcpPacketStateSynSent(
         }
 
         ssn->flags |= STREAMTCP_FLAG_ASYNC;
+        if (one_sided) {
+            StreamTcpAsymmetricSessionsIncr(tv, stt, ssn);
+        }
         StreamTcpPacketSetState(p, ssn, TCP_ESTABLISHED);
         SCLogDebug("ssn %p: =~ ssn state is now TCP_ESTABLISHED", ssn);
         StreamTcp3wsFreeQueue(ssn);
@@ -5721,12 +5742,18 @@ int StreamTcpPacket (ThreadVars *tv, Packet *p, StreamTcpThread *stt,
             ssn->server.tcp_flags |= tcph->th_flags;
 
         /* check if we need to unset the ASYNC flag */
-        if (ssn->flags & STREAMTCP_FLAG_ASYNC &&
-            ssn->client.tcp_flags != 0 &&
-            ssn->server.tcp_flags != 0)
-        {
-            SCLogDebug("ssn %p: removing ASYNC flag as we have packets on both sides", ssn);
-            ssn->flags &= ~STREAMTCP_FLAG_ASYNC;
+        if (ssn->client.tcp_flags != 0 && ssn->server.tcp_flags != 0) {
+            if (ssn->flags & STREAMTCP_FLAG_ASYNC) {
+                SCLogDebug("ssn %p: removing ASYNC flag as we have packets on both sides", ssn);
+                ssn->flags &= ~STREAMTCP_FLAG_ASYNC;
+            }
+            /* since the session isn't really asymmetric, decrease the counter.
+             * We keep this outside the STREAMTCP_FLAG_ASYNC check because this would
+             * only be still set if the engine is tracking async_oneside */
+            if (ssn->flags & STREAMTCP_FLAG_ASYMMETRIC) {
+                StatsCounterDecr(&tv->stats, stt->counter_tcp_asymmetric_sessions);
+                ssn->flags &= ~STREAMTCP_FLAG_ASYMMETRIC;
+            }
         }
     }
 
@@ -6210,6 +6237,8 @@ TmEcode StreamTcpThreadInit(ThreadVars *tv, void *initdata, void **data)
 
     stt->counter_tcp_wrong_thread = StatsRegisterCounter("tcp.pkt_on_wrong_thread", &tv->stats);
     stt->counter_tcp_ack_unseen_data = StatsRegisterCounter("tcp.ack_unseen_data", &tv->stats);
+    stt->counter_tcp_asymmetric_sessions =
+            StatsRegisterCounter("tcp.asymmetric_sessions", &tv->stats);
 
     /* init reassembly ctx */
     stt->ra_ctx = StreamTcpReassembleInitThreadCtx(tv);

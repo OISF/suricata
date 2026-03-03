@@ -208,6 +208,8 @@ enum TcpState {
 /* zero window probe */
 #define STREAMTCP_FLAG_ZWP_TS BIT_U32(17)
 #define STREAMTCP_FLAG_ZWP_TC BIT_U32(18)
+/* asymmetric TCP traffic seen */
+#define STREAMTCP_FLAG_ASYMMETRIC BIT_U32(19)
 
 /*
  * Per STREAM flags
