@@ -212,6 +212,10 @@ Keyword Changes
 - HTTP keywords that are only to server (like http.accept) no longer accept
   an optional argument (they were never meant to).
 
+- Rules that read a ``byte_extract`` or ``byte_math`` variable in another
+  buffer may alert differently, and rules with duplicate variable names or
+  more than 256 variables no longer load. See :ref:`byte_extract`.
+
 Default Changes
 ~~~~~~~~~~~~~~~
 - ``dnp3`` has reduced the maximum number of open transactions from
