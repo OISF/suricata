@@ -650,6 +650,12 @@ per-base string limits of the other byte keywords do not apply here.
     byte_test: 2, =, var, 13; \
     msg:"Byte extract and byte math with byte test verification"; sid: 1;)
 
+.. note::
+
+   The ``byte_math`` result can be read in another buffer or direction
+   the same way as a ``byte_extract`` variable. See the note at the end
+   of the ``byte_extract`` section.
+
 
 byte_jump
 ---------
@@ -804,6 +810,35 @@ have fit because of leading zeros or blanks.
 	 (msg:"Byte_Extract Example Comparing Bytes"; \
 	 flow:established,to_server; content:"\|00 FF\|"; \
 	 byte_extract:2,0,cmp_ver,relative; content:"FooBar"; distance:0; byte_test:2,=,cmp_ver,0; sid:3;)
+
+.. note::
+
+   In application layer rules, a variable set by ``byte_extract`` or
+   ``byte_math`` can be read in another buffer, and in the other
+   direction when the rule uses ``=>``. The buffer that sets the variable
+   has to be inspected before the buffer that reads it, or the rule may
+   not match. Buffers are inspected in the order the protocol fills them
+   (for HTTP, the request before the response), except that the buffer
+   holding the rule's fast pattern is inspected first. Put
+   ``fast_pattern`` on the buffer that sets the variable or on one
+   inspected before it, not on the buffer that reads it. The same holds
+   for packet header buffers such as ``ipv4.hdr`` and ``tcp.hdr``.
+   Suricata logs a warning when it loads a rule that reads a variable
+   before it is set.
+
+   For example, a three-digit decimal threshold embedded in the
+   ``http.uri`` path (toserver) can be checked against the numeric value
+   of ``http.stat_code`` (toclient). Given a request URI of
+   ``/threshold/100``, the rule below alerts when the HTTP status code
+   exceeds 100:
+
+   .. container:: example-rule
+
+     alert http any any => any any \
+       (msg:"Cross-buffer byte_extract"; flow:established; \
+       http.uri; content:"/threshold/"; \
+       byte_extract:3,0,thresh,relative,string,dec; \
+       http.stat_code; byte_test:3,>,thresh,0,string,dec; sid:4;)
 
 .. _keyword_entropy:
 
