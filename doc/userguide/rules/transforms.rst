@@ -333,8 +333,9 @@ variable. The keyword that sets the variable must come earlier in the rule than
 ``xor``. It can be on the same buffer, or on a buffer that is inspected before
 the transformed buffer, for example ``http.uri`` before ``http.request_body``,
 because the transform runs when its buffer is built. Rule order doesn't decide
-inspection order, and inspection order isn't checked when the rule is loaded. A
-rule that uses a variable set on the packet payload fails to load.
+inspection order. Suricata logs a warning when it loads a rule whose key is set
+in a buffer inspected after the transformed buffer. A rule that uses a variable
+set on the packet payload fails to load.
 
 The variable is set during rule inspection, after prefiltering, so a ``content``
 in the transformed buffer can't be the fast pattern. A ``content`` in another
@@ -342,11 +343,9 @@ buffer of the rule can. If ``fast_pattern`` or ``prefilter`` is used on a
 ``content`` in the transformed buffer, it is ignored and a warning is logged
 when the rule is loaded.
 
-The key is read when the transformed buffer is built. If the variable was set
-on an earlier packet, for example when the request body arrives after the
-headers, another rule's ``byte_extract`` or ``byte_math`` may have overwritten
-it by then, and the buffer is decoded with the wrong key. Other keywords that
-take a variable, such as ``offset`` and ``depth``, have the same limitation.
+The key is read when the transformed buffer is built. If the variable isn't
+set yet, the key is 0 and the buffer is left unchanged, so a ``content`` is
+compared with the undecoded bytes.
 
 On a buffer with several instances, such as ``dns.query`` or ``file.data``,
 ``byte_extract`` and ``byte_math`` stop at the first instance that matches. The

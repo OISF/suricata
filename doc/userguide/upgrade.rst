@@ -212,6 +212,13 @@ Keyword Changes
 - HTTP keywords that are only to server (like http.accept) no longer accept
   an optional argument (they were never meant to).
 
+- A ``byte_extract`` or ``byte_math`` variable read in a buffer other than
+  the one that sets it now holds the value that buffer set. In 8.x it held
+  whatever was left from earlier inspection, so such rules may alert
+  differently. Rules that set the same variable name twice, including a
+  ``byte_math`` ``result`` that reuses a ``byte_extract`` name, and rules with
+  more than 256 byte variables now fail to load. See :ref:`byte_extract`.
+
 Default Changes
 ~~~~~~~~~~~~~~~
 - ``dnp3`` has reduced the maximum number of open transactions from
