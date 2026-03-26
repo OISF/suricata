@@ -794,6 +794,15 @@ Thresholding uses a central hash table for tracking thresholds of the types: by_
 ``detect.thresholds.hash-size`` controls the number of hash rows in the hash table.
 ``detect.thresholds.memcap`` controls how much memory can be used for the hash table and the data stored in it.
 
+The stats counters ``detect.thresholds.max_bucket_depth`` and
+``detect.thresholds.avg_bucket_depth`` show how many entries share a hash
+row: the most in any one row, and the average over the rows in use, rounded
+down to a whole number. ``detect.thresholds.entries`` is the number of
+entries in the table and ``detect.thresholds.nonempty_buckets`` is the
+number of rows in use; divide the first by the second for the exact
+average. If both ``avg_bucket_depth`` and ``max_bucket_depth`` stay high,
+increase ``detect.thresholds.hash-size``.
+
 .. _pattern-matcher-settings:
 
 Pattern matcher settings
