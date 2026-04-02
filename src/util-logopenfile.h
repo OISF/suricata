@@ -193,5 +193,6 @@ bool SCLogOpenThreadedFile(const char *log_path, const char *append, LogFileCtx 
 void LogFileRegisterForFlush(LogFileCtx *ctx);
 void LogFileUnregisterForFlush(LogFileCtx *ctx);
 void LogFileFlushAll(void);
+void LogFileRotateAll(void);
 
 #endif /* SURICATA_UTIL_LOGOPENFILE_H */

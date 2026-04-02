@@ -29,7 +29,6 @@
 #include "conf.h"
 #include "conf-yaml-loader.h"
 #include "util-privs.h"
-#include "util-logopenfile.h"
 
 int OutputFlushInterval(void)
 {
@@ -48,17 +47,23 @@ int OutputFlushInterval(void)
 static void *LogFlusherWakeupThread(void *arg)
 {
     int output_flush_interval = OutputFlushInterval();
-    /* This was checked by the logic creating this thread */
-    BUG_ON(output_flush_interval == 0);
 
-    SCLogConfig("Using output-flush-interval of %d seconds", output_flush_interval);
+    if (output_flush_interval > 0) {
+        SCLogConfig("Log maintenance thread started: rotation check every 1s, flush interval %ds",
+                output_flush_interval);
+    } else {
+        SCLogConfig("Log maintenance thread started: rotation check every 1s, flush disabled");
+    }
+
     /*
      * Calculate the number of sleep intervals based on the output flush interval. This is necessary
      * because this thread pauses a fixed amount of time to react to shutdown situations more
      * quickly.
      */
-    const int log_flush_sleep_time = 500; /* milliseconds */
-    const int flush_wait_count = (1000 * output_flush_interval) / log_flush_sleep_time;
+    const int maintenance_sleep_time = 500;                        /* milliseconds */
+    const int rotation_wait_count = 1000 / maintenance_sleep_time; /* = 2, check every 1 second */
+    const int flush_wait_count =
+            output_flush_interval > 0 ? (1000 * output_flush_interval) / maintenance_sleep_time : 0;
 
     ThreadVars *tv_local = (ThreadVars *)arg;
     SCSetThreadName(tv_local->name);
@@ -72,15 +77,17 @@ static void *LogFlusherWakeupThread(void *arg)
 
     TmThreadsSetFlag(tv_local, THV_INIT_DONE | THV_RUNNING);
 
-    int wait_count = 0;
+    int rotation_counter = 0;
+    int flush_counter = 0;
+    uint64_t rotation_check_count = 0;
     uint64_t worker_flush_count = 0;
     bool completed_slice = false;
     bool run = TmThreadsWaitForUnpause(tv_local);
     while (run) {
         /* killed before completing the first slice: skip it - the fixed
-         * sleep would only delay shutdown, no flush can happen on this
-         * pass. A kill arriving later keeps the normal behaviour: the
-         * current slice still runs its flush. */
+         * sleep would only delay shutdown, no rotation or flush can
+         * happen on this pass. A kill arriving later keeps the normal
+         * behaviour: the current slice still runs its rotation/flush. */
         if (!completed_slice && TmThreadsCheckFlag(tv_local, THV_KILL)) {
             break;
         }
@@ -89,15 +96,23 @@ static void *LogFlusherWakeupThread(void *arg)
          * instead of waiting out the full flush interval. */
         const int sleep_slice_msec = 50;
         for (int slept_ms = 0;
-                slept_ms < log_flush_sleep_time && !TmThreadsCheckFlag(tv_local, THV_KILL);
+                slept_ms < maintenance_sleep_time && !TmThreadsCheckFlag(tv_local, THV_KILL);
                 slept_ms += sleep_slice_msec) {
-            SleepMsec(MIN(sleep_slice_msec, log_flush_sleep_time - slept_ms));
+            SleepMsec(MIN(sleep_slice_msec, maintenance_sleep_time - slept_ms));
         }
 
-        if (++wait_count == flush_wait_count) {
+        /* Check rotation every 1 second */
+        if (++rotation_counter >= rotation_wait_count) {
+            rotation_check_count++;
+            LogFileRotateAll();
+            rotation_counter = 0;
+        }
+
+        /* Flush at configured interval (if enabled) */
+        if (flush_wait_count > 0 && ++flush_counter >= flush_wait_count) {
             worker_flush_count++;
             LogFileFlushAll();
-            wait_count = 0;
+            flush_counter = 0;
         }
 
         completed_slice = true;
@@ -110,20 +125,16 @@ static void *LogFlusherWakeupThread(void *arg)
     TmThreadsSetFlag(tv_local, THV_RUNNING_DONE);
     TmThreadWaitForFlag(tv_local, THV_DEINIT);
     TmThreadsSetFlag(tv_local, THV_CLOSED);
-    SCLogInfo("%s: initiated %" PRIu64 " flushes", tv_local->name, worker_flush_count);
+    SCLogInfo("%s: performed %" PRIu64 " rotation checks, %" PRIu64 " flushes", tv_local->name,
+            rotation_check_count, worker_flush_count);
     return NULL;
 }
 
 void LogFlushThreads(void)
 {
-    if (0 == OutputFlushInterval()) {
-        SCLogConfig("log flusher thread not used with heartbeat.output-flush-interval of 0");
-        return;
-    }
-
-    ThreadVars *tv_log_flush =
+    ThreadVars *tv_maintenance =
             TmThreadCreateMgmtThread(thread_name_heartbeat, LogFlusherWakeupThread, 1);
-    if (!tv_log_flush || (TmThreadSpawn(tv_log_flush) != 0)) {
-        FatalError("Unable to create and start log flush thread");
+    if (!tv_maintenance || (TmThreadSpawn(tv_maintenance) != 0)) {
+        FatalError("Unable to create and start log maintenance thread");
     }
 }
