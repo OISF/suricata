@@ -2737,6 +2737,11 @@ static void DetectRunTx(ThreadVars *tv,
     SCLogDebug("total_txs %" PRIu64, total_txs);
 
     while (1) {
+        /* events raised before this point belong to an earlier tx or to
+         * packet or frame inspection: move them to the packet so the next
+         * tx only matches events raised while inspecting it */
+        DetectRunMoveEvents(det_ctx, p);
+
         AppLayerGetTxIterTuple ires = IterFunc(ipproto, alproto, alstate, tx_id_min, total_txs, &state);
         if (ires.tx_ptr == NULL) {
             SCLogDebug("%p/%" PRIu64 " no transaction to inspect", ires.tx_ptr, tx_id_min);
