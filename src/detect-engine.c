@@ -5559,6 +5559,10 @@ const char *DetectSigmatchListEnumToString(enum DetectSigmatchListEnum type)
 /* events api */
 void DetectEngineSetEvent(DetectEngineThreadCtx *det_ctx, uint8_t e)
 {
+    /* an event can be raised many times in one run, e.g. on every
+     * lookup past the buffer limit: record it only once */
+    if (AppLayerDecoderEventsIsEventSet(det_ctx->decoder_events, e))
+        return;
     SCAppLayerDecoderEventsSetEventRaw(&det_ctx->decoder_events, e);
     det_ctx->events++;
 }

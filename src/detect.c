@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2025 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -1201,10 +1201,31 @@ static void DetectByteValuesClear(DetectEngineThreadCtx *det_ctx)
     }
 }
 
+/** \brief move the detect engine events to the packet for EVE logging
+ *
+ *  Events already set on the packet are not added again. The det_ctx
+ *  events are cleared afterwards. */
+static void DetectRunMoveEvents(DetectEngineThreadCtx *det_ctx, Packet *p)
+{
+    AppLayerDecoderEvents *events = det_ctx->decoder_events;
+    if (events == NULL || events->cnt == 0)
+        return;
+
+    for (uint8_t i = 0; i < events->cnt; i++) {
+        if (!AppLayerDecoderEventsIsEventSet(p->app_layer_events, events->events[i])) {
+            SCAppLayerDecoderEventsSetEventRaw(&p->app_layer_events, events->events[i]);
+        }
+    }
+    AppLayerDecoderEventsResetEvents(events);
+}
+
 static void DetectRunCleanup(DetectEngineThreadCtx *det_ctx,
         Packet *p, Flow * const pflow)
 {
     PACKET_PROFILING_DETECT_START(p, PROF_DETECT_CLEANUP);
+
+    DetectRunMoveEvents(det_ctx, p);
+
     InspectionBufferClean(det_ctx);
 
     DetectByteValuesClear(det_ctx);
