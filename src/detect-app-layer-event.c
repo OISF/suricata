@@ -60,6 +60,7 @@ typedef struct DetectAppLayerEventData_ {
 static int DetectAppLayerEventPktMatch(DetectEngineThreadCtx *det_ctx,
                                        Packet *p, const Signature *s, const SigMatchCtx *ctx);
 static int DetectAppLayerEventSetup(DetectEngineCtx *, Signature *, const char *);
+static int DetectDetectEventSetup(DetectEngineCtx *, Signature *, const char *);
 static void DetectAppLayerEventFree(DetectEngineCtx *, void *);
 static uint8_t DetectEngineAptEventInspect(DetectEngineCtx *de_ctx, DetectEngineThreadCtx *det_ctx,
         const struct DetectEngineAppInspectionEngine_ *engine, const Signature *s, Flow *f,
@@ -70,7 +71,7 @@ void DetectAppLayerEventRegisterTests(void);
 #endif
 
 /**
- * \brief Registers the keyword handlers for the "app-layer-event" keyword.
+ * \brief Registers the keyword handlers for the "app-layer-event" and "detect-event" keywords.
  */
 void DetectAppLayerEventRegister(void)
 {
@@ -84,6 +85,13 @@ void DetectAppLayerEventRegister(void)
 #ifdef UNITTESTS
     sigmatch_table[DETECT_APP_LAYER_EVENT].RegisterTests = DetectAppLayerEventRegisterTests;
 #endif
+
+    sigmatch_table[DETECT_DETECT_EVENT].name = "detect-event";
+    sigmatch_table[DETECT_DETECT_EVENT].desc =
+            "match on events raised by the detect engine itself (e.g. resource limits)";
+    sigmatch_table[DETECT_DETECT_EVENT].url = "/rules/app-layer.html#detect-event";
+    sigmatch_table[DETECT_DETECT_EVENT].Setup = DetectDetectEventSetup;
+    sigmatch_table[DETECT_DETECT_EVENT].Free = DetectAppLayerEventFree;
 
     DetectAppLayerInspectEngineRegister("app-layer-events", ALPROTO_UNKNOWN, SIG_FLAG_TOSERVER, 0,
             DetectEngineAptEventInspect, NULL);
@@ -269,6 +277,9 @@ static int DetectAppLayerEventSetup(DetectEngineCtx *de_ctx, Signature *s, const
             r = AppLayerParserGetEventInfo(ipproto, alproto, event_name, &event_id, &event_type);
         } else {
             r = DetectEngineGetEventInfo(event_name, &event_id, &event_type);
+            /* the detect engine events are only available via detect-event */
+            if (r == 0 && event_id >= FILE_DECODER_EVENT_COUNT)
+                r = -1;
         }
         if (r < 0) {
             if (SigMatchStrictEnabled(DETECT_APP_LAYER_EVENT)) {
@@ -331,6 +342,47 @@ error:
 static void DetectAppLayerEventFree(DetectEngineCtx *de_ctx, void *ptr)
 {
     SCFree(ptr);
+}
+
+/**
+ * \brief Setup for the "detect-event" keyword.
+ *
+ * Accepts unprefixed detect engine event names (e.g. TOO_MANY_BUFFERS).
+ * File decoder events are handled by app-layer-event:file.* instead.
+ */
+static int DetectDetectEventSetup(DetectEngineCtx *de_ctx, Signature *s, const char *arg)
+{
+    if (arg == NULL || *arg == '\0') {
+        SCLogError("detect-event keyword requires an event name argument");
+        return -1;
+    }
+
+    uint8_t event_id = 0;
+    AppLayerEventType event_type;
+    if (DetectEngineGetEventInfo(arg, &event_id, &event_type) < 0 ||
+            event_id < FILE_DECODER_EVENT_COUNT) {
+        if (SigMatchStrictEnabled(DETECT_DETECT_EVENT)) {
+            SCLogError("detect-event keyword: unknown detect engine event \"%s\"", arg);
+            return -1;
+        } else {
+            SCLogWarning("detect-event keyword: unknown detect engine event \"%s\"", arg);
+            return -3;
+        }
+    }
+
+    DetectAppLayerEventData *data = SCCalloc(1, sizeof(*data));
+    if (unlikely(data == NULL))
+        return -1;
+    data->alproto = ALPROTO_UNKNOWN;
+    data->event_id = event_id;
+
+    if (SCSigMatchAppendSMToList(de_ctx, s, DETECT_DETECT_EVENT, (SigMatchCtx *)data,
+                g_applayer_events_list_id) == NULL) {
+        SCFree(data);
+        return -1;
+    }
+    s->flags |= SIG_FLAG_APPLAYER;
+    return 0;
 }
 
 #ifdef UNITTESTS
@@ -444,7 +496,105 @@ static int DetectAppLayerEventFileTest02(void)
             "(msg:\"test\"; app-layer-event:detect.TOO_MANY_BUFFERS; sid:100;)");
     FAIL_IF_NOT_NULL(s);
 
+    /* detect engine events must not be reachable via the file. prefix */
+    s = DetectEngineAppendSig(de_ctx,
+            "alert tcp any any -> any any "
+            "(msg:\"test\"; app-layer-event:file.TOO_MANY_BUFFERS; sid:101;)");
+    FAIL_IF_NOT_NULL(s);
+    s = DetectEngineAppendSig(de_ctx,
+            "alert tcp any any -> any any "
+            "(msg:\"test\"; app-layer-event:file.POST_MATCH_QUEUE_FAILED; sid:102;)");
+    FAIL_IF_NOT_NULL(s);
+
     DetectEngineCtxFree(de_ctx);
+    PASS;
+}
+
+/**
+ * \test Verify that detect-event keyword accepts detect engine events
+ *       and rejects file decoder events
+ */
+static int DetectDetectEventTest01(void)
+{
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    de_ctx->flags |= DE_QUIET;
+
+    Signature *s = DetectEngineAppendSig(de_ctx,
+            "alert tcp any any -> any any "
+            "(msg:\"test detect event\"; detect-event:TOO_MANY_BUFFERS; sid:1;)");
+    FAIL_IF_NULL(s);
+    FAIL_IF_NOT(s->flags & SIG_FLAG_APPLAYER);
+
+    s = DetectEngineAppendSig(de_ctx,
+            "alert tcp any any -> any any "
+            "(msg:\"test detect event lc\"; detect-event:too_many_buffers; sid:2;)");
+    FAIL_IF_NULL(s);
+
+    s = DetectEngineAppendSig(de_ctx,
+            "alert tcp any any -> any any "
+            "(msg:\"test detect event 2\"; detect-event:POST_MATCH_QUEUE_FAILED; sid:3;)");
+    FAIL_IF_NULL(s);
+
+    /* file events must be rejected by detect-event */
+    s = DetectEngineAppendSig(de_ctx, "alert tcp any any -> any any "
+                                      "(msg:\"test\"; detect-event:Z_DATA_ERROR; sid:99;)");
+    FAIL_IF_NOT_NULL(s);
+
+    DetectEngineCtxFree(de_ctx);
+    PASS;
+}
+
+/**
+ * \test Verify that each file decoder and detect engine event has the same
+ *       ID in rules and in EVE, and that no ID is also a packet event ID
+ */
+static int DetectDetectEventTest02(void)
+{
+    const struct {
+        const char *eve_name;
+        uint8_t id;
+    } events[] = {
+        { "file.NO_MEMORY", FILE_DECODER_EVENT_NO_MEM },
+        { "file.INVALID_SWF_LENGTH", FILE_DECODER_EVENT_INVALID_SWF_LENGTH },
+        { "file.INVALID_SWF_VERSION", FILE_DECODER_EVENT_INVALID_SWF_VERSION },
+        { "file.Z_DATA_ERROR", FILE_DECODER_EVENT_Z_DATA_ERROR },
+        { "file.Z_STREAM_ERROR", FILE_DECODER_EVENT_Z_STREAM_ERROR },
+        { "file.Z_BUF_ERROR", FILE_DECODER_EVENT_Z_BUF_ERROR },
+        { "file.Z_UNKNOWN_ERROR", FILE_DECODER_EVENT_Z_UNKNOWN_ERROR },
+        { "file.LZMA_IO_ERROR", FILE_DECODER_EVENT_LZMA_IO_ERROR },
+        { "file.LZMA_HEADER_TOO_SHORT_ERROR", FILE_DECODER_EVENT_LZMA_HEADER_TOO_SHORT_ERROR },
+        { "file.LZMA_DECODER_ERROR", FILE_DECODER_EVENT_LZMA_DECODER_ERROR },
+        { "file.LZMA_MEMLIMIT_ERROR", FILE_DECODER_EVENT_LZMA_MEMLIMIT_ERROR },
+        { "file.LZMA_XZ_ERROR", FILE_DECODER_EVENT_LZMA_XZ_ERROR },
+        { "file.LZMA_UNKNOWN_ERROR", FILE_DECODER_EVENT_LZMA_UNKNOWN_ERROR },
+        { "detect.TOO_MANY_BUFFERS", DETECT_EVENT_TOO_MANY_BUFFERS },
+        { "detect.POST_MATCH_QUEUE_FAILED", DETECT_EVENT_POST_MATCH_QUEUE_FAILED },
+    };
+    const char *name = NULL;
+    uint8_t id = 0;
+    AppLayerEventType type;
+
+    /* no event is missing from the list above */
+    FAIL_IF(ARRAY_SIZE(events) !=
+            DETECT_EVENT_POST_MATCH_QUEUE_FAILED - FILE_DECODER_EVENT_NO_MEM + 1);
+
+    for (size_t i = 0; i < ARRAY_SIZE(events); i++) {
+        FAIL_IF(events[i].id < APPLAYER_EVENT_PKT_COUNT);
+        FAIL_IF(AppLayerGetEventInfoById(events[i].id, &name, &type) != 0);
+        FAIL_IF(strcmp(name, events[i].eve_name) != 0);
+
+        /* rules use the name without the prefix */
+        const char *rule_name = strchr(events[i].eve_name, '.') + 1;
+        FAIL_IF(DetectEngineGetEventInfo(rule_name, &id, &type) != 0);
+        FAIL_IF(id != events[i].id);
+    }
+
+    /* packet event IDs still give packet event names */
+    for (uint8_t i = 0; i < APPLAYER_EVENT_PKT_COUNT; i++) {
+        FAIL_IF(AppLayerGetEventInfoById(i, &name, &type) != 0);
+        FAIL_IF(strncmp(name, "APPLAYER_", strlen("APPLAYER_")) != 0);
+    }
     PASS;
 }
 
@@ -490,6 +640,8 @@ void DetectAppLayerEventRegisterTests(void)
     UtRegisterTest("DetectAppLayerEventFileTest02", DetectAppLayerEventFileTest02);
     UtRegisterTest("DetectAppLayerEventFileTest03", DetectAppLayerEventFileTest03);
     UtRegisterTest("DetectAppLayerEventFileTest04", DetectAppLayerEventFileTest04);
+    UtRegisterTest("DetectDetectEventTest01", DetectDetectEventTest01);
+    UtRegisterTest("DetectDetectEventTest02", DetectDetectEventTest02);
 }
 
 #endif /* UNITTESTS */
