@@ -530,8 +530,8 @@ Fields
 The following field is included when "type" has the value "applayer":
 
 * "layer" Indicates the handling layer that detected the event. This will be
-  "proto_parser" (protocol parser), "proto_detect" (protocol detection) or
-  "parser."
+  "proto_parser" (protocol parser), "proto_detect" (protocol detection, file
+  decoder and detect engine events) or "parser."
 
 When ``packethdr`` is enabled, the first 32 bytes of the packet are included
 as a byte64-encoded blob in the main part of record. This applies to events

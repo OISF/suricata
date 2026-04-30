@@ -288,6 +288,45 @@ file.LZMA_UNKNOWN_ERROR
 
 Not currently raised. LZMA decompression failed with an unrecognized error.
 
+.. _rule-keyword-detect-event:
+
+detect-event
+------------
+
+Match on events raised by the detect engine itself. A rule matches an event
+only on the transaction Suricata was inspecting when the event was raised, so
+these rules need traffic that an application-layer parser handles, such as
+HTTP or DNS.
+
+Syntax::
+
+  detect-event:<event name>;
+
+Examples::
+
+    detect-event:TOO_MANY_BUFFERS;
+    detect-event:POST_MATCH_QUEUE_FAILED;
+
+Event names are case-insensitive.
+
+The events also appear in EVE output as anomaly events, with a ``detect.``
+prefix that the keyword doesn't accept: EVE logs ``detect.TOO_MANY_BUFFERS``
+for ``detect-event:TOO_MANY_BUFFERS``. An event can be logged without a
+``detect-event`` rule matching it, so use the anomaly events to find every
+occurrence.
+
+TOO_MANY_BUFFERS
+~~~~~~~~~~~~~~~~
+
+A transaction had more than 1024 buffers of one type, for example more than
+1024 files, and the buffers past that limit were not inspected.
+
+POST_MATCH_QUEUE_FAILED
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Suricata could not allocate memory to recheck the rules that check a flowbit
+after another rule set it, so those rules may not have been checked for this
+packet.
 
 .. _app-layer-state:
 
