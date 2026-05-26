@@ -1007,6 +1007,11 @@ static int SigParseOptions(DetectEngineCtx *de_ctx, Signature *s, char *optstr, 
 #undef URL
     }
 
+    if (s->init_data->firewall_rule && (st->flags & SIGMATCH_BAN_FIREWALL_RULE) != 0) {
+        SCLogError("keyword \'%s\' is not allowed with firewall rules", optname);
+        goto error;
+    }
+
     /* For non-firewall rules */
     if (EngineModeIsFirewall() && !s->init_data->firewall_rule &&
             (st->flags & SIGMATCH_BAN_TD_FIREWALL_MODE) != 0) {

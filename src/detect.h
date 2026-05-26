@@ -1757,8 +1757,8 @@ typedef struct SigGroupHead_ {
 #define SIGMATCH_IPONLY_COMPAT          BIT_U16(1)
 /** sigmatch is compatible with a decode event only rule */
 #define SIGMATCH_DEONLY_COMPAT          BIT_U16(2)
-
-// vacancy
+/** keyword cannot be used in firewall rules */
+#define SIGMATCH_BAN_FIREWALL_RULE BIT_U16(3)
 
 /** sigmatch may have options, so the parser should be ready to
  *  deal with both cases */
