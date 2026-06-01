@@ -45,6 +45,12 @@ Keyword Changes
 
 - Packet keywords such as ``dsize`` are no longer accepted in app-hook rules.
 
+- HTTP2 keywords now have better-defined progress, with the http2 transaction progress
+  being split per direction. This means that some rules should match sooner,
+  some rules will have fewer false negatives, and some rules will trigger once per transaction
+  instead of twice (one time for each direction)
+
+
 Other Changes
 ~~~~~~~~~~~~~
 
