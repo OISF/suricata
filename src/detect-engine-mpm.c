@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2021 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -1178,6 +1178,43 @@ bool DetectBufferToClient(const DetectEngineCtx *de_ctx, int buf_id, AppProto al
     return r;
 }
 
+/** \internal
+ *  \brief Ignore fast_pattern and prefilter on variable-key transform buffers.
+ *
+ *  The key of a variable-key transform comes from a byte_extract or byte_math
+ *  variable, which is set during rule inspection, after prefilter. Building
+ *  this buffer for the MPM would use a key from another signature or packet,
+ *  so its contents can't be the fast pattern. Contents in the signature's other
+ *  buffers still can.
+ *
+ *  prefilter on a content also sets DETECT_CONTENT_FAST_PATTERN. Its
+ *  prefilter_sm has to be cleared: SetupNonPrefilter() skips a signature that
+ *  has one, so without a fast pattern the signature would never be inspected.
+ */
+static void IgnoreFastPatternInVarTransformBuffers(const DetectEngineCtx *de_ctx, Signature *s)
+{
+    for (uint32_t x = 0; x < s->init_data->buffer_index; x++) {
+        if (!DetectEngineBufferTypeIsVarTransform(de_ctx, s->init_data->buffers[x].id))
+            continue;
+
+        bool ignored = false;
+        for (SigMatch *sm = s->init_data->buffers[x].head; sm != NULL; sm = sm->next) {
+            if (sm->type != DETECT_CONTENT)
+                continue;
+            if (((DetectContentData *)sm->ctx)->flags & DETECT_CONTENT_FAST_PATTERN) {
+                ignored = true;
+                if (s->init_data->prefilter_sm == sm)
+                    s->init_data->prefilter_sm = NULL;
+            }
+        }
+        if (ignored) {
+            SCLogWarning("sid %u: fast_pattern or prefilter is ignored on a buffer with a "
+                         "variable-key transform",
+                    s->id);
+        }
+    }
+}
+
 void RetrieveFPForSig(const DetectEngineCtx *de_ctx, Signature *s)
 {
     if (g_skip_prefilter)
@@ -1185,6 +1222,8 @@ void RetrieveFPForSig(const DetectEngineCtx *de_ctx, Signature *s)
 
     if (s->init_data->mpm_sm != NULL)
         return;
+
+    IgnoreFastPatternInVarTransformBuffers(de_ctx, s);
 
     const int nlists = s->init_data->max_content_list_id + 1;
     DEBUG_VALIDATE_BUG_ON(nlists > UINT16_MAX);
@@ -1231,6 +1270,10 @@ void RetrieveFPForSig(const DetectEngineCtx *de_ctx, Signature *s)
             SCLogDebug("skip");
             continue;
         }
+
+        /* see IgnoreFastPatternInVarTransformBuffers() */
+        if (DetectEngineBufferTypeIsVarTransform(de_ctx, list_id))
+            continue;
 
         for (SigMatch *sm = s->init_data->buffers[x].head; sm != NULL; sm = sm->next) {
             // a buffer with absent keyword cannot be used as fast_pattern
