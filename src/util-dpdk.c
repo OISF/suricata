@@ -26,6 +26,14 @@
 #include "util-dpdk.h"
 #include "util-debug.h"
 #include "util-device-private.h"
+#include "util-dpdk-rte-flow.h"
+
+static uint32_t dpdk_devs_configured = 0;
+
+uint32_t DPDKConfiguredDeviceCount(void)
+{
+    return dpdk_devs_configured;
+}
 
 int DPDKDeviceResourcesInit(DPDKDeviceResources **dpdk_vars, uint16_t mp_cnt)
 {
@@ -44,6 +52,7 @@ int DPDKDeviceResourcesInit(DPDKDeviceResources **dpdk_vars, uint16_t mp_cnt)
     (*dpdk_vars)->pkt_mp_capa = mp_cnt;
     (*dpdk_vars)->pkt_mp_cnt = 0;
 
+    dpdk_devs_configured++;
     SCReturnInt(0);
 }
 
@@ -51,6 +60,7 @@ void DPDKDeviceResourcesDeinit(DPDKDeviceResources **dpdk_vars)
 {
 #ifdef HAVE_DPDK
     if ((*dpdk_vars) != NULL) {
+        RteBypassDecRef(&(*dpdk_vars)->rte_flow_bypass_data);
         if ((*dpdk_vars)->pkt_mp != NULL) {
             for (int j = 0; j < (*dpdk_vars)->pkt_mp_capa; j++) {
                 if ((*dpdk_vars)->pkt_mp[j] != NULL) {
@@ -64,6 +74,7 @@ void DPDKDeviceResourcesDeinit(DPDKDeviceResources **dpdk_vars)
         }
         SCFree(*dpdk_vars);
         *dpdk_vars = NULL;
+        dpdk_devs_configured--;
     }
 #endif /* HAVE_DPDK */
 }
