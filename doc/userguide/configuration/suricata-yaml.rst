@@ -1211,14 +1211,16 @@ this thread does its periodic work, in rounds of a 100 microseconds sleep:
     bypass:
       delay: auto
 
-With ``auto`` (default) the delay is ``100000`` (10 seconds), unless a
-capture method that does periodic work in the BypassManager asks for a lower
-one. A lower value offloads flows sooner but uses more CPU.
+Currently only the DPDK runmode uses this option, when ``capture-bypass`` is
+enabled on at least one DPDK interface (see
+:ref:`DPDK dynamic bypass <dpdk-dynamic-bypass>`).
+With ``auto`` the delay is ``1`` (100 microseconds) in case of DPDK bypass
+and ``100000`` (10 seconds) otherwise. A lower value offloads flows sooner but
+uses more CPU.
 
-Capture methods without such periodic work ignore the option. With AF_PACKET
-eBPF/XDP bypass, the worker threads add bypassed flows to the eBPF maps
-directly and the flow manager checks them for activity; the BypassManager only
-loads flows from pinned maps once at startup.
+Other capture methods ignore the option. With AF_PACKET eBPF/XDP bypass, the
+worker threads add bypassed flows to the eBPF maps directly and the flow
+manager checks them for activity.
 
 An invalid value (not ``auto`` and not a number greater than 0) is ignored
 with a warning, and ``auto`` is used.
