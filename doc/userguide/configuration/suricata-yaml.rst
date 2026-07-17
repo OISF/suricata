@@ -1195,6 +1195,34 @@ completed).
 
   emergency-recovery: 30                  #Percentage of 10000 prealloc'd flows.
 
+.. _suricata-yaml-flow-bypass-delay:
+
+Flow bypass delay
+^^^^^^^^^^^^^^^^^
+
+Some capture methods offload bypassed flows to the kernel or to the NIC from
+a dedicated thread, the BypassManager. ``flow.bypass.delay`` sets how often
+this thread does its periodic work, in rounds of a 100 microseconds sleep:
+``delay: N`` means one round of work every ``N x 100`` microseconds.
+
+::
+
+  flow:
+    bypass:
+      delay: auto
+
+With ``auto`` (default) the delay is ``100000`` (10 seconds), unless a
+capture method that does periodic work in the BypassManager asks for a lower
+one. A lower value offloads flows sooner but uses more CPU.
+
+Capture methods without such periodic work ignore the option. With AF_PACKET
+eBPF/XDP bypass, the worker threads add bypassed flows to the eBPF maps
+directly and the flow manager checks them for activity; the BypassManager only
+loads flows from pinned maps once at startup.
+
+An invalid value (not ``auto`` and not a number greater than 0) is ignored
+with a warning, and ``auto`` is used.
+
 Flow Time-Outs
 ~~~~~~~~~~~~~~
 

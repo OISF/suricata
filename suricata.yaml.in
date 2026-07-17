@@ -1647,6 +1647,13 @@ flow:
   #rate-tracking:
   #  bytes: 1GiB
   #  interval: 10 # seconds is the only supported unit for interval so far
+  # How often the BypassManager thread calls check functions that offload
+  # flows periodically, in rounds of a 100 microseconds sleep (delay x 100 us).
+  # A lower value offloads flows sooner but is heavier on CPU.
+  # Global default is 100000 (10 seconds).
+  # DPDK bypass default is 1 (100 microseconds).
+  #bypass:
+  #  delay: auto
 
 # This option controls the use of VLAN ids in the flow (and defrag)
 # hashing. Normally this should be enabled, but in some (broken)
