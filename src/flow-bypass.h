@@ -45,6 +45,7 @@ void TmModuleBypassedFlowManagerRegister(void);
 int BypassedFlowManagerRegisterCheckFunc(BypassedCheckFunc CheckFunc,
                                          BypassedCheckFuncInit CheckFuncInit, void *data);
 int BypassedFlowManagerRegisterUpdateFunc(BypassedUpdateFunc UpdateFunc, void *data);
+void BypassedFlowManagerSetAutoDelay(int rounds);
 
 void BypassedFlowUpdate(Flow *f, Packet *p);
 
