@@ -812,6 +812,19 @@ dpdk:
     proc-type: primary
 
   # DPDK capture support
+  # The following bypass-* features are only applicable when
+  # at least one DPDK interface has capture-bypass set to true.
+
+  # Maximum number of flows bypassed in hardware at the same time, across all
+  # NICs. Values larger than the maximum supported by the HW are capped to that
+  # maximum. "auto" uses that maximum. Ideal size is (2^n)-1.
+  # bypass-info-mp-size: auto
+  # Maximum number of flows waiting for the HW offload at once, further flows
+  # are bypassed in software. Needs to be 2^n. "auto" is 16384.
+  # bypass-ring-size: auto
+  # Maximum number of waiting flows offloaded in one round, see
+  # flow.bypass.delay. Needs to be less than bypass-ring-size. "auto" is 16383.
+  # bypass-ring-dequeue-burst-size: auto
   # RX queues (and TX queues in IPS mode) are assigned to cores in 1:1 ratio
   interfaces:
     - interface: 0000:3b:00.0 # PCIe address of the NIC port
@@ -847,6 +860,18 @@ dpdk:
       # tap/ips: forward segmented mbufs that cannot be merged into one mbuf
       # instead of dropping them; this can select a slower TX path on some NICs
       tx-segmented-mbufs: false
+      # Toggle support of hardware accelerated flow bypass (per-interface).
+      # Suricata refuses to start if any of the requirements is not met:
+      # - NIC using the mlx5 driver, DPDK 21.11 or newer
+      # - IDS mode (copy-mode: none)
+      # - livedev.use-for-tracking set to true
+      # - vlan-strip-offload set to false if vlan.use-for-tracking is true
+      capture-bypass: false
+      # Required when capture-bypass is true.
+      # Integer in 0-65534 identifying the physical NIC for rule-capacity
+      # budgeting. Interfaces sharing the same physical NIC (e.g. two
+      # ports on one multi-port mlx5 card) must use the same id.
+      #resource-id: 1
 
     - interface: default
       threads: auto

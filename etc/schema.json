@@ -7122,6 +7122,109 @@
                             "description": "Statistics for the DPDK capture module",
                             "additionalProperties": false,
                             "properties": {
+                                "bypass": {
+                                    "type": "object",
+                                    "description": "Statistics for DPDK rte_flow capture bypass",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "flows": {
+                                            "type": "object",
+                                            "description": "Statistics on Suricata flows bypassed via rte_flow",
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "capacity_full": {
+                                                    "type": "integer",
+                                                    "description": "Number of flows refused by rte_flow bypass because the capacity was exhausted"
+                                                },
+                                                "error": {
+                                                    "type": "integer",
+                                                    "description": "Number of flows not offloaded because the NIC did not accept their rte_flow rules"
+                                                },
+                                                "lookup_error": {
+                                                    "type": "integer",
+                                                    "description": "Number of flows that ended before they could be offloaded"
+                                                },
+                                                "stale": {
+                                                    "type": "integer",
+                                                    "description": "Number of flows downgraded to local bypass before they could be offloaded"
+                                                },
+                                                "success": {
+                                                    "type": "integer",
+                                                    "description": "Number of flows offloaded to the NIC with rte_flow rules"
+                                                }
+                                            }
+                                        },
+                                        "mempool": {
+                                            "type": "object",
+                                            "description": "Statistics on bypass mempool allocation failures",
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "info_get_error": {
+                                                    "type": "integer",
+                                                    "description": "Number of errors acquiring bypass_info mempool entries"
+                                                },
+                                                "key_get_error": {
+                                                    "type": "integer",
+                                                    "description": "Number of errors acquiring bypass mempool entries"
+                                                }
+                                            }
+                                        },
+                                        "ring": {
+                                            "type": "object",
+                                            "description": "Statistics on the bypass ring enqueue/dequeue of flow keys",
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "dequeue_success": {
+                                                    "type": "integer",
+                                                    "description": "Number of successful bypass ring dequeues"
+                                                },
+                                                "enqueue_error": {
+                                                    "type": "integer",
+                                                    "description": "Number of unsuccessful bypass ring enqueues"
+                                                },
+                                                "enqueue_success": {
+                                                    "type": "integer",
+                                                    "description": "Number of successful bypass ring enqueues"
+                                                },
+                                                "occupancy_avg": {
+                                                    "type": "integer",
+                                                    "description": "Average occupancy of the bypass ring"
+                                                },
+                                                "occupancy_max": {
+                                                    "type": "integer",
+                                                    "description": "Maximum occupancy of the bypass ring"
+                                                }
+                                            }
+                                        },
+                                        "rules": {
+                                            "type": "object",
+                                            "description": "Statistics on individual rte_flow hardware rules on the NIC",
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "active_max": {
+                                                    "type": "integer",
+                                                    "description": "Maximum number of simultaneously active rte_flow bypass rules"
+                                                },
+                                                "created": {
+                                                    "type": "integer",
+                                                    "description": "Number of rte_flow bypass rules installed for bypassed flows (rules rolled back right after creation are not counted)"
+                                                },
+                                                "destroy_error": {
+                                                    "type": "integer",
+                                                    "description": "Number of errors while destroying rte_flow bypass rules"
+                                                },
+                                                "error": {
+                                                    "type": "integer",
+                                                    "description": "Number of errors while creating rte_flow bypass rules"
+                                                },
+                                                "query_error": {
+                                                    "type": "integer",
+                                                    "description": "Number of rte_flow_query() failures on bypass rules"
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
                                 "ierrors": {
                                     "type": "integer",
                                     "description": "Number of erroneous received packets reported by DPDK"

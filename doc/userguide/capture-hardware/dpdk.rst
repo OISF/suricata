@@ -332,3 +332,131 @@ is dropped before inspection. It is counted in
 
 To avoid the copies and the drops, have the primary application pass mbufs it
 holds no other reference to.
+
+.. _dpdk-dynamic-bypass:
+
+Dynamic bypass
+--------------
+
+Suricata in IDS mode supports hardware accelerated flow bypass directly in the NIC.
+The capabilities of the bypass, such as how many flows can be bypassed in the hardware before
+switching to software bypass, depend on the underlying hardware and the Poll Mode Driver.
+
+The DPDK hardware bypass is enabled per-interface in the ``suricata.yaml`` file
+via the ``capture-bypass`` option (default: ``false``). It is mandatory to also
+set ``resource-id`` on every interface that has ``capture-bypass`` enabled, as
+the value identifies the physical NIC for HW resource management. The value must be
+an integer in the range 0-65534. Interfaces that share the same physical NIC
+(e.g. two ports on one multi-port mlx5 card) must use the same
+``resource-id``; up to 64 distinct values are supported.
+
+Other bypass parameters:
+
+* ``dpdk.bypass-info-mp-size``: the maximum number of flows bypassed in
+  hardware at the same time, across all NICs. ``auto`` uses the
+  maximum: each flow needs two rules, so it is half the rule capacity of all
+  NICs with a distinct ``resource-id``, minus one. For mlx5 that is 2097151
+  flows with one NIC (4194304 rules / 2 - 1) and 4194303 with two NICs; each
+  NIC is still limited by its own rule capacity. Larger values are capped to
+  the maximum. The ideal size is ``(2^n)-1``. The memory comes from hugepages,
+  about 400 MB for the ``auto`` size with one mlx5 NIC. If Suricata fails to
+  start because it cannot allocate the memory, add hugepages or lower the value.
+* ``dpdk.bypass-ring-size``: the size of the ring defines how many flows can
+  wait for being bypassed at once. Default ``16384`` and
+  **must be a power of two**. If the ring is full, further flows are not
+  bypassed in hardware and fall back to software bypass.
+* ``dpdk.bypass-ring-dequeue-burst-size``: the maximum number of flows taken
+  from the bypass ring and offloaded to the NIC in one round of the
+  BypassManager thread (see ``flow.bypass.delay`` below).
+  Default ``16383``. Values larger than ``bypass-ring-size`` are
+  **capped with a warning** to ``bypass-ring-size - 1``.
+
+The rule loading latency is controlled by
+:ref:`flow.bypass.delay <suricata-yaml-flow-bypass-delay>`. Every
+``flow.bypass.delay x 100`` microseconds, the BypassManager thread installs
+rules for up to ``dpdk.bypass-ring-dequeue-burst-size`` flows. With ``auto``
+(default) the delay is ``1`` (100 microseconds) when capture-bypass is enabled
+on a DPDK interface. For DPDK hardware bypass a value in the range 1-100
+(100 microseconds - 10 ms) is recommended.
+
+Constraints:
+
+* The minimal DPDK version is 21.11. With older DPDK versions, Suricata
+  refuses to start if ``capture-bypass`` is enabled on any interface.
+* Only IDS mode is supported (``copy-mode: none`` on every bypass-enabled
+  interface).
+* ``livedev.use-for-tracking`` must be enabled (the default).
+* With ``vlan.use-for-tracking`` enabled (the default), the hardware rules
+  match the VLAN tag of the flow: an untagged flow only untagged packets, a
+  single-tagged flow only packets with the same VLAN ID. Flows with more
+  than one VLAN tag are bypassed in software only. With
+  ``vlan.use-for-tracking`` disabled, the rules match any VLAN tags.
+* ``vlan-strip-offload`` must be disabled (the default) on every
+  bypass-enabled interface, unless ``vlan.use-for-tracking`` is disabled.
+* The outer flows of tunnels (e.g. VXLAN) are bypassed in software only, so
+  that the tunneled traffic is still inspected.
+* Only the ``mlx5_pci`` PMD is currently supported. The DPDK capture-bypass
+  in Suricata supports offload of approximately 2 million flows on NICs with this PMD.
+* On mlx5, up to one second of packets can be missing from the statistics of a
+  flow that is downgraded to local bypass after it was offloaded.
+* While using a bond interface with enabled capture-bypass,
+  it is recommended to bond only interfaces on the same physical NIC,
+  as the resources used for bypass are shared within the NIC.
+
+The global bypass statistics are gathered in eve.json (in the flow section) and stats.log (``flow_bypassed.*``).
+The DPDK bypass specific statistics are gathered in stats.log, under the
+``capture.dpdk.bypass.*`` category.
+
+Every flow that Suricata tries to bypass in hardware is counted in exactly one
+of the following counters. Flows in all counters but
+``flows.success`` are bypassed in software (local bypass) instead, or have
+ended.
+
+* ``flows.success``: the flow was offloaded to the NIC.
+* ``flows.capacity_full``: the rte_flow rule capacity of the NIC was exhausted.
+* ``flows.error``: the NIC did not accept the rte_flow rules of the flow.
+* ``ring.enqueue_error``: the internal bypass ring was full.
+* ``mempool.key_get_error``, ``mempool.info_get_error``: the internal bypass
+  memory pools were exhausted.
+* ``flows.lookup_error``: the flow ended before it could be offloaded, also if a
+  new flow with the same addresses and ports was offloaded in the meantime.
+* ``flows.stale``: the flow was downgraded to local bypass before it could be
+  offloaded. This is expected to stay at zero; a growing value means the
+  BypassManager thread cannot keep up with the workers.
+
+The other counters describe the internals of the offload:
+
+* ``ring.enqueue_success``, ``ring.dequeue_success``: flows put on and taken off
+  the internal bypass ring. ``ring.occupancy_max`` and ``ring.occupancy_avg``
+  track how full the ring is.
+* ``rules.created``: rte_flow rules installed for offloaded flows, two per flow
+  in ``flows.success``. A rule that is removed right after creation, because
+  the rule for the other direction failed, is not counted.
+* ``rules.error``, ``rules.destroy_error``, ``rules.query_error``: failed
+  rte_flow rule creation, removal and counter queries, counted per rule.
+* ``rules.active_max``: the maximum number of rules installed at the same time.
+
+Example configuration with bypass enabled on 2 interfaces:
+
+::
+
+  ...
+  dpdk:
+      eal-params:
+        proc-type: primary
+
+      bypass-info-mp-size: auto
+      bypass-ring-size: auto
+      bypass-ring-dequeue-burst-size: auto
+
+      interfaces:
+        - interface: 0000:03:00.0
+          capture-bypass: yes
+          resource-id: 0
+        - interface: 0000:03:00.1
+          capture-bypass: yes
+          resource-id: 0
+
+  flow:
+    bypass:
+      delay: 1
