@@ -82,6 +82,10 @@ void SCLandlockGrantUnixSocket(void *ruleset, const char *path)
 {
 }
 
+void SCLandlockGrantWriteReferPath(void *ruleset, const char *path)
+{
+}
+
 void SCLandlockGrantNetBindTCP(void *ruleset, uint16_t port)
 {
 }
@@ -343,6 +347,27 @@ void SCLandlockGrantWritePath(void *vruleset, const char *directory)
         return;
     if (LandlockSandboxingAddRule(ruleset, directory, _LANDLOCK_SURI_ACCESS_FS_WRITE) == 0) {
         LandlockLogGrant("Added write permission to '%s'", directory);
+    }
+}
+
+/**
+ * \brief Grant write access on a directory, plus moving files inside it
+ *
+ * Same as SCLandlockGrantWritePath() but also grants LANDLOCK_ACCESS_FS_REFER,
+ * allowing rename() between subdirectories of \a directory. It should only be
+ * used on a directory fully owned by the caller.
+ *
+ * \param vruleset opaque landlock ruleset
+ * \param directory directory to grant the access on
+ */
+void SCLandlockGrantWriteReferPath(void *vruleset, const char *directory)
+{
+    struct landlock_ruleset *ruleset = vruleset;
+    if (ruleset == NULL || directory == NULL)
+        return;
+    if (LandlockSandboxingAddRule(ruleset, directory,
+                _LANDLOCK_SURI_ACCESS_FS_WRITE | LANDLOCK_ACCESS_FS_REFER) == 0) {
+        LandlockLogGrant("Added write and rename permission to '%s'", directory);
     }
 }
 
