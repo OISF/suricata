@@ -41,6 +41,7 @@
 #include "util-path.h"
 #include "util-debug.h"
 #include "util-validate.h"
+#include "util-landlock.h"
 
 SCMutex sets_lock = SCMUTEX_INITIALIZER;
 static Dataset *sets = NULL;
@@ -845,6 +846,36 @@ static int IPv6AsAscii(const void *s, char *out, size_t out_size)
     strlcat(out, str, out_size);
     strlcat(out, "\n", out_size);
     return (int)strlen(out);
+}
+
+/**
+ * \brief Grant landlock write permission on YAML datasets state files
+ *
+ * Datasets defined in the YAML configuration are trusted to rewrite their
+ * state file, wherever it is. Rule defined datasets write in the data
+ * directory, which is a write directory.
+ *
+ * The rule can only be added on an existing file, so a missing state file is
+ * created empty first. Otherwise the file created by the first save could
+ * not be rewritten by the next ones.
+ *
+ * \param ruleset opaque landlock ruleset
+ */
+void DatasetsLandlockGrant(void *ruleset)
+{
+    DatasetLock();
+    for (Dataset *set = sets; set != NULL; set = set->next) {
+        if (set->from_yaml && strlen(set->save) > 0) {
+#ifdef HAVE_LINUX_LANDLOCK_H
+            /* create if missing, keep the content otherwise */
+            int fd = open(set->save, O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+            if (fd >= 0)
+                close(fd);
+#endif
+            SCLandlockGrantTruncateFile(ruleset, set->save);
+        }
+    }
+    DatasetUnlock();
 }
 
 void DatasetsSave(void)
