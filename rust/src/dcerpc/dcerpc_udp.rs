@@ -18,8 +18,9 @@
 use crate::applayer::{self, *};
 use crate::core;
 use crate::dcerpc::dcerpc::{
-    cfg_max_stub_size, get_alstate_progress, DCERPCTransaction, ALPROTO_DCERPC, DCERPC_MAX_TX,
-    DCERPC_TYPE_REQUEST, DCERPC_TYPE_RESPONSE, PARSER_NAME, PFCL1_FRAG, PFCL1_LASTFRAG,
+    cfg_max_stub_size, dcerpc_store_frag_flags, get_alstate_progress, DCERPCTransaction,
+    ALPROTO_DCERPC, DCERPC_MAX_TX, DCERPC_TYPE_REQUEST, DCERPC_TYPE_RESPONSE, PARSER_NAME,
+    PFCL1_FRAG, PFCL1_LASTFRAG,
 };
 use crate::dcerpc::parser;
 use crate::direction::{Direction, DIR_BOTH};
@@ -186,6 +187,10 @@ impl DCERPCUDPState {
                 DCERPC_TYPE_REQUEST => {
                     tx.req_cmd = hdr.pkt_type;
                     tx.req_seen = true;
+                    dcerpc_store_frag_flags(
+                        &mut tx.req_flags,
+                        (hdr.flags1 as u16) | ((hdr.flags2 as u16) << 8),
+                    );
                     tx.frag_cnt_ts = tx.frag_cnt_ts.saturating_add(1);
                     if input.len() + tx.stub_data_buffer_ts.len() < max_size {
                         tx.stub_data_buffer_ts.extend_from_slice(input);
@@ -201,6 +206,10 @@ impl DCERPCUDPState {
                 DCERPC_TYPE_RESPONSE => {
                     tx.resp_cmd = hdr.pkt_type;
                     tx.resp_seen = true;
+                    dcerpc_store_frag_flags(
+                        &mut tx.resp_flags,
+                        (hdr.flags1 as u16) | ((hdr.flags2 as u16) << 8),
+                    );
                     tx.frag_cnt_tc = tx.frag_cnt_tc.saturating_add(1);
                     if input.len() + tx.stub_data_buffer_tc.len() < max_size {
                         tx.stub_data_buffer_tc.extend_from_slice(input);
@@ -433,6 +442,7 @@ pub unsafe extern "C" fn SCRegisterDcerpcUdpParser() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::applayer::{AppLayerResult, AppLayerResultRust};
     use crate::dcerpc::dcerpc_udp::DCERPCUDPState;
     use crate::dcerpc::parser;
@@ -477,6 +487,36 @@ mod tests {
         assert_eq!(4, header.rpc_vers);
         assert_eq!(80, request.len() - rem.len());
         assert_eq!(0, rem.len());
+    }
+
+    #[test]
+    fn test_udp_flags_per_fragment() {
+        let mut hdr = DCERPCHdrUdp {
+            pkt_type: DCERPC_TYPE_REQUEST,
+            flags1: PFCL1_FRAG,
+            flags2: 0x01,
+            activityuuid: vec![0; 16],
+            drep: vec![0x10, 0, 0],
+            ..Default::default()
+        };
+        let mut state = DCERPCUDPState::new();
+        assert!(state.handle_fragment_data(&hdr, &[0; 4]));
+        assert!(!state.transactions[0].req_done);
+        hdr.flags1 = PFCL1_FRAG | PFCL1_LASTFRAG;
+        hdr.flags2 = 0;
+        assert!(state.handle_fragment_data(&hdr, &[0; 4]));
+
+        assert_eq!(1, state.transactions.len());
+        let tx = &state.transactions[0];
+        assert!(tx.req_done);
+        assert_eq!(
+            vec![
+                0x0100 | PFCL1_FRAG as u16,
+                (PFCL1_FRAG | PFCL1_LASTFRAG) as u16
+            ],
+            tx.req_flags
+        );
+        assert!(tx.resp_flags.is_empty());
     }
 
     #[test]
