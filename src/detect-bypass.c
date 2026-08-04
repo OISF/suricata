@@ -89,6 +89,12 @@ static int DetectBypassSetup(DetectEngineCtx *de_ctx, Signature *s, const char *
 static int DetectBypassMatch(DetectEngineThreadCtx *det_ctx, Packet *p,
         const Signature *s, const SigMatchCtx *ctx)
 {
+    if (s->flags & SIG_FLAG_FIREWALL) {
+        /* skip TD now; the bypass itself waits for the fw accept at finalize */
+        if (p->flow != NULL && !PKT_IS_PSEUDOPKT(p))
+            p->flags |= PKT_FW_BYPASSED;
+        return 1;
+    }
     PacketBypassCallback(p);
 
     return 1;
