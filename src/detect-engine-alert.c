@@ -667,6 +667,7 @@ static inline void PacketAlertFinalizeProcessQueue(
     bool skip_fw = false;
     bool fw_accept_packet = false; // same as skip_fw?
     bool fw_accept_flow = false;
+    bool fw_bypass_flow = false;
 
 #ifdef DEBUG
     SCLogDebug("packet %" PRIu64 ": starting alert event queue", PcapPacketCntGet(p));
@@ -680,6 +681,13 @@ static inline void PacketAlertFinalizeProcessQueue(
 #endif /* DEBUG */
     uint8_t skip_table_id = 0;
     bool skip_table = false;
+
+    /* a fw rule bypassed the flow at match time: no TD verdicts or alerts, even
+     * for TD rules that sort ahead of it (packet:td before app:filter) */
+    if (p->flags & PKT_FW_BYPASSED) {
+        skip_td = true;
+    }
+
     for (uint16_t i = 0; i < det_ctx->alert_queue_size; i++) {
         PacketAlert *pa = &det_ctx->alert_queue[i];
         const Signature *s = pa->s;
@@ -717,8 +725,11 @@ static inline void PacketAlertFinalizeProcessQueue(
                     skip_fw = true;
                 }
                 fw_accept_packet = true;
-                if (pol.action_scope == ACTION_SCOPE_FLOW)
+                if (pol.action_scope == ACTION_SCOPE_FLOW) {
                     fw_accept_flow = true;
+                    if (s->flags & SIG_FLAG_BYPASS)
+                        fw_bypass_flow = true;
+                }
             }
             if (pol.action & ACTION_PASS) {
                 skip_td = true;
@@ -824,7 +835,9 @@ fw_dropped:
     AlertQueueReleaseContext(det_ctx);
 
     /* after threat detection has been handled, see if the fw intended to accept (drop is handled
-     * immediately by the fw), as fw accept can be overruled by td drop. */
+     * immediately by the fw), as fw accept can be overruled by td drop.
+     * (this is not the case if a flow is accepted _and_ bypassed with a firewall rule
+     * (accept:flow+bypass)) */
     if (have_fw_rules) {
         if (p->action & ACTION_DROP) {
             SCLogDebug("packet %" PRIu64 ": dropped by TD", PcapPacketCntGet(p));
@@ -834,6 +847,9 @@ fw_dropped:
                 p->flow->flags |= FLOW_ACTION_ACCEPT;
                 SCLogDebug("packet %" PRIu64 ": FLOW_ACTION_ACCEPT set from firewall",
                         PcapPacketCntGet(p));
+                /* fw bypass only once the accept:flow holds for the whole packet */
+                if (fw_bypass_flow && (p->flags & PKT_FW_BYPASSED))
+                    PacketBypassCallback(p);
             }
         }
     }
