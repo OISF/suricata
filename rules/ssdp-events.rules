@@ -1,0 +1,11 @@
+# SSDP app-layer event rules
+#
+# SIDs fall in the 2245000+ range. See rules/README.md
+#
+alert ssdp any any -> any any (msg:"SURICATA SSDP malformed request data"; flow:to_server; app-layer-event:ssdp.malformed_data; classtype:protocol-command-decode; sid:2245000; rev:1;)
+alert ssdp any any -> any any (msg:"SURICATA SSDP malformed response data"; flow:to_client; app-layer-event:ssdp.malformed_data; classtype:protocol-command-decode; sid:2245001; rev:1;)
+alert ssdp any any -> any any (msg:"SURICATA SSDP missing required header"; app-layer-event:ssdp.missing_required_header; classtype:protocol-command-decode; sid:2245002; rev:1;)
+alert ssdp any any -> any any (msg:"SURICATA SSDP duplicate header"; app-layer-event:ssdp.duplicate_header; classtype:protocol-command-decode; sid:2245003; rev:1;)
+alert ssdp any any -> any any (msg:"SURICATA SSDP invalid header"; app-layer-event:ssdp.invalid_header; classtype:protocol-command-decode; sid:2245004; rev:1;)
+alert ssdp any any -> any any (msg:"SURICATA SSDP invalid notification subtype"; app-layer-event:ssdp.invalid_notification_subtype; classtype:protocol-command-decode; sid:2245005; rev:1;)
+alert ssdp any any -> any any (msg:"SURICATA SSDP too many headers"; app-layer-event:ssdp.too_many_headers; classtype:protocol-command-decode; sid:2245006; rev:1;)

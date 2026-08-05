@@ -143,6 +143,7 @@ pub mod x509;
 pub use suricata_ffi::direction;
 pub mod imap;
 pub mod llmnr;
+pub mod ssdp;
 
 #[allow(unused_imports)]
 pub use suricata_lua_sys;
