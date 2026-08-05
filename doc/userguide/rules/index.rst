@@ -33,6 +33,7 @@ Suricata Rules
    base64-keywords
    sip-keywords
    sdp-keywords
+   ssdp-keywords
    sctp-keywords
    rfb-keywords
    mqtt-keywords

@@ -3362,6 +3362,87 @@ Example of POP3 logging:
       }
    }
 
+Event type: SSDP
+----------------
+
+Fields
+~~~~~~
+
+Outline of fields seen in SSDP events:
+
+* ``type``: SSDP message type, one of ``request``, ``response``, or ``malformed``
+* ``method``: Request method (``M-SEARCH`` or ``NOTIFY``, present for requests)
+* ``uri``: Request URI (``*``, present for requests)
+* ``version``: HTTP protocol version (``HTTP/1.1``, present for requests and responses)
+* ``status``: Response status code (``200``, present for responses)
+* ``reason``: Response reason phrase (``OK``, present for responses)
+* ``headers``: Ordered list of up to 64 header objects, each containing ``name`` (as received) and ``value``
+
+Examples
+~~~~~~~~
+
+Example of an SSDP M-SEARCH request::
+
+  "ssdp": {
+      "type": "request",
+      "method": "M-SEARCH",
+      "uri": "*",
+      "version": "HTTP/1.1",
+      "headers": [
+        {
+          "name": "HOST",
+          "value": "239.255.255.250:1900"
+        },
+        {
+          "name": "MAN",
+          "value": "\"ssdp:discover\""
+        },
+        {
+          "name": "MX",
+          "value": "1"
+        },
+        {
+          "name": "ST",
+          "value": "ssdp:all"
+        }
+      ]
+  }
+
+Example of an SSDP search response::
+
+  "ssdp": {
+      "type": "response",
+      "version": "HTTP/1.1",
+      "status": 200,
+      "reason": "OK",
+      "headers": [
+        {
+          "name": "CACHE-CONTROL",
+          "value": "max-age=1800"
+        },
+        {
+          "name": "EXT",
+          "value": ""
+        },
+        {
+          "name": "LOCATION",
+          "value": "http://192.168.1.1:80/desc.xml"
+        },
+        {
+          "name": "SERVER",
+          "value": "Linux/5.10 UPnP/1.0 Device/1.0"
+        },
+        {
+          "name": "ST",
+          "value": "upnp:rootdevice"
+        },
+        {
+          "name": "USN",
+          "value": "uuid:1234abcd::upnp:rootdevice"
+        }
+      ]
+  }
+
 Event type: Netflow
 -------------------
 

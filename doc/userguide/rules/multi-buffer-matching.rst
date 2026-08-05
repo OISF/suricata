@@ -125,6 +125,13 @@ following keywords:
 * ``sip.user_agent``
 * ``sip.via``
 * ``smtp.rcpt_to``
+* ``ssdp.location``
+* ``ssdp.nt``
+* ``ssdp.nts``
+* ``ssdp.server``
+* ``ssdp.st``
+* ``ssdp.user_agent``
+* ``ssdp.usn``
 * ``tls.alpn``
 * ``tls.certs``
 * ``tls.subjectaltname``

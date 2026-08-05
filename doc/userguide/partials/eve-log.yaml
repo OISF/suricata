@@ -245,6 +245,7 @@ outputs:
         - snmp
         - rfb
         - sip
+        - ssdp
         - quic
         - dhcp:
             enabled: yes
