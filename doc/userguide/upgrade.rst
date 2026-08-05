@@ -50,6 +50,11 @@ Major Changes
   also covers FTP-DATA file buffering. An invalid value also keeps the 64 MiB
   default. Set it to ``0`` to remove the limit.
 - LLMNR protocol parser, logger and sticky buffers are implemented.
+- SSDP protocol parser, logger and sticky buffers are implemented. Parsing is
+  enabled by default, also when suricata.yaml has no
+  ``app-layer.protocols.ssdp`` section. Set
+  ``app-layer.protocols.ssdp.enabled`` to ``no`` to disable it. See
+  :doc:`rules/ssdp-keywords`.
 - ERSPAN Type III (GRE protocol type ``0x22EB``) is now decoded. Only
   Ethernet frames are supported; other frame types set the
   ``erspan.unsupported_encapsulation`` decoder event.
