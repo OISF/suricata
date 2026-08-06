@@ -71,7 +71,7 @@ fragment, in the order the fragments were seen. Requests and responses are
 tracked separately, and only the first 1024 fragments in each direction are
 stored.
 
-Over TCP the low byte holds ``pfc_flags``; over UDP the low byte holds
+Over TCP and SMB the low byte holds ``pfc_flags``; over UDP the low byte holds
 ``flags1`` and the high byte holds ``flags2``.
 
 Examples::

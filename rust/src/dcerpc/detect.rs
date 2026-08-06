@@ -28,7 +28,9 @@ use crate::detect::{
     helper_keyword_register_sticky_buffer, SigTableElmtStickyBuffer, SIGMATCH_INFO_MULTI_UINT,
     SIGMATCH_INFO_UINT16,
 };
-use crate::smb::detect::{smb_tx_get_stub_data, smb_tx_match_dce_iface, smb_tx_match_dce_opnum};
+use crate::smb::detect::{
+    smb_tx_get_stub_data, smb_tx_match_dce_flags, smb_tx_match_dce_iface, smb_tx_match_dce_opnum,
+};
 use crate::smb::smb::ALPROTO_SMB;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
@@ -434,8 +436,7 @@ unsafe extern "C" fn dcerpc_flags_match(
     if SCFlowGetAppProtocol(f) == ALPROTO_DCERPC {
         return dcerpc_tx_match_dce_flags(tx, ctx, flags);
     }
-
-    return 0;
+    return smb_tx_match_dce_flags(tx, ctx, flags);
 }
 
 unsafe extern "C" fn dcerpc_flags_setup(
