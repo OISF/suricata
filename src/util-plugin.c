@@ -20,6 +20,7 @@
 #include "suricata.h"
 #include "runmodes.h"
 #include "util-plugin.h"
+#include "util-landlock.h"
 #include "util-debug.h"
 #include "conf.h"
 
@@ -170,6 +171,21 @@ SCCapturePlugin *SCPluginFindCaptureByName(const char *name)
         }
     }
     return plugin;
+}
+
+/**
+ * \brief Invoke LandlockEnable on every loaded plugin that defines one
+ *
+ * \param ruleset landlock ruleset the plugins declare their accesses on
+ */
+void SCPluginsLandlockEnable(void *ruleset)
+{
+    PluginListNode *node;
+    TAILQ_FOREACH (node, &plugins, entries) {
+        if (node->plugin->LandlockEnable != NULL) {
+            LandlockRunPluginSetup(ruleset, node->plugin->name, node->plugin->LandlockEnable);
+        }
+    }
 }
 
 int SCPluginRegisterAppLayer(SCAppLayerPlugin *plugin)

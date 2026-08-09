@@ -31,6 +31,7 @@
 #include "util-file.h"
 #include "util-landlock.h"
 #include "util-path.h"
+#include "util-plugin.h"
 #include "util-validate.h"
 
 #ifndef HAVE_LINUX_LANDLOCK_H
@@ -60,6 +61,10 @@ void SCLandlockGrantNetConnectTCP(void *ruleset, uint16_t port)
 }
 
 void SCLandlockGrantTruncateFile(void *ruleset, const char *path)
+{
+}
+
+void LandlockRunPluginSetup(void *ruleset, const char *name, SCLandlockEnableFunc cb)
 {
 }
 
@@ -242,6 +247,41 @@ static inline void LandlockEnforceRuleset(struct landlock_ruleset *ruleset)
     }
 }
 
+/* Name of the plugin whose LandlockEnable callback is running, NULL when the
+ * grant is done by Suricata itself. Only used before the packet threads are
+ * started. */
+static const char *landlock_plugin_grantor = NULL;
+
+/* Grants done by plugins are logged at info level with the plugin name so
+ * that what a plugin asked for is visible in the default logs. */
+#define LandlockLogGrant(fmt, ...)                                                                 \
+    do {                                                                                           \
+        if (landlock_plugin_grantor != NULL) {                                                     \
+            SCLogInfo("Plugin '%s': " fmt, landlock_plugin_grantor, ##__VA_ARGS__);                \
+        } else {                                                                                   \
+            SCLogConfig(fmt, ##__VA_ARGS__);                                                       \
+        }                                                                                          \
+    } while (0)
+
+/**
+ * \brief Run the LandlockEnable callback of a plugin
+ *
+ * The grants done by the callback are logged with the name of the plugin.
+ *
+ * \param ruleset opaque landlock ruleset
+ * \param name name of the plugin
+ * \param cb LandlockEnable callback of the plugin
+ */
+void LandlockRunPluginSetup(void *ruleset, const char *name, SCLandlockEnableFunc cb)
+{
+    if (cb == NULL)
+        return;
+    landlock_plugin_grantor = name != NULL ? name : "unknown";
+    SCLogInfo("Running landlock setup of plugin '%s'", landlock_plugin_grantor);
+    cb(ruleset);
+    landlock_plugin_grantor = NULL;
+}
+
 static int LandlockSandboxingAddRule(
         struct landlock_ruleset *ruleset, const char *directory, uint64_t permission)
 {
@@ -272,7 +312,7 @@ void SCLandlockGrantWritePath(void *vruleset, const char *directory)
     if (ruleset == NULL || directory == NULL)
         return;
     if (LandlockSandboxingAddRule(ruleset, directory, _LANDLOCK_SURI_ACCESS_FS_WRITE) == 0) {
-        SCLogConfig("Added write permission to '%s'", directory);
+        LandlockLogGrant("Added write permission to '%s'", directory);
     }
 }
 
@@ -282,7 +322,7 @@ void SCLandlockGrantReadPath(void *vruleset, const char *directory)
     if (ruleset == NULL || directory == NULL)
         return;
     if (LandlockSandboxingAddRule(ruleset, directory, _LANDLOCK_ACCESS_FS_READ) == 0) {
-        SCLogConfig("Added read permission to '%s'", directory);
+        LandlockLogGrant("Added read permission to '%s'", directory);
     }
 }
 
@@ -323,7 +363,7 @@ void SCLandlockGrantTruncateFile(void *vruleset, const char *path)
         return;
     }
     close(fd);
-    SCLogConfig("Added write and truncate permission to '%s'", path);
+    LandlockLogGrant("Added write and truncate permission to '%s'", path);
 }
 
 static void LandlockGrantNetPort(
@@ -344,7 +384,7 @@ static void LandlockGrantNetPort(
         SCLogError("Can't add net rule (%s, port %u): %s", access_name, port, strerror(errno));
         return;
     }
-    SCLogConfig("Added net %s permission on port %u", access_name, port);
+    LandlockLogGrant("Added net %s permission on port %u", access_name, port);
 }
 
 /**
@@ -406,7 +446,7 @@ void SCLandlockGrantUnixSocket(void *vruleset, const char *path)
     if (landlock_add_rule(ruleset->fd, LANDLOCK_RULE_PATH_BENEATH, &path_beneath, 0)) {
         SCLogError("Can't add unix socket rule for %s: %s", path, strerror(errno));
     } else {
-        SCLogConfig("Added unix socket connect permission to '%s'", path);
+        LandlockLogGrant("Added unix socket connect permission to '%s'", path);
     }
     close(fd);
 }
@@ -644,6 +684,11 @@ void LandlockSandboxing(SCInstance *suri)
             ruleset, "security.landlock.network.connect.tcp", SCLandlockGrantNetConnectTCP);
     LandlockSandboxingApplyNetPorts(
             ruleset, "security.landlock.network.bind.tcp", SCLandlockGrantNetBindTCP);
+
+    /* Let plugins declare their landlock needs. */
+#ifdef HAVE_PLUGINS
+    SCPluginsLandlockEnable(ruleset);
+#endif
 
     LandlockEnforceRuleset(ruleset);
     SCFree(ruleset);
