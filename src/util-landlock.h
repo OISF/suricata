@@ -25,6 +25,7 @@
 #define SURICATA_UTIL_LANDLOCK_H
 
 #include "suricata.h"
+#include "suricata-plugin.h"
 
 void SCLandlockGrantReadPath(void *ruleset, const char *path);
 void SCLandlockGrantWritePath(void *ruleset, const char *path);
@@ -34,6 +35,8 @@ void SCLandlockGrantTruncateFile(void *ruleset, const char *path);
 void SCLandlockGrantNetBindTCP(void *ruleset, uint16_t port);
 
 void SCLandlockGrantNetConnectTCP(void *ruleset, uint16_t port);
+
+void LandlockRunPluginSetup(void *ruleset, const char *name, SCLandlockEnableFunc cb);
 
 void LandlockSandboxing(SCInstance *suri);
 
