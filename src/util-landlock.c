@@ -44,13 +44,21 @@ void SCLandlockGrantWritePath(void *ruleset, const char *path)
 {
 }
 
+void SCLandlockGrantNetBindTCP(void *ruleset, uint16_t port)
+{
+}
+
+void SCLandlockGrantNetConnectTCP(void *ruleset, uint16_t port)
+{
+}
+
 #else /* HAVE_LINUX_LANDLOCK_H */
 
 #include <linux/landlock.h>
 
 #ifndef landlock_create_ruleset
 static inline int landlock_create_ruleset(
-        const struct landlock_ruleset_attr *const attr, const size_t size, const __u32 flags)
+        const void *const attr, const size_t size, const __u32 flags)
 {
     long r = syscall(__NR_landlock_create_ruleset, attr, size, flags);
     DEBUG_VALIDATE_BUG_ON(r > INT_MAX);
@@ -95,9 +103,35 @@ static inline int landlock_restrict_self(const int ruleset_fd, const __u32 flags
     (LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG |   \
             LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_MAKE_SOCK)
 
+#ifndef LANDLOCK_ACCESS_NET_BIND_TCP
+#define LANDLOCK_ACCESS_NET_BIND_TCP (1ULL << 0)
+#endif
+#ifndef LANDLOCK_ACCESS_NET_CONNECT_TCP
+#define LANDLOCK_ACCESS_NET_CONNECT_TCP (1ULL << 1)
+#endif
+#define _LANDLOCK_ACCESS_NET      (LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP)
+
+/* Copies of the kernel uapi structures of linux/landlock.h, so that the
+ * features of the running kernel are used whatever the version of the kernel
+ * headers used for the build. Their layout is part of the kernel ABI: fields
+ * are only appended, and the size given to the kernel tells it which fields
+ * are used. The fields unknown to an older kernel must be zero. */
+struct SCLandlockRulesetAttr {
+    __u64 handled_access_fs;
+    __u64 handled_access_net; /* Landlock ABI 4 */
+};
+
+struct SCLandlockNetPortAttr {
+    __u64 allowed_access;
+    __u64 port;
+};
+
+/* LANDLOCK_RULE_NET_PORT of enum landlock_rule_type, Landlock ABI 4 */
+#define SC_LANDLOCK_RULE_NET_PORT 2
+
 struct landlock_ruleset {
     int fd;
-    struct landlock_ruleset_attr attr;
+    struct SCLandlockRulesetAttr attr;
 };
 
 static inline struct landlock_ruleset *LandlockCreateRuleset(void)
@@ -110,20 +144,28 @@ static inline struct landlock_ruleset *LandlockCreateRuleset(void)
 
     ruleset->attr.handled_access_fs =
             _LANDLOCK_ACCESS_FS_READ | _LANDLOCK_ACCESS_FS_WRITE | LANDLOCK_ACCESS_FS_EXECUTE;
+    ruleset->attr.handled_access_net = _LANDLOCK_ACCESS_NET;
 
     int abi = landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
     if (abi < 0) {
         SCFree(ruleset);
         return NULL;
     }
-    if (abi < 2) {
-        if (SCRequiresFeature(FEATURE_OUTPUT_FILESTORE)) {
-            SCLogError("Landlock disabled: need Linux 5.19+ for file store support");
-            SCFree(ruleset);
-            return NULL;
-        } else {
-            ruleset->attr.handled_access_fs &= ~LANDLOCK_ACCESS_FS_REFER;
-        }
+    switch (abi) {
+        case 1:
+            /* Refer is only available from ABI 2 */
+            if (SCRequiresFeature(FEATURE_OUTPUT_FILESTORE)) {
+                SCLogError("Landlock disabled: need Linux 5.19+ for file store support");
+                SCFree(ruleset);
+                return NULL;
+            } else {
+                ruleset->attr.handled_access_fs &= ~LANDLOCK_ACCESS_FS_REFER;
+            }
+            __attribute__((fallthrough));
+        case 2:
+        case 3:
+            /* Network access is only available from ABI 4 */
+            ruleset->attr.handled_access_net &= ~_LANDLOCK_ACCESS_NET;
     }
 
     ruleset->fd = landlock_create_ruleset(&ruleset->attr, sizeof(ruleset->attr), 0);
@@ -188,6 +230,57 @@ void SCLandlockGrantReadPath(void *vruleset, const char *directory)
     if (LandlockSandboxingAddRule(ruleset, directory, _LANDLOCK_ACCESS_FS_READ) == 0) {
         SCLogConfig("Added read permission to '%s'", directory);
     }
+}
+
+static void LandlockGrantNetPort(
+        struct landlock_ruleset *ruleset, uint16_t port, uint64_t access, const char *access_name)
+{
+    if (ruleset == NULL)
+        return;
+    if ((ruleset->attr.handled_access_net & access) == 0) {
+        SCLogInfo("Landlock network access %s not available; skipping port %u", access_name, port);
+        return;
+    }
+    struct SCLandlockNetPortAttr net_port = {
+        .allowed_access = access,
+        .port = port,
+    };
+    if (landlock_add_rule(
+                ruleset->fd, (enum landlock_rule_type)SC_LANDLOCK_RULE_NET_PORT, &net_port, 0)) {
+        SCLogError("Can't add net rule (%s, port %u): %s", access_name, port, strerror(errno));
+        return;
+    }
+    SCLogConfig("Added net %s permission on port %u", access_name, port);
+}
+
+/**
+ * \brief Grant TCP bind permission on the given port
+ *
+ * Silently no-op when running on a kernel where landlock network support is
+ * not available.
+ *
+ * \param vruleset opaque landlock ruleset
+ * \param port TCP port to allow bind() on
+ */
+void SCLandlockGrantNetBindTCP(void *vruleset, uint16_t port)
+{
+    LandlockGrantNetPort(
+            (struct landlock_ruleset *)vruleset, port, LANDLOCK_ACCESS_NET_BIND_TCP, "bind-tcp");
+}
+
+/**
+ * \brief Grant TCP connect permission on the given port
+ *
+ * Silently no-op when running on a kernel where landlock network support is
+ * not available.
+ *
+ * \param vruleset opaque landlock ruleset
+ * \param port TCP port to allow connect() on
+ */
+void SCLandlockGrantNetConnectTCP(void *vruleset, uint16_t port)
+{
+    LandlockGrantNetPort((struct landlock_ruleset *)vruleset, port, LANDLOCK_ACCESS_NET_CONNECT_TCP,
+            "connect-tcp");
 }
 
 void LandlockSandboxing(SCInstance *suri)
