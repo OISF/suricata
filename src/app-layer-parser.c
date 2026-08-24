@@ -838,6 +838,12 @@ void SCAppLayerTxDataCleanup(AppLayerTxData *txd)
     if (txd->txbits) {
         SCGenericVarFree(txd->txbits);
     }
+    if (txd->frames) {
+        FramesFree(&txd->frames->toserver);
+        FramesFree(&txd->frames->toclient);
+        SCFree(txd->frames);
+        txd->frames = NULL;
+    }
 }
 
 void AppLayerParserSetTransactionInspectId(const Flow *f, AppLayerParserState *pstate,

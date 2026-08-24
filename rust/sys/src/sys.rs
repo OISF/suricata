@@ -1612,6 +1612,14 @@ pub struct AppLayerTxData {
     pub de_state: *mut DetectEngineState,
     pub events: *mut AppLayerDecoderEvents,
     pub txbits: *mut GenericVar,
+    #[doc = " frames owned by this tx (tx-child frame model). NULL if the tx\n  has no frames. Owned by the tx: freed with the tx in\n  SCAppLayerTxDataCleanup. "]
+    pub frames: *mut FramesContainer,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct FramesContainer {
+    _unused: [u8; 0],
 }
 impl Default for AppLayerTxData {
     fn default() -> Self {
