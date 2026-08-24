@@ -223,6 +223,11 @@ typedef struct AppLayerTxData {
     DetectEngineState *de_state;
     AppLayerDecoderEvents *events;
     GenericVar *txbits;
+
+    /** frames owned by this tx (tx-child frame model). NULL if the tx
+     *  has no frames. Owned by the tx: freed with the tx in
+     *  SCAppLayerTxDataCleanup. */
+    struct FramesContainer *frames;
 } AppLayerTxData;
 
 void SCAppLayerTxDataCleanup(AppLayerTxData *txd);
