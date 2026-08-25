@@ -1346,16 +1346,57 @@ void *DetectGetInnerTx(void *tx_ptr, AppProto alproto, AppProto engine_alproto, 
 }
 
 /**
+ * \brief does the rule's frame part target the given frame type? Mirrors the
+ *  type check performed in DetectRunFrameInspectRule().
+ */
+static bool SigFrameTargets(const Signature *s, const uint8_t frame_type)
+{
+    for (const DetectEngineFrameInspectionEngine *e = s->frame_inspect;
+            e != NULL; e = e->next) {
+        if (e->type == frame_type)
+            return true;
+    }
+    return false;
+}
+
+/**
+ * \brief has the frame's full data become available yet?
+ *
+ * TCP: derived from the frame's completeness state (end known + all bytes
+ * delivered), using how much of the direction's stream is available. Non-TCP
+ * has no stream to consult, so fall back to the tx end state (legacy).
+ */
+static bool DetectTxFrameIsClosed(Packet *p, const uint8_t flow_flags,
+        const DetectTransaction *tx, const Frame *frame)
+{
+    if (p->proto != IPPROTO_TCP || p->flow->protoctx == NULL)
+        return tx->tx_progress >= tx->tx_end_state;
+
+    TcpSession *ssn = p->flow->protoctx;
+    const TcpStream *stream = (flow_flags & STREAM_TOSERVER) ? &ssn->client
+                                                             : &ssn->server;
+    const bool eof = ssn->state == TCP_CLOSED || PKT_IS_PSEUDOPKT(p);
+    const uint64_t available = StreamTcpGetUsable(stream, eof);
+    return FrameGetState(frame, available) == FRAME_STATE_CLOSED;
+}
+
+/**
  * \brief POC tx-child frame model: run the frame part of a rule (which
  *  mixes frame keywords with regular keywords) against the frames owned
  *  by the given tx.
- *  \retval -1 no frame matched
  *  \retval >=0 id of the frame that matched
+ *  \retval -1 no frame matched. On no match, \c *found is set if a frame
+ *         targeted by the rule was present, and \c *any_open is set if one
+ *         of those frames may still grow (in which case the no-match is not
+ *         final and the rule should be revisited).
  */
 static int64_t DetectRunTxFramePart(ThreadVars *tv, DetectEngineCtx *de_ctx,
         DetectEngineThreadCtx *det_ctx, Packet *p, Flow *f,
-        const uint8_t flow_flags, const Signature *s, const DetectTransaction *tx)
+        const uint8_t flow_flags, const Signature *s, const DetectTransaction *tx,
+        bool *found, bool *any_open)
 {
+    *found = false;
+    *any_open = false;
     if (tx->tx_data_ptr == NULL || tx->tx_data_ptr->frames == NULL)
         return -1;
     const Frames *frames = (flow_flags & STREAM_TOSERVER) ?
@@ -1367,6 +1408,9 @@ static int64_t DetectRunTxFramePart(ThreadVars *tv, DetectEngineCtx *de_ctx,
         Frame *frame = FrameGetByIndex((Frames *)frames, idx);
         if (frame == NULL)
             continue;
+        if (!SigFrameTargets(s, frame->type))
+            continue;
+        *found = true;
 
         /* The frame's inspect_progress may have been advanced by the frame
          * prefilter running in the regular frame pass (it scans the frame to
@@ -1382,6 +1426,8 @@ static int64_t DetectRunTxFramePart(ThreadVars *tv, DetectEngineCtx *de_ctx,
             SCLogDebug("sid %u: frame part matched on frame %" PRIi64, s->id, frame->id);
             return frame->id;
         }
+        if (!DetectTxFrameIsClosed(p, flow_flags, tx, frame))
+            *any_open = true;   /* this targeted frame may still grow -> revisit */
     }
     return -1;
 }
@@ -1692,18 +1738,22 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
             }
         }
         if (regular_done) {
+            bool found = false, any_open = false;
             const int64_t fid = DetectRunTxFramePart(tv, de_ctx, det_ctx, p, f, flow_flags,
-                    s, tx);
+                    s, tx, &found, &any_open);
             if (fid >= 0) {
                 det_ctx->frame_id = fid;
                 frame_matched = true;
                 TRACE_SID_TXS(s->id, tx,
                         "MATCH (frame part on frame %" PRIi64 ")", fid);
-            } else if (tx->tx_progress < tx->tx_end_state) {
+            } else if (any_open || (!found && tx->tx_progress < tx->tx_end_state)) {
+                /* a targeted frame may still grow (any_open), or hasn't
+                 * appeared yet while the tx is still open (found == false):
+                 * revisit. */
                 frame_pending = true;
                 TRACE_SID_TXS(s->id, tx,
-                        "regular part done, frame part pending (frame data may still be "
-                        "coming)");
+                        "regular part done, frame part pending (frame may still be "
+                        "growing, or hasn't appeared yet)");
             } else {
                 inspect_flags |= DE_STATE_FLAG_SIG_CANT_MATCH;
                 TRACE_SID_TXS(s->id, tx,
