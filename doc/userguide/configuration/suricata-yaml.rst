@@ -2137,6 +2137,54 @@ with 3 values
 - auto : hassh be enabled if rules use hassh keywords
 - no : disables hassh and will refuse to load rules that use hassh keywords
 
+DTLS
+~~~~
+
+The DTLS parser tracks DTLS 1.0, DTLS 1.2 and DTLS 1.3 sessions. DTLS is the
+Datagram (UDP) variant of TLS; its handshake messages can be fragmented across
+multiple datagrams and are reassembled before being parsed. Early DTLS 1.0
+drafts (OpenSSL before 0.9.8f) used the pre-standard record version 0x0100;
+such handshakes are parsed as well and reported as "DTLS 1.0 draft". DTLS 1.3
+is detected via the ``supported_versions`` extension, its record layer always
+carrying the DTLS 1.2 version (RFC 9147).
+
+Records of an epoch already in progress carry protected payloads, so they are
+not parsed.
+
+Protocol detection is done using a probing parser. Because DTLS is not bound
+to a single well-known port, the ports on which the probing parser runs are
+configured with ``detection-ports``. The default is ``5060, 5061`` (SIP over
+DTLS).
+
+The ``encryption-handling`` action applies once both directions have shown
+protected traffic. In DTLS 1.0 and 1.2 handshake messages such as the
+certificates keep flowing in clear text after the Hellos
+(RFC 6347 4.2.4), so the Hellos alone do not start the encrypted phase.
+
+::
+
+    dtls:
+      enabled: yes
+      detection-ports:
+        dp: 5060, 5061
+
+      # What to do when the encrypted communications start:
+      # - track-only: keep tracking the DTLS session, check for protocol
+      #            anomalies. (default)
+      # - bypass:  stop processing this flow as much as possible. No further
+      #            DTLS parsing and inspection.
+      # - full:    perform full stream inspection.
+      #
+      # For best performance, select 'bypass'.
+      #
+      #encryption-handling: track-only
+
+DTLS transactions are logged in the ``dtls`` eve-log object. The format is
+documented in :ref:`Eve JSON Format <eve-json-format>`. The
+:doc:`DTLS keywords <../rules/dtls-keywords>` (``dtls.version``,
+``dtls.sni``, ``dtls.ja4``, the JA3/JA3S buffers, ``dtls.alpn`` and the
+DTLS app-layer events) can be used to match on them.
+
 Modbus
 ~~~~~~
 

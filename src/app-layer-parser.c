@@ -2045,6 +2045,10 @@ void AppLayerParserRegisterProtocolParsers(void)
     SCRegisterDhcpParser();
     SCRegisterSnmpParser();
     SCRegisterSipParser();
+    /* DTLS before QUIC, like TLS: both speak over UDP on shared
+     * ports such as 443, and the QUIC probe accepts byte shapes a
+     * DTLS record starts with, so DTLS has to answer first. */
+    SCRegisterDtlsParser();
     SCRegisterQuicParser();
     SCRegisterWebSocketParser();
     SCRegisterLdapTcpParser();
