@@ -91,6 +91,12 @@ static inline uint8_t DetectRulePacketRules(ThreadVars *const tv,
 static void DetectRunTx(ThreadVars *tv, DetectEngineCtx *de_ctx,
         DetectEngineThreadCtx *det_ctx, Packet *p,
         Flow *f, DetectRunScratchpad *scratch);
+static void DetectRunTxFrames(ThreadVars *tv, DetectEngineCtx *de_ctx,
+        DetectEngineThreadCtx *det_ctx, const SigGroupHead *sgh, Packet *p, Flow *f,
+        const uint8_t flow_flags, const DetectTransaction *tx);
+static void DetectRunFrameFrame(ThreadVars *tv, DetectEngineCtx *de_ctx,
+        DetectEngineThreadCtx *det_ctx, const SigGroupHead *sgh, Packet *p, Flow *f,
+        const DetectTransaction *tx, Frames *frames, Frame *frame);
 static void DetectRunFrames(ThreadVars *tv, DetectEngineCtx *de_ctx, DetectEngineThreadCtx *det_ctx,
         Packet *p, Flow *f, DetectRunScratchpad *scratch);
 static inline void DetectRunPostRules(ThreadVars *tv, const DetectEngineCtx *de_ctx,
@@ -2744,6 +2750,10 @@ static void DetectRunTx(ThreadVars *tv,
         det_ctx->tx_data = tx.tx_data_ptr;
         det_ctx->p = p;
 
+        /* tx-child frame model: inspect the frames owned by this tx, within
+         * the transaction pass. */
+        DetectRunTxFrames(tv, de_ctx, det_ctx, sgh, p, f, flow_flags, &tx);
+
         bool do_sort = false; // do we need to sort the tx candidate list?
         bool fw_lte_candidates = false; // does the list have a pending LTE rule?
         uint32_t array_idx = 0;
@@ -3115,11 +3125,179 @@ static void DetectRunTx(ThreadVars *tv,
     }
 }
 
+/**
+ * \brief Run frame rule inspection for a single frame.
+ *
+ * Shared by the legacy frames pass (DetectRunFrames, frames container in
+ * the parser state) and the tx-child frames pass (DetectRunTxFrames,
+ * frames owned by a transaction).
+ *
+ * If 'tx' is non-NULL the frame is owned by that transaction (tx-child
+ * frame model) and a match is attributed to that transaction directly.
+ * If 'tx' is NULL the frame's own tx_id is used for attribution (legacy).
+ */
+static void DetectRunFrameFrame(ThreadVars *tv, DetectEngineCtx *de_ctx,
+        DetectEngineThreadCtx *det_ctx, const SigGroupHead *sgh, Packet *p, Flow *f,
+        const DetectTransaction *tx, Frames *frames, Frame *frame)
+{
+    const AppProto alproto = f->alproto;
+
+    det_ctx->frame_inspect_progress = 0;
+    uint32_t array_idx = 0;
+    uint32_t total_rules = det_ctx->match_array_cnt;
+
+    /* run prefilter engines and merge results into a candidates array */
+    if (sgh && sgh->frame_engines) {
+        //            PACKET_PROFILING_DETECT_START(p, PROF_DETECT_PF_TX);
+        DetectRunPrefilterFrame(det_ctx, sgh, p, frames, frame, alproto);
+        //            PACKET_PROFILING_DETECT_END(p, PROF_DETECT_PF_TX);
+        SCLogDebug("%p/%" PRIi64 " rules added from prefilter: %u candidates", frame, frame->id,
+                det_ctx->pmq.rule_id_array_cnt);
+
+        total_rules += det_ctx->pmq.rule_id_array_cnt;
+
+        if (!(RuleMatchCandidateTxArrayHasSpace(
+                    det_ctx, total_rules))) { // TODO is it safe to overload?
+            RuleMatchCandidateTxArrayExpand(det_ctx, total_rules);
+        }
+
+        for (uint32_t i = 0; i < det_ctx->pmq.rule_id_array_cnt; i++) {
+            const Signature *s = de_ctx->sig_array[det_ctx->pmq.rule_id_array[i]];
+            const SigIntId id = s->iid;
+            det_ctx->tx_candidates[array_idx].s = s;
+            det_ctx->tx_candidates[array_idx].id = id;
+            det_ctx->tx_candidates[array_idx].flags = NULL;
+            det_ctx->tx_candidates[array_idx].fw_lte_counted = false;
+            det_ctx->tx_candidates[array_idx].fw_lte_header_ok = false;
+            det_ctx->tx_candidates[array_idx].stream_reset = 0;
+            array_idx++;
+        }
+        PMQ_RESET(&det_ctx->pmq);
+    }
+    /* merge 'state' rules from the regular prefilter */
+    uint32_t x = array_idx;
+    for (uint32_t i = 0; i < det_ctx->match_array_cnt; i++) {
+        const Signature *s = det_ctx->match_array[i];
+        if (s->frame_inspect != NULL) {
+            const SigIntId id = s->iid;
+            det_ctx->tx_candidates[array_idx].s = s;
+            det_ctx->tx_candidates[array_idx].id = id;
+            det_ctx->tx_candidates[array_idx].flags = NULL;
+            det_ctx->tx_candidates[array_idx].fw_lte_counted = false;
+            det_ctx->tx_candidates[array_idx].fw_lte_header_ok = false;
+            det_ctx->tx_candidates[array_idx].stream_reset = 0;
+            array_idx++;
+
+            SCLogDebug("%p/%" PRIi64 " rule %u (%u) added from 'match' list", frame, frame->id,
+                    s->id, id);
+        }
+    }
+    SCLogDebug("%p/%" PRIi64 " rules added from 'match' list: %u", frame, frame->id,
+            array_idx - x);
+    (void)x;
+
+    /* run rules: inspect the match candidates */
+    for (uint32_t i = 0; i < array_idx; i++) {
+        const Signature *s = det_ctx->tx_candidates[i].s;
+
+        /* deduplicate: rules_array is sorted, but not deduplicated.
+         * As they are back to back in that case we can check for it
+         * here. We select the stored state one as that comes first
+         * in the array. */
+        while ((i + 1) < array_idx &&
+                det_ctx->tx_candidates[i].s == det_ctx->tx_candidates[i + 1].s) {
+            i++;
+        }
+        SCLogDebug("%p/%" PRIi64 " inspecting: sid %u (%u)", frame, frame->id, s->id, s->iid);
+
+        /* start new inspection */
+        SCLogDebug("%p/%" PRIi64 " Start sid %u", frame, frame->id, s->id);
+
+        /* call individual rule inspection */
+        RULE_PROFILING_START(p);
+        bool r = DetectRunInspectRuleHeader(p, f, s, s->flags);
+        if (r) {
+            r = DetectRunFrameInspectRule(tv, det_ctx, s, f, p, frames, frame);
+            if (r) {
+                /* match */
+                DetectRunPostMatch(tv, det_ctx, p, s);
+                det_ctx->frame_id = frame->id;
+                SCLogDebug(
+                        "%p/%" PRIi64 " sig %u (%u) matched", frame, frame->id, s->id, s->iid);
+                const uint8_t alert_flags =
+                        (PACKET_ALERT_FLAG_STATE_MATCH | PACKET_ALERT_FLAG_FRAME);
+                if (tx != NULL) {
+                    /* tx-child frame model: the frame is owned by this tx,
+                     * attribute the alert to it directly. */
+                    AlertQueueAppendAppTx(det_ctx, s, p, tx->tx_id, tx->tx_type,
+                            alert_flags);
+                } else if (frame->flags & FRAME_FLAG_TX_ID_SET) {
+                    const uint8_t ipproto = p->proto;
+                    uint8_t sub_state = 0;
+                    void *tx_ptr = AppLayerParserGetTx(
+                            ipproto, alproto, p->flow->alstate, frame->tx_id);
+                    if (tx_ptr) {
+                        AppLayerTxData *txd = AppLayerParserGetTxData(ipproto, alproto, tx_ptr);
+                        sub_state = txd->tx_type;
+                    }
+                    AlertQueueAppendAppTx(det_ctx, s, p, frame->tx_id, sub_state, alert_flags);
+                } else {
+                    AlertQueueAppendPacket(det_ctx, s, p, alert_flags);
+                }
+            }
+        }
+        DetectVarProcessList(det_ctx, p->flow, p);
+        RULE_PROFILING_END(det_ctx, s, r == 1, p);
+    }
+
+    /* update Frame::inspect_progress here instead of in the code above. The reason is that a
+     * frame might be used more than once in buffers with transforms. */
+    if (frame->inspect_progress < det_ctx->frame_inspect_progress) {
+        frame->inspect_progress = det_ctx->frame_inspect_progress;
+        SCLogDebug("frame->inspect_progress: %" PRIu64 " -> updated", frame->inspect_progress);
+    } else {
+        SCLogDebug(
+                "frame->inspect_progress: %" PRIu64 " -> not updated", frame->inspect_progress);
+    }
+
+    SCLogDebug("%p/%" PRIi64 " rules inspected, running cleanup", frame, frame->id);
+    InspectionBufferClean(det_ctx);
+}
+
+/**
+ * \brief tx-child frame model: inspect the frames owned by a transaction.
+ *
+ * Called from the DetectRunTx per-tx loop, so frames owned by a tx are
+ * inspected within the transaction pass: same tx windowing, progress
+ * tracking and dedup as regular tx rules.
+ */
+static void DetectRunTxFrames(ThreadVars *tv, DetectEngineCtx *de_ctx,
+        DetectEngineThreadCtx *det_ctx, const SigGroupHead *sgh, Packet *p, Flow *f,
+        const uint8_t flow_flags, const DetectTransaction *tx)
+{
+    if (sgh == NULL || tx->tx_data_ptr == NULL)
+        return;
+    const AppLayerTxData *const txd = tx->tx_data_ptr;
+    if (txd->frames == NULL)
+        return;
+
+    const int dir = (flow_flags & STREAM_TOSERVER) ? 0 : 1;
+    const Frames *frames = dir == 0 ? &txd->frames->toserver : &txd->frames->toclient;
+    if (frames->cnt == 0)
+        return;
+
+    for (uint32_t idx = 0; idx < frames->cnt; idx++) {
+        Frame *frame = FrameGetByIndex((Frames *)frames, idx);
+        if (frame == NULL)
+            continue;
+        DetectRunFrameFrame(tv, de_ctx, det_ctx, sgh, p, f, tx, (Frames *)frames, frame);
+    }
+}
+
 static void DetectRunFrames(ThreadVars *tv, DetectEngineCtx *de_ctx, DetectEngineThreadCtx *det_ctx,
         Packet *p, Flow *f, DetectRunScratchpad *scratch)
 {
     const SigGroupHead *const sgh = scratch->sgh;
-    const AppProto alproto = f->alproto;
 
     /* for TCP, limit inspection to pseudo packets or real packet that did
      * an app-layer update. */
@@ -3147,122 +3325,7 @@ static void DetectRunFrames(ThreadVars *tv, DetectEngineCtx *de_ctx, DetectEngin
         if (frame == NULL) {
             continue;
         }
-
-        det_ctx->frame_inspect_progress = 0;
-        uint32_t array_idx = 0;
-        uint32_t total_rules = det_ctx->match_array_cnt;
-
-        /* run prefilter engines and merge results into a candidates array */
-        if (sgh && sgh->frame_engines) {
-            //            PACKET_PROFILING_DETECT_START(p, PROF_DETECT_PF_TX);
-            DetectRunPrefilterFrame(det_ctx, sgh, p, frames, frame, alproto);
-            //            PACKET_PROFILING_DETECT_END(p, PROF_DETECT_PF_TX);
-            SCLogDebug("%p/%" PRIi64 " rules added from prefilter: %u candidates", frame, frame->id,
-                    det_ctx->pmq.rule_id_array_cnt);
-
-            total_rules += det_ctx->pmq.rule_id_array_cnt;
-
-            if (!(RuleMatchCandidateTxArrayHasSpace(
-                        det_ctx, total_rules))) { // TODO is it safe to overload?
-                RuleMatchCandidateTxArrayExpand(det_ctx, total_rules);
-            }
-
-            for (uint32_t i = 0; i < det_ctx->pmq.rule_id_array_cnt; i++) {
-                const Signature *s = de_ctx->sig_array[det_ctx->pmq.rule_id_array[i]];
-                const SigIntId id = s->iid;
-                det_ctx->tx_candidates[array_idx].s = s;
-                det_ctx->tx_candidates[array_idx].id = id;
-                det_ctx->tx_candidates[array_idx].flags = NULL;
-                det_ctx->tx_candidates[array_idx].fw_lte_counted = false;
-                det_ctx->tx_candidates[array_idx].fw_lte_header_ok = false;
-                det_ctx->tx_candidates[array_idx].stream_reset = 0;
-                array_idx++;
-            }
-            PMQ_RESET(&det_ctx->pmq);
-        }
-        /* merge 'state' rules from the regular prefilter */
-        uint32_t x = array_idx;
-        for (uint32_t i = 0; i < det_ctx->match_array_cnt; i++) {
-            const Signature *s = det_ctx->match_array[i];
-            if (s->frame_inspect != NULL) {
-                const SigIntId id = s->iid;
-                det_ctx->tx_candidates[array_idx].s = s;
-                det_ctx->tx_candidates[array_idx].id = id;
-                det_ctx->tx_candidates[array_idx].flags = NULL;
-                det_ctx->tx_candidates[array_idx].fw_lte_counted = false;
-                det_ctx->tx_candidates[array_idx].fw_lte_header_ok = false;
-                det_ctx->tx_candidates[array_idx].stream_reset = 0;
-                array_idx++;
-
-                SCLogDebug("%p/%" PRIi64 " rule %u (%u) added from 'match' list", frame, frame->id,
-                        s->id, id);
-            }
-        }
-        SCLogDebug("%p/%" PRIi64 " rules added from 'match' list: %u", frame, frame->id,
-                array_idx - x);
-        (void)x;
-
-        /* run rules: inspect the match candidates */
-        for (uint32_t i = 0; i < array_idx; i++) {
-            const Signature *s = det_ctx->tx_candidates[i].s;
-
-            /* deduplicate: rules_array is sorted, but not deduplicated.
-             * As they are back to back in that case we can check for it
-             * here. We select the stored state one as that comes first
-             * in the array. */
-            while ((i + 1) < array_idx &&
-                    det_ctx->tx_candidates[i].s == det_ctx->tx_candidates[i + 1].s) {
-                i++;
-            }
-            SCLogDebug("%p/%" PRIi64 " inspecting: sid %u (%u)", frame, frame->id, s->id, s->iid);
-
-            /* start new inspection */
-            SCLogDebug("%p/%" PRIi64 " Start sid %u", frame, frame->id, s->id);
-
-            /* call individual rule inspection */
-            RULE_PROFILING_START(p);
-            bool r = DetectRunInspectRuleHeader(p, f, s, s->flags);
-            if (r) {
-                r = DetectRunFrameInspectRule(tv, det_ctx, s, f, p, frames, frame);
-                if (r) {
-                    /* match */
-                    DetectRunPostMatch(tv, det_ctx, p, s);
-                    det_ctx->frame_id = frame->id;
-                    SCLogDebug(
-                            "%p/%" PRIi64 " sig %u (%u) matched", frame, frame->id, s->id, s->iid);
-                    const uint8_t alert_flags =
-                            (PACKET_ALERT_FLAG_STATE_MATCH | PACKET_ALERT_FLAG_FRAME);
-                    if (frame->flags & FRAME_FLAG_TX_ID_SET) {
-                        const uint8_t ipproto = p->proto;
-                        uint8_t sub_state = 0;
-                        void *tx = AppLayerParserGetTx(
-                                ipproto, alproto, p->flow->alstate, frame->tx_id);
-                        if (tx) {
-                            AppLayerTxData *txd = AppLayerParserGetTxData(ipproto, alproto, tx);
-                            sub_state = txd->tx_type;
-                        }
-                        AlertQueueAppendAppTx(det_ctx, s, p, frame->tx_id, sub_state, alert_flags);
-                    } else {
-                        AlertQueueAppendPacket(det_ctx, s, p, alert_flags);
-                    }
-                }
-            }
-            DetectVarProcessList(det_ctx, p->flow, p);
-            RULE_PROFILING_END(det_ctx, s, r == 1, p);
-        }
-
-        /* update Frame::inspect_progress here instead of in the code above. The reason is that a
-         * frame might be used more than once in buffers with transforms. */
-        if (frame->inspect_progress < det_ctx->frame_inspect_progress) {
-            frame->inspect_progress = det_ctx->frame_inspect_progress;
-            SCLogDebug("frame->inspect_progress: %" PRIu64 " -> updated", frame->inspect_progress);
-        } else {
-            SCLogDebug(
-                    "frame->inspect_progress: %" PRIu64 " -> not updated", frame->inspect_progress);
-        }
-
-        SCLogDebug("%p/%" PRIi64 " rules inspected, running cleanup", frame, frame->id);
-        InspectionBufferClean(det_ctx);
+        DetectRunFrameFrame(tv, de_ctx, det_ctx, sgh, p, f, NULL, frames, frame);
     }
 }
 
