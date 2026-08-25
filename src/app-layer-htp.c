@@ -1659,6 +1659,8 @@ static int HTPCallbackRequestStart(const htp_connp_t *connp, htp_tx_t *tx)
         SCLogDebug("frame %p/%" PRIi64, frame, frame->id);
         hstate->request_frame_id = frame->id;
         hstate->request_frame_tx_id = req_tx_id;
+        /* the request frame is complete once the request has fully parsed */
+        frame->close_progress = HTP_REQUEST_PROGRESS_COMPLETE;
     }
     /* app-layer-frame-documentation tag end: frame registration http request */
 
@@ -1694,6 +1696,8 @@ static int HTPCallbackResponseStart(const htp_connp_t *connp, htp_tx_t *tx)
         SCLogDebug("frame %p/%" PRIi64, frame, frame->id);
         hstate->response_frame_id = frame->id;
         hstate->response_frame_tx_id = tx_id;
+        /* the response frame is complete once the response has fully parsed */
+        frame->close_progress = HTP_RESPONSE_PROGRESS_COMPLETE;
     }
 
     if (hstate->cfg)

@@ -1360,27 +1360,6 @@ static bool SigFrameTargets(const Signature *s, const uint8_t frame_type)
 }
 
 /**
- * \brief has the frame's full data become available yet?
- *
- * TCP: derived from the frame's completeness state (end known + all bytes
- * delivered), using how much of the direction's stream is available. Non-TCP
- * has no stream to consult, so fall back to the tx end state (legacy).
- */
-static bool DetectTxFrameIsClosed(Packet *p, const uint8_t flow_flags,
-        const DetectTransaction *tx, const Frame *frame)
-{
-    if (p->proto != IPPROTO_TCP || p->flow->protoctx == NULL)
-        return tx->tx_progress >= tx->tx_end_state;
-
-    TcpSession *ssn = p->flow->protoctx;
-    const TcpStream *stream = (flow_flags & STREAM_TOSERVER) ? &ssn->client
-                                                             : &ssn->server;
-    const bool eof = ssn->state == TCP_CLOSED || PKT_IS_PSEUDOPKT(p);
-    const uint64_t available = StreamTcpGetUsable(stream, eof);
-    return FrameGetState(frame, available) == FRAME_STATE_CLOSED;
-}
-
-/**
  * \brief POC tx-child frame model: run the frame part of a rule (which
  *  mixes frame keywords with regular keywords) against the frames owned
  *  by the given tx.
@@ -1409,7 +1388,11 @@ static int64_t DetectRunTxFramePart(ThreadVars *tv, DetectEngineCtx *de_ctx,
         if (frame == NULL)
             continue;
         if (!SigFrameTargets(s, frame->type))
-            continue;
+            continue; /* frames the rule doesn't target can neither match it
+                       * nor keep it open: found/any_open track the targeted
+                       * frames only. The "no targeted frame yet" case is
+                       * handled by the caller (revisit while the tx is
+                       * still open). */
         *found = true;
 
         /* The frame's inspect_progress may have been advanced by the frame
@@ -1426,7 +1409,7 @@ static int64_t DetectRunTxFramePart(ThreadVars *tv, DetectEngineCtx *de_ctx,
             SCLogDebug("sid %u: frame part matched on frame %" PRIi64, s->id, frame->id);
             return frame->id;
         }
-        if (!DetectTxFrameIsClosed(p, flow_flags, tx, frame))
+        if (!FrameIsClosed(frame, tx->tx_progress, tx->tx_end_state))
             *any_open = true;   /* this targeted frame may still grow -> revisit */
     }
     return -1;
@@ -1717,9 +1700,15 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
      * tx. When the engine loop above ends with 'engine == NULL', the regular
      * (app) part is fully processed for this direction: engines only break
      * out of the loop when they can't match or their progress hasn't been
-     * reached yet. The frame data may not be available (yet) at that point,
-     * so the frame part is (re)checked on every such visit until it matches
-     * or the tx reaches its end state. */
+     * reached yet. The frame data may not be available (yet) at that point:
+     * e.g. for
+     *   alert http any any -> any any (http.content_type; content:"text/html";
+     *       frame:http1.response; content:"TAIL"; sid:1000;)
+     * the regular part matches as soon as the response headers are complete,
+     * but the http1.response frame then holds only the bytes parsed so far -
+     * the body content ("TAIL") may still arrive in later packets. So the
+     * frame part is (re)checked on every such visit until it matches or the
+     * tx reaches its end state. */
     bool frame_matched = false;
     bool frame_pending = false;
     if (s->frame_inspect != NULL && engine == NULL &&
