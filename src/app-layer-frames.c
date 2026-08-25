@@ -1009,15 +1009,23 @@ Frame *AppLayerFrameGetLastOpenByType(Flow *f, const int dir, const uint8_t fram
     return FrameGetLastOpenByType(frames, frame_type);
 }
 
+FrameState FrameGetState(const Frame *frame, const uint64_t available)
+{
+    /* end unknown (len == -1), or not all of the frame's bytes are present
+     * yet: the frame may still grow. The arithmetic is only reached when
+     * len >= 0 (short-circuit), so the cast is safe. */
+    if (frame->len < 0 || frame->offset + (uint64_t)frame->len > available) {
+        /* never inspected -> "new"; otherwise in progress. Both mean
+         * "not final yet" for the detector. */
+        return frame->inspect_progress == 0 ? FRAME_STATE_NEW
+                                            : FRAME_STATE_IN_PROGRESS;
+    }
+    return FRAME_STATE_CLOSED;
+}
+
 static inline bool FrameIsDone(const Frame *frame, const uint64_t abs_right_edge)
 {
-    /* frame with negative length means we don't know the size yet. */
-    if (frame->len < 0)
-        return false;
-
-    const int64_t frame_abs_offset = frame->offset;
-    const int64_t frame_right_edge = frame_abs_offset + frame->len;
-    if ((uint64_t)frame_right_edge <= abs_right_edge) {
+    if (FrameGetState(frame, abs_right_edge) == FRAME_STATE_CLOSED) {
         SCLogDebug("frame %p id %" PRIi64 " is done", frame, frame->id);
         return true;
     }

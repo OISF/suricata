@@ -37,6 +37,19 @@ typedef struct StreamSlice StreamSlice;
 
 typedef int64_t FrameId;
 
+/**
+ * \brief completeness state of a frame, from the detector's point of view.
+ *
+ * Answers "is the frame's data fully available yet?". This is the data-
+ * availability axis; it is orthogonal to the inspection axis (how far a rule
+ * has scanned, tracked by Frame::inspect_progress).
+ */
+typedef enum FrameState_ {
+    FRAME_STATE_NEW = 0,      /**< just created / not yet inspected */
+    FRAME_STATE_IN_PROGRESS,  /**< may still grow: end unknown or data incomplete */
+    FRAME_STATE_CLOSED,       /**< complete: end known and all data present */
+} FrameState;
+
 enum {
     FRAME_FLAGE_TX_ID_SET,
 #define FRAME_FLAG_TX_ID_SET BIT_U8(FRAME_FLAGE_TX_ID_SET)
@@ -104,6 +117,20 @@ void AppLayerFrameDump(Flow *f);
 Frame *FrameGetByIndex(Frames *frames, const uint32_t idx);
 Frame *FrameGetById(Frames *frames, const int64_t id);
 Frame *FrameGetLastOpenByType(Frames *frames, const uint8_t frame_type);
+
+/**
+ * \brief compute a frame's completeness state given how much of the stream
+ *  (absolute right edge) is available.
+ *
+ * A frame is CLOSED when its end is known (len >= 0) and all of its bytes
+ * are present (offset + len <= available). A frame with len == -1 (end
+ * unknown), or whose data is not all present yet, is still growing; it is
+ * reported as NEW when never inspected (inspect_progress == 0) and
+ * IN_PROGRESS otherwise. NEW and IN_PROGRESS are equivalent for the detector
+ * (both mean "not final yet"); CLOSED is the only state where a final
+ * verdict is possible.
+ */
+FrameState FrameGetState(const Frame *frame, const uint64_t available);
 
 Frame *AppLayerFrameGetById(const Flow *f, const int direction, const FrameId frame_id);
 Frame *AppLayerFrameGetLastOpenByType(Flow *f, const int direction, const uint8_t frame_type);
