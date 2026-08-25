@@ -1,0 +1,130 @@
+# Frames-as-Tx-Children: prototype summary
+
+Prototype of the tx-child frame data model (see `frame-tx-analysis.md` for the
+background analysis). Goal: frames become children of transactions — they live
+and die with their owning tx, and frame-rule detection for them runs inside the
+tx pass instead of a separate per-frame pass. HTTP/1 is the reference parser;
+all other protocols keep using the legacy frames container.
+
+## Data model
+
+```
+AppLayerTxData {
+    ...
+    struct FramesContainer *frames;   /* NULL if the tx has no frames */
+}
+```
+
+* A `FramesContainer` (toserver/toclient `Frames` lists) is lazily allocated
+  per tx by `TxFrameContainerGet()` and freed with the tx in
+  `SCAppLayerTxDataCleanup()` (all tx-free paths — C parsers and the Rust FFI —
+  go through that function).
+* `Frame::tx_id` + `FRAME_FLAG_TX_ID_SET` are set at frame creation (no late
+  `AppLayerFrameSetTxId` for migrated parsers).
+
+## New frame API (`app-layer-frames.{c,h}`)
+
+* `AppLayerFrameNewInTxByAbsoluteOffset(f, alstate, tx_id, slice, start, len,
+  dir, type)` — create a frame owned by a tx.
+* `AppLayerFrameGetByIdInTx(f, alstate, tx_id, dir, frame_id)` — look a frame
+  up through its owning tx.
+* `AppLayerFramesSlideTx(f, slide, direction)` — slide all tx-owned containers
+  (called alongside `AppLayerFramesSlide` in `StreamTcpPruneSession`).
+* `AppLayerFramesGetLeftEdge(f, dir)` — min left edge across the legacy
+  container and all tx containers (see "Bugs found" for the semantics).
+* `TxFramesForEach()` — internal iterator over a flow's tx-owned containers.
+* `FramesPrune()` now also prunes tx-owned containers (`TxFramesPrune`), and
+  frees them all when the app layer is disabled (`TxFramesFreeAll`).
+
+## Detection (`detect.c`)
+
+* The per-frame body of `DetectRunFrames()` was extracted into
+  `DetectRunFrameFrame(..., tx, frames, frame)`; `tx == NULL` keeps the legacy
+  attribution (frame's own `tx_id`), non-NULL attributes the match directly to
+  the owning tx.
+* `DetectRunTxFrames()` is called from the per-tx loop in `DetectRunTx()`
+  (right after `det_ctx->p = p;`), so tx-owned frames are inspected inside the
+  transaction pass: same tx windowing, progress and candidate machinery.
+* The legacy `DetectRunFrames()` pass still runs for the legacy container
+  (unmigrated protocols + the generic `<proto>.stream` frame).
+
+## HTTP/1 migration (`app-layer-htp.{c,h}`)
+
+* `HtpState` gained `request_frame_tx_id` / `response_frame_tx_id`.
+* Request and response frames are created with
+  `AppLayerFrameNewInTxByAbsoluteOffset()` in the tx that owns them and their
+  length is updated with `AppLayerFrameGetByIdInTx()`.
+* The generic `http1.stream` frame stays in the legacy container.
+
+## Logging
+
+* `output-json-frame.c`: the per-frame logging loop was extracted to
+  `FrameJsonLogFrames()`; `FrameJson()` now logs the legacy container **and**
+  iterates all tx-owned containers (dedup via `FRAME_FLAG_LOGGED`).
+* `output-json-alert.c`: `AlertAddFrame()` takes the alert's `tx_id` and first
+  resolves the frame from the owning tx, falling back to the legacy container.
+
+## Frame id compatibility
+
+Frame ids are one sequence per flow and direction. Legacy allocation uses
+`Frames::base_id`; tx-owned frames advance the **flow-level container's**
+`base_id` (via `FrameNewWithId()`), so `frame.id` in eve-log and alerts keeps
+its existing meaning (e.g. `frame.id: 2` in `http-gap-simple-frames` still
+works). The tx-child creation API creates the flow-level container on
+demand when missing, so the shared id counter always exists.
+
+## FFI / Rust
+
+Adding the field to `AppLayerTxData` required regenerating `rust/sys/src/sys.rs`
+(`make update-bindings` needs bindgen, not installed here). The generated file
+was patched by hand: the `frames` pointer appended to `AppLayerTxData`, plus an
+opaque `#[repr(C)] #[derive(Default)] pub struct FramesContainer` stub.
+**TODO: regenerate the bindings properly before upstreaming.**
+
+## Unit test
+
+`DetectFrameTestTxChild()` (`detect-frame.c`): parses a DNS query, creates a
+frame owned by tx 0, verifies fields, lookup through the tx, and that the tx
+owns the container.
+
+## Bugs found while getting the prototype green
+
+1. **Left-edge semantics** (broke `smb-named-pipe-ascii-frames`,
+   `tls13-draft28-frames`, `smb-eicar-file-frames` — protocols NOT migrated):
+   `Frames::left_edge_rel` starts at 0 before the first prune/slide, and
+   `GetLeftEdge()` combines the app edge with `MIN(app_le, raw_progress)`, so
+   a 0 return value means "do not slide". The new left-edge helper must return
+   the legacy container's value unconditionally (a container always exists for
+   TCP flows with frames) and must NOT treat 0 as "no frames → app progress";
+   only the no-container case maps to `STREAM_APP_PROGRESS`.
+2. **Half-migrated parser** (broke `http-gap-simple-frames`): migrating the
+   response frame but not the request frame meant the request frame's `len`
+   was never set (`AppLayerFrameGetByIdInTx` couldn't find it in the legacy
+   container) → wrong `length` in eve-log at EOF. Migration must move frame
+   creation and the length update together.
+3. **Per-container frame ids**: a fresh tx container restarts ids at 1,
+   breaking `frame.id` consumers; fixed with the shared flow-level id counter
+   above.
+
+## Test results
+
+* `make`: clean build, no new warnings.
+* Unit tests: `src/suricata -u -l /tmp/ --fatal-unittests` → 2621 passed, 0
+  failed (incl. the new test).
+* `suricata-verify` full suite: 2445 passed, 0 failed, 62 skipped — identical
+  to the pristine baseline.
+
+## Follow-ups for a real (non-prototype) implementation
+
+* Migrate the remaining C parsers (TLS, SMTP) and the Rust parsers (SMB, DNS,
+  HTTP/2, ...) to the tx API, then retire the legacy container.
+* Decide the model for protocols where frames and txs are not 1:1 (TLS
+  records vs handshake txs; HTTP/2 frames vs request/response txs).
+* Revisit the "no mixing frame and non-frame keywords" restriction
+  (`SigValidateCheckBuffers`) now that frame inspection runs inside the tx
+  pass.
+* Replace `Frame::inspect_progress` bookkeeping with tx progress where
+  possible.
+* Regenerate Rust bindings with bindgen (`make update-bindings`).
+* The generic `<proto>.stream` frame has no natural tx owner; keep it in a
+  flow-level container or attach it to a synthetic flow-level tx.
