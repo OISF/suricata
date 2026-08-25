@@ -45,6 +45,7 @@
 #include "conf-yaml-loader.h"
 
 #include "util-debug.h"
+#include "util-unittest-helper.h"
 #include "util-spm.h"
 #include "util-print.h"
 
@@ -182,9 +183,77 @@ static int DetectFrameTestBadRules(void)
     PASS;
 }
 
+static int DetectFrameTestTxChild(void)
+{
+    /* tx-child frame model: a frame owned by a tx is stored in the tx's
+     * frames container and can be looked up through the tx. */
+    uint8_t buf[] = { 0x38, 0x35, 0x6d, 0x00, 0x00, 0x01,
+                      0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                      0x00, 0x00, 0x6d, 0x00, 0x01, 0x00 };
+    Flow f;
+    AppLayerParserState *parser = AppLayerParserStateAlloc();
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+
+    memset(&f, 0, sizeof(Flow));
+    FLOW_INITIALIZE(&f);
+    f.alparser = parser;
+    f.flags |= FLOW_IPV4;
+    f.proto = IPPROTO_UDP;
+    f.protomap = FlowGetProtoMapping(f.proto);
+    f.alproto = ALPROTO_DNS;
+
+    /* parse a DNS query, this creates the DNS state and a tx */
+    int r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_DNS, STREAM_TOSERVER,
+                                buf, sizeof(buf));
+    FAIL_IF(r != 0);
+    FAIL_IF_NULL(f.alstate);
+
+    uint64_t tx_cnt = AppLayerParserGetTxCnt(&f, f.alstate);
+    FAIL_IF(tx_cnt < 1);
+
+    /* make sure the frame type is enabled for creation */
+    FrameConfigEnableAll();
+
+    StreamSlice ss = {
+            .input = buf,
+            .input_len = sizeof(buf),
+            .offset = 0,
+            .flags = STREAM_TOSERVER,
+    };
+
+    /* create a frame owned by tx 0 */
+    Frame *frame = AppLayerFrameNewInTxByAbsoluteOffset(&f, f.alstate, 0, &ss, 0, 8, 0, 42);
+    FAIL_IF_NULL(frame);
+    FAIL_IF(frame->offset != 0);
+    FAIL_IF(frame->len != 8);
+    FAIL_IF(frame->type != 42);
+    FAIL_IF(frame->id < 1);
+    FAIL_IF(frame->tx_id != 0);
+    FAIL_IF((frame->flags & FRAME_FLAG_TX_ID_SET) == 0);
+
+    /* look the frame up through the tx */
+    Frame *found = AppLayerFrameGetByIdInTx(&f, f.alstate, 0, 0, frame->id);
+    FAIL_IF_NULL(found);
+    FAIL_IF(found != frame);
+
+    /* the tx owns the frames container */
+    void *tx = AppLayerParserGetTx(IPPROTO_UDP, ALPROTO_DNS, f.alstate, 0);
+    FAIL_IF_NULL(tx);
+    AppLayerTxData *txd = AppLayerParserGetTxData(IPPROTO_UDP, ALPROTO_DNS, tx);
+    FAIL_IF_NULL(txd);
+    FAIL_IF_NULL(txd->frames);
+    FAIL_IF(txd->frames->toserver.cnt != 1);
+    FAIL_IF(txd->frames->toclient.cnt != 0);
+
+    AppLayerParserThreadCtxFree(alp_tctx);
+    FLOW_DESTROY(&f);
+    PASS;
+}
+
 static void DetectFrameRegisterTests(void)
 {
     UtRegisterTest("DetectFrameTestBadRules", DetectFrameTestBadRules);
+    UtRegisterTest("DetectFrameTestTxChild", DetectFrameTestTxChild);
 }
 #endif
 
