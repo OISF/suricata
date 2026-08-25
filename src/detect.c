@@ -1345,6 +1345,47 @@ void *DetectGetInnerTx(void *tx_ptr, AppProto alproto, AppProto engine_alproto, 
     return tx_ptr;
 }
 
+/**
+ * \brief POC tx-child frame model: run the frame part of a rule (which
+ *  mixes frame keywords with regular keywords) against the frames owned
+ *  by the given tx.
+ *  \retval -1 no frame matched
+ *  \retval >=0 id of the frame that matched
+ */
+static int64_t DetectRunTxFramePart(ThreadVars *tv, DetectEngineCtx *de_ctx,
+        DetectEngineThreadCtx *det_ctx, Packet *p, Flow *f,
+        const uint8_t flow_flags, const Signature *s, const DetectTransaction *tx)
+{
+    if (tx->tx_data_ptr == NULL || tx->tx_data_ptr->frames == NULL)
+        return -1;
+    const Frames *frames = (flow_flags & STREAM_TOSERVER) ?
+            &tx->tx_data_ptr->frames->toserver : &tx->tx_data_ptr->frames->toclient;
+    if (frames->cnt == 0)
+        return -1;
+
+    for (uint32_t idx = 0; idx < frames->cnt; idx++) {
+        Frame *frame = FrameGetByIndex((Frames *)frames, idx);
+        if (frame == NULL)
+            continue;
+
+        /* The frame's inspect_progress may have been advanced by the frame
+         * prefilter running in the regular frame pass (it scans the frame to
+         * find candidates). That is not real rule inspection, and would make
+         * the inspection below see the frame as "entirely past". The tx-pass
+         * frame inspection is independent of that, so inspect the frame from
+         * its start and restore the stored progress afterwards. */
+        const uint64_t saved_inspect_progress = frame->inspect_progress;
+        frame->inspect_progress = 0;
+        const bool m = DetectRunFrameInspectRule(tv, det_ctx, s, f, p, frames, frame);
+        frame->inspect_progress = saved_inspect_progress;
+        if (m) {
+            SCLogDebug("sid %u: frame part matched on frame %" PRIi64, s->id, frame->id);
+            return frame->id;
+        }
+    }
+    return -1;
+}
+
 /** \internal
  *  \brief mirror this direction's inspect_flags into the other direction's
  *         stored entry
@@ -1625,10 +1666,62 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
     TRACE_SID_TXS(s->id, tx, "inspect_flags %x, total_matches %u, engine %p",
             inspect_flags, total_matches, engine);
 
+    /* POC tx-child frame model: a rule mixing frame keywords with regular
+     * keywords also needs the frame part to match on a frame owned by this
+     * tx. When the engine loop above ends with 'engine == NULL', the regular
+     * (app) part is fully processed for this direction: engines only break
+     * out of the loop when they can't match or their progress hasn't been
+     * reached yet. The frame data may not be available (yet) at that point,
+     * so the frame part is (re)checked on every such visit until it matches
+     * or the tx reaches its end state. */
+    bool frame_matched = false;
+    bool frame_pending = false;
+    if (s->frame_inspect != NULL && engine == NULL &&
+            (inspect_flags & DE_STATE_FLAG_SIG_CANT_MATCH) == 0) {
+        /* make sure the regular part actually made a match (on this visit
+         * or a previous one), so a rule whose regular part never matches on
+         * this tx doesn't evaluate the frame part. */
+        bool regular_done = (total_matches > 0);
+        if (!regular_done) {
+            for (const DetectEngineAppInspectionEngine *e = s->app_inspect;
+                    e != NULL; e = e->next) {
+                if (inspect_flags & BIT_U32(e->id)) {
+                    regular_done = true;
+                    break;
+                }
+            }
+        }
+        if (regular_done) {
+            const int64_t fid = DetectRunTxFramePart(tv, de_ctx, det_ctx, p, f, flow_flags,
+                    s, tx);
+            if (fid >= 0) {
+                det_ctx->frame_id = fid;
+                frame_matched = true;
+                TRACE_SID_TXS(s->id, tx,
+                        "MATCH (frame part on frame %" PRIi64 ")", fid);
+            } else if (tx->tx_progress < tx->tx_end_state) {
+                frame_pending = true;
+                TRACE_SID_TXS(s->id, tx,
+                        "regular part done, frame part pending (frame data may still be "
+                        "coming)");
+            } else {
+                inspect_flags |= DE_STATE_FLAG_SIG_CANT_MATCH;
+                TRACE_SID_TXS(s->id, tx,
+                        "regular part done, but frame part no match: no alert");
+            }
+        }
+    }
+
     bool full_match = false;
-    if (engine == NULL && total_matches && !other_dir_pending) {
+    if (engine == NULL && total_matches && !other_dir_pending && !frame_pending &&
+            s->frame_inspect == NULL) {
         inspect_flags |= DE_STATE_FLAG_FULL_INSPECT;
         TRACE_SID_TXS(s->id, tx, "MATCH");
+        full_match = true;
+    }
+    if (frame_matched) {
+        inspect_flags |= DE_STATE_FLAG_FULL_INSPECT;
+        TRACE_SID_TXS(s->id, tx, "MATCH (frame part)");
         full_match = true;
     }
 
@@ -1668,7 +1761,7 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
                         inspect_flags, flow_flags, file_no_match);
             }
         } else if ((inspect_flags & DE_STATE_FLAG_FULL_INSPECT) == 0 && mpm_in_progress &&
-                   !(other_dir_pending && total_matches)) {
+                   !(other_dir_pending && total_matches) && !frame_pending) {
             TRACE_SID_TXS(s->id, tx, "no need to store no-match sig, "
                     "mpm will revisit it");
             return -2; /* no match, but not final: mpm will revisit it */
@@ -3007,7 +3100,8 @@ static void DetectRunTx(ThreadVars *tv,
                         "%p/%" PRIu64 " sig %u (%u) matched", tx.tx_ptr, tx.tx_id, s->id, s->iid);
 
                 if ((s->flags & SIG_FLAG_FIREWALL) == 0) {
-                    AlertQueueAppendAppTx(det_ctx, s, p, tx.tx_id, tx.tx_type, 0);
+                    AlertQueueAppendAppTx(det_ctx, s, p, tx.tx_id, tx.tx_type,
+                            (s->frame_inspect != NULL) ? PACKET_ALERT_FLAG_FRAME : 0);
                 } else {
                     DetectRunTxFirewallRuleFullMatch(det_ctx, s, &tx, &fw_state, f, p, flow_flags);
                 }
@@ -3199,6 +3293,13 @@ static void DetectRunFrameFrame(ThreadVars *tv, DetectEngineCtx *de_ctx,
     /* run rules: inspect the match candidates */
     for (uint32_t i = 0; i < array_idx; i++) {
         const Signature *s = det_ctx->tx_candidates[i].s;
+
+        /* POC tx-child frame model: rules mixing frame keywords with
+         * regular keywords are evaluated in the tx pass
+         * (DetectRunTxInspectRule), where the frame part is run at the
+         * point the regular part fully matches. */
+        if (s->app_inspect != NULL)
+            continue;
 
         /* deduplicate: rules_array is sorted, but not deduplicated.
          * As they are back to back in that case we can check for it
