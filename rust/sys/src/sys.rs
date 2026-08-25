@@ -71,8 +71,9 @@ pub enum AppProtoEnum {
     ALPROTO_POP3 = 36,
     ALPROTO_MDNS = 37,
     ALPROTO_LLMNR = 38,
-    ALPROTO_HTTP = 39,
-    ALPROTO_MAX_STATIC = 40,
+    ALPROTO_DTLS = 39,
+    ALPROTO_HTTP = 40,
+    ALPROTO_MAX_STATIC = 41,
 }
 pub type AppProto = u16;
 extern "C" {
