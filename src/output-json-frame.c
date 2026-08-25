@@ -306,17 +306,64 @@ static int FrameJsonUdp(ThreadVars *tv, JsonFrameLogThread *aft, const Packet *p
     return TM_ECODE_OK;
 }
 
+/**
+ * \brief log all unlogged frames from a frames container.
+ *  Used for both the legacy flow frames container and tx-owned frames
+ *  containers (tx-child frame model).
+ */
+static void FrameJsonLogFrames(ThreadVars *tv, JsonFrameLogThread *aft, const Packet *p, Flow *f,
+        const Frames *frames, const TcpStream *stream, const bool eof)
+{
+    for (uint32_t idx = 0; idx < frames->cnt; idx++) {
+        Frame *frame = (Frame *)FrameGetByIndex((Frames *)frames, idx);
+        if (frame == NULL || (frame->flags & FRAME_FLAG_LOGGED))
+            continue;
+
+        /* frame offsets are absolute since b43dc5a64, so the stream base
+         * offset must not be added here: the window would come out short once
+         * the stream released data, and frames would be pruned unlogged. */
+        int64_t abs_offset = (int64_t)frame->offset;
+        int64_t win = STREAM_APP_PROGRESS(stream) - abs_offset;
+
+        /* skip frame if threshold not yet reached, esp if frame length is
+         * still unknown. */
+        if (!eof && ((frame->len == -1) || (win < frame->len)) && win < 2500) {
+            SCLogDebug("frame id %" PRIi64 " len %" PRIi64 ", win %" PRIi64
+                       ", skipping logging",
+                    frame->id, frame->len, win);
+            continue;
+        }
+
+        /* First initialize the address info (5-tuple). */
+        JsonAddrInfo addr = json_addr_info_zero;
+        JsonAddrInfoInit(p, LOG_DIR_PACKET, &addr, &aft->json_output_ctx->eve_ctx->cfg);
+
+        SCJsonBuilder *jb = CreateEveHeader(
+                p, LOG_DIR_PACKET, "frame", &addr, aft->json_output_ctx->eve_ctx);
+        if (unlikely(jb == NULL))
+            return;
+
+        SCJbSetString(jb, "app_proto", AppProtoToString(f->alproto));
+        FrameJsonLogOneFrame(IPPROTO_TCP, frame, f, stream, p, jb, aft->payload_buffer);
+        OutputJsonBuilderBuffer(tv, p, f, jb, aft->ctx);
+        SCJbFree(jb);
+        frame->flags |= FRAME_FLAG_LOGGED;
+    }
+}
+
 static int FrameJson(ThreadVars *tv, JsonFrameLogThread *aft, const Packet *p)
 {
-    FrameJsonOutputCtx *json_output_ctx = aft->json_output_ctx;
-
     DEBUG_VALIDATE_BUG_ON(p->flow == NULL);
 
     FramesContainer *frames_container = AppLayerFramesGetContainer(p->flow);
-    if (frames_container == NULL)
+    if (frames_container == NULL && p->flow->alstate == NULL)
         return TM_ECODE_OK;
 
     if (p->proto == IPPROTO_UDP) {
+        /* UDP tx-owned frames die with the tx (per datagram); the legacy
+         * container is the source for UDP logging. */
+        if (frames_container == NULL)
+            return TM_ECODE_OK;
         return FrameJsonUdp(tv, aft, p, p->flow, frames_container);
     }
 
@@ -326,57 +373,52 @@ static int FrameJson(ThreadVars *tv, JsonFrameLogThread *aft, const Packet *p)
     /* TODO can we set these EOF flags once per packet? We have them in detect, tx, file, filedata,
      * etc */
     const bool last_pseudo = (p->flowflags & FLOW_PKT_LAST_PSEUDO) != 0;
-    Frames *frames;
     TcpSession *ssn = p->flow->protoctx;
     bool eof = (ssn->flags & STREAMTCP_FLAG_APP_LAYER_DISABLED);
     TcpStream *stream;
     if (PKT_IS_TOSERVER(p)) {
         stream = &ssn->client;
-        frames = &frames_container->toserver;
         SCLogDebug("TOSERVER base %" PRIu64 ", app %" PRIu64, STREAM_BASE_OFFSET(stream),
                 STREAM_APP_PROGRESS(stream));
         eof |= SCAppLayerParserStateIssetFlag(p->flow->alparser, APP_LAYER_PARSER_EOF_TS) != 0;
     } else {
         stream = &ssn->server;
-        frames = &frames_container->toclient;
         eof |= SCAppLayerParserStateIssetFlag(p->flow->alparser, APP_LAYER_PARSER_EOF_TC) != 0;
     }
     eof |= last_pseudo;
     SCLogDebug("eof %s", eof ? "true" : "false");
 
-    for (uint32_t idx = 0; idx < frames->cnt; idx++) {
-        Frame *frame = FrameGetByIndex(frames, idx);
-        if (frame != NULL) {
-            if (frame->flags & FRAME_FLAG_LOGGED)
-                continue;
+    if (frames_container != NULL) {
+        const Frames *frames = PKT_IS_TOSERVER(p) ? &frames_container->toserver
+                                                  : &frames_container->toclient;
+        FrameJsonLogFrames(tv, aft, p, p->flow, frames, stream, eof);
+    }
 
-            int64_t abs_offset = (int64_t)frame->offset;
-            int64_t win = STREAM_APP_PROGRESS(stream) - abs_offset;
+    /* tx-child frame model: frames owned by a tx */
+    if (p->flow->alstate == NULL || p->flow->alproto == ALPROTO_UNKNOWN)
+        return TM_ECODE_OK;
+    AppLayerGetTxIteratorFunc IterFunc =
+            AppLayerGetTxIterator(p->flow->proto, p->flow->alproto);
+    if (IterFunc == NULL)
+        return TM_ECODE_OK;
 
-            /* skip frame if threshold not yet reached, esp if frame length is
-             * still unknown. */
-            if (!eof && ((frame->len == -1) || (win < frame->len)) && win < 2500) {
-                SCLogDebug("frame id %" PRIi64 " len %" PRIi64 ", win %" PRIi64
-                           ", skipping logging",
-                        frame->id, frame->len, win);
-                continue;
-            }
+    const uint64_t total_txs = AppLayerParserGetTxCnt(p->flow, p->flow->alstate);
+    uint64_t tx_id_min = 0;
+    AppLayerGetTxIterState state = { 0 };
+    while (1) {
+        AppLayerGetTxIterTuple ires = IterFunc(p->flow->proto, p->flow->alproto,
+                p->flow->alstate, tx_id_min, total_txs, &state);
+        if (ires.tx_ptr == NULL)
+            break;
+        tx_id_min = ires.tx_id + 1;
 
-            /* First initialize the address info (5-tuple). */
-            JsonAddrInfo addr = json_addr_info_zero;
-            JsonAddrInfoInit(p, LOG_DIR_PACKET, &addr, &json_output_ctx->eve_ctx->cfg);
-
-            SCJsonBuilder *jb =
-                    CreateEveHeader(p, LOG_DIR_PACKET, "frame", &addr, json_output_ctx->eve_ctx);
-            if (unlikely(jb == NULL))
-                return TM_ECODE_OK;
-
-            SCJbSetString(jb, "app_proto", AppProtoToString(p->flow->alproto));
-            FrameJsonLogOneFrame(IPPROTO_TCP, frame, p->flow, stream, p, jb, aft->payload_buffer);
-            OutputJsonBuilderBuffer(tv, p, p->flow, jb, aft->ctx);
-            SCJbFree(jb);
-            frame->flags |= FRAME_FLAG_LOGGED;
-        }
+        AppLayerTxData *txd =
+                AppLayerParserGetTxData(p->flow->proto, p->flow->alproto, ires.tx_ptr);
+        if (txd == NULL || txd->frames == NULL)
+            continue;
+        const Frames *frames = PKT_IS_TOSERVER(p) ? &txd->frames->toserver
+                                                  : &txd->frames->toclient;
+        FrameJsonLogFrames(tv, aft, p, p->flow, frames, stream, eof);
     }
     return TM_ECODE_OK;
 }
