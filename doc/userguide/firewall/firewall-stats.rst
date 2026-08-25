@@ -17,11 +17,14 @@ only.
 Drop reasons
 ============
 
-If a drop was caused by the firewall, the corresponding counter will be incremented. The existing ones are:
+If a drop was caused by the firewall, the corresponding counter will be
+incremented. The existing ones are:
 
     - ``rules``: a firewall rule triggered the drop
-    - ``default_packet_policy``: drop caused by the default fail closed firewall behavior, on the packet hook level
-    - ``default_app_policy``: drop caused by the default fail close firewall behavior, on the app-layer hook level
+    - ``default_packet_policy``: drop caused by the default fail closed firewall
+      behavior, on the packet hook level
+    - ``default_app_policy``: drop caused by the default fail close firewall
+      behavior, on the app-layer hook level
     - ``pre_flow_hook``: drop caused by the pre-flow hook
     - ``pre_stream_hook``: drop caused by the pre-stream hook
     - ``flow_drop``: the whole flow was dropped after a firewall action.
