@@ -160,7 +160,13 @@ Frame *FrameGetByIndex(Frames *frames, const uint32_t idx)
     }
 }
 
-static Frame *FrameNew(Frames *frames, uint64_t offset, int64_t len)
+/**
+ * \brief allocate a frame in the given frames list with an explicit id.
+ *  The id comes from the flow-level per-direction id sequence so that
+ *  tx-owned frames and legacy-container frames share one sequence per
+ *  flow and direction (frame.id compatibility for eve-log and alerts).
+ */
+static Frame *FrameNewWithId(Frames *frames, uint64_t offset, int64_t len, uint64_t id)
 {
     DEBUG_VALIDATE_BUG_ON(frames == NULL);
 
@@ -168,7 +174,7 @@ static Frame *FrameNew(Frames *frames, uint64_t offset, int64_t len)
         Frame *frame = &frames->sframes[frames->cnt];
         frames->sframes[frames->cnt].offset = offset;
         frames->sframes[frames->cnt].len = len;
-        frames->sframes[frames->cnt].id = ++frames->base_id;
+        frames->sframes[frames->cnt].id = id;
         frames->cnt++;
         return frame;
     } else if (frames->dframes == NULL) {
@@ -185,7 +191,7 @@ static Frame *FrameNew(Frames *frames, uint64_t offset, int64_t len)
         frames->dyn_size = 8;
         frames->dframes[0].offset = offset;
         frames->dframes[0].len = len;
-        frames->dframes[0].id = ++frames->base_id;
+        frames->dframes[0].id = id;
         return &frames->dframes[0];
     } else {
         DEBUG_VALIDATE_BUG_ON(frames->cnt < FRAMES_STATIC_CNT);
@@ -222,9 +228,14 @@ static Frame *FrameNew(Frames *frames, uint64_t offset, int64_t len)
         frames->cnt++;
         frames->dframes[dyn_cnt].offset = offset;
         frames->dframes[dyn_cnt].len = len;
-        frames->dframes[dyn_cnt].id = ++frames->base_id;
+        frames->dframes[dyn_cnt].id = id;
         return &frames->dframes[dyn_cnt];
     }
+}
+
+static Frame *FrameNew(Frames *frames, uint64_t offset, int64_t len)
+{
+    return FrameNewWithId(frames, offset, len, ++frames->base_id);
 }
 
 static void FrameClean(Frame *frame)
@@ -425,6 +436,109 @@ void AppLayerFramesSlide(Flow *f, const uint32_t slide, const uint8_t direction)
         frames = &frames_container->toclient;
         FrameSlide("toclient", frames, stream, slide);
     }
+}
+
+/**
+ * \brief tx-child frame model: call func for every non-empty frames
+ *  container owned by a tx of the flow, for the given direction.
+ *  \note TCP only: UDP frames are per datagram and die with the tx.
+ */
+typedef void (*TxFramesDirFunc)(void *user, Frames *frames);
+
+static void TxFramesForEach(Flow *f, const uint8_t direction, TxFramesDirFunc func, void *user)
+{
+    if (f->proto != IPPROTO_TCP || f->protoctx == NULL ||
+            f->alstate == NULL || f->alproto == ALPROTO_UNKNOWN)
+        return;
+    AppLayerGetTxIteratorFunc IterFunc = AppLayerGetTxIterator(f->proto, f->alproto);
+    if (IterFunc == NULL)
+        return;
+
+    const uint64_t total_txs = AppLayerParserGetTxCnt(f, f->alstate);
+    uint64_t tx_id_min = 0;
+    AppLayerGetTxIterState state = { 0 };
+    while (1) {
+        AppLayerGetTxIterTuple ires = IterFunc(f->proto, f->alproto, f->alstate,
+                tx_id_min, total_txs, &state);
+        if (ires.tx_ptr == NULL)
+            break;
+        tx_id_min = ires.tx_id + 1;
+
+        AppLayerTxData *txd = AppLayerParserGetTxData(f->proto, f->alproto, ires.tx_ptr);
+        if (txd == NULL || txd->frames == NULL)
+            continue;
+        const Frames *frames = direction == STREAM_TOSERVER ? &txd->frames->toserver
+                                                            : &txd->frames->toclient;
+        if (frames->cnt > 0)
+            func(user, (Frames *)frames);
+    }
+}
+
+struct TxFramesSlideCtx {
+    const char *ds;
+    const TcpStream *stream;
+    const uint32_t slide;
+};
+static void TxFramesSlideOne(void *user, Frames *frames)
+{
+    struct TxFramesSlideCtx *ctx = user;
+    FrameSlide(ctx->ds, frames, ctx->stream, ctx->slide);
+}
+
+/** \brief tx-child frame model: slide all tx-owned frames containers.
+ *  Called alongside AppLayerFramesSlide when the stream buffer slides. */
+void AppLayerFramesSlideTx(Flow *f, const uint32_t slide, const uint8_t direction)
+{
+    if (f->proto != IPPROTO_TCP || f->protoctx == NULL)
+        return;
+    TcpSession *ssn = f->protoctx;
+    struct TxFramesSlideCtx ctx = {
+            .ds = direction == STREAM_TOSERVER ? "toserver" : "toclient",
+            .stream = direction == STREAM_TOSERVER ? &ssn->client : &ssn->server,
+            .slide = slide,
+    };
+    TxFramesForEach(f, direction, TxFramesSlideOne, &ctx);
+}
+
+struct TxFramesLeftEdgeCtx {
+    uint32_t min_rel;
+    bool have;
+};
+static void TxFramesLeftEdgeOne(void *user, Frames *frames)
+{
+    struct TxFramesLeftEdgeCtx *ctx = user;
+    if (!ctx->have || frames->left_edge_rel < ctx->min_rel) {
+        ctx->min_rel = frames->left_edge_rel;
+        ctx->have = true;
+    }
+}
+
+/** \brief compute the minimum left edge (absolute stream offset) needed by
+ *  all frames of the flow: the legacy container plus all tx-owned frames
+ *  containers (tx-child frame model).
+ *  \note the caller must only call this when a legacy frames container
+ *  exists: like the pre-tx-child behavior, a left_edge_rel of 0 (before the
+ *  first prune/slide update) is a valid value that means "no slide".
+ *  \note TCP only. */
+uint64_t AppLayerFramesGetLeftEdge(const Flow *f, const int dir)
+{
+    if (f->proto != IPPROTO_TCP || f->protoctx == NULL)
+        return 0;
+
+    const TcpSession *ssn = f->protoctx;
+    const TcpStream *stream = dir == 0 ? &ssn->client : &ssn->server;
+    const uint64_t base = STREAM_BASE_OFFSET(stream);
+
+    const FramesContainer *fc = AppLayerFramesGetContainer(f);
+    const Frames *frames = fc == NULL ? NULL : (dir == 0 ? &fc->toserver : &fc->toclient);
+    uint64_t left = frames != NULL ? (uint64_t)frames->left_edge_rel + base : base;
+
+    struct TxFramesLeftEdgeCtx ctx = { .min_rel = 0, .have = false };
+    TxFramesForEach((Flow *)f, dir, TxFramesLeftEdgeOne, &ctx);
+    if (ctx.have && (uint64_t)ctx.min_rel + base < left)
+        left = (uint64_t)ctx.min_rel + base;
+
+    return left;
 }
 
 static void FrameFreeSingleFrame(Frames *frames, Frame *r)
@@ -650,6 +764,124 @@ Frame *AppLayerFrameNewByAbsoluteOffset(Flow *f, const StreamSlice *stream_slice
     return r;
 }
 
+/** \brief tx-child frame model: get or create the frames container owned by
+ *  a tx. The container is freed with the tx in SCAppLayerTxDataCleanup. */
+static FramesContainer *TxFrameContainerGet(Flow *f, AppLayerTxData *txd)
+{
+    FramesContainer *fc = txd->frames;
+    if (fc == NULL) {
+        fc = SCCalloc(1, sizeof(FramesContainer));
+        if (fc == NULL)
+            return NULL;
+#ifdef DEBUG
+        fc->toserver.ipproto = f->proto;
+        fc->toserver.alproto = f->alproto;
+        fc->toclient.ipproto = f->proto;
+        fc->toclient.alproto = f->alproto;
+#endif
+        txd->frames = fc;
+    }
+    return fc;
+}
+
+/**
+ * \brief tx-child frame model: create a new frame owned by a transaction.
+ *
+ *  The frame is stored in the frames container owned by the tx, so it lives
+ *  and dies with the tx. The tx_id is recorded on the frame directly.
+ */
+Frame *AppLayerFrameNewInTxByAbsoluteOffset(Flow *f, void *alstate, const uint64_t tx_id,
+        const StreamSlice *stream_slice, const uint64_t frame_start, const int64_t len,
+        int dir, uint8_t frame_type)
+{
+    if (!(FrameConfigTypeIsEnabled(f->alproto, frame_type)))
+        return NULL;
+
+        /* workarounds for many (unit|fuzz)tests not handling TCP data properly */
+#if defined(UNITTESTS) || defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)
+    if (f->proto == IPPROTO_TCP && f->protoctx == NULL)
+        return NULL;
+    if (stream_slice->input == NULL)
+        return NULL;
+#else
+    DEBUG_VALIDATE_BUG_ON(stream_slice->input == NULL);
+#endif
+    DEBUG_VALIDATE_BUG_ON(f->proto == IPPROTO_TCP && f->protoctx == NULL);
+    DEBUG_VALIDATE_BUG_ON(f->alparser == NULL);
+    DEBUG_VALIDATE_BUG_ON(frame_start < stream_slice->offset);
+    DEBUG_VALIDATE_BUG_ON(frame_start - stream_slice->offset >= (uint64_t)INT_MAX);
+
+    void *tx = AppLayerParserGetTx(f->proto, f->alproto, alstate, tx_id);
+    if (tx == NULL)
+        return NULL;
+    AppLayerTxData *txd = AppLayerParserGetTxData(f->proto, f->alproto, tx);
+    if (txd == NULL)
+        return NULL;
+
+    /* NOTE (POC FFI contract, decided): resolving the tx re-enters the
+     * parser state for Rust parsers (e.g. SMB: smb_state_get_tx ->
+     * get_tx_by_id(&mut self)) while the parser's parse() still holds its
+     * &mut self. Single-threaded and safe in practice today, but the
+     * promoted API should pass the tx (or its AppLayerTxData) through the
+     * FFI instead of re-resolving it (see frame-tx-prototype.md). */
+
+    FramesContainer *fc = TxFrameContainerGet(f, txd);
+    if (fc == NULL)
+        return NULL;
+
+    Frames *frames;
+    if (dir == 0) {
+        frames = &fc->toserver;
+    } else {
+        frames = &fc->toclient;
+    }
+
+    /* frame ids form one sequence per flow and direction: they advance the
+     * flow-level container's id counter (created on demand here, like the
+     * legacy creation APIs), so eve-log/alert frame ids stay compatible
+     * whether or not the flow also has legacy frames. */
+    FramesContainer *flow_fc = AppLayerFramesSetupContainer(f);
+    if (flow_fc == NULL)
+        return NULL;
+    Frames *id_counter = (dir == 0) ? &flow_fc->toserver : &flow_fc->toclient;
+
+    SCLogDebug("flow %p tx %" PRIu64 " direction %s frame type %u offset %" PRIu64
+               " len %" PRIi64, f, tx_id, dir == 0 ? "toserver" : "toclient", frame_type,
+            frame_start, len);
+    Frame *r = FrameNewWithId(frames, frame_start, len, ++id_counter->base_id);
+    if (r != NULL) {
+        r->type = frame_type;
+        r->tx_id = tx_id;
+        r->flags |= FRAME_FLAG_TX_ID_SET;
+        FrameDebug("new_in_tx", frames, r);
+    }
+    return r;
+}
+
+/**
+ * \brief tx-child frame model: look up a frame owned by a transaction.
+ */
+Frame *AppLayerFrameGetByIdInTx(const Flow *f, void *alstate, const uint64_t tx_id,
+        const int dir, const FrameId frame_id)
+{
+    if (f->alstate == NULL || f->alproto == ALPROTO_UNKNOWN)
+        return NULL;
+    void *tx = AppLayerParserGetTx(f->proto, f->alproto, alstate, tx_id);
+    if (tx == NULL)
+        return NULL;
+    AppLayerTxData *txd = AppLayerParserGetTxData(f->proto, f->alproto, tx);
+    if (txd == NULL || txd->frames == NULL)
+        return NULL;
+
+    const Frames *frames;
+    if (dir == 0) {
+        frames = &txd->frames->toserver;
+    } else {
+        frames = &txd->frames->toclient;
+    }
+    return FrameGetById((Frames *)frames, frame_id);
+}
+
 void AppLayerFrameAddEvent(Frame *r, uint8_t e)
 {
     if (r != NULL) {
@@ -835,24 +1067,76 @@ static void FramePrune(Frames *frames, const TcpStream *stream, const bool eof)
     DEBUG_VALIDATE_BUG_ON(x != start - removed);
 }
 
+struct TxFramesPruneCtx {
+    const TcpStream *stream;
+    const bool eof;
+};
+static void TxFramesPruneOne(void *user, Frames *frames)
+{
+    struct TxFramesPruneCtx *ctx = user;
+    FramePrune(frames, ctx->stream, ctx->eof);
+}
+
+/** \brief tx-child frame model: prune frames owned by txs */
+static void TxFramesPrune(Flow *f, const TcpStream *stream, const bool eof)
+{
+    struct TxFramesPruneCtx ctx = { .stream = stream, .eof = eof };
+    const TcpSession *ssn = f->protoctx;
+    const uint8_t dir = stream == &ssn->client ? STREAM_TOSERVER : STREAM_TOCLIENT;
+    TxFramesForEach(f, dir, TxFramesPruneOne, &ctx);
+}
+
+/** \brief tx-child frame model: free all tx-owned frames containers.
+ *  Used when the app layer is disabled for the flow. */
+static void TxFramesFreeAll(Flow *f)
+{
+    if (f->proto != IPPROTO_TCP || f->alstate == NULL || f->alproto == ALPROTO_UNKNOWN)
+        return;
+    AppLayerGetTxIteratorFunc IterFunc = AppLayerGetTxIterator(f->proto, f->alproto);
+    if (IterFunc == NULL)
+        return;
+
+    const uint64_t total_txs = AppLayerParserGetTxCnt(f, f->alstate);
+    uint64_t tx_id_min = 0;
+    AppLayerGetTxIterState state = { 0 };
+    while (1) {
+        AppLayerGetTxIterTuple ires = IterFunc(f->proto, f->alproto, f->alstate,
+                tx_id_min, total_txs, &state);
+        if (ires.tx_ptr == NULL)
+            break;
+        tx_id_min = ires.tx_id + 1;
+
+        AppLayerTxData *txd = AppLayerParserGetTxData(f->proto, f->alproto, ires.tx_ptr);
+        if (txd == NULL || txd->frames == NULL)
+            continue;
+        FramesFree(&txd->frames->toserver);
+        FramesFree(&txd->frames->toclient);
+        SCFree(txd->frames);
+        txd->frames = NULL;
+    }
+}
+
 void FramesPrune(Flow *f, Packet *p)
 {
     if (f->proto == IPPROTO_TCP && f->protoctx == NULL)
         return;
     FramesContainer *frames_container = AppLayerFramesGetContainer(f);
-    if (frames_container == NULL)
+    if (frames_container == NULL && f->alstate == NULL)
         return;
 
     Frames *frames;
 
     if (p->proto == IPPROTO_UDP) {
-        SCLogDebug("clearing all UDP frames");
-        if (PKT_IS_TOSERVER(p)) {
-            frames = &frames_container->toserver;
-        } else {
-            frames = &frames_container->toclient;
+        if (frames_container != NULL) {
+            SCLogDebug("clearing all UDP frames");
+            if (PKT_IS_TOSERVER(p)) {
+                frames = &frames_container->toserver;
+            } else {
+                frames = &frames_container->toclient;
+            }
+            FramesClear(frames);
         }
-        FramesClear(frames);
+        /* UDP tx-owned frames are per datagram and die with the tx. */
         return;
     }
 
@@ -861,19 +1145,23 @@ void FramesPrune(Flow *f, Packet *p)
     if ((ssn->flags & STREAMTCP_FLAG_APP_LAYER_DISABLED) &&
             (p->flags & PKT_PSEUDO_DETECTLOG_FLUSH) == 0) {
         AppLayerFramesFreeContainer(f);
+        TxFramesFreeAll(f);
         return;
     }
 
     TcpStream *stream;
     if (PKT_IS_TOSERVER(p)) {
         stream = &ssn->client;
-        frames = &frames_container->toserver;
     } else {
         stream = &ssn->server;
-        frames = &frames_container->toclient;
     }
 
     const bool eof = ssn->state == TCP_CLOSED || PKT_IS_PSEUDOPKT(p);
     SCLogDebug("eof %s", eof ? "TRUE" : "false");
-    FramePrune(frames, stream, eof);
+    if (frames_container != NULL) {
+        frames = PKT_IS_TOSERVER(p) ? &frames_container->toserver
+                                    : &frames_container->toclient;
+        FramePrune(frames, stream, eof);
+    }
+    TxFramesPrune(f, stream, eof);
 }

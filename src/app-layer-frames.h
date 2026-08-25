@@ -91,6 +91,14 @@ Frame *SCAppLayerFrameNewByRelativeOffset(Flow *f, const void *stream_slice,
         const uint32_t frame_start_rel, const int64_t len, int dir, uint8_t frame_type);
 Frame *AppLayerFrameNewByAbsoluteOffset(Flow *f, const StreamSlice *stream_slice,
         const uint64_t frame_start, const int64_t len, int dir, uint8_t frame_type);
+
+/** tx-child frame model: frames owned by a transaction. The frame is stored
+ *  in the frames container owned by the tx and is freed with the tx. */
+Frame *AppLayerFrameNewInTxByAbsoluteOffset(Flow *f, void *alstate, const uint64_t tx_id,
+        const StreamSlice *stream_slice, const uint64_t frame_start, const int64_t len,
+        int dir, uint8_t frame_type);
+Frame *AppLayerFrameGetByIdInTx(const Flow *f, void *alstate, const uint64_t tx_id,
+        const int dir, const FrameId frame_id);
 void AppLayerFrameDump(Flow *f);
 
 Frame *FrameGetByIndex(Frames *frames, const uint32_t idx);
@@ -108,6 +116,15 @@ void AppLayerFrameSetTxId(Frame *r, uint64_t tx_id);
 void SCAppLayerFrameSetTxIdById(const Flow *f, const int dir, const FrameId id, uint64_t tx_id);
 
 void AppLayerFramesSlide(Flow *f, const uint32_t slide, const uint8_t direction);
+
+/** tx-child frame model: slide frames owned by txs (called alongside
+ *  AppLayerFramesSlide when the stream buffer slides). */
+void AppLayerFramesSlideTx(Flow *f, const uint32_t slide, const uint8_t direction);
+
+/** \brief compute the minimum left edge (absolute stream offset) needed by
+ *  all frames of the flow (legacy container + tx-owned containers).
+ *  Returns 0 when no frame pins any data. TCP only. */
+uint64_t AppLayerFramesGetLeftEdge(const Flow *f, const int dir);
 
 FramesContainer *AppLayerFramesGetContainer(const Flow *f);
 FramesContainer *AppLayerFramesSetupContainer(Flow *f);
