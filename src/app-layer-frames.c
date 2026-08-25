@@ -516,29 +516,54 @@ static void TxFramesLeftEdgeOne(void *user, Frames *frames)
 /** \brief compute the minimum left edge (absolute stream offset) needed by
  *  all frames of the flow: the legacy container plus all tx-owned frames
  *  containers (tx-child frame model).
- *  \note the caller must only call this when a legacy frames container
- *  exists: like the pre-tx-child behavior, a left_edge_rel of 0 (before the
- *  first prune/slide update) is a valid value that means "no slide".
- *  \note TCP only. */
-uint64_t AppLayerFramesGetLeftEdge(const Flow *f, const int dir)
+ *  \note a left_edge_rel of 0 (before the first prune/slide update) is a
+ *  valid value that means "no slide", like the pre-tx-child behavior.
+ *  \note only meaningful when a frames container with frames exists in the
+ *  direction (legacy or tx-owned); check AppLayerFlowHasTxFrames() when the
+ *  legacy container may be absent. TCP only.
+ */
+uint64_t AppLayerFramesGetLeftEdge(const Flow *f, const uint8_t direction)
 {
     if (f->proto != IPPROTO_TCP || f->protoctx == NULL)
         return 0;
 
     const TcpSession *ssn = f->protoctx;
-    const TcpStream *stream = dir == 0 ? &ssn->client : &ssn->server;
+    const TcpStream *stream = (direction == STREAM_TOSERVER) ? &ssn->client : &ssn->server;
     const uint64_t base = STREAM_BASE_OFFSET(stream);
 
     const FramesContainer *fc = AppLayerFramesGetContainer(f);
-    const Frames *frames = fc == NULL ? NULL : (dir == 0 ? &fc->toserver : &fc->toclient);
+    const Frames *frames = fc == NULL ? NULL :
+            ((direction == STREAM_TOSERVER) ? &fc->toserver : &fc->toclient);
     uint64_t left = frames != NULL ? (uint64_t)frames->left_edge_rel + base : base;
 
     struct TxFramesLeftEdgeCtx ctx = { .min_rel = 0, .have = false };
-    TxFramesForEach((Flow *)f, dir, TxFramesLeftEdgeOne, &ctx);
+    TxFramesForEach((Flow *)f, direction, TxFramesLeftEdgeOne, &ctx);
     if (ctx.have && (uint64_t)ctx.min_rel + base < left)
         left = (uint64_t)ctx.min_rel + base;
 
     return left;
+}
+
+struct TxFramesAnyCtx {
+    bool have;
+};
+static void TxFramesAnyOne(void *user, Frames *frames)
+{
+    (void)frames;
+    struct TxFramesAnyCtx *ctx = user;
+    ctx->have = true;
+}
+
+/** \brief true if any live tx of the flow owns frames in the given
+ *  direction (tx-child frame model). TCP only.
+ *  \retval true at least one tx container has frames in \p dir
+ *  \retval false no tx-owned frames in that direction
+ */
+bool AppLayerFlowHasTxFrames(const Flow *f, const uint8_t direction)
+{
+    struct TxFramesAnyCtx ctx = { false };
+    TxFramesForEach((Flow *)f, direction, TxFramesAnyOne, &ctx);
+    return ctx.have;
 }
 
 static void FrameFreeSingleFrame(Frames *frames, Frame *r)

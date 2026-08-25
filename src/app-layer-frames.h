@@ -123,8 +123,17 @@ void AppLayerFramesSlideTx(Flow *f, const uint32_t slide, const uint8_t directio
 
 /** \brief compute the minimum left edge (absolute stream offset) needed by
  *  all frames of the flow (legacy container + tx-owned containers).
- *  Returns 0 when no frame pins any data. TCP only. */
-uint64_t AppLayerFramesGetLeftEdge(const Flow *f, const int dir);
+ *  \param direction STREAM_TOSERVER/STREAM_TOCLIENT
+ *  TCP only. */
+uint64_t AppLayerFramesGetLeftEdge(const Flow *f, const uint8_t direction);
+
+/** \brief true if any live tx of the flow owns frames in the given
+ *  direction (tx-child frame model). TCP only.
+ *  \param direction STREAM_TOSERVER/STREAM_TOCLIENT
+ *  \retval true at least one tx container has frames in that direction
+ *  \retval false no tx-owned frames in that direction
+ */
+bool AppLayerFlowHasTxFrames(const Flow *f, const uint8_t direction);
 
 FramesContainer *AppLayerFramesGetContainer(const Flow *f);
 FramesContainer *AppLayerFramesSetupContainer(Flow *f);
