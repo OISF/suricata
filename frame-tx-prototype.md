@@ -114,6 +114,35 @@ owns the container.
 * `suricata-verify` full suite: 2445 passed, 0 failed, 62 skipped — identical
   to the pristine baseline.
 
+## POC: rules mixing frame and app-layer keywords
+
+On top of the tx-child data model, the "no mixing frame and non-frame
+keywords" restriction is lifted (for the POC) so a rule can combine a regular
+app-layer part with a frame part, e.g.
+
+    alert http any any -> any any (http.content_type; content:"text/html";
+        frame:http1.response; content:"POCEND1"; sid:100; rev:1;)
+
+The frame part is evaluated inside the tx pass (`DetectRunTxInspectRule`), at
+the point the regular part is fully processed for the direction. The frame
+data may not be available (yet) then, so the frame part is (re)checked on
+every such visit until it matches or the tx reaches its end state. Mixed
+rules are therefore NOT run in the regular frame pass (`DetectRunFrameFrame`
+skips rules with an app inspection chain).
+
+POC limitations / caveats:
+* The tx-pass frame inspection resets the frame's `inspect_progress` before
+  inspecting and restores it afterwards, so it is not affected by the frame
+  prefilter having scanned the frame in the regular frame pass.
+* Same-direction mixing (regular keyword and frame in the same direction) is
+  the well-supported case; cross-direction mixing (e.g. a request keyword +
+  the response frame) is not fully supported yet.
+* The frame part is re-checked on every visit where the regular part is done,
+  which is acceptable POC cost but would need a proper revisit signal.
+* Verified by the `http-frame-mix` suricata-verify test (3 positive mixed
+  rules alert with tx + frame attribution; 2 negatives don't). Full suite:
+  2446 passed, 0 failed, 62 skipped.
+
 ## Follow-ups for a real (non-prototype) implementation
 
 * Migrate the remaining C parsers (TLS, SMTP) and the Rust parsers (SMB, DNS,
