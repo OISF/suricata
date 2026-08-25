@@ -1446,6 +1446,90 @@
                 "keywords": false
             }
         },
+        "dtls": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "DTLS handshake protocol information",
+            "properties": {
+                "alpn": {
+                    "type": "array",
+                    "description": "Application Layer Protocol Negotiation",
+                    "minItems": 1,
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "extensions": {
+                    "type": "array",
+                    "description": "list of extensions in hello",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "description": "Human-friendly name of the extension"
+                            },
+                            "type": {
+                                "type": "integer",
+                                "description": "Integer identifier of the extension"
+                            },
+                            "values": {
+                                "type": "array",
+                                "description": "Extension values",
+                                "minItems": 1,
+                                "items": {
+                                    "type": "string"
+                                }
+                            }
+                        }
+                    }
+                },
+                "ja3": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "hash": {
+                            "type": "string",
+                            "description": "JA3 hex representation"
+                        },
+                        "string": {
+                            "type": "string",
+                            "description": "JA3 string representation"
+                        }
+                    },
+                    "description": "JA3 from client, as in TLS"
+                },
+                "ja3s": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "hash": {
+                            "type": "string",
+                            "description": "JA3s hex representation"
+                        },
+                        "string": {
+                            "type": "string",
+                            "description": "JA3s string representation"
+                        }
+                    },
+                    "description": "JA3 from server, as in TLS"
+                },
+                "sni": {
+                    "type": "string",
+                    "description": "Server Name Indication"
+                },
+                "type": {
+                    "type": "string",
+                    "description": "Handshake message type (client_hello, server_hello, certificate, ...) or, for a record without handshake message, its content type (change_cipher_spec, alert, application_data, heartbeat)"
+                },
+                "version": {
+                    "type": "string",
+                    "description": "DTLS protocol version"
+                }
+            }
+        },
         "email": {
             "type": "object",
             "additionalProperties": false,
@@ -6568,6 +6652,10 @@
                                 "doh2": {
                                     "$ref": "#/$defs/stats_applayer_error"
                                 },
+                                "dtls": {
+                                    "description": "Errors encountered parsing DTLS protocol",
+                                    "$ref": "#/$defs/stats_applayer_error"
+                                },
                                 "enip_tcp": {
                                     "description": "Errors encounterd parsing ENIP/TCP",
                                     "$ref": "#/$defs/stats_applayer_error"
@@ -6750,6 +6838,10 @@
                                 },
                                 "doh2": {
                                     "type": "integer"
+                                },
+                                "dtls": {
+                                    "type": "integer",
+                                    "description": "Number of flows for DTLS protocol"
                                 },
                                 "enip_tcp": {
                                     "type": "integer",
@@ -6937,6 +7029,10 @@
                                 },
                                 "doh2": {
                                     "type": "integer"
+                                },
+                                "dtls": {
+                                    "type": "integer",
+                                    "description": "Number of transactions for DTLS protocol"
                                 },
                                 "enip_tcp": {
                                     "type": "integer",
