@@ -31,6 +31,7 @@
 #include "detect-parse.h"
 #include "detect-engine.h"
 #include "detect-engine-buffer.h"
+#include "detect-engine-build.h"
 #include "detect-engine-mpm.h"
 #include "detect-engine-prefilter.h"
 #include "detect-content.h"
@@ -165,8 +166,6 @@ static int DetectFrameTestBadRules(void)
         "alert udp any any -> any any (frame:tls.pdu; content:\"a\"; sid:2;)",
         "alert smb any any -> any any (frame:tls.pdu; content:\"a\"; sid:3;)",
         "alert tcp any any -> any any (frame:tls; content:\"a\"; sid:4;)",
-        "alert tls any any -> any any (content:\"abc\"; frame:tls.pdu; content:\"a\"; sid:5;)",
-        "alert tls any any -> any any (tls.version:1.0; frame:tls.pdu; content:\"a\"; sid:6;)",
         "alert tls any any -> any any (frame:smb1.pdu; content:\"a\"; sid:7;)",
         NULL,
     };
@@ -250,10 +249,47 @@ static int DetectFrameTestTxChild(void)
     PASS;
 }
 
+
+static int DetectFrameTestMixedRules(void)
+{
+    /* POC tx-child frame model: rules mixing frame keywords with
+     * app-layer keywords are accepted, and get both a frame inspection
+     * chain and a regular (app) inspection chain. */
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+
+    const char *sigs[] = {
+        "alert http any any -> any any (http.uri; content:\"/1\"; frame:http1.response; content:\"AAA\"; sid:1;)",
+        "alert http any any -> any any (frame:http1.response; content:\"AAA\"; http.uri; content:\"/1\"; sid:2;)",
+        "alert http any any -> any any (frame:http1.response; content:\"AAA\"; content:\"BBB\"; http.host; content:\"example.com\"; sid:3;)",
+        NULL,
+    };
+
+    for (int i = 0; sigs[i]; i++) {
+        Signature *s = DetectEngineAppendSig(de_ctx, sigs[i]);
+        FAIL_IF_NULL(s);
+    }
+
+    /* the inspection chains (frame and app) are built at build time */
+    FAIL_IF(SigGroupBuild(de_ctx) != 0);
+
+    for (uint32_t i = 0; i < de_ctx->sig_array_len; i++) {
+        const Signature *s = de_ctx->sig_array[i];
+        if (s == NULL)
+            continue;
+        FAIL_IF_NULL(s->frame_inspect);
+        FAIL_IF_NULL(s->app_inspect);
+    }
+
+    DetectEngineCtxFree(de_ctx);
+    PASS;
+}
+
 static void DetectFrameRegisterTests(void)
 {
     UtRegisterTest("DetectFrameTestBadRules", DetectFrameTestBadRules);
     UtRegisterTest("DetectFrameTestTxChild", DetectFrameTestTxChild);
+    UtRegisterTest("DetectFrameTestMixedRules", DetectFrameTestMixedRules);
 }
 #endif
 

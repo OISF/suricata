@@ -3065,7 +3065,6 @@ static int SigValidateCheckBuffers(
         DetectEngineCtx *de_ctx, const Signature *s, int *ts_excl, int *tc_excl, int *dir_amb)
 {
     bool has_frame = false;
-    bool has_app = false;
     bool has_pkt = false;
     bool has_pmatch = false;
 
@@ -3115,7 +3114,6 @@ static int SigValidateCheckBuffers(
         }
 
         has_frame |= bt->frame;
-        has_app |= (!bt->frame && !bt->packet);
         has_pkt |= bt->packet;
 
         if ((s->flags & SIG_FLAG_REQUIRE_PACKET) && !bt->packet) {
@@ -3220,10 +3218,10 @@ static int SigValidateCheckBuffers(
         SCLogError("can't mix pure content and frame inspection");
         SCReturnInt(0);
     }
-    if (has_app && has_frame) {
-        SCLogError("can't mix app-layer buffer and frame inspection");
-        SCReturnInt(0);
-    }
+    /* POC tx-child frame model: mixing app-layer keywords with frame
+     * keywords is supported: the frame part is evaluated in the tx pass,
+     * at the point the regular part fully matches. Frame rules must still
+     * not mix with packet keywords (pkt) or pmatch. */
     if (has_pkt && has_frame) {
         SCLogError("can't mix pkt buffer and frame inspection");
         SCReturnInt(0);
