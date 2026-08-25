@@ -447,8 +447,8 @@ void AppLayerFramesSlide(Flow *f, const uint32_t slide, const uint8_t direction)
 }
 
 /**
- * \brief tx-child frame model: call func for every non-empty frames
- *  container owned by a tx of the flow, for the given direction.
+ * \brief tx-child frame model: call func for every frames container a tx
+ *  owns (created, even if currently empty) for the given direction.
  *  \note TCP only: UDP frames are per datagram and die with the tx.
  */
 typedef void (*TxFramesDirFunc)(void *user, Frames *frames);
@@ -477,8 +477,10 @@ static void TxFramesForEach(Flow *f, const uint8_t direction, TxFramesDirFunc fu
             continue;
         const Frames *frames = direction == STREAM_TOSERVER ? &txd->frames->toserver
                                                             : &txd->frames->toclient;
-        if (frames->cnt > 0)
-            func(user, (Frames *)frames);
+        /* Empty containers are visited on purpose: their left_edge_rel must
+         * track the stream (slide/prune below) so it is not stale when the
+         * container is refilled. */
+        func(user, (Frames *)frames);
     }
 }
 
@@ -514,6 +516,8 @@ struct TxFramesLeftEdgeCtx {
 };
 static void TxFramesLeftEdgeOne(void *user, Frames *frames)
 {
+    if (frames->cnt == 0)
+        return; /* an empty container's edge says nothing about needed data */
     struct TxFramesLeftEdgeCtx *ctx = user;
     if (!ctx->have || frames->left_edge_rel < ctx->min_rel) {
         ctx->min_rel = frames->left_edge_rel;
@@ -524,29 +528,60 @@ static void TxFramesLeftEdgeOne(void *user, Frames *frames)
 /** \brief compute the minimum left edge (absolute stream offset) needed by
  *  all frames of the flow: the legacy container plus all tx-owned frames
  *  containers (tx-child frame model).
- *  \note the caller must only call this when a legacy frames container
- *  exists: like the pre-tx-child behavior, a left_edge_rel of 0 (before the
- *  first prune/slide update) is a valid value that means "no slide".
- *  \note TCP only. */
-uint64_t AppLayerFramesGetLeftEdge(const Flow *f, const int dir)
+ *  \note a left_edge_rel of 0 (before the first prune/slide update) is a
+ *  valid value that means "no slide", like the pre-tx-child behavior.
+ *  \note only meaningful when a frames container with frames exists in the
+ *  direction (legacy or tx-owned); check AppLayerFlowHasTxFrames() when the
+ *  legacy container may be absent. TCP only.
+ */
+uint64_t AppLayerFramesGetLeftEdge(const Flow *f, const uint8_t direction)
 {
     if (f->proto != IPPROTO_TCP || f->protoctx == NULL)
         return 0;
 
     const TcpSession *ssn = f->protoctx;
-    const TcpStream *stream = dir == 0 ? &ssn->client : &ssn->server;
+    const TcpStream *stream = (direction == STREAM_TOSERVER) ? &ssn->client : &ssn->server;
     const uint64_t base = STREAM_BASE_OFFSET(stream);
 
     const FramesContainer *fc = AppLayerFramesGetContainer(f);
-    const Frames *frames = fc == NULL ? NULL : (dir == 0 ? &fc->toserver : &fc->toclient);
+    const Frames *frames = fc == NULL ? NULL :
+            ((direction == STREAM_TOSERVER) ? &fc->toserver : &fc->toclient);
     uint64_t left = frames != NULL ? (uint64_t)frames->left_edge_rel + base : base;
 
     struct TxFramesLeftEdgeCtx ctx = { .min_rel = 0, .have = false };
-    TxFramesForEach((Flow *)f, dir, TxFramesLeftEdgeOne, &ctx);
+    TxFramesForEach((Flow *)f, direction, TxFramesLeftEdgeOne, &ctx);
     if (ctx.have && (uint64_t)ctx.min_rel + base < left)
         left = (uint64_t)ctx.min_rel + base;
 
     return left;
+}
+
+struct TxFramesAnyCtx {
+    bool have;
+};
+static void TxFramesAnyOne(void *user, Frames *frames)
+{
+    struct TxFramesAnyCtx *ctx = user;
+    if (frames->cnt > 0)
+        ctx->have = true;
+}
+
+/** \brief true if any live tx of the flow owns frames in the given
+ *  direction (tx-child frame model). TCP only.
+ *  \retval true at least one tx container has frames in \p dir
+ *  \retval false no tx-owned frames in that direction
+ */
+bool AppLayerFlowHasTxFrames(const Flow *f, const uint8_t direction)
+{
+    /* Fast path: every tx-frame creation path first sets up the flow-level
+     * container (and the attach and detach paths need it), so a flow
+     * without one can not own frames in a tx. Without this check the walk
+     * below runs on every packet for flows that have no frame rules at all. */
+    if (AppLayerFramesGetContainer(f) == NULL)
+        return false;
+    struct TxFramesAnyCtx ctx = { false };
+    TxFramesForEach((Flow *)f, direction, TxFramesAnyOne, &ctx);
+    return ctx.have;
 }
 
 static void FrameFreeSingleFrame(Frames *frames, Frame *r)
