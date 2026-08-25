@@ -15,11 +15,11 @@
  * 02110-1301, USA.
  */
 
-//! DTLS record layer and handshake parser module.
-//!
-//! The parser reuses the TLS handshake parsing of the `tls_parser`
-//! crate (which supports DTLS messages) and the shared helpers of
-//! `crate::tls`, which are also used by the QUIC parser.
+//! DTLS application layer, parser and logger module. Message bodies
+//! are parsed with the `tls_parser` crate and the shared `crate::tls`
+//! helpers, also used by the QUIC parser.
 
+pub mod dtls;
 mod error;
+mod logger;
 pub mod parser;

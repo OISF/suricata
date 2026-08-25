@@ -838,6 +838,22 @@ pub fn build_full_handshake_message(
     msg
 }
 
+/// Lowercase-hex MD5 of a JA3/JA3S string, the same rendering the TLS
+/// code and the `*.hash` buffers use.
+pub(crate) fn md5_lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let mut ctx: md5::Md5 = digest::Digest::new();
+    digest::Digest::update(&mut ctx, bytes);
+    let digest = digest::Digest::finalize(ctx);
+    let mut out = String::with_capacity(32);
+    for b in digest.iter() {
+        // Appending to a String cannot fail.
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
