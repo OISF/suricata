@@ -55,6 +55,25 @@ Thresholds are tracked in a hash table that is sized according to configuration,
     - lua scripts setting flowvars and flowints
 
 
+.. note::
+
+   In Firewall Mode, the ``threshold`` keyword is not supported in firewall
+   rules, and ``threshold.config`` entries may not name a firewall rule's
+   signature id.
+   An offending rule leads to a fatal error on engine initialization or rule
+   reload (as with any failing rule in Firewall Mode): Suricata exits rather
+   than silently ignoring the rule.
+
+   Similarly, ``detection_filter`` is not supported in firewall rules.
+
+   A ``threshold.config`` entry naming a firewall rule is a fatal error on
+   startup when ``--init-errors-fatal`` is set. Without that, or on rule
+   reload, the engine ignores the entry with a per-sid warning.
+
+   If a wildcard is used (sid 0, any gid), firewall rules are skipped and a
+   warning reports how many were ignored; the entry still applies to threat
+   detection rules.
+
 threshold
 ---------
 
