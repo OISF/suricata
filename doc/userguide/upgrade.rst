@@ -40,6 +40,13 @@ Upgrading to 8.0.9
 Keyword Changes
 ~~~~~~~~~~~~~~~
 
+- Thresholding is restricted in firewall mode. The ``threshold`` and
+  ``detection_filter`` keywords are rejected in firewall rules, and
+  ``threshold.config`` entries (``threshold``, ``event_filter``, ``suppress``,
+  ``rate_filter``) may no longer name a firewall rule's signature id. Wildcard
+  ``threshold.config`` entries skip firewall rules. Threat Detection rules are
+  unaffected.
+
 - ``flowint`` addition and subtraction no longer wrap around; results
   are capped at 4294967295 and floored at 0. See :ref:`flowint`.
 
