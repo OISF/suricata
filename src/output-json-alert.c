@@ -509,10 +509,38 @@ static void AlertAddFiles(const Packet *p, SCJsonBuilder *jb, const uint64_t tx_
 }
 
 static void AlertAddFrame(
-        const Packet *p, const int64_t frame_id, SCJsonBuilder *jb, MemBuffer *buffer)
+        const Packet *p, const uint64_t tx_id, const int64_t frame_id, SCJsonBuilder *jb,
+        MemBuffer *buffer)
 {
     if (p->flow == NULL || (p->proto == IPPROTO_TCP && p->flow->protoctx == NULL))
         return;
+
+    const int dir = PKT_IS_TOSERVER(p) ? 0 : 1;
+
+    /* tx-child frame model: if the alert is attributed to a tx, the frame may
+     * be owned by that tx. */
+    if (tx_id != PACKET_ALERT_NOTX && p->flow->alstate != NULL) {
+        void *tx = AppLayerParserGetTx(
+                p->flow->proto, p->flow->alproto, p->flow->alstate, tx_id);
+        if (tx != NULL) {
+            AppLayerTxData *txd =
+                    AppLayerParserGetTxData(p->flow->proto, p->flow->alproto, tx);
+            if (txd != NULL && txd->frames != NULL) {
+                const Frames *frames = dir == 0 ? &txd->frames->toserver
+                                                : &txd->frames->toclient;
+                Frame *frame = FrameGetById((Frames *)frames, frame_id);
+                if (frame != NULL) {
+                    if (p->proto == IPPROTO_TCP && p->flow->protoctx != NULL) {
+                        const TcpSession *ssn = p->flow->protoctx;
+                        const TcpStream *stream =
+                                dir == 0 ? &ssn->client : &ssn->server;
+                        FrameJsonLogOneFrame(p->proto, frame, p->flow, stream, p, jb, buffer);
+                    }
+                    return;
+                }
+            }
+        }
+    }
 
     FramesContainer *frames_container = AppLayerFramesGetContainer(p->flow);
     if (frames_container == NULL)
@@ -851,7 +879,7 @@ static int AlertJson(ThreadVars *tv, JsonAlertLogThread *aft, const Packet *p)
         }
 
         if (pa->flags & PACKET_ALERT_FLAG_FRAME) {
-            AlertAddFrame(p, pa->frame_id, jb, aft->payload_buffer);
+            AlertAddFrame(p, pa->tx_id, pa->frame_id, jb, aft->payload_buffer);
         }
 
         /* base64-encoded full packet */
