@@ -150,16 +150,30 @@ instead of the coarse tx end-state. `Frame` is modelled as a small state
 machine from the detector's point of view:
 
 * `FRAME_STATE_NEW` — just created / never inspected.
-* `FRAME_STATE_IN_PROGRESS` — may still grow (end unknown, `len == -1`, or data
-  not all delivered yet).
-* `FRAME_STATE_CLOSED` — complete (end known and all bytes present).
+* `FRAME_STATE_IN_PROGRESS` — may still grow (the tx has not reached the frame's
+  completion state yet).
+* `FRAME_STATE_CLOSED` — complete (the tx progress has reached the frame's
+  completion state).
 
-`FrameGetState(frame, available)` derives the state from the frame's `len` and
-how much of the stream (absolute right edge) is available — the same predicate
-the pruner already used via `FrameIsDone()` (which now calls it). This is the
-**data-availability axis**; it is orthogonal to the **inspection axis**
-(`Frame::inspect_progress`), which tracks how far a rule has scanned and is the
-source of the multi-rule prefilter interference handled above.
+The frame is tied to the app-layer progress state at which it completes
+(`Frame::close_progress`, set by the parser — e.g. the request frame closes at
+`HTP_REQUEST_PROGRESS_COMPLETE`, the response frame at
+`HTP_RESPONSE_PROGRESS_COMPLETE`). `FrameGetState(frame, progress_state)` is
+CLOSED once the tx progress in the frame's direction has reached
+`close_progress`. This uses the parser's authoritative logical boundary rather
+than inferring completion from a byte count, so it also covers frames whose
+byte length is unknown (`len == -1`): they close when the parser reaches their
+completion state, not when a byte count is reached. Because `tx_progress` is
+per-direction, a request frame's `close_progress` is in the request state space
+and a response frame's in the response state space, and the comparison is always
+within one direction's space.
+
+This is the **data-availability (completeness) axis**, orthogonal to the
+**inspection axis** (`Frame::inspect_progress`), which tracks how far a rule has
+scanned and is the source of the multi-rule prefilter interference handled
+above. It is also distinct from the byte-level `FrameIsDone(frame, right_edge)`
+the pruner uses to decide when pinned stream data can be freed (a memory
+concern, answered by delivered/acked bytes rather than logical completion).
 
 In the tx pass, a mixed rule's frame part:
 * alerts as soon as the content matches (regardless of state);
@@ -168,10 +182,20 @@ In the tx pass, a mixed rule's frame part:
 * is marked `CANT_MATCH` once every targeted frame is `CLOSED` (or the tx
   reached its end state with no frame) and none matched.
 
-`CLOSED` is computed from the direction's stream (`StreamTcpGetUsable`); non-TCP
-falls back to the tx end state. This also gives a clean home for the still
-unimplemented `FRAME_FLAG_ENDS_AT_EOF`: such frames stay `IN_PROGRESS` until
-flow EOF, when `len` is finalised and they transition to `CLOSED`.
+A frame not tied to a state (`close_progress == 0`) is conservatively closed
+only when the whole direction is complete. The two-valued closed check (state
+reached, or end state for an untied frame) is
+`FrameIsClosed(frame, tx_progress, tx_end_state)` in `app-layer-frames`;
+`FrameGetState()` is the three-valued view of the same completeness axis.
+This also gives a clean home for the
+still unimplemented `FRAME_FLAG_ENDS_AT_EOF`: such a frame simply ties its
+`close_progress` to the direction's end state.
+
+The next step is to *hook* frame inspection into the state machine itself —
+inspect a frame exactly when the tx transitions to its `close_progress` (rather
+than re-checking on every visit) — and to add finer-grained frames (e.g. a
+`request_line` frame tied to `HTP_REQUEST_PROGRESS_LINE`), which the
+`close_progress` mechanism supports directly.
 
 ## Follow-ups for a real (non-prototype) implementation
 

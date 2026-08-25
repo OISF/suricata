@@ -1009,23 +1009,40 @@ Frame *AppLayerFrameGetLastOpenByType(Flow *f, const int dir, const uint8_t fram
     return FrameGetLastOpenByType(frames, frame_type);
 }
 
-FrameState FrameGetState(const Frame *frame, const uint64_t available)
+FrameState FrameGetState(const Frame *frame, const uint8_t progress_state)
 {
-    /* end unknown (len == -1), or not all of the frame's bytes are present
-     * yet: the frame may still grow. The arithmetic is only reached when
-     * len >= 0 (short-circuit), so the cast is safe. */
-    if (frame->len < 0 || frame->offset + (uint64_t)frame->len > available) {
-        /* never inspected -> "new"; otherwise in progress. Both mean
-         * "not final yet" for the detector. */
-        return frame->inspect_progress == 0 ? FRAME_STATE_NEW
-                                            : FRAME_STATE_IN_PROGRESS;
-    }
-    return FRAME_STATE_CLOSED;
+    /* A frame tied to a progress state (close_progress != 0) is CLOSED once
+     * the tx progress has reached it. A frame not tied to a state (0) is
+     * reported as not closed here; the caller decides its completion (e.g.
+     * at the tx end state). */
+    if (frame->close_progress != 0 && progress_state >= frame->close_progress)
+        return FRAME_STATE_CLOSED;
+    /* not (yet) closed: NEW when never inspected, IN_PROGRESS otherwise. */
+    return frame->inspect_progress == 0 ? FRAME_STATE_NEW
+                                        : FRAME_STATE_IN_PROGRESS;
+}
+
+bool FrameIsClosed(const Frame *frame, const uint8_t tx_progress,
+        const uint8_t tx_end_state)
+{
+    if (frame->close_progress != 0)
+        return FrameGetState(frame, tx_progress) == FRAME_STATE_CLOSED;
+    /* not tied to a progress state: conservatively closed only when the
+     * whole direction is complete. */
+    return tx_progress >= tx_end_state;
 }
 
 static inline bool FrameIsDone(const Frame *frame, const uint64_t abs_right_edge)
 {
-    if (FrameGetState(frame, abs_right_edge) == FRAME_STATE_CLOSED) {
+    /* byte-level "done" used by the pruner to free pinned stream data: the
+     * frame's end is known and all of its bytes have been delivered. This is
+     * distinct from the logical completeness in FrameGetState(). */
+    if (frame->len < 0)
+        return false;
+
+    const int64_t frame_abs_offset = frame->offset;
+    const int64_t frame_right_edge = frame_abs_offset + frame->len;
+    if ((uint64_t)frame_right_edge <= abs_right_edge) {
         SCLogDebug("frame %p id %" PRIi64 " is done", frame, frame->id);
         return true;
     }

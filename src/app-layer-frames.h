@@ -70,6 +70,9 @@ typedef struct Frame {
     int64_t id;
     uint64_t tx_id; /**< tx_id to match this frame. UINT64T_MAX if not used. */
     uint64_t inspect_progress; /**< inspection tracker relative to the start of the frame */
+    /** tx progress state (in the frame's direction) at which the frame is
+     *  logically complete; set by the parser. 0 = not tied to a state. */
+    uint8_t close_progress;
 } Frame;
 
 #define FRAMES_STATIC_CNT 3
@@ -119,18 +122,40 @@ Frame *FrameGetById(Frames *frames, const int64_t id);
 Frame *FrameGetLastOpenByType(Frames *frames, const uint8_t frame_type);
 
 /**
- * \brief compute a frame's completeness state given how much of the stream
- *  (absolute right edge) is available.
+ * \brief compute a frame's completeness state given the transaction's current
+ *  progress state (in the frame's direction).
  *
- * A frame is CLOSED when its end is known (len >= 0) and all of its bytes
- * are present (offset + len <= available). A frame with len == -1 (end
- * unknown), or whose data is not all present yet, is still growing; it is
- * reported as NEW when never inspected (inspect_progress == 0) and
- * IN_PROGRESS otherwise. NEW and IN_PROGRESS are equivalent for the detector
- * (both mean "not final yet"); CLOSED is the only state where a final
- * verdict is possible.
+ * A frame is CLOSED once the tx progress has reached the progress state the
+ * parser tied it to (Frame::close_progress). This is the parser's authoritative
+ * logical boundary, so it also covers frames whose byte length is unknown
+ * (len == -1): they close when the parser reaches their completion state,
+ * not when a byte count is reached. A frame with close_progress == 0 is not
+ * tied to a state; it is reported as not closed here (the caller decides its
+ * completion, e.g. at the tx end state). This is the data-availability axis,
+ * orthogonal to the inspection axis (Frame::inspect_progress).
+ *
+ * Assumes per-direction progress is monotonic (parsers advance progress
+ * only forward), which all migrated parsers satisfy. Note an HTTP request
+ * parse error drives the request progress to the ERROR state, numerically
+ * past COMPLETE, so an incomplete request frame is reported closed - the
+ * same final verdict the tx flush gives.
  */
-FrameState FrameGetState(const Frame *frame, const uint64_t available);
+FrameState FrameGetState(const Frame *frame, const uint8_t progress_state);
+
+/**
+ * \brief has the frame's data logically become complete yet, given the
+ *  owning tx's current progress state (in the frame's direction)?
+ *
+ * The two-valued closed check generalising FrameGetState(): a frame tied to
+ * a progress state (close_progress != 0) is closed once the progress has
+ * reached that state; a frame not tied to a state is conservatively closed
+ * only when the whole direction is complete (tx_progress >= tx_end_state).
+ * This is the logical completeness (data-availability) axis; it is distinct
+ * from the byte-level "done" the pruner uses to free pinned stream data and
+ * from the inspection axis (Frame::inspect_progress).
+ */
+bool FrameIsClosed(const Frame *frame, const uint8_t tx_progress,
+        const uint8_t tx_end_state);
 
 Frame *AppLayerFrameGetById(const Flow *f, const int direction, const FrameId frame_id);
 Frame *AppLayerFrameGetLastOpenByType(Flow *f, const int direction, const uint8_t frame_type);
