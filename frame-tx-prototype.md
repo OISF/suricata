@@ -143,6 +143,36 @@ POC limitations / caveats:
   rules alert with tx + frame attribution; 2 negatives don't). Full suite:
   2446 passed, 0 failed, 62 skipped.
 
+### Per-frame completeness state
+
+The revisit/finalize decision above now uses a per-frame completeness state
+instead of the coarse tx end-state. `Frame` is modelled as a small state
+machine from the detector's point of view:
+
+* `FRAME_STATE_NEW` — just created / never inspected.
+* `FRAME_STATE_IN_PROGRESS` — may still grow (end unknown, `len == -1`, or data
+  not all delivered yet).
+* `FRAME_STATE_CLOSED` — complete (end known and all bytes present).
+
+`FrameGetState(frame, available)` derives the state from the frame's `len` and
+how much of the stream (absolute right edge) is available — the same predicate
+the pruner already used via `FrameIsDone()` (which now calls it). This is the
+**data-availability axis**; it is orthogonal to the **inspection axis**
+(`Frame::inspect_progress`), which tracks how far a rule has scanned and is the
+source of the multi-rule prefilter interference handled above.
+
+In the tx pass, a mixed rule's frame part:
+* alerts as soon as the content matches (regardless of state);
+* revisits (`frame_pending`) while a targeted frame is still growing, or while
+  no targeted frame has appeared yet and the tx is still open;
+* is marked `CANT_MATCH` once every targeted frame is `CLOSED` (or the tx
+  reached its end state with no frame) and none matched.
+
+`CLOSED` is computed from the direction's stream (`StreamTcpGetUsable`); non-TCP
+falls back to the tx end state. This also gives a clean home for the still
+unimplemented `FRAME_FLAG_ENDS_AT_EOF`: such frames stay `IN_PROGRESS` until
+flow EOF, when `len` is finalised and they transition to `CLOSED`.
+
 ## Follow-ups for a real (non-prototype) implementation
 
 * Migrate the remaining C parsers (TLS, SMTP) and the Rust parsers (SMB, DNS,
