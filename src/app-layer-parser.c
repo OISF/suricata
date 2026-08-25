@@ -2046,6 +2046,7 @@ void AppLayerParserRegisterProtocolParsers(void)
     SCRegisterSnmpParser();
     SCRegisterSipParser();
     SCRegisterQuicParser();
+    SCRegisterDtlsParser();
     SCRegisterWebSocketParser();
     SCRegisterLdapTcpParser();
     SCRegisterLdapUdpParser();

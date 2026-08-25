@@ -972,6 +972,7 @@ void OutputRegisterRootLoggers(void)
     RegisterSimpleJsonApplayerLogger(
             ALPROTO_KRB5, (EveJsonSimpleTxLogFunc)SCKrb5LogJsonResponse, NULL);
     RegisterSimpleJsonApplayerLogger(ALPROTO_QUIC, (EveJsonSimpleTxLogFunc)SCQuicLogJson, NULL);
+    RegisterSimpleJsonApplayerLogger(ALPROTO_DTLS, (EveJsonSimpleTxLogFunc)SCDtlsLogJson, NULL);
     RegisterSimpleJsonApplayerLogger(ALPROTO_DHCP, (EveJsonSimpleTxLogFunc)SCDhcpLogJson, NULL);
     RegisterSimpleJsonApplayerLogger(ALPROTO_SIP, (EveJsonSimpleTxLogFunc)SCSipLogJson, NULL);
     RegisterSimpleJsonApplayerLogger(ALPROTO_RFB, (EveJsonSimpleTxLogFunc)SCRfbJsonLogger, NULL);
@@ -1174,6 +1175,12 @@ void OutputRegisterLoggers(void)
             JsonLogThreadDeinit);
 
     SCLogDebug("quic json logger registered.");
+    /* DTLS JSON logger. */
+    OutputRegisterTxSubModule(LOGGER_JSON_TX, "eve-log", "JsonDtlsLog", "eve-log.dtls",
+            OutputJsonLogInitSub, ALPROTO_DTLS, JsonGenericDirPacketLogger, JsonLogThreadInit,
+            JsonLogThreadDeinit);
+
+    SCLogDebug("dtls json logger registered.");
     /* DHCP JSON logger. */
     JsonDHCPLogRegister();
 

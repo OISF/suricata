@@ -95,6 +95,7 @@ you can pick from. These are:
 * http2
 * tls (this includes ssl)
 * quic
+* dtls
 * ftp (ftp command channel)
 * ftp-data (ftp data channel)
 * smb
