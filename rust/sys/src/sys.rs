@@ -1931,6 +1931,10 @@ extern "C" {
     );
 }
 extern "C" {
+    #[doc = "  \\retval true at least one frame type is enabled for the protocol"]
+    pub fn SCAppLayerFramesProtoEnabled(p: AppProto) -> bool;
+}
+extern "C" {
     pub fn SCFlowGetLastTimeAsParts(flow: *const Flow, secs: *mut u64, usecs: *mut u64);
 }
 extern "C" {

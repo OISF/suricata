@@ -132,3 +132,16 @@ impl Frame {
         };
     }
 }
+
+/// True when at least one frame type is enabled for the protocol, so
+/// frames will be created for its traffic. When false, parsers may
+/// skip frame bookkeeping (see SCAppLayerFramesProtoEnabled in C).
+#[cfg(not(test))]
+pub fn proto_enabled(p: suricata_sys::sys::AppProto) -> bool {
+    unsafe { suricata_sys::sys::SCAppLayerFramesProtoEnabled(p) }
+}
+
+#[cfg(test)]
+pub fn proto_enabled(_p: suricata_sys::sys::AppProto) -> bool {
+    true
+}
