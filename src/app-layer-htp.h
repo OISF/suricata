@@ -196,7 +196,9 @@ typedef struct HtpState_ {
     uint64_t last_response_data_stamp;
     StreamSlice *slice;
     FrameId request_frame_id;
+    uint64_t request_frame_tx_id; /**< tx owning request_frame_id (tx-child frames) */
     FrameId response_frame_id;
+    uint64_t response_frame_tx_id; /**< tx owning response_frame_id (tx-child frames) */
     AppLayerStateData state_data;
 } HtpState;
 
