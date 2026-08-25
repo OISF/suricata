@@ -3417,3 +3417,83 @@ Example ::
       "8 OK UID FETCH completed"
     ]
   }
+
+Event type: DTLS
+----------------
+
+Fields
+~~~~~~
+
+* "type": What the event describes: the DTLS handshake message type
+  ("client_hello", "server_hello", "certificate", "server_hello_done",
+  "finished", ...) or, for a record that carries no handshake message,
+  the record content type ("change_cipher_spec", "alert",
+  "application_data", "heartbeat")
+* "version": The DTLS version used, e.g. "DTLS 1.0", "DTLS 1.0 draft"
+  (early DTLS 1.0 drafts, OpenSSL before 0.9.8f), "DTLS 1.2" or "DTLS 1.3"
+* "sni": The Server Name Indication (SNI) extension sent by the client
+* "ja3": The JA3 fingerprint of the ClientHello, consisting of both a JA3
+  hash and a JA3 string
+* "ja3s": The JA3S fingerprint of the ServerHello, consisting of both a JA3S
+  hash and a JA3S string
+* "extensions": List of the hello extensions, each with a "name", a numeric
+  "type" and, when the extension carries data, a "values" array
+* "alpn": Array of ALPN protocol names advertised by the client
+
+Example
+~~~~~~~
+
+Example of DTLS logging for a ClientHello:
+
+::
+
+  "dtls": {
+      "type": "client_hello",
+      "version": "DTLS 1.2",
+      "sni": "dtls.example.com",
+      "ja3": {
+          "hash": "f19778a4712a10fac695c1f9eeef6637",
+          "string": "65277,49199-49195-49188-49187-159-158-53-47-10,0-10-11-13-16-35-23,29-23-21,0"
+      },
+      "extensions": [
+          {
+              "name": "server_name",
+              "type": 0,
+              "values": [
+                  "dtls.example.com"
+              ]
+          },
+          {
+              "name": "alpn",
+              "type": 16,
+              "values": [
+                  "dtls-example"
+              ]
+          }
+      ],
+      "alpn": [
+          "dtls-example"
+      ]
+  }
+
+A ServerHello is logged with the "ja3s" object instead of "ja3".
+
+The other handshake messages of the session are logged as their own
+event, carrying at least the "type" and "version" fields; records that
+hold no handshake message are logged with the record content type as
+"type". Protected records (an epoch already in progress) are not
+parsed, so they produce no event.
+
+The first field of the JA3/JA3s string is the version number of the
+DTLS record layer (65277 for DTLS 1.2, 65279 for DTLS 1.0), so a DTLS
+fingerprint does not match the TLS fingerprint of the same client.
+
+Protocol anomalies are reported as app-layer events on the transaction
+and can be matched with the `app-layer-event` keyword, for example
+`app-layer-event:dtls.invalid_record;`. The shipped
+`dtls-events.rules` file alerts on them.
+
+Output Reference
+~~~~~~~~~~~~~~~~
+
+.. include:: ../../_generated/dtls.rst
