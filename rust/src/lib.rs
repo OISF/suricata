@@ -112,6 +112,8 @@ pub mod modbus;
 pub mod nfs;
 pub mod smb;
 
+pub mod dtls;
+
 pub mod ike;
 pub mod snmp;
 
