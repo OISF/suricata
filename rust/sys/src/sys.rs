@@ -1612,14 +1612,8 @@ pub struct AppLayerTxData {
     pub de_state: *mut DetectEngineState,
     pub events: *mut AppLayerDecoderEvents,
     pub txbits: *mut GenericVar,
-    #[doc = " frames owned by this tx (tx-child frame model). NULL if the tx\n  has no frames. Owned by the tx: freed with the tx in\n  SCAppLayerTxDataCleanup. "]
+    #[doc = " frames owned by this tx (tx-child frame model). NULL if the tx\n  has no frames. Owned by the tx: freed with the tx in\n  SCAppLayerTxDataCleanup."]
     pub frames: *mut FramesContainer,
-}
-
-#[repr(C)]
-#[derive(Default)]
-pub struct FramesContainer {
-    _unused: [u8; 0],
 }
 impl Default for AppLayerTxData {
     fn default() -> Self {
@@ -1908,6 +1902,13 @@ pub struct Frame {
     pub tx_id: u64,
     #[doc = "< inspection tracker relative to the start of the frame"]
     pub inspect_progress: u64,
+    #[doc = " tx progress state (in the frame's direction) at which the frame is\n  logically complete; set by the parser. 0 = not tied to a state."]
+    pub close_progress: u8,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct FramesContainer {
+    pub _address: u8,
 }
 extern "C" {
     pub fn SCAppLayerFrameNewByRelativeOffset(
