@@ -121,9 +121,9 @@ owns the container.
 * `make`: clean build, no new warnings.
 * Unit tests: `src/suricata -u -l /tmp/ --fatal-unittests` → 2622 passed, 0
   failed (incl. the new test).
-* `suricata-verify` full suite: 2448 passed, 0 failed, 62 skipped (baseline
-  2445 + the 3 new tests: `http-frame-mix`, `smb1-frame-mix`,
-  `smb2-frame-mix`).
+* `suricata-verify` full suite: 2449 passed, 0 failed, 62 skipped (baseline
+  2445 + the 4 new tests: `http-frame-mix`, `smb1-frame-mix`,
+  `smb2-frame-mix`, `tls-frame-mix`).
 
 ## POC: SMB PDU frames (SMB1 + SMB2)
 
@@ -199,6 +199,40 @@ tx-child frame lifetime, and found the following (all verified in code):
   tx-attributed) — POC gap,
 * an ANDX compound record can create several txs; the single PDU frame is
   owned by the newest (request) / first flipped (response) tx only.
+
+## POC: TLS PDU frames
+
+TLS (the `ssl` parser) extends the POC to the non-1:1 protocol case: it has
+a **single tx for the whole flow** (`SSLGetTxCnt` is always 1, the tx lives
+until the flow ends and is marked updated on every parsed record, in both
+directions), while records — and therefore frames — come one after the
+other for the flow's lifetime.
+
+The PDU frame of every record (`TLS_FRAME_PDU`, and the SSLv2
+`TLS_FRAME_SSLV2_PDU`) is now created in that tx's frames container
+(`AppLayerFrameNewInTxByAbsoluteOffset`, tx id 0); the record header, data,
+alert and heartbeat frames stay in the legacy container. Attribution is
+trivial (there is one tx), so no diffing is needed. The single tx is
+updated on every record, so its frames are inspected by the tx pass on the
+packet they are created in, including records created after the handshake.
+
+The frames are not tied to a progress state (`close_progress` 0, the
+conservative default): TLS progress is a per-direction handshake state
+machine (client/server state), which has no per-record granularity, so a
+frame would either close too early (record still growing) or never close
+before the direction end state. This means a rule's frame part revisits the
+open frames on every tx pass visit until the direction completes — the
+known revisit re-scan follow-up, more visible here because a long flow
+accumulates one PDU frame per record.
+
+The single-tx model also changes what the negative tests can pin: with one
+tx, "the frame's tx differs from the keyword's tx" is impossible, so the
+`tls-frame-mix` test covers value mismatch (frame content absent) and
+frame-type/value mismatch (the bytes exist in the PDU frames but the rule
+targets the payload-only `tls.data` frame). Verified by the `tls-frame-mix`
+suricata-verify test (frame-only and mixed `tls.sni` rules, with negatives),
+and the pre-existing `tls13-draft28-frames` test (frame-only `tls.pdu`
+rules, frame events) still passes with the frames in the tx container.
 
 ## POC: rules mixing frame and app-layer keywords
 
@@ -285,9 +319,10 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
 
 ## Follow-ups for a real (non-prototype) implementation
 
-* Migrate the remaining C parsers (TLS, SMTP) and the Rust parsers (DNS,
-  HTTP/2, ...) to the tx API, then retire the legacy container. (SMB PDU
-  frames are migrated; SMB NBSS/hdr/data frames are not.)
+* Migrate the remaining C parsers (SMTP) and the Rust parsers (DNS, HTTP/2,
+  ...) to the tx API, then retire the legacy container. (SMB PDU and TLS PDU
+  frames are migrated; SMB NBSS/hdr/data and TLS hdr/data/alert/heartbeat
+  frames are not.)
 * Decide the model for protocols where frames and txs are not 1:1 (TLS
   records vs handshake txs; HTTP/2 frames vs request/response txs).
 * Revisit the "no mixing frame and non-frame keywords" restriction
