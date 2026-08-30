@@ -105,6 +105,15 @@ Frame *AppLayerFrameNewByPointer(Flow *f, const StreamSlice *stream_slice,
         const uint8_t *frame_start, const int64_t len, int dir, uint8_t frame_type);
 Frame *SCAppLayerFrameNewByRelativeOffset(Flow *f, const void *stream_slice,
         const uint32_t frame_start_rel, const int64_t len, int dir, uint8_t frame_type);
+
+/** tx-child frame model (FFI): create a frame owned by the given tx, at a
+ *  relative offset from the start of the stream slice. The frame is stored
+ *  in the frames container owned by the tx and is freed with the tx.
+ *  \param close_progress tx progress state (in the frame's direction) at
+ *  which the frame is logically complete; 0 = not tied to a state. */
+Frame *SCAppLayerFrameNewInTxByRelativeOffset(Flow *f, const uint64_t tx_id,
+        const void *stream_slice, const uint32_t frame_start_rel, const int64_t len,
+        int dir, const uint8_t frame_type, const uint8_t close_progress);
 Frame *AppLayerFrameNewByAbsoluteOffset(Flow *f, const StreamSlice *stream_slice,
         const uint64_t frame_start, const int64_t len, int dir, uint8_t frame_type);
 

@@ -1917,6 +1917,14 @@ extern "C" {
     ) -> *mut Frame;
 }
 extern "C" {
+    #[doc = " tx-child frame model (FFI): create a frame owned by the given tx, at a\n  relative offset from the start of the stream slice. The frame is stored\n  in the frames container owned by the tx and is freed with the tx.\n  \\param close_progress tx progress state (in the frame's direction) at\n  which the frame is logically complete; 0 = not tied to a state."]
+    pub fn SCAppLayerFrameNewInTxByRelativeOffset(
+        f: *mut Flow, tx_id: u64, stream_slice: *const ::std::os::raw::c_void,
+        frame_start_rel: u32, len: i64, dir: ::std::os::raw::c_int, frame_type: u8,
+        close_progress: u8,
+    ) -> *mut Frame;
+}
+extern "C" {
     pub fn SCAppLayerFrameAddEventById(
         f: *const Flow, dir: ::std::os::raw::c_int, id: FrameId, e: u8,
     );
