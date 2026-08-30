@@ -177,6 +177,29 @@ in the frame's direction. Verified by the `smb1-frame-mix` and
 `smb2-frame-mix` suricata-verify tests (frame-only and mixed rules,
 request and response direction, with tx + frame attribution).
 
+A second-opinion review (code + security) of these commits verified the FFI
+signatures, the 0-based/1-based tx id convention, the offset math and the
+tx-child frame lifetime, and found the following (all verified in code):
+
+* the MPM fast-pattern fix only covers rules with content in a regular
+  *app* buffer plus a frame buffer; a mixed rule whose other content is
+  plain payload content, or whose app keywords have no content term, can
+  still end up with its fast pattern in a frame buffer and then never
+  becomes a candidate of the tx pass (frame-only candidate, skipped in
+  the frame pass) — follow-up,
+* the id-based frame APIs (`SCAppLayerFrame{AddEvent,SetLength,SetTxId}
+  ById`) resolve frames through the flow-level container only, so they
+  are silent no-ops for tx-child frames (e.g. the SMB anomaly-direction
+  `add_event`); frame events are not consumed by detection today, but
+  the API surface needs tx-container lookup — follow-up,
+* an SMB1 response that matches no existing tx and carries events creates
+  a fresh tx (`smb1_response_record_generic`); the response-side diff only
+  sees false->true flips of existing txs, so the PDU frame of such a record
+  stays in the legacy container (still detected by the frame pass, but not
+  tx-attributed) — POC gap,
+* an ANDX compound record can create several txs; the single PDU frame is
+  owned by the newest (request) / first flipped (response) tx only.
+
 ## POC: rules mixing frame and app-layer keywords
 
 On top of the tx-child data model, the "no mixing frame and non-frame
@@ -272,7 +295,20 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   pass.
 * Replace `Frame::inspect_progress` bookkeeping with tx progress where
   possible.
-* Regenerate Rust bindings with bindgen (`make update-bindings`). (done)
+* The Rust bindings for the tx-child frame API are hand-maintained
+  (`rust/sys/src/sys.rs`): the `FramesContainer` stub in there is not
+  bindgen output, and the `update-bindings` recipe still lacks the new
+  opaque type (`--allowlist-type`/`--opaque-type 'FramesContainer'`).
+  Run a real `make update-bindings` before promotion.
+* Extend the mixed-rule MPM fast-pattern fix to rules whose regular part
+  has no content in a non-frame buffer (plain payload content, or app
+  keywords without content terms), or make the tx pass admit them as
+  candidates another way.
+* Make the id-based frame APIs (`*ById`) look up tx-child frames (tx
+  containers), or replace the SMB anomaly-direction `add_event` call
+  sites with a direct (non-id) variant.
+* Close the attribution gap for responses that create a new tx (diff the
+  created-tx set on the response side too).
 * The generic `<proto>.stream` frame has no natural tx owner; keep it in a
   flow-level container or attach it to a synthetic flow-level tx.
 * Frame-only rules whose content is below the frame-MPM threshold become
