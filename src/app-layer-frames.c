@@ -732,6 +732,29 @@ Frame *SCAppLayerFrameNewByRelativeOffset(Flow *f, const void *ss, const uint32_
     return r;
 }
 
+/** \brief tx-child frame model (FFI): create a frame owned by a tx, using a
+ *  relative offset from the start of the stream slice.
+ */
+Frame *SCAppLayerFrameNewInTxByRelativeOffset(Flow *f, const uint64_t tx_id,
+        const void *ss, const uint32_t frame_start_rel, const int64_t len, int dir,
+        const uint8_t frame_type, const uint8_t close_progress)
+{
+    // need to hide StreamSlice argument
+    // as we cannot bindgen a C function with an argument whose type
+    // is defined in rust (at least before a suricata_core crate)
+    const StreamSlice *stream_slice = (const StreamSlice *)ss;
+    if (f->alstate == NULL)
+        return NULL;
+
+    const uint64_t frame_abs_offset = (uint64_t)frame_start_rel + stream_slice->offset;
+    Frame *r = AppLayerFrameNewInTxByAbsoluteOffset(
+            f, f->alstate, tx_id, stream_slice, frame_abs_offset, len, dir, frame_type);
+    if (r != NULL) {
+        r->close_progress = close_progress;
+    }
+    return r;
+}
+
 void AppLayerFrameDump(Flow *f)
 {
 #ifdef DEBUG
