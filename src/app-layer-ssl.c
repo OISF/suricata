@@ -2384,7 +2384,13 @@ static struct SSLDecoderResult SSLv2Decode(uint8_t direction, SSLState *ssl_stat
             return SSL_DECODER_ERROR(-1);
         }
 
-        AppLayerFrameNewByPointer(ssl_state->f, &stream_slice, input,
+        /* POC tx-child frame model: the PDU frame is owned by the (single)
+         * tx, so frame detection runs in the transaction pass. TLS has no
+         * per-record progress state, so the frame is not tied to a state
+         * (close_progress 0): it closes when the direction is complete. */
+        AppLayerFrameNewInTxByAbsoluteOffset(
+                ssl_state->f, ssl_state->f->alstate, 0, &stream_slice,
+                stream_slice.offset + (uint64_t)(input - stream_slice.input),
                 ssl_state->curr_connp->record_lengths_length + ssl_state->curr_connp->record_length,
                 direction, TLS_FRAME_SSLV2_PDU);
         SCLogDebug("record start: ssl2.pdu frame");
@@ -2604,9 +2610,16 @@ static struct SSLDecoderResult SSLv3Decode(uint8_t direction, SSLState *ssl_stat
             return SSL_DECODER_OK(parsed);
         }
 
-        /* pdu frame needs record length, so only create it when hdr fully parsed. */
-        AppLayerFrameNewByPointer(ssl_state->f, &stream_slice, input,
+        /* pdu frame needs record length, so only create it when hdr fully parsed.
+         * POC tx-child frame model: the PDU frame is owned by the (single) tx,
+         * so frame detection runs in the transaction pass. TLS has no
+         * per-record progress state, so the frame is not tied to a state
+         * (close_progress 0): it closes when the direction is complete. */
+        AppLayerFrameNewInTxByAbsoluteOffset(
+                ssl_state->f, ssl_state->f->alstate, 0, &stream_slice,
+                stream_slice.offset + (uint64_t)(input - stream_slice.input),
                 ssl_state->curr_connp->record_length + retval, direction, TLS_FRAME_PDU);
+        SCLogDebug("record start: tls.pdu frame");
         record_len = MIN(input_len - parsed, ssl_state->curr_connp->record_length);
         SCLogDebug(
                 "record_len %u (input_len %u, parsed %u, ssl_state->curr_connp->record_length %u)",
