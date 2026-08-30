@@ -93,10 +93,20 @@ owns the container.
    `tls13-draft28-frames`, `smb-eicar-file-frames` — protocols NOT migrated):
    `Frames::left_edge_rel` starts at 0 before the first prune/slide, and
    `GetLeftEdge()` combines the app edge with `MIN(app_le, raw_progress)`, so
-   a 0 return value means "do not slide". The new left-edge helper must return
-   the legacy container's value unconditionally (a container always exists for
-   TCP flows with frames) and must NOT treat 0 as "no frames → app progress";
-   only the no-container case maps to `STREAM_APP_PROGRESS`.
+   a 0 return value means "do not slide". The left edge is the minimum across
+   the legacy container and all tx containers with frames in the direction;
+   a container's 0 `left_edge_rel` ("no slide yet") is a valid value and must
+   NOT be treated as "no frames → app progress". The `STREAM_APP_PROGRESS`
+   fallback applies only when no container (legacy or tx-owned) has frames in
+   the direction: in a tx-child-only configuration (only tx-child frame rules
+   loaded, frame JSON output off) the legacy container never exists, and the
+   tx containers are what pin the stream data. `AppLayerTxFramesDetachToFlow`
+   creates the flow container on demand for the same reason. The tx-frames
+   direction arguments are the `STREAM_TOSERVER`/`STREAM_TOCLIENT` flags
+   (0x04/0x08); callers passing a 0/1 index silently select toclient for
+   both directions (found in review: the left-edge helper and
+   `AppLayerFlowHasTxFrames` passed 0/1, so toserver tx frames were never
+   pinned at all).
 2. **Half-migrated parser** (broke `http-gap-simple-frames`): migrating the
    response frame but not the request frame meant the request frame's `len`
    was never set (`AppLayerFrameGetByIdInTx` couldn't find it in the legacy
@@ -109,10 +119,63 @@ owns the container.
 ## Test results
 
 * `make`: clean build, no new warnings.
-* Unit tests: `src/suricata -u -l /tmp/ --fatal-unittests` → 2621 passed, 0
+* Unit tests: `src/suricata -u -l /tmp/ --fatal-unittests` → 2622 passed, 0
   failed (incl. the new test).
-* `suricata-verify` full suite: 2445 passed, 0 failed, 62 skipped — identical
-  to the pristine baseline.
+* `suricata-verify` full suite: 2448 passed, 0 failed, 62 skipped (baseline
+  2445 + the 3 new tests: `http-frame-mix`, `smb1-frame-mix`,
+  `smb2-frame-mix`).
+
+## POC: SMB PDU frames (SMB1 + SMB2)
+
+The SMB1 and SMB2 PDU frames are migrated to the tx-child model on top of
+the HTTP/1 reference parser. In the Rust parse loop the record is processed
+first (creating or updating the protocol's own tx), and the PDU frame is
+then created in the frames container of the tx that record created
+(request) or updated (response); a record matching no tx (e.g. READ/WRITE
+responses, which are not tx-bearing) keeps its PDU frame in the legacy
+container. NBSS/SMB header and data frames stay in the legacy container for
+now.
+
+The tx is identified by diffing a snapshot of `(id, request_done,
+response_done)` taken before the record function against the state
+afterwards, instead of re-implementing the protocol's tx matching
+(`frame_tx_id_from_diff`). Two bugs were found and fixed while getting this
+green:
+
+* **Attribution bug**: a lenient "find any tx matching the record header"
+  lookup attached PDU frames to txs the protocol never updates in the
+  frame's direction. A tx-child frame is only inspected while its tx is
+  inspected, and such a tx is skipped by the tx pass until it is freed, so
+  the frames were created but never detected. Attaching the frame to the
+  exact tx the record created/updated (the diff) fixes it.
+* **Mixed-rule candidate bug** (see the `detect-engine-mpm.c` commit):
+  when the longest content of a mixed rule lives in a frame buffer, the MPM
+  fast pattern (and with it the rule's sid registration) is in a frame
+  buffer, so the rule becomes a frame-pass-only candidate — but the frame
+  pass skips mixed rules. The fast pattern of a rule that has content in
+  both a frame and a regular buffer is now chosen from a regular buffer;
+  the same filter applies to an explicit `fast_pattern` on a frame content
+  (it is skipped and the search for a fast pattern in a regular buffer
+  continues), so such a rule is not silently dead. The computation also
+  counts a *negated* content in a regular buffer; for a mixed rule whose
+  only positive content lives in a frame buffer the selection filter can
+  then skip every candidate list - the rule-load code now leaves such a
+  rule without an MPM (a tx non-prefilter candidate, inspected on every
+  tx visit of the regular part's buffer direction) instead of hitting the
+  load-time `BUG_ON(count_final_sm_list == 0)`. Two more limitations of
+  that path (POC, pre-promotion): the frame part is only checked on
+  visits of the regular part's direction, so a mixed rule whose frame
+  lives in the other direction stays a non-matching candidate (same-
+  direction mixing is the supported case); and the non-prefilter builder
+  stops at the first frame buffer, so a mixed rule with no MPM only gets
+  its tx registration from the app buffers listed before the first frame
+  keyword - with none of those it is not a tx candidate at all.
+
+The PDU frame's `close_progress` is the tx's per-direction done flag (SMB
+progress is a simple 0/1 done flag), so the frame closes when the tx is done
+in the frame's direction. Verified by the `smb1-frame-mix` and
+`smb2-frame-mix` suricata-verify tests (frame-only and mixed rules,
+request and response direction, with tx + frame attribution).
 
 ## POC: rules mixing frame and app-layer keywords
 
@@ -199,8 +262,9 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
 
 ## Follow-ups for a real (non-prototype) implementation
 
-* Migrate the remaining C parsers (TLS, SMTP) and the Rust parsers (SMB, DNS,
-  HTTP/2, ...) to the tx API, then retire the legacy container.
+* Migrate the remaining C parsers (TLS, SMTP) and the Rust parsers (DNS,
+  HTTP/2, ...) to the tx API, then retire the legacy container. (SMB PDU
+  frames are migrated; SMB NBSS/hdr/data frames are not.)
 * Decide the model for protocols where frames and txs are not 1:1 (TLS
   records vs handshake txs; HTTP/2 frames vs request/response txs).
 * Revisit the "no mixing frame and non-frame keywords" restriction
@@ -208,6 +272,11 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   pass.
 * Replace `Frame::inspect_progress` bookkeeping with tx progress where
   possible.
-* Regenerate Rust bindings with bindgen (`make update-bindings`).
+* Regenerate Rust bindings with bindgen (`make update-bindings`). (done)
 * The generic `<proto>.stream` frame has no natural tx owner; keep it in a
   flow-level container or attach it to a synthetic flow-level tx.
+* Frame-only rules whose content is below the frame-MPM threshold become
+  candidates via the regular prefilter's list; the tx-child frames pass
+  mirrors the legacy frame pass' candidate selection, but this deserves an
+  explicit test (a cheap "targets this frame type" prefilter would make it
+  robust).
