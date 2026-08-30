@@ -84,6 +84,12 @@ pub enum SMBFrameType {
 pub const MIN_REC_SIZE: u16 = 32 + 4; // SMB hdr + nbss hdr
 pub const SMB_CONFIG_DEFAULT_STREAM_DEPTH: u32 = 0;
 
+/// tx-child frame model (POC): the tx progress state (in the frame's
+/// direction) at which a tx-owned PDU frame is logically complete. SMB
+/// progress is a simple done flag per direction (smb_tx_get_alstate_progress):
+/// 0 = in progress, 1 = done.
+const SMB_TX_PROGRESS_DONE: u8 = 1;
+
 pub static mut SMB_CFG_MAX_READ_SIZE: u32 = 16777216;
 pub static mut SMB_CFG_MAX_READ_QUEUE_SIZE: u32 = 67108864;
 pub static mut SMB_CFG_MAX_READ_QUEUE_CNT: u32 = 64;
@@ -1001,6 +1007,48 @@ impl SMBState {
         return None;
     }
 
+    /// tx-child frame model (POC): from the before/after tx snapshots, find
+    /// the C-side (0-based) tx id this record created (request) or updated
+    /// (response).
+    ///
+    /// The record functions use the protocol's own tx matching (new tx for
+    /// a request, hdr-key matched existing tx for a response). The PDU
+    /// frame must be attached to exactly that tx: a frame attached to a tx
+    /// the protocol does not update in the frame's direction is never
+    /// inspected by the tx pass (the tx is skipped until it is freed), so
+    /// frame detection would silently miss it. `before` is a snapshot of
+    /// (id, request_done, response_done) taken before the record function
+    /// ran; both it and self.transactions are in id order.
+
+    pub fn frame_tx_id_from_diff(
+        &self, before: &[(u64, bool, bool)], is_request: bool,
+    ) -> Option<u64> {
+        if is_request {
+            // the record may have created a new tx: it is the newest one
+            let mut bi = before.len();
+            for t in self.transactions.iter().rev() {
+                while bi > 0 && before[bi - 1].0 > t.id {
+                    bi -= 1;
+                }
+                if !(bi > 0 && before[bi - 1].0 == t.id) {
+                    return Some(t.id - 1);
+                }
+            }
+            return None;
+        }
+        // response: an existing tx got response_done set
+        let mut bi = 0;
+        for t in self.transactions.iter() {
+            while bi < before.len() && before[bi].0 < t.id {
+                bi += 1;
+            }
+            if bi < before.len() && before[bi].0 == t.id && !before[bi].2 && t.response_done {
+                return Some(t.id - 1);
+            }
+        }
+        None
+    }
+
     pub fn new_negotiate_tx(&mut self, smb_ver: u8) -> Option<&mut SMBTransaction> {
         let mut tx = self.new_tx()?;
         if smb_ver == 1 {
@@ -1289,6 +1337,26 @@ impl SMBState {
         SCLogDebug!("SMB PDU frame {:?}", smb_pdu);
         smb_pdu
     }
+
+    /// tx-child frame model (POC): SMB1 PDU frame owned by the tx of the
+    /// record it belongs to. The frame closes once the tx's progress in the
+    /// frame's direction is done (SMB progress is a simple done flag: 0/1).
+    fn add_smb1_pdu_frame_in_tx(
+        &mut self, flow: *mut Flow, stream_slice: &StreamSlice, input: &[u8], nbss_len: i64,
+        tx_id: u64,
+    ) -> Option<Frame> {
+        let smb_pdu = Frame::new_in_tx(
+            flow,
+            stream_slice,
+            input,
+            nbss_len,
+            SMBFrameType::SMB1Pdu as u8,
+            tx_id,
+            SMB_TX_PROGRESS_DONE,
+        );
+        SCLogDebug!("SMB PDU frame (tx {}) {:?}", tx_id, smb_pdu);
+        smb_pdu
+    }
     fn add_smb1_ts_hdr_data_frames(
         &mut self, flow: *mut Flow, stream_slice: &StreamSlice, input: &[u8], nbss_len: i64,
     ) {
@@ -1326,6 +1394,26 @@ impl SMBState {
             None,
         );
         SCLogDebug!("SMBv2 PDU frame {:?}", smb_pdu);
+        smb_pdu
+    }
+
+    /// tx-child frame model (POC): SMB2 PDU frame owned by the tx of the
+    /// record it belongs to. The frame closes once the tx's progress in the
+    /// frame's direction is done (SMB progress is a simple done flag: 0/1).
+    fn add_smb2_pdu_frame_in_tx(
+        &mut self, flow: *mut Flow, stream_slice: &StreamSlice, input: &[u8], nbss_len: i64,
+        tx_id: u64,
+    ) -> Option<Frame> {
+        let smb_pdu = Frame::new_in_tx(
+            flow,
+            stream_slice,
+            input,
+            nbss_len,
+            SMBFrameType::SMB2Pdu as u8,
+            tx_id,
+            SMB_TX_PROGRESS_DONE,
+        );
+        SCLogDebug!("SMB2 PDU frame (tx {}) {:?}", tx_id, smb_pdu);
         smb_pdu
     }
     fn add_smb2_ts_hdr_data_frames(
@@ -1618,21 +1706,44 @@ impl SMBState {
                                     SCLogDebug!("SMBv1 record");
                                     match parse_smb_record(nbss_hdr.data) {
                                         Ok((_, ref smb_record)) => {
-                                            let pdu_frame = self.add_smb1_ts_pdu_frame(
-                                                flow,
-                                                stream_slice,
-                                                nbss_hdr.data,
-                                                nbss_hdr.length as i64,
+                                            let tx_snapshot: Vec<(u64, bool, bool)> = self
+                                                .transactions
+                                                .iter()
+                                                .map(|t| (t.id, t.request_done, t.response_done))
+                                                .collect();
+                                            if smb_record.is_request() {
+                                                smb1_request_record(self, smb_record);
+                                            }
+                                            /* POC tx-child frame model: if the record has a
+                                             * tx, create the PDU frame owned by that tx
+                                             * (frame detection runs in the tx pass);
+                                             * otherwise keep it in the legacy container. */
+                                            let tx_id = self.frame_tx_id_from_diff(
+                                                &tx_snapshot,
+                                                smb_record.is_request(),
                                             );
+                                            let pdu_frame = match tx_id {
+                                                Some(tx_id) => self.add_smb1_pdu_frame_in_tx(
+                                                    flow,
+                                                    stream_slice,
+                                                    nbss_hdr.data,
+                                                    nbss_hdr.length as i64,
+                                                    tx_id,
+                                                ),
+                                                None => self.add_smb1_ts_pdu_frame(
+                                                    flow,
+                                                    stream_slice,
+                                                    nbss_hdr.data,
+                                                    nbss_hdr.length as i64,
+                                                ),
+                                            };
                                             self.add_smb1_ts_hdr_data_frames(
                                                 flow,
                                                 stream_slice,
                                                 nbss_hdr.data,
                                                 nbss_hdr.length as i64,
                                             );
-                                            if smb_record.is_request() {
-                                                smb1_request_record(self, smb_record);
-                                            } else {
+                                            if !smb_record.is_request() {
                                                 // If we received a response when expecting a request, set an event
                                                 // on the PDU frame instead of handling the response.
                                                 SCLogDebug!(
@@ -1664,12 +1775,38 @@ impl SMBState {
                                             Ok((nbss_data_rem, ref smb_record)) => {
                                                 let record_len =
                                                     (nbss_data.len() - nbss_data_rem.len()) as i64;
-                                                let pdu_frame = self.add_smb2_ts_pdu_frame(
-                                                    flow,
-                                                    stream_slice,
-                                                    nbss_data,
-                                                    record_len,
+                                                let tx_snapshot: Vec<(u64, bool, bool)> = self
+                                                    .transactions
+                                                    .iter()
+                                                    .map(|t| {
+                                                        (t.id, t.request_done, t.response_done)
+                                                    })
+                                                    .collect();
+                                                if smb_record.is_request() {
+                                                    smb2_request_record(self, smb_record);
+                                                }
+                                                /* POC tx-child frame model: if the record has a
+                                                 * tx, create the PDU frame owned by that tx;
+                                                 * otherwise keep it in the legacy container. */
+                                                let tx_id = self.frame_tx_id_from_diff(
+                                                    &tx_snapshot,
+                                                    smb_record.is_request(),
                                                 );
+                                                let pdu_frame = match tx_id {
+                                                    Some(tx_id) => self.add_smb2_pdu_frame_in_tx(
+                                                        flow,
+                                                        stream_slice,
+                                                        nbss_data,
+                                                        record_len,
+                                                        tx_id,
+                                                    ),
+                                                    None => self.add_smb2_ts_pdu_frame(
+                                                        flow,
+                                                        stream_slice,
+                                                        nbss_data,
+                                                        record_len,
+                                                    ),
+                                                };
                                                 self.add_smb2_ts_hdr_data_frames(
                                                     flow,
                                                     stream_slice,
@@ -1681,9 +1818,7 @@ impl SMBState {
                                                     "nbss_data_rem {}",
                                                     nbss_data_rem.len()
                                                 );
-                                                if smb_record.is_request() {
-                                                    smb2_request_record(self, smb_record);
-                                                } else {
+                                                if !smb_record.is_request() {
                                                     // If we received a response when expecting a request, set an event
                                                     // on the PDU frame instead of handling the response.
                                                     SCLogDebug!(
@@ -2177,23 +2312,45 @@ impl SMBState {
                                     SCLogDebug!("SMBv1 record");
                                     match parse_smb_record(nbss_hdr.data) {
                                         Ok((_, ref smb_record)) => {
-                                            let pdu_frame = self.add_smb1_tc_pdu_frame(
-                                                flow,
-                                                stream_slice,
-                                                nbss_hdr.data,
-                                                nbss_hdr.length as i64,
+                                            // see https://github.com/rust-lang/rust-clippy/issues/15158
+                                            #[allow(clippy::collapsible_else_if)]
+                                            let tx_snapshot: Vec<(u64, bool, bool)> = self
+                                                .transactions
+                                                .iter()
+                                                .map(|t| (t.id, t.request_done, t.response_done))
+                                                .collect();
+                                            if smb_record.is_response() {
+                                                smb1_response_record(self, smb_record);
+                                            }
+                                            /* POC tx-child frame model: if the record has a
+                                             * tx, create the PDU frame owned by that tx;
+                                             * otherwise keep it in the legacy container. */
+                                            let tx_id = self.frame_tx_id_from_diff(
+                                                &tx_snapshot,
+                                                smb_record.is_request(),
                                             );
+                                            let pdu_frame = match tx_id {
+                                                Some(tx_id) => self.add_smb1_pdu_frame_in_tx(
+                                                    flow,
+                                                    stream_slice,
+                                                    nbss_hdr.data,
+                                                    nbss_hdr.length as i64,
+                                                    tx_id,
+                                                ),
+                                                None => self.add_smb1_tc_pdu_frame(
+                                                    flow,
+                                                    stream_slice,
+                                                    nbss_hdr.data,
+                                                    nbss_hdr.length as i64,
+                                                ),
+                                            };
                                             self.add_smb1_tc_hdr_data_frames(
                                                 flow,
                                                 stream_slice,
                                                 nbss_hdr.data,
                                                 nbss_hdr.length as i64,
                                             );
-                                            // see https://github.com/rust-lang/rust-clippy/issues/15158
-                                            #[allow(clippy::collapsible_else_if)]
-                                            if smb_record.is_response() {
-                                                smb1_response_record(self, smb_record);
-                                            } else {
+                                            if !smb_record.is_response() {
                                                 SCLogDebug!(
                                                     "SMB1 request seen from server to client"
                                                 );
@@ -2219,12 +2376,38 @@ impl SMBState {
                                             Ok((nbss_data_rem, ref smb_record)) => {
                                                 let record_len =
                                                     (nbss_data.len() - nbss_data_rem.len()) as i64;
-                                                let pdu_frame = self.add_smb2_tc_pdu_frame(
-                                                    flow,
-                                                    stream_slice,
-                                                    nbss_data,
-                                                    record_len,
+                                                // see https://github.com/rust-lang/rust-clippy/issues/15158
+                                                #[allow(clippy::collapsible_else_if)]
+                                                let tx_snapshot: Vec<(u64, bool, bool)> = self
+                                                    .transactions
+                                                    .iter()
+                                                    .map(|t| (t.id, t.request_done, t.response_done))
+                                                    .collect();
+                                                if smb_record.is_response() {
+                                                    smb2_response_record(self, smb_record);
+                                                }
+                                                /* POC tx-child frame model: if the record has a
+                                                 * tx, create the PDU frame owned by that tx;
+                                                 * otherwise keep it in the legacy container. */
+                                                let tx_id = self.frame_tx_id_from_diff(
+                                                    &tx_snapshot,
+                                                    smb_record.is_request(),
                                                 );
+                                                let pdu_frame = match tx_id {
+                                                    Some(tx_id) => self.add_smb2_pdu_frame_in_tx(
+                                                        flow,
+                                                        stream_slice,
+                                                        nbss_data,
+                                                        record_len,
+                                                        tx_id,
+                                                    ),
+                                                    None => self.add_smb2_tc_pdu_frame(
+                                                        flow,
+                                                        stream_slice,
+                                                        nbss_data,
+                                                        record_len,
+                                                    ),
+                                                };
                                                 self.add_smb2_tc_hdr_data_frames(
                                                     flow,
                                                     stream_slice,
@@ -2232,11 +2415,7 @@ impl SMBState {
                                                     record_len,
                                                     smb_record.header_len as i64,
                                                 );
-                                                // see https://github.com/rust-lang/rust-clippy/issues/15158
-                                                #[allow(clippy::collapsible_else_if)]
-                                                if smb_record.is_response() {
-                                                    smb2_response_record(self, smb_record);
-                                                } else {
+                                                if !smb_record.is_response() {
                                                     SCLogDebug!(
                                                         "SMB2 request seen from server to client"
                                                     );
