@@ -1221,6 +1221,56 @@ void RetrieveFPForSig(const DetectEngineCtx *de_ctx, Signature *s)
             }
         }
     }
+    /* POC tx-child frame model: a rule mixing regular keywords with frame
+     * keywords is inspected in the transaction pass, where the frame part
+     * is evaluated too (DetectRunTxFramePart). The frame pass skips mixed
+     * rules, so the fast pattern must stay in a regular buffer: the rule's
+     * MPM sid is only registered for the fast pattern's buffer, and if that
+     * is a frame buffer the rule only becomes a candidate in the frame
+     * pass, where it is never inspected. Only fall back to a frame buffer
+     * when the rule has content in frame buffers only.
+     * s->app_inspect/s->frame_inspect and the hook are not populated yet at
+     * this stage, so use the rule's buffers: a frame buffer plus a regular
+     * app buffer means the rule mixes frame and regular keywords. */
+    bool have_frame_list = false;
+    bool have_app_list = false;
+    for (uint32_t x = 0; x < s->init_data->buffer_index; x++) {
+        const DetectBufferType *bt =
+                DetectEngineBufferTypeGetById(de_ctx, s->init_data->buffers[x].id);
+        if (bt == NULL)
+            continue;
+        if (bt->frame)
+            have_frame_list = true;
+        else if (!bt->packet)
+            have_app_list = true;
+    }
+    const bool mixed_frame_rule = have_frame_list && have_app_list;
+    /* does the rule have content (pos or neg) in a regular buffer where
+     * fast patterns are enabled? If so, the MPM can stay out of frame
+     * buffers (both for the auto selection below and for an explicit
+     * fast_pattern on a frame content). */
+    bool have_non_frame_list = false;
+    if (mixed_frame_rule) {
+        for (uint32_t x = 0; x < s->init_data->buffer_index; x++) {
+            const int l = s->init_data->buffers[x].id;
+            const DetectBufferType *bt = DetectEngineBufferTypeGetById(de_ctx, l);
+            if (bt == NULL || bt->frame ||
+                    !FastPatternSupportEnabledForSigMatchList(de_ctx, l))
+                continue;
+            for (SigMatch *sm = s->init_data->buffers[x].head; sm != NULL;
+                    sm = sm->next) {
+                if (sm->type == DETECT_ABSENT)
+                    break;
+                if (sm->type != DETECT_CONTENT)
+                    continue;
+                have_non_frame_list = true;
+                break;
+            }
+            if (have_non_frame_list)
+                break;
+        }
+    }
+
     for (uint32_t x = 0; x < s->init_data->buffer_index; x++) {
         const int list_id = s->init_data->buffers[x].id;
 
@@ -1242,6 +1292,16 @@ void RetrieveFPForSig(const DetectEngineCtx *de_ctx, Signature *s)
             const DetectContentData *cd = (DetectContentData *)sm->ctx;
             /* fast_pattern set in rule, so using this pattern */
             if ((cd->flags & DETECT_CONTENT_FAST_PATTERN)) {
+                /* POC tx-child frame model: a mixed rule whose MPM is in a
+                 * frame buffer is never inspected (the frame pass skips
+                 * mixed rules): skip the explicit fast_pattern on a frame
+                 * content and keep looking for a fast pattern in a regular
+                 * buffer. */
+                const DetectBufferType *bt =
+                        DetectEngineBufferTypeGetById(de_ctx, list_id);
+                if (mixed_frame_rule && have_non_frame_list &&
+                        bt != NULL && bt->frame)
+                    continue;
                 SetMpm(s, sm, list_id);
                 return;
             }
@@ -1290,6 +1350,14 @@ void RetrieveFPForSig(const DetectEngineCtx *de_ctx, Signature *s)
                 continue;
             if (curr_sm_list[tmp->list_id] == 0)
                 continue;
+            /* mixed rules: keep the fast pattern out of frame buffers so
+             * the rule becomes a candidate of the tx prefilter (see above) */
+            if (mixed_frame_rule && have_non_frame_list) {
+                const DetectBufferType *bt =
+                        DetectEngineBufferTypeGetById(de_ctx, tmp->list_id);
+                if (bt != NULL && bt->frame)
+                    continue;
+            }
             if (s->flags & SIG_FLAG_TXBOTHDIR) {
                 // prefer to choose a fast_pattern to server by default
                 if (DetectBufferToClient(de_ctx, tmp->list_id, s->alproto)) {
@@ -1312,6 +1380,14 @@ void RetrieveFPForSig(const DetectEngineCtx *de_ctx, Signature *s)
         // forced to pick a fast_pattern to client for tx bidir signature
         count_final_sm_list = count_txbidir_toclient_sm_list;
     }
+    /* POC tx-child frame model: a mixed rule whose only positive content
+     * lives in a frame buffer (any regular-buffer content is negated): the
+     * frame-buffer filter skipped every candidate list. Leave the rule
+     * without an MPM - it becomes a tx non-prefilter candidate, inspected
+     * on every tx visit: the intended path for a mixed rule with no fast
+     * pattern in a regular buffer. */
+    if (count_final_sm_list == 0 && mixed_frame_rule)
+        return;
     BUG_ON(count_final_sm_list == 0);
     SCLogDebug("count_final_sm_list %d skip_negated_content %d", count_final_sm_list,
             skip_negated_content);
