@@ -1001,17 +1001,45 @@ Frame *AppLayerFrameGetLastOpenByType(Flow *f, const int dir, const uint8_t fram
     FramesContainer *frames_container = AppLayerFramesGetContainer(f);
     SCLogDebug("get frame_type %" PRIu8 " direction %u/%s frames_container %p", frame_type, dir,
             dir == 0 ? "toserver" : "toclient", frames_container);
-    if (frames_container == NULL)
+    if (frames_container != NULL) {
+        const Frames *frames = dir == 0 ? &frames_container->toserver
+                                        : &frames_container->toclient;
+        Frame *frame = FrameGetLastOpenByType((Frames *)frames, frame_type);
+        if (frame != NULL)
+            return frame;
+    }
+
+    /* tx-child frame model: the open frame may be owned by a tx (e.g. an
+     * SMTP response or data frame whose line/body spans multiple packets).
+     * The tx scan returns the first open frame in ascending tx-id order,
+     * i.e. the oldest tx's frame: valid while at most one open frame per
+     * (direction, type) exists across live txs (parsers complete a frame
+     * before starting the next one). */
+    if (f->alstate == NULL || f->alproto == ALPROTO_UNKNOWN)
+        return NULL;
+    AppLayerGetTxIteratorFunc IterFunc = AppLayerGetTxIterator(f->proto, f->alproto);
+    if (IterFunc == NULL)
         return NULL;
 
-    Frames *frames;
-    if (dir == 0) {
-        frames = &frames_container->toserver;
-    } else {
-        frames = &frames_container->toclient;
+    const uint64_t total_txs = AppLayerParserGetTxCnt(f, f->alstate);
+    uint64_t tx_id_min = 0;
+    AppLayerGetTxIterState state = { 0 };
+    while (1) {
+        AppLayerGetTxIterTuple ires = IterFunc(
+                f->proto, f->alproto, f->alstate, tx_id_min, total_txs, &state);
+        if (ires.tx_ptr == NULL)
+            break;
+        tx_id_min = ires.tx_id + 1;
+
+        AppLayerTxData *txd = AppLayerParserGetTxData(f->proto, f->alproto, ires.tx_ptr);
+        if (txd == NULL || txd->frames == NULL)
+            continue;
+        const Frames *frames = dir == 0 ? &txd->frames->toserver : &txd->frames->toclient;
+        Frame *frame = FrameGetLastOpenByType((Frames *)frames, frame_type);
+        if (frame != NULL)
+            return frame;
     }
-    SCLogDebug("frames %p", frames);
-    return FrameGetLastOpenByType(frames, frame_type);
+    return NULL;
 }
 
 FrameState FrameGetState(const Frame *frame, const uint8_t progress_state)
