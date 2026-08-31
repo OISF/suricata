@@ -694,11 +694,24 @@ static AppLayerResult SMTPGetLine(Flow *f, StreamSlice *slice, SMTPState *state,
             /* can't set tx id before (possibly) creating it */
 
         } else if (direction == 1) {
-            frame = AppLayerFrameNewByPointer(
-                    f, slice, input->buf + input->consumed, -1, 1, SMTP_FRAME_RESPONSE_LINE);
+            /* POC tx-child frame model: the reply belongs to a tx
+             * (SMTPGetReplyTx); when known, the frame is created in that
+             * tx's frames container and frame detection runs in the
+             * transaction pass. */
             SMTPTransaction *reply_tx = SMTPGetReplyTx(state);
-            if (frame != NULL && reply_tx != NULL) {
-                AppLayerFrameSetTxId(frame, reply_tx->tx_id);
+            if (reply_tx != NULL) {
+                frame = AppLayerFrameNewInTxByAbsoluteOffset(
+                        f, f->alstate, reply_tx->tx_id, slice,
+                        slice->offset + (uint64_t)(input->buf + input->consumed - slice->input),
+                        -1, 1, SMTP_FRAME_RESPONSE_LINE);
+                if (frame != NULL) {
+                    /* the response is complete once the tx progress has
+                     * reached response complete */
+                    frame->close_progress = SMTP_RESPONSE_COMPLETE;
+                }
+            } else {
+                frame = AppLayerFrameNewByPointer(
+                        f, slice, input->buf + input->consumed, -1, 1, SMTP_FRAME_RESPONSE_LINE);
             }
         }
     }
@@ -1473,12 +1486,19 @@ static int SMTPProcessRequest(
             }
             state->curr_tx->is_data = true;
 
-            Frame *data_frame = AppLayerFrameNewByPointer(
-                    f, slice, input->buf + input->consumed, -1, 0, SMTP_FRAME_DATA);
+            /* POC tx-child frame model: the DATA body belongs to the
+             * current tx; the frame is created in that tx's frames
+             * container and frame detection runs in the transaction
+             * pass. */
+            Frame *data_frame = AppLayerFrameNewInTxByAbsoluteOffset(
+                    f, f->alstate, state->curr_tx->tx_id, slice,
+                    slice->offset + (uint64_t)(input->buf + input->consumed - slice->input),
+                    -1, 0, SMTP_FRAME_DATA);
             if (data_frame == NULL) {
                 SCLogDebug("data_frame %p - no data frame set up", data_frame);
             } else {
-                AppLayerFrameSetTxId(data_frame, state->curr_tx->tx_id);
+                /* the body is complete once the tx request is complete */
+                data_frame->close_progress = SMTP_REQUEST_COMPLETE;
             }
 
             /* Enter immediately data mode without waiting for server reply */
