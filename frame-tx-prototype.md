@@ -234,6 +234,75 @@ suricata-verify test (frame-only and mixed `tls.sni` rules, with negatives),
 and the pre-existing `tls13-draft28-frames` test (frame-only `tls.pdu`
 rules, frame events) still passes with the frames in the tx container.
 
+## POC: SMTP frames (data + response_line)
+
+The SMTP parser migrates the `data` (message body) and `response_line`
+frames to the tx-child model; `command_line` frames stay in the legacy flow
+container (the frame is created when the line starts, before the owning
+transaction exists, and re-ordering the parser to fix that is out of scope
+for the POC).
+
+- `response_line`: created in the reply tx's frames container
+  (`AppLayerFrameNewInTxByAbsoluteOffset` with the tx from
+  `SMTPGetReplyTx`); falls back to the flow container when the reply has no
+  tx (e.g. the 220 banner before any transaction). `close_progress` is set
+  to `SMTP_RESPONSE_COMPLETE`: a response line is complete once the tx
+  progress has reached response complete.
+- `data`: created in the current tx's frames container at the `DATA`
+  command; `close_progress` is set to `SMTP_REQUEST_COMPLETE` (the body is
+  complete once the request is complete). The frame stays open (`len -1`)
+  while the body arrives and its length is finalized when DATA mode ends.
+
+Two infrastructure changes were needed:
+
+1. **Open-frame lookup across the tx containers.**
+   `AppLayerFrameGetLastOpenByType()` now also searches the frames
+   containers of the live transactions (after the flow container), so a
+   multi-packet line/body can find and update the already-open tx-child
+   frame instead of creating a duplicate.
+2. **Frame pass for txs skipped for rule inspection.** A frame can
+   complete without the owning tx being updated in the current packet's
+   direction (the record-based parser can deliver a deferred record of the
+   opposite direction while parsing a packet; the 354 reply of a pipelined
+   SMTP flow completes while a body packet of the other direction is
+   processed). The tx pass only visits txs that were updated in the
+   packet, so such frames would be pruned before the tx is visited again
+   and never inspected. `DetectRunTx` now runs the frame pass
+   (`DetectRunTxFrames`) for a tx even when the tx itself is skipped for
+   rule inspection, mirroring the legacy frame pass, which inspects all
+   frames on every app-layer updated packet.
+
+A third fix came from the frame JSON logging:
+
+3. **Re-parent frames of a freed tx.** A tx can be freed in the same packet
+   in which its last frame completed (the final SMTP reply completing the
+   response side of a pipelined BDAT transaction). Frame detection had
+   already run in the tx pass, but the frame JSON logging and any later
+   frame-pass visit happen after the tx is gone, and the frames die with
+   the tx. The framework (`AppLayerParserTransactionsCleanup`) now moves
+   the tx's remaining frames into the flow frame container
+   (`AppLayerTxFramesDetachToFlow()`) right before the tx is freed, keeping
+   the frame id and tx_id association, so the frame events are not lost.
+   The frames are pruned from the flow container as usual once their
+   stream data has been consumed. The source containers are cleared after
+   the copy (the flow container copies own the frames from now on): for
+   TLS the single tx lives until flow teardown, and leaving the originals
+   would make the frames reachable from both containers - an unfinished
+   frame would be inspected and logged twice once it completes.
+
+Mixed rules in SMTP are same-direction (toserver): the SMTP keywords
+(`smtp.mail_from`, `smtp.mail_to`, `smtp.rcpt_to`, ...) are registered with
+TOSERVER MPM engines, so a rule is only a candidate in the toserver
+direction and the frame part can only match toserver frames (`smtp.data`).
+Cross-direction mixing (request keyword + response frame) is a POC
+limitation, as for the other protocols.
+
+Verified by the `smtp-frame-mix` suricata-verify test (mixed
+`smtp.mail_from` + `frame:smtp.data` rule, frame-only `response_line` and
+`data` rules, and value/frame-type mismatches as negatives), and by the
+pre-existing SMTP frame JSON tests (`smtp-bdat-*`, which pin the `tx_id`
+association of response frames of a transaction that is freed mid-flow).
+
 ## POC: rules mixing frame and app-layer keywords
 
 On top of the tx-child data model, the "no mixing frame and non-frame
@@ -319,10 +388,11 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
 
 ## Follow-ups for a real (non-prototype) implementation
 
-* Migrate the remaining C parsers (SMTP) and the Rust parsers (DNS, HTTP/2,
-  ...) to the tx API, then retire the legacy container. (SMB PDU and TLS PDU
-  frames are migrated; SMB NBSS/hdr/data and TLS hdr/data/alert/heartbeat
-  frames are not.)
+* Migrate the remaining C parser frame types (SMTP command_line) and the
+  Rust parsers (DNS, HTTP/2, ...) to the tx API, then retire the legacy
+  container. (SMB PDU, TLS PDU and SMTP data/response_line frames are
+  migrated; SMTP command_line and SMB NBSS/hdr/data and TLS
+  hdr/data/alert/heartbeat frames are not.)
 * Decide the model for protocols where frames and txs are not 1:1 (TLS
   records vs handshake txs; HTTP/2 frames vs request/response txs).
 * Revisit the "no mixing frame and non-frame keywords" restriction
@@ -351,3 +421,40 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   mirrors the legacy frame pass' candidate selection, but this deserves an
   explicit test (a cheap "targets this frame type" prefilter would make it
   robust).
+* Add an explicit test for the frame pass of txs skipped for rule
+  inspection (`DetectRunTx`, the `tx_ptr == NULL` branch): no current SV
+  test exercises that path (verified by disabling the fix and re-running
+  the frame test suite - all pass), because today's C parsers update the
+  owning tx on the packets that grow its frames; the case the fix guards
+  (a frame needing inspection on a packet that updates no tx in the
+  frame's direction) needs a record-based parser timing, e.g. a pipelined
+  flow with out-of-order replies.
+* Integrate the frame part of mixed rules into the per-tx engine machinery
+  (frame engines as part of the mpm/app engine list for the regular tx
+  buffers) instead of the separate frame pass run alongside the tx loop;
+  the POC keeps the pass separate to mirror the legacy frame pass
+  semantics (candidate selection, per-frame inspection state) with minimal
+  change to the tx engine loop.
+* Pre-promotion: replace the re-inspect-from-frame-start revisit of the
+  mixed-rule frame part (O(n^2) over the frame while it stays open, e.g.
+  multi-MB HTTP response bodies) by hooking frame inspection into the
+  close_progress state machine (inspect a frame exactly when the tx
+  transitions to its close_progress).
+* Add unit-test coverage for the tx-child detection paths (DetectRunTxFrames,
+  the mixed-rule frame part, the frame pass for skipped txs); unit tests
+  cover frame creation, lookup and re-parenting (detach) today.
+* Add an SV repro with slide pressure (long flow, only tx-child frame rules
+  loaded, frame JSON output disabled) to pin the frame left-edge and
+  frame-id sequence behavior in that configuration.
+* FFI contract (decided): the tx-child frame creation API should pass the
+  tx pointer (or its `AppLayerTxData`) through the FFI instead of
+  re-resolving it via `AppLayerParserGetTx`: for Rust parsers the
+  re-resolution calls back into the parser state (smb_state_get_tx ->
+  get_tx_by_id(&mut self)) while parse() holds its &mut self (see the NOTE
+  in app-layer-frames.c).
+* Warn (or reject) at load time mixed rules that target frame types that
+  still live in the legacy container (tls.data, smb*.hdr,
+  smtp.command_line, http1.stream): they are accepted today but can never
+  match (the SV tests pin this as a negative).
+* Create a Redmine ticket before any upstream submission (none referenced
+  for this inliniac POC).
