@@ -1124,6 +1124,11 @@ void AppLayerParserTransactionsCleanup(Flow *f, const uint8_t pkt_dir)
         }
 
         /* if we are here, the tx can be freed. */
+        /* tx-child frame model: re-parent the tx's frames to the flow
+         * frame container before the tx (and its frames container) is
+         * freed, so frame events are not lost. */
+        if (txd->frames != NULL)
+            AppLayerTxFramesDetachToFlow(f, txd);
         p->StateTransactionFree(alstate, i);
         SCLogDebug("%p/%"PRIu64" freed", tx, i);
 
