@@ -1217,6 +1217,54 @@ static void TxFramesFreeAll(Flow *f)
     }
 }
 
+/** \brief tx-child frame model: move the frames of a freed tx into the
+ *  flow-level frame container.
+ *
+ *  A tx can be freed in the same packet in which its last frame completed
+ *  (e.g. the final SMTP reply completing the response side). Frame
+ *  detection has already run in the tx pass, but the frame JSON logging
+ *  and any later frame-pass visit happen after the tx is gone. Re-parenting
+ *  the frames to the flow container (keeping their frame id and tx_id
+ *  association) keeps them visible so the frame events are not lost. The
+ *  frames are pruned from the flow container as usual once their stream
+ *  data has been consumed.
+ *  The flow container is created on demand: in a tx-child-only
+ *  configuration (only tx-child frame rules loaded, no frame JSON output)
+ *  it may not exist yet.
+ *  The source containers are cleared after copying: the flow container
+ *  copies own the frames from now on. For parsers whose tx is freed right
+ *  after (HTP/SMTP/SMB) this is a no-op, but for TLS the single tx lives
+ *  until flow teardown; leaving the originals would make the frames
+ *  reachable from both containers (double inspection/logging once an
+ *  unfinished frame completes).
+ */
+void AppLayerTxFramesDetachToFlow(Flow *f, const AppLayerTxData *txd)
+{
+    if (f == NULL || txd == NULL || txd->frames == NULL ||
+            f->proto != IPPROTO_TCP)
+        return;
+    FramesContainer *fc = AppLayerFramesSetupContainer(f);
+    if (fc == NULL)
+        return;
+
+    for (int dir = 0; dir < 2; dir++) {
+        const Frames *src = dir == 0 ? &txd->frames->toserver : &txd->frames->toclient;
+        Frames *dst = dir == 0 ? &fc->toserver : &fc->toclient;
+        for (uint16_t i = 0; i < src->cnt; i++) {
+            Frame *frame = FrameGetByIndex((Frames *)src, i);
+            if (frame == NULL)
+                continue;
+            Frame *nf = FrameNewWithId(dst, frame->offset, frame->len, frame->id);
+            if (nf == NULL)
+                continue;
+            FrameCopy(nf, frame);
+            FrameDebug("detach_to_flow", dst, nf);
+        }
+    }
+    FramesClear((Frames *)&txd->frames->toserver);
+    FramesClear((Frames *)&txd->frames->toclient);
+}
+
 void FramesPrune(Flow *f, Packet *p)
 {
     if (f->proto == IPPROTO_TCP && f->protoctx == NULL)

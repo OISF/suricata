@@ -249,6 +249,88 @@ static int DetectFrameTestTxChild(void)
     PASS;
 }
 
+static int DetectFrameTestDetachToFlow(void)
+{
+    /* tx-child frame model: detaching a tx's frames to the flow container
+     * moves them: the source containers are cleared, so the frames are not
+     * reachable from both containers. */
+    /* DNS query over TCP: 2-byte length prefix + the query */
+    uint8_t buf[] = { 0x00, 0x12,
+                      0x38, 0x35, 0x6d, 0x00, 0x00, 0x01,
+                      0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                      0x00, 0x00, 0x6d, 0x00, 0x01, 0x00 };
+    Flow f;
+    TcpSession ssn = { 0 }; /* dummy stream state */
+    AppLayerParserState *parser = AppLayerParserStateAlloc();
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+
+    memset(&f, 0, sizeof(Flow));
+    FLOW_INITIALIZE(&f);
+    f.alparser = parser;
+    f.flags |= FLOW_IPV4;
+    f.proto = IPPROTO_TCP;
+    f.protomap = FlowGetProtoMapping(f.proto);
+    f.alproto = ALPROTO_DNS;
+    f.protoctx = &ssn;
+
+    /* parse a DNS query over TCP, this creates the DNS state and a tx */
+    int r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_DNS, STREAM_TOSERVER,
+                                buf, sizeof(buf));
+    FAIL_IF(r != 0);
+    FAIL_IF_NULL(f.alstate);
+
+    uint64_t tx_cnt = AppLayerParserGetTxCnt(&f, f.alstate);
+    FAIL_IF(tx_cnt < 1);
+
+    /* make sure the frame type is enabled for creation */
+    FrameConfigEnableAll();
+
+    /* the DNS-over-TCP parser may already have created legacy frames in
+     * the flow container: use the current count as a baseline */
+    FramesContainer *fc0 = AppLayerFramesGetContainer(&f);
+    const uint16_t base_ts = fc0 ? fc0->toserver.cnt : 0;
+
+    StreamSlice ss = {
+            .input = buf,
+            .input_len = sizeof(buf),
+            .offset = 0,
+            .flags = STREAM_TOSERVER,
+    };
+
+    /* create a frame owned by tx 0 */
+    Frame *frame = AppLayerFrameNewInTxByAbsoluteOffset(&f, f.alstate, 0, &ss, 0, 8, 0, 42);
+    FAIL_IF_NULL(frame);
+
+    /* the detach clears the source frame: remember its id */
+    const FrameId fid = frame->id;
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_DNS, f.alstate, 0);
+    FAIL_IF_NULL(tx);
+    AppLayerTxData *txd = AppLayerParserGetTxData(IPPROTO_TCP, ALPROTO_DNS, tx);
+    FAIL_IF_NULL(txd);
+    FAIL_IF(txd->frames->toserver.cnt != 1);
+
+    /* detach: the frame moves to the flow container, the source is cleared */
+    AppLayerTxFramesDetachToFlow(&f, txd);
+
+    FAIL_IF(txd->frames->toserver.cnt != 0);
+    FAIL_IF(txd->frames->toclient.cnt != 0);
+    FramesContainer *fc = AppLayerFramesGetContainer(&f);
+    FAIL_IF_NULL(fc);
+    FAIL_IF(fc->toserver.cnt != (base_ts + 1));
+    FAIL_IF(fc->toclient.cnt != 0);
+
+    /* the moved frame keeps its id, type and tx_id association */
+    Frame *moved = AppLayerFrameGetById(&f, 0, fid);
+    FAIL_IF_NULL(moved);
+    FAIL_IF(moved->type != 42);
+    FAIL_IF((moved->flags & FRAME_FLAG_TX_ID_SET) == 0);
+    FAIL_IF(moved->tx_id != 0);
+
+    AppLayerParserThreadCtxFree(alp_tctx);
+    FLOW_DESTROY(&f);
+    PASS;
+}
 
 static int DetectFrameTestMixedRules(void)
 {
@@ -289,6 +371,7 @@ static void DetectFrameRegisterTests(void)
 {
     UtRegisterTest("DetectFrameTestBadRules", DetectFrameTestBadRules);
     UtRegisterTest("DetectFrameTestTxChild", DetectFrameTestTxChild);
+    UtRegisterTest("DetectFrameTestDetachToFlow", DetectFrameTestDetachToFlow);
     UtRegisterTest("DetectFrameTestMixedRules", DetectFrameTestMixedRules);
 }
 #endif

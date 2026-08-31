@@ -126,6 +126,16 @@ Frame *AppLayerFrameGetByIdInTx(const Flow *f, void *alstate, const uint64_t tx_
         const int dir, const FrameId frame_id);
 void AppLayerFrameDump(Flow *f);
 
+/**
+ * \brief tx-child frame model: move the frames of a freed transaction
+ *  into the flow-level frame container.
+ *
+ *  Called from the framework right before the tx is freed, so frames of a
+ *  tx freed in the same packet as their completion stay visible to frame
+ *  JSON logging and to the frame pass.
+ */
+void AppLayerTxFramesDetachToFlow(Flow *f, const AppLayerTxData *txd);
+
 Frame *FrameGetByIndex(Frames *frames, const uint32_t idx);
 Frame *FrameGetById(Frames *frames, const int64_t id);
 Frame *FrameGetLastOpenByType(Frames *frames, const uint8_t frame_type);
