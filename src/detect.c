@@ -2864,6 +2864,39 @@ static void DetectRunTx(ThreadVars *tv,
         if (tx.tx_ptr == NULL) {
             SCLogDebug("%p/%"PRIu64" no transaction to inspect",
                     tx.tx_ptr, tx_id_min);
+            /* tx-child frame model: the tx may be skipped for rule
+             * inspection (not updated in this packet's direction, not at
+             * its end state, no EOF), but its frames in this direction
+             * still need the same inspection frequency as the legacy
+             * frame pass, which inspects all frames on every app-layer
+             * updated packet: e.g. in SMTP the body packets of a DATA
+             * exchange do not update the owning tx in the toserver
+             * direction (the tx is updated on the commands), so the data
+             * frame grows on those packets while the tx is skipped - and
+             * in a record-based parser a deferred record of the opposite
+             * direction can complete a frame on a packet that updates no
+             * tx in the frame's direction. Run the frame pass for this
+             * tx's frames anyway, so such frames are not lost to pruning
+             * before the tx is visited again. */
+            if (sgh != NULL) {
+
+                AppLayerTxData *txd = AppLayerParserGetTxData(ipproto, alproto, ires.tx_ptr);
+                if (txd != NULL && txd->frames != NULL) {
+                    DetectTransaction ftx = {
+                        .tx_ptr = ires.tx_ptr,
+                        .tx_id = ires.tx_id,
+                        .tx_data_ptr = (struct AppLayerTxData *)txd,
+                        .tx_type = txd->tx_type,
+                    };
+                    det_ctx->tx_id = ires.tx_id;
+                    det_ctx->tx_id_set = true;
+                    det_ctx->p = p;
+                    DetectRunTxFrames(tv, de_ctx, det_ctx, sgh, p, f, flow_flags, &ftx);
+                    det_ctx->tx_id = 0;
+                    det_ctx->tx_id_set = false;
+                    det_ctx->p = NULL;
+                }
+            }
             last_tx_skipped = !ires.has_next;
             /* HTP and the generic Rust iterator leave their cursor where they
              * returned, so a one step floor returns it once per id below it */
