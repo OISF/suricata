@@ -46,7 +46,7 @@ impl QuicVersion {
     pub const Q046: QuicVersion = QuicVersion(0x51303436);
     pub const V2: QuicVersion = QuicVersion(0x6b3343cf);
 
-    fn is_gquic(&self) -> bool {
+    pub(super) fn is_gquic(&self) -> bool {
         *self == QuicVersion::Q043
             || *self == QuicVersion::Q044
             || *self == QuicVersion::Q045
