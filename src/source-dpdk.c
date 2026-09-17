@@ -1018,9 +1018,8 @@ static TmEcode ReceiveDPDKLoop(ThreadVars *tv, void *data, void *slot)
             }
 
             if (TmThreadsSlotProcessPkt(ptv->tv, ptv->slot, p) != TM_ECODE_OK) {
-                TmqhOutputPacketpool(ptv->tv, p);
-                DPDKFreeMbufArray(ptv->received_mbufs, nb_rx - i - 1, i + 1);
-                SCReturnInt(EXIT_FAILURE);
+                DPDKFreeMbufArray(ptv->received_mbufs, nb_rx, i + 1);
+                SCReturnInt(TM_ECODE_FAILED);
             }
         }
 
