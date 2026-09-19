@@ -220,7 +220,7 @@ pub struct InspectionBuffer {
     pub inspect_offset: u64,
     #[doc = "< size of active data. See to ::len or ::orig_len"]
     pub inspect_len: u32,
-    #[doc = "< is initialized. ::inspect might be NULL if transform lead to 0 size"]
+    #[doc = "< is initialized. ::inspect might be NULL if transform lead to 0 size.\n   Doubles as set-flag: queued at most once on to_clear_queue."]
     pub initialized: bool,
     #[doc = "< DETECT_CI_FLAGS_* for use with DetectEngineContentInspection"]
     pub flags: u8,

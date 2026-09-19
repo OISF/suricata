@@ -37,6 +37,9 @@
 #include "app-layer-htp.h"
 
 #include "detect-parse.h"
+#ifdef UNITTESTS
+#include "detect-engine-inspect-buffer.h"
+#endif
 #include "detect-engine-sigorder.h"
 
 #include "detect-engine-build.h"
@@ -5483,5 +5486,6 @@ void DetectEngineRegisterTests(void)
     UtRegisterTest("DetectEngineTest04", DetectEngineTest04);
     UtRegisterTest("DetectEngineTest08", DetectEngineTest08);
     UtRegisterTest("DetectEngineTest09", DetectEngineTest09);
+    DetectEngineInspectBufferRegisterTests();
 #endif
 }
