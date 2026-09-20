@@ -1351,8 +1351,7 @@ void *DetectGetInnerTx(void *tx_ptr, AppProto alproto, AppProto engine_alproto, 
  */
 static bool SigFrameTargets(const Signature *s, const uint8_t frame_type)
 {
-    for (const DetectEngineFrameInspectionEngine *e = s->frame_inspect;
-            e != NULL; e = e->next) {
+    for (const DetectEngineFrameInspectionEngine *e = s->frame_inspect; e != NULL; e = e->next) {
         if (e->type == frame_type)
             return true;
     }
@@ -1370,16 +1369,15 @@ static bool SigFrameTargets(const Signature *s, const uint8_t frame_type)
  *         final and the rule should be revisited).
  */
 static int64_t DetectRunTxFramePart(ThreadVars *tv, DetectEngineCtx *de_ctx,
-        DetectEngineThreadCtx *det_ctx, Packet *p, Flow *f,
-        const uint8_t flow_flags, const Signature *s, const DetectTransaction *tx,
-        bool *found, bool *any_open)
+        DetectEngineThreadCtx *det_ctx, Packet *p, Flow *f, const uint8_t flow_flags,
+        const Signature *s, const DetectTransaction *tx, bool *found, bool *any_open)
 {
     *found = false;
     *any_open = false;
     if (tx->tx_data_ptr == NULL || tx->tx_data_ptr->frames == NULL)
         return -1;
-    const Frames *frames = (flow_flags & STREAM_TOSERVER) ?
-            &tx->tx_data_ptr->frames->toserver : &tx->tx_data_ptr->frames->toclient;
+    const Frames *frames = (flow_flags & STREAM_TOSERVER) ? &tx->tx_data_ptr->frames->toserver
+                                                          : &tx->tx_data_ptr->frames->toclient;
     if (frames->cnt == 0)
         return -1;
 
@@ -1410,7 +1408,7 @@ static int64_t DetectRunTxFramePart(ThreadVars *tv, DetectEngineCtx *de_ctx,
             return frame->id;
         }
         if (!FrameIsClosed(frame, tx->tx_progress, tx->tx_end_state))
-            *any_open = true;   /* this targeted frame may still grow -> revisit */
+            *any_open = true; /* this targeted frame may still grow -> revisit */
     }
     return -1;
 }
@@ -1718,8 +1716,8 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
          * this tx doesn't evaluate the frame part. */
         bool regular_done = (total_matches > 0);
         if (!regular_done) {
-            for (const DetectEngineAppInspectionEngine *e = s->app_inspect;
-                    e != NULL; e = e->next) {
+            for (const DetectEngineAppInspectionEngine *e = s->app_inspect; e != NULL;
+                    e = e->next) {
                 if (inspect_flags & BIT_U32(e->id)) {
                     regular_done = true;
                     break;
@@ -1728,13 +1726,12 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
         }
         if (regular_done) {
             bool found = false, any_open = false;
-            const int64_t fid = DetectRunTxFramePart(tv, de_ctx, det_ctx, p, f, flow_flags,
-                    s, tx, &found, &any_open);
+            const int64_t fid = DetectRunTxFramePart(
+                    tv, de_ctx, det_ctx, p, f, flow_flags, s, tx, &found, &any_open);
             if (fid >= 0) {
                 det_ctx->frame_id = fid;
                 frame_matched = true;
-                TRACE_SID_TXS(s->id, tx,
-                        "MATCH (frame part on frame %" PRIi64 ")", fid);
+                TRACE_SID_TXS(s->id, tx, "MATCH (frame part on frame %" PRIi64 ")", fid);
             } else if (any_open || (!found && tx->tx_progress < tx->tx_end_state)) {
                 /* a targeted frame may still grow (any_open), or hasn't
                  * appeared yet while the tx is still open (found == false):
@@ -1745,8 +1742,7 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
                         "growing, or hasn't appeared yet)");
             } else {
                 inspect_flags |= DE_STATE_FLAG_SIG_CANT_MATCH;
-                TRACE_SID_TXS(s->id, tx,
-                        "regular part done, but frame part no match: no alert");
+                TRACE_SID_TXS(s->id, tx, "regular part done, but frame part no match: no alert");
             }
         }
     }
@@ -3358,8 +3354,7 @@ static void DetectRunFrameFrame(ThreadVars *tv, DetectEngineCtx *de_ctx,
                     s->id, id);
         }
     }
-    SCLogDebug("%p/%" PRIi64 " rules added from 'match' list: %u", frame, frame->id,
-            array_idx - x);
+    SCLogDebug("%p/%" PRIi64 " rules added from 'match' list: %u", frame, frame->id, array_idx - x);
     (void)x;
 
     /* run rules: inspect the match candidates */
@@ -3395,20 +3390,18 @@ static void DetectRunFrameFrame(ThreadVars *tv, DetectEngineCtx *de_ctx,
                 /* match */
                 DetectRunPostMatch(tv, det_ctx, p, s);
                 det_ctx->frame_id = frame->id;
-                SCLogDebug(
-                        "%p/%" PRIi64 " sig %u (%u) matched", frame, frame->id, s->id, s->iid);
+                SCLogDebug("%p/%" PRIi64 " sig %u (%u) matched", frame, frame->id, s->id, s->iid);
                 const uint8_t alert_flags =
                         (PACKET_ALERT_FLAG_STATE_MATCH | PACKET_ALERT_FLAG_FRAME);
                 if (tx != NULL) {
                     /* tx-child frame model: the frame is owned by this tx,
                      * attribute the alert to it directly. */
-                    AlertQueueAppendAppTx(det_ctx, s, p, tx->tx_id, tx->tx_type,
-                            alert_flags);
+                    AlertQueueAppendAppTx(det_ctx, s, p, tx->tx_id, tx->tx_type, alert_flags);
                 } else if (frame->flags & FRAME_FLAG_TX_ID_SET) {
                     const uint8_t ipproto = p->proto;
                     uint8_t sub_state = 0;
-                    void *tx_ptr = AppLayerParserGetTx(
-                            ipproto, alproto, p->flow->alstate, frame->tx_id);
+                    void *tx_ptr =
+                            AppLayerParserGetTx(ipproto, alproto, p->flow->alstate, frame->tx_id);
                     if (tx_ptr) {
                         AppLayerTxData *txd = AppLayerParserGetTxData(ipproto, alproto, tx_ptr);
                         sub_state = txd->tx_type;
@@ -3429,8 +3422,7 @@ static void DetectRunFrameFrame(ThreadVars *tv, DetectEngineCtx *de_ctx,
         frame->inspect_progress = det_ctx->frame_inspect_progress;
         SCLogDebug("frame->inspect_progress: %" PRIu64 " -> updated", frame->inspect_progress);
     } else {
-        SCLogDebug(
-                "frame->inspect_progress: %" PRIu64 " -> not updated", frame->inspect_progress);
+        SCLogDebug("frame->inspect_progress: %" PRIu64 " -> not updated", frame->inspect_progress);
     }
 
     SCLogDebug("%p/%" PRIi64 " rules inspected, running cleanup", frame, frame->id);

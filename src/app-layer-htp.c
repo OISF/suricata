@@ -1652,9 +1652,8 @@ static int HTPCallbackRequestStart(const htp_connp_t *connp, htp_tx_t *tx)
             (uint64_t)htp_conn_request_data_counter(hstate->conn));
     /* app-layer-frame-documentation tag start: frame registration http request */
     const uint64_t req_tx_id = HtpGetActiveRequestTxID(hstate);
-    Frame *frame = AppLayerFrameNewInTxByAbsoluteOffset(
-            hstate->f, hstate->f->alstate, req_tx_id, hstate->slice, consumed, -1, 0,
-            HTTP_FRAME_REQUEST);
+    Frame *frame = AppLayerFrameNewInTxByAbsoluteOffset(hstate->f, hstate->f->alstate, req_tx_id,
+            hstate->slice, consumed, -1, 0, HTTP_FRAME_REQUEST);
     if (frame) {
         SCLogDebug("frame %p/%" PRIi64, frame, frame->id);
         hstate->request_frame_id = frame->id;
@@ -1689,9 +1688,8 @@ static int HTPCallbackResponseStart(const htp_connp_t *connp, htp_tx_t *tx)
             (uint64_t)htp_conn_response_data_counter(hstate->conn));
 
     const uint64_t tx_id = HtpGetActiveResponseTxID(hstate);
-    Frame *frame = AppLayerFrameNewInTxByAbsoluteOffset(
-            hstate->f, hstate->f->alstate, tx_id, hstate->slice, consumed, -1, 1,
-            HTTP_FRAME_RESPONSE);
+    Frame *frame = AppLayerFrameNewInTxByAbsoluteOffset(hstate->f, hstate->f->alstate, tx_id,
+            hstate->slice, consumed, -1, 1, HTTP_FRAME_RESPONSE);
     if (frame) {
         SCLogDebug("frame %p/%" PRIi64, frame, frame->id);
         hstate->response_frame_id = frame->id;
@@ -1733,9 +1731,8 @@ static int HTPCallbackRequestComplete(const htp_connp_t *connp, htp_tx_t *tx)
 
     /* app-layer-frame-documentation tag start: updating frame->len */
     if (hstate->request_frame_id > 0) {
-        Frame *frame = AppLayerFrameGetByIdInTx(
-                hstate->f, hstate->f->alstate, hstate->request_frame_tx_id, 0,
-                hstate->request_frame_id);
+        Frame *frame = AppLayerFrameGetByIdInTx(hstate->f, hstate->f->alstate,
+                hstate->request_frame_tx_id, 0, hstate->request_frame_id);
         if (frame) {
             const uint64_t request_size = abs_right_edge - hstate->last_request_data_stamp;
 
@@ -1797,9 +1794,8 @@ static int HTPCallbackResponseComplete(const htp_connp_t *connp, htp_tx_t *tx)
             hstate->slice->offset + htp_connp_response_data_consumed(hstate->connp);
 
     if (hstate->response_frame_id > 0) {
-        Frame *frame = AppLayerFrameGetByIdInTx(
-                hstate->f, hstate->f->alstate, hstate->response_frame_tx_id, 1,
-                hstate->response_frame_id);
+        Frame *frame = AppLayerFrameGetByIdInTx(hstate->f, hstate->f->alstate,
+                hstate->response_frame_tx_id, 1, hstate->response_frame_id);
         if (frame) {
             const uint64_t response_size = abs_right_edge - hstate->last_response_data_stamp;
 

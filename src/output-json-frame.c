@@ -328,8 +328,7 @@ static void FrameJsonLogFrames(ThreadVars *tv, JsonFrameLogThread *aft, const Pa
         /* skip frame if threshold not yet reached, esp if frame length is
          * still unknown. */
         if (!eof && ((frame->len == -1) || (win < frame->len)) && win < 2500) {
-            SCLogDebug("frame id %" PRIi64 " len %" PRIi64 ", win %" PRIi64
-                       ", skipping logging",
+            SCLogDebug("frame id %" PRIi64 " len %" PRIi64 ", win %" PRIi64 ", skipping logging",
                     frame->id, frame->len, win);
             continue;
         }
@@ -338,8 +337,8 @@ static void FrameJsonLogFrames(ThreadVars *tv, JsonFrameLogThread *aft, const Pa
         JsonAddrInfo addr = json_addr_info_zero;
         JsonAddrInfoInit(p, LOG_DIR_PACKET, &addr, &aft->json_output_ctx->eve_ctx->cfg);
 
-        SCJsonBuilder *jb = CreateEveHeader(
-                p, LOG_DIR_PACKET, "frame", &addr, aft->json_output_ctx->eve_ctx);
+        SCJsonBuilder *jb =
+                CreateEveHeader(p, LOG_DIR_PACKET, "frame", &addr, aft->json_output_ctx->eve_ctx);
         if (unlikely(jb == NULL))
             return;
 
@@ -389,16 +388,15 @@ static int FrameJson(ThreadVars *tv, JsonFrameLogThread *aft, const Packet *p)
     SCLogDebug("eof %s", eof ? "true" : "false");
 
     if (frames_container != NULL) {
-        const Frames *frames = PKT_IS_TOSERVER(p) ? &frames_container->toserver
-                                                  : &frames_container->toclient;
+        const Frames *frames =
+                PKT_IS_TOSERVER(p) ? &frames_container->toserver : &frames_container->toclient;
         FrameJsonLogFrames(tv, aft, p, p->flow, frames, stream, eof);
     }
 
     /* tx-child frame model: frames owned by a tx */
     if (p->flow->alstate == NULL || p->flow->alproto == ALPROTO_UNKNOWN)
         return TM_ECODE_OK;
-    AppLayerGetTxIteratorFunc IterFunc =
-            AppLayerGetTxIterator(p->flow->proto, p->flow->alproto);
+    AppLayerGetTxIteratorFunc IterFunc = AppLayerGetTxIterator(p->flow->proto, p->flow->alproto);
     if (IterFunc == NULL)
         return TM_ECODE_OK;
 
@@ -406,8 +404,8 @@ static int FrameJson(ThreadVars *tv, JsonFrameLogThread *aft, const Packet *p)
     uint64_t tx_id_min = 0;
     AppLayerGetTxIterState state = { 0 };
     while (1) {
-        AppLayerGetTxIterTuple ires = IterFunc(p->flow->proto, p->flow->alproto,
-                p->flow->alstate, tx_id_min, total_txs, &state);
+        AppLayerGetTxIterTuple ires = IterFunc(
+                p->flow->proto, p->flow->alproto, p->flow->alstate, tx_id_min, total_txs, &state);
         if (ires.tx_ptr == NULL)
             break;
         tx_id_min = ires.tx_id + 1;
@@ -416,8 +414,7 @@ static int FrameJson(ThreadVars *tv, JsonFrameLogThread *aft, const Packet *p)
                 AppLayerParserGetTxData(p->flow->proto, p->flow->alproto, ires.tx_ptr);
         if (txd == NULL || txd->frames == NULL)
             continue;
-        const Frames *frames = PKT_IS_TOSERVER(p) ? &txd->frames->toserver
-                                                  : &txd->frames->toclient;
+        const Frames *frames = PKT_IS_TOSERVER(p) ? &txd->frames->toserver : &txd->frames->toclient;
         FrameJsonLogFrames(tv, aft, p, p->flow, frames, stream, eof);
     }
     return TM_ECODE_OK;

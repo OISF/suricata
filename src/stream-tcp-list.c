@@ -796,8 +796,7 @@ static inline uint64_t GetLeftEdgeForApp(Flow *f, TcpSession *ssn, TcpStream *st
      * frame JSON output) have no legacy frames container: the tx-owned
      * containers still pin stream data, so only fall back to the app
      * progress when no container with frames exists in the direction. */
-    if (AppLayerFramesGetContainer(f) == NULL &&
-            !AppLayerFlowHasTxFrames(f, dir))
+    if (AppLayerFramesGetContainer(f) == NULL && !AppLayerFlowHasTxFrames(f, dir))
         return STREAM_APP_PROGRESS(stream);
 
     /* legacy frames container + tx-owned frames (tx-child frame model):
@@ -805,11 +804,10 @@ static inline uint64_t GetLeftEdgeForApp(Flow *f, TcpSession *ssn, TcpStream *st
      * them. A value of 0 (before the first prune/slide update) is a valid
      * "no slide" value, like the pre-tx-child behavior. */
     const uint64_t o = AppLayerFramesGetLeftEdge(f, dir);
-    SCLogDebug("%s: frames left edge: %" PRIu64,
-            &ssn->client == stream ? "toserver" : "toclient", o);
+    SCLogDebug(
+            "%s: frames left edge: %" PRIu64, &ssn->client == stream ? "toserver" : "toclient", o);
     return o;
 }
-
 
 static inline uint64_t GetLeftEdge(Flow *f, TcpSession *ssn, TcpStream *stream)
 {

@@ -45,9 +45,9 @@ typedef int64_t FrameId;
  * has scanned, tracked by Frame::inspect_progress).
  */
 typedef enum FrameState_ {
-    FRAME_STATE_NEW = 0,      /**< just created / not yet inspected */
-    FRAME_STATE_IN_PROGRESS,  /**< may still grow: end unknown or data incomplete */
-    FRAME_STATE_CLOSED,       /**< complete: end known and all data present */
+    FRAME_STATE_NEW = 0,     /**< just created / not yet inspected */
+    FRAME_STATE_IN_PROGRESS, /**< may still grow: end unknown or data incomplete */
+    FRAME_STATE_CLOSED,      /**< complete: end known and all data present */
 } FrameState;
 
 enum {
@@ -112,18 +112,18 @@ Frame *SCAppLayerFrameNewByRelativeOffset(Flow *f, const void *stream_slice,
  *  \param close_progress tx progress state (in the frame's direction) at
  *  which the frame is logically complete; 0 = not tied to a state. */
 Frame *SCAppLayerFrameNewInTxByRelativeOffset(Flow *f, const uint64_t tx_id,
-        const void *stream_slice, const uint32_t frame_start_rel, const int64_t len,
-        int dir, const uint8_t frame_type, const uint8_t close_progress);
+        const void *stream_slice, const uint32_t frame_start_rel, const int64_t len, int dir,
+        const uint8_t frame_type, const uint8_t close_progress);
 Frame *AppLayerFrameNewByAbsoluteOffset(Flow *f, const StreamSlice *stream_slice,
         const uint64_t frame_start, const int64_t len, int dir, uint8_t frame_type);
 
 /** tx-child frame model: frames owned by a transaction. The frame is stored
  *  in the frames container owned by the tx and is freed with the tx. */
 Frame *AppLayerFrameNewInTxByAbsoluteOffset(Flow *f, void *alstate, const uint64_t tx_id,
-        const StreamSlice *stream_slice, const uint64_t frame_start, const int64_t len,
-        int dir, uint8_t frame_type);
-Frame *AppLayerFrameGetByIdInTx(const Flow *f, void *alstate, const uint64_t tx_id,
-        const int dir, const FrameId frame_id);
+        const StreamSlice *stream_slice, const uint64_t frame_start, const int64_t len, int dir,
+        uint8_t frame_type);
+Frame *AppLayerFrameGetByIdInTx(
+        const Flow *f, void *alstate, const uint64_t tx_id, const int dir, const FrameId frame_id);
 void AppLayerFrameDump(Flow *f);
 
 /**
@@ -173,8 +173,7 @@ FrameState FrameGetState(const Frame *frame, const uint8_t progress_state);
  * from the byte-level "done" the pruner uses to free pinned stream data and
  * from the inspection axis (Frame::inspect_progress).
  */
-bool FrameIsClosed(const Frame *frame, const uint8_t tx_progress,
-        const uint8_t tx_end_state);
+bool FrameIsClosed(const Frame *frame, const uint8_t tx_progress, const uint8_t tx_end_state);
 
 Frame *AppLayerFrameGetById(const Flow *f, const int direction, const FrameId frame_id);
 Frame *AppLayerFrameGetLastOpenByType(Flow *f, const int direction, const uint8_t frame_type);
