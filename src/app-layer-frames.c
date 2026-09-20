@@ -447,8 +447,8 @@ typedef void (*TxFramesDirFunc)(void *user, Frames *frames);
 
 static void TxFramesForEach(Flow *f, const uint8_t direction, TxFramesDirFunc func, void *user)
 {
-    if (f->proto != IPPROTO_TCP || f->protoctx == NULL ||
-            f->alstate == NULL || f->alproto == ALPROTO_UNKNOWN)
+    if (f->proto != IPPROTO_TCP || f->protoctx == NULL || f->alstate == NULL ||
+            f->alproto == ALPROTO_UNKNOWN)
         return;
     AppLayerGetTxIteratorFunc IterFunc = AppLayerGetTxIterator(f->proto, f->alproto);
     if (IterFunc == NULL)
@@ -458,8 +458,8 @@ static void TxFramesForEach(Flow *f, const uint8_t direction, TxFramesDirFunc fu
     uint64_t tx_id_min = 0;
     AppLayerGetTxIterState state = { 0 };
     while (1) {
-        AppLayerGetTxIterTuple ires = IterFunc(f->proto, f->alproto, f->alstate,
-                tx_id_min, total_txs, &state);
+        AppLayerGetTxIterTuple ires =
+                IterFunc(f->proto, f->alproto, f->alstate, tx_id_min, total_txs, &state);
         if (ires.tx_ptr == NULL)
             break;
         tx_id_min = ires.tx_id + 1;
@@ -467,8 +467,8 @@ static void TxFramesForEach(Flow *f, const uint8_t direction, TxFramesDirFunc fu
         AppLayerTxData *txd = AppLayerParserGetTxData(f->proto, f->alproto, ires.tx_ptr);
         if (txd == NULL || txd->frames == NULL)
             continue;
-        const Frames *frames = direction == STREAM_TOSERVER ? &txd->frames->toserver
-                                                            : &txd->frames->toclient;
+        const Frames *frames =
+                direction == STREAM_TOSERVER ? &txd->frames->toserver : &txd->frames->toclient;
         if (frames->cnt > 0)
             func(user, (Frames *)frames);
     }
@@ -493,9 +493,9 @@ void AppLayerFramesSlideTx(Flow *f, const uint32_t slide, const uint8_t directio
         return;
     TcpSession *ssn = f->protoctx;
     struct TxFramesSlideCtx ctx = {
-            .ds = direction == STREAM_TOSERVER ? "toserver" : "toclient",
-            .stream = direction == STREAM_TOSERVER ? &ssn->client : &ssn->server,
-            .slide = slide,
+        .ds = direction == STREAM_TOSERVER ? "toserver" : "toclient",
+        .stream = direction == STREAM_TOSERVER ? &ssn->client : &ssn->server,
+        .slide = slide,
     };
     TxFramesForEach(f, direction, TxFramesSlideOne, &ctx);
 }
@@ -532,8 +532,8 @@ uint64_t AppLayerFramesGetLeftEdge(const Flow *f, const uint8_t direction)
     const uint64_t base = STREAM_BASE_OFFSET(stream);
 
     const FramesContainer *fc = AppLayerFramesGetContainer(f);
-    const Frames *frames = fc == NULL ? NULL :
-            ((direction == STREAM_TOSERVER) ? &fc->toserver : &fc->toclient);
+    const Frames *frames =
+            fc == NULL ? NULL : ((direction == STREAM_TOSERVER) ? &fc->toserver : &fc->toclient);
     uint64_t left = frames != NULL ? (uint64_t)frames->left_edge_rel + base : base;
 
     struct TxFramesLeftEdgeCtx ctx = { .min_rel = 0, .have = false };
@@ -735,9 +735,9 @@ Frame *SCAppLayerFrameNewByRelativeOffset(Flow *f, const void *ss, const uint32_
 /** \brief tx-child frame model (FFI): create a frame owned by a tx, using a
  *  relative offset from the start of the stream slice.
  */
-Frame *SCAppLayerFrameNewInTxByRelativeOffset(Flow *f, const uint64_t tx_id,
-        const void *ss, const uint32_t frame_start_rel, const int64_t len, int dir,
-        const uint8_t frame_type, const uint8_t close_progress)
+Frame *SCAppLayerFrameNewInTxByRelativeOffset(Flow *f, const uint64_t tx_id, const void *ss,
+        const uint32_t frame_start_rel, const int64_t len, int dir, const uint8_t frame_type,
+        const uint8_t close_progress)
 {
     // need to hide StreamSlice argument
     // as we cannot bindgen a C function with an argument whose type
@@ -839,8 +839,8 @@ static FramesContainer *TxFrameContainerGet(Flow *f, AppLayerTxData *txd)
  *  and dies with the tx. The tx_id is recorded on the frame directly.
  */
 Frame *AppLayerFrameNewInTxByAbsoluteOffset(Flow *f, void *alstate, const uint64_t tx_id,
-        const StreamSlice *stream_slice, const uint64_t frame_start, const int64_t len,
-        int dir, uint8_t frame_type)
+        const StreamSlice *stream_slice, const uint64_t frame_start, const int64_t len, int dir,
+        uint8_t frame_type)
 {
     if (!(FrameConfigTypeIsEnabled(f->alproto, frame_type)))
         return NULL;
@@ -893,9 +893,8 @@ Frame *AppLayerFrameNewInTxByAbsoluteOffset(Flow *f, void *alstate, const uint64
         return NULL;
     Frames *id_counter = (dir == 0) ? &flow_fc->toserver : &flow_fc->toclient;
 
-    SCLogDebug("flow %p tx %" PRIu64 " direction %s frame type %u offset %" PRIu64
-               " len %" PRIi64, f, tx_id, dir == 0 ? "toserver" : "toclient", frame_type,
-            frame_start, len);
+    SCLogDebug("flow %p tx %" PRIu64 " direction %s frame type %u offset %" PRIu64 " len %" PRIi64,
+            f, tx_id, dir == 0 ? "toserver" : "toclient", frame_type, frame_start, len);
     Frame *r = FrameNewWithId(frames, frame_start, len, ++id_counter->base_id);
     if (r != NULL) {
         r->type = frame_type;
@@ -909,8 +908,8 @@ Frame *AppLayerFrameNewInTxByAbsoluteOffset(Flow *f, void *alstate, const uint64
 /**
  * \brief tx-child frame model: look up a frame owned by a transaction.
  */
-Frame *AppLayerFrameGetByIdInTx(const Flow *f, void *alstate, const uint64_t tx_id,
-        const int dir, const FrameId frame_id)
+Frame *AppLayerFrameGetByIdInTx(
+        const Flow *f, void *alstate, const uint64_t tx_id, const int dir, const FrameId frame_id)
 {
     if (f->alstate == NULL || f->alproto == ALPROTO_UNKNOWN)
         return NULL;
@@ -1002,8 +1001,7 @@ Frame *AppLayerFrameGetLastOpenByType(Flow *f, const int dir, const uint8_t fram
     SCLogDebug("get frame_type %" PRIu8 " direction %u/%s frames_container %p", frame_type, dir,
             dir == 0 ? "toserver" : "toclient", frames_container);
     if (frames_container != NULL) {
-        const Frames *frames = dir == 0 ? &frames_container->toserver
-                                        : &frames_container->toclient;
+        const Frames *frames = dir == 0 ? &frames_container->toserver : &frames_container->toclient;
         Frame *frame = FrameGetLastOpenByType((Frames *)frames, frame_type);
         if (frame != NULL)
             return frame;
@@ -1025,8 +1023,8 @@ Frame *AppLayerFrameGetLastOpenByType(Flow *f, const int dir, const uint8_t fram
     uint64_t tx_id_min = 0;
     AppLayerGetTxIterState state = { 0 };
     while (1) {
-        AppLayerGetTxIterTuple ires = IterFunc(
-                f->proto, f->alproto, f->alstate, tx_id_min, total_txs, &state);
+        AppLayerGetTxIterTuple ires =
+                IterFunc(f->proto, f->alproto, f->alstate, tx_id_min, total_txs, &state);
         if (ires.tx_ptr == NULL)
             break;
         tx_id_min = ires.tx_id + 1;
@@ -1051,12 +1049,10 @@ FrameState FrameGetState(const Frame *frame, const uint8_t progress_state)
     if (frame->close_progress != 0 && progress_state >= frame->close_progress)
         return FRAME_STATE_CLOSED;
     /* not (yet) closed: NEW when never inspected, IN_PROGRESS otherwise. */
-    return frame->inspect_progress == 0 ? FRAME_STATE_NEW
-                                        : FRAME_STATE_IN_PROGRESS;
+    return frame->inspect_progress == 0 ? FRAME_STATE_NEW : FRAME_STATE_IN_PROGRESS;
 }
 
-bool FrameIsClosed(const Frame *frame, const uint8_t tx_progress,
-        const uint8_t tx_end_state)
+bool FrameIsClosed(const Frame *frame, const uint8_t tx_progress, const uint8_t tx_end_state)
 {
     if (frame->close_progress != 0)
         return FrameGetState(frame, tx_progress) == FRAME_STATE_CLOSED;
@@ -1201,8 +1197,8 @@ static void TxFramesFreeAll(Flow *f)
     uint64_t tx_id_min = 0;
     AppLayerGetTxIterState state = { 0 };
     while (1) {
-        AppLayerGetTxIterTuple ires = IterFunc(f->proto, f->alproto, f->alstate,
-                tx_id_min, total_txs, &state);
+        AppLayerGetTxIterTuple ires =
+                IterFunc(f->proto, f->alproto, f->alstate, tx_id_min, total_txs, &state);
         if (ires.tx_ptr == NULL)
             break;
         tx_id_min = ires.tx_id + 1;
@@ -1240,8 +1236,7 @@ static void TxFramesFreeAll(Flow *f)
  */
 void AppLayerTxFramesDetachToFlow(Flow *f, const AppLayerTxData *txd)
 {
-    if (f == NULL || txd == NULL || txd->frames == NULL ||
-            f->proto != IPPROTO_TCP)
+    if (f == NULL || txd == NULL || txd->frames == NULL || f->proto != IPPROTO_TCP)
         return;
     FramesContainer *fc = AppLayerFramesSetupContainer(f);
     if (fc == NULL)
@@ -1308,8 +1303,7 @@ void FramesPrune(Flow *f, Packet *p)
     const bool eof = ssn->state == TCP_CLOSED || PKT_IS_PSEUDOPKT(p);
     SCLogDebug("eof %s", eof ? "TRUE" : "false");
     if (frames_container != NULL) {
-        frames = PKT_IS_TOSERVER(p) ? &frames_container->toserver
-                                    : &frames_container->toclient;
+        frames = PKT_IS_TOSERVER(p) ? &frames_container->toserver : &frames_container->toclient;
         FramePrune(frames, stream, eof);
     }
     TxFramesPrune(f, stream, eof);

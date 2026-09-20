@@ -700,10 +700,9 @@ static AppLayerResult SMTPGetLine(Flow *f, StreamSlice *slice, SMTPState *state,
              * transaction pass. */
             SMTPTransaction *reply_tx = SMTPGetReplyTx(state);
             if (reply_tx != NULL) {
-                frame = AppLayerFrameNewInTxByAbsoluteOffset(
-                        f, f->alstate, reply_tx->tx_id, slice,
-                        slice->offset + (uint64_t)(input->buf + input->consumed - slice->input),
-                        -1, 1, SMTP_FRAME_RESPONSE_LINE);
+                frame = AppLayerFrameNewInTxByAbsoluteOffset(f, f->alstate, reply_tx->tx_id, slice,
+                        slice->offset + (uint64_t)(input->buf + input->consumed - slice->input), -1,
+                        1, SMTP_FRAME_RESPONSE_LINE);
                 if (frame != NULL) {
                     /* the response is complete once the tx progress has
                      * reached response complete */
@@ -1490,10 +1489,10 @@ static int SMTPProcessRequest(
              * current tx; the frame is created in that tx's frames
              * container and frame detection runs in the transaction
              * pass. */
-            Frame *data_frame = AppLayerFrameNewInTxByAbsoluteOffset(
-                    f, f->alstate, state->curr_tx->tx_id, slice,
-                    slice->offset + (uint64_t)(input->buf + input->consumed - slice->input),
-                    -1, 0, SMTP_FRAME_DATA);
+            Frame *data_frame = AppLayerFrameNewInTxByAbsoluteOffset(f, f->alstate,
+                    state->curr_tx->tx_id, slice,
+                    slice->offset + (uint64_t)(input->buf + input->consumed - slice->input), -1, 0,
+                    SMTP_FRAME_DATA);
             if (data_frame == NULL) {
                 SCLogDebug("data_frame %p - no data frame set up", data_frame);
             } else {

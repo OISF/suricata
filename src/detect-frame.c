@@ -186,9 +186,8 @@ static int DetectFrameTestTxChild(void)
 {
     /* tx-child frame model: a frame owned by a tx is stored in the tx's
      * frames container and can be looked up through the tx. */
-    uint8_t buf[] = { 0x38, 0x35, 0x6d, 0x00, 0x00, 0x01,
-                      0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                      0x00, 0x00, 0x6d, 0x00, 0x01, 0x00 };
+    uint8_t buf[] = { 0x38, 0x35, 0x6d, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x6d, 0x00, 0x01, 0x00 };
     Flow f;
     AppLayerParserState *parser = AppLayerParserStateAlloc();
     AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
@@ -202,8 +201,7 @@ static int DetectFrameTestTxChild(void)
     f.alproto = ALPROTO_DNS;
 
     /* parse a DNS query, this creates the DNS state and a tx */
-    int r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_DNS, STREAM_TOSERVER,
-                                buf, sizeof(buf));
+    int r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_DNS, STREAM_TOSERVER, buf, sizeof(buf));
     FAIL_IF(r != 0);
     FAIL_IF_NULL(f.alstate);
 
@@ -214,10 +212,10 @@ static int DetectFrameTestTxChild(void)
     FrameConfigEnableAll();
 
     StreamSlice ss = {
-            .input = buf,
-            .input_len = sizeof(buf),
-            .offset = 0,
-            .flags = STREAM_TOSERVER,
+        .input = buf,
+        .input_len = sizeof(buf),
+        .offset = 0,
+        .flags = STREAM_TOSERVER,
     };
 
     /* create a frame owned by tx 0 */
@@ -255,10 +253,8 @@ static int DetectFrameTestDetachToFlow(void)
      * moves them: the source containers are cleared, so the frames are not
      * reachable from both containers. */
     /* DNS query over TCP: 2-byte length prefix + the query */
-    uint8_t buf[] = { 0x00, 0x12,
-                      0x38, 0x35, 0x6d, 0x00, 0x00, 0x01,
-                      0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                      0x00, 0x00, 0x6d, 0x00, 0x01, 0x00 };
+    uint8_t buf[] = { 0x00, 0x12, 0x38, 0x35, 0x6d, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x6d, 0x00, 0x01, 0x00 };
     Flow f;
     TcpSession ssn = { 0 }; /* dummy stream state */
     AppLayerParserState *parser = AppLayerParserStateAlloc();
@@ -274,8 +270,7 @@ static int DetectFrameTestDetachToFlow(void)
     f.protoctx = &ssn;
 
     /* parse a DNS query over TCP, this creates the DNS state and a tx */
-    int r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_DNS, STREAM_TOSERVER,
-                                buf, sizeof(buf));
+    int r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_DNS, STREAM_TOSERVER, buf, sizeof(buf));
     FAIL_IF(r != 0);
     FAIL_IF_NULL(f.alstate);
 
@@ -291,10 +286,10 @@ static int DetectFrameTestDetachToFlow(void)
     const uint16_t base_ts = fc0 ? fc0->toserver.cnt : 0;
 
     StreamSlice ss = {
-            .input = buf,
-            .input_len = sizeof(buf),
-            .offset = 0,
-            .flags = STREAM_TOSERVER,
+        .input = buf,
+        .input_len = sizeof(buf),
+        .offset = 0,
+        .flags = STREAM_TOSERVER,
     };
 
     /* create a frame owned by tx 0 */
@@ -341,9 +336,12 @@ static int DetectFrameTestMixedRules(void)
     FAIL_IF_NULL(de_ctx);
 
     const char *sigs[] = {
-        "alert http any any -> any any (http.uri; content:\"/1\"; frame:http1.response; content:\"AAA\"; sid:1;)",
-        "alert http any any -> any any (frame:http1.response; content:\"AAA\"; http.uri; content:\"/1\"; sid:2;)",
-        "alert http any any -> any any (frame:http1.response; content:\"AAA\"; content:\"BBB\"; http.host; content:\"example.com\"; sid:3;)",
+        "alert http any any -> any any (http.uri; content:\"/1\"; frame:http1.response; "
+        "content:\"AAA\"; sid:1;)",
+        "alert http any any -> any any (frame:http1.response; content:\"AAA\"; http.uri; "
+        "content:\"/1\"; sid:2;)",
+        "alert http any any -> any any (frame:http1.response; content:\"AAA\"; content:\"BBB\"; "
+        "http.host; content:\"example.com\"; sid:3;)",
         NULL,
     };
 

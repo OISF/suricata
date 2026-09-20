@@ -1254,11 +1254,9 @@ void RetrieveFPForSig(const DetectEngineCtx *de_ctx, Signature *s)
         for (uint32_t x = 0; x < s->init_data->buffer_index; x++) {
             const int l = s->init_data->buffers[x].id;
             const DetectBufferType *bt = DetectEngineBufferTypeGetById(de_ctx, l);
-            if (bt == NULL || bt->frame ||
-                    !FastPatternSupportEnabledForSigMatchList(de_ctx, l))
+            if (bt == NULL || bt->frame || !FastPatternSupportEnabledForSigMatchList(de_ctx, l))
                 continue;
-            for (SigMatch *sm = s->init_data->buffers[x].head; sm != NULL;
-                    sm = sm->next) {
+            for (SigMatch *sm = s->init_data->buffers[x].head; sm != NULL; sm = sm->next) {
                 if (sm->type == DETECT_ABSENT)
                     break;
                 if (sm->type != DETECT_CONTENT)
@@ -1297,10 +1295,8 @@ void RetrieveFPForSig(const DetectEngineCtx *de_ctx, Signature *s)
                  * mixed rules): skip the explicit fast_pattern on a frame
                  * content and keep looking for a fast pattern in a regular
                  * buffer. */
-                const DetectBufferType *bt =
-                        DetectEngineBufferTypeGetById(de_ctx, list_id);
-                if (mixed_frame_rule && have_non_frame_list &&
-                        bt != NULL && bt->frame)
+                const DetectBufferType *bt = DetectEngineBufferTypeGetById(de_ctx, list_id);
+                if (mixed_frame_rule && have_non_frame_list && bt != NULL && bt->frame)
                     continue;
                 SetMpm(s, sm, list_id);
                 return;
@@ -1353,8 +1349,7 @@ void RetrieveFPForSig(const DetectEngineCtx *de_ctx, Signature *s)
             /* mixed rules: keep the fast pattern out of frame buffers so
              * the rule becomes a candidate of the tx prefilter (see above) */
             if (mixed_frame_rule && have_non_frame_list) {
-                const DetectBufferType *bt =
-                        DetectEngineBufferTypeGetById(de_ctx, tmp->list_id);
+                const DetectBufferType *bt = DetectEngineBufferTypeGetById(de_ctx, tmp->list_id);
                 if (bt != NULL && bt->frame)
                     continue;
             }

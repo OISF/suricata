@@ -2388,8 +2388,7 @@ static struct SSLDecoderResult SSLv2Decode(uint8_t direction, SSLState *ssl_stat
          * tx, so frame detection runs in the transaction pass. TLS has no
          * per-record progress state, so the frame is not tied to a state
          * (close_progress 0): it closes when the direction is complete. */
-        AppLayerFrameNewInTxByAbsoluteOffset(
-                ssl_state->f, ssl_state->f->alstate, 0, &stream_slice,
+        AppLayerFrameNewInTxByAbsoluteOffset(ssl_state->f, ssl_state->f->alstate, 0, &stream_slice,
                 stream_slice.offset + (uint64_t)(input - stream_slice.input),
                 ssl_state->curr_connp->record_lengths_length + ssl_state->curr_connp->record_length,
                 direction, TLS_FRAME_SSLV2_PDU);
@@ -2615,8 +2614,7 @@ static struct SSLDecoderResult SSLv3Decode(uint8_t direction, SSLState *ssl_stat
          * so frame detection runs in the transaction pass. TLS has no
          * per-record progress state, so the frame is not tied to a state
          * (close_progress 0): it closes when the direction is complete. */
-        AppLayerFrameNewInTxByAbsoluteOffset(
-                ssl_state->f, ssl_state->f->alstate, 0, &stream_slice,
+        AppLayerFrameNewInTxByAbsoluteOffset(ssl_state->f, ssl_state->f->alstate, 0, &stream_slice,
                 stream_slice.offset + (uint64_t)(input - stream_slice.input),
                 ssl_state->curr_connp->record_length + retval, direction, TLS_FRAME_PDU);
         SCLogDebug("record start: tls.pdu frame");
