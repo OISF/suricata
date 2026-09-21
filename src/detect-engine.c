@@ -1489,7 +1489,7 @@ int DetectBufferTypeGetByName(const char *name)
     return exists->id;
 }
 
-static DetectBufferType *DetectEngineBufferTypeLookupByName(
+DetectBufferType *DetectEngineBufferTypeLookupByName(
         const DetectEngineCtx *de_ctx, const char *string)
 {
     DetectBufferType map;

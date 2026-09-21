@@ -56,6 +56,8 @@ int DetectEngineBufferTypeRegisterWithFrameEngines(DetectEngineCtx *de_ctx, cons
 int DetectEngineBufferTypeRegister(DetectEngineCtx *de_ctx, const char *name);
 const char *DetectEngineBufferTypeGetNameById(const DetectEngineCtx *de_ctx, const int id);
 const DetectBufferType *DetectEngineBufferTypeGetById(const DetectEngineCtx *de_ctx, const int id);
+DetectBufferType *DetectEngineBufferTypeLookupByName(
+        const DetectEngineCtx *de_ctx, const char *string);
 void DetectEngineBufferTypeSetVarTransform(DetectEngineCtx *de_ctx, const int id);
 bool DetectEngineBufferTypeIsVarTransform(const DetectEngineCtx *de_ctx, const int id);
 bool DetectEngineBufferTypeSupportsMpmGetById(const DetectEngineCtx *de_ctx, const int id);
