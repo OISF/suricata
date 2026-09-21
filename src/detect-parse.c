@@ -68,6 +68,7 @@
 #include "string.h"
 #include "detect-parse.h"
 #include "detect-engine-iponly.h"
+#include "detect-frame.h"
 #include "detect-engine-file.h"
 #include "app-layer-detect-proto.h"
 
@@ -148,7 +149,10 @@ typedef struct FirewallPolicyChain {
 
 const char *DetectListToHumanString(int list)
 {
-#define CASE_CODE_STRING(E, S)  case E: return S; break
+#define CASE_CODE_STRING(E, S)                                                                     \
+    case E:                                                                                        \
+        return S;                                                                                  \
+        break
     switch (list) {
         CASE_CODE_STRING(DETECT_SM_LIST_MATCH, "packet");
         CASE_CODE_STRING(DETECT_SM_LIST_PMATCH, "payload");
@@ -163,7 +167,9 @@ const char *DetectListToHumanString(int list)
     return "unknown";
 }
 
-#define CASE_CODE(E)  case E: return #E
+#define CASE_CODE(E)                                                                               \
+    case E:                                                                                        \
+        return #E
 const char *DetectListToString(int list)
 {
     switch (list) {
@@ -3061,11 +3067,45 @@ static int SigValidateFirewall(const DetectEngineCtx *de_ctx, const Signature *s
     SCReturnInt(1);
 }
 
+/**
+ * \brief POC tx-child frame model: warn on frame buffers that the parsers
+ *        still create in the flow-level container.
+ *
+ * The frame part of a rule mixing frame and app-layer keywords is
+ * evaluated against the frames owned by the tx (tx-child frame model).
+ * Frames of a type that the parser still creates in the flow-level
+ * container are never owned by a tx, so the frame part of such a rule can
+ * never match. The rule is still accepted (its non-frame part works, and
+ * frame-only rules on the same type are unaffected), but warn so the rule
+ * author knows.
+ *
+ * \param de_ctx detection engine ctx
+ * \param s signature with frame and non-frame app-layer buffers
+ * \retval number of warned buffers
+ */
+int SigValidateMixedFrameLegacyWarn(DetectEngineCtx *de_ctx, const Signature *s)
+{
+    int warned = 0;
+    for (uint32_t x = 0; x < s->init_data->buffer_index; x++) {
+        const SignatureInitDataBuffer *b = &s->init_data->buffers[x];
+        const DetectBufferType *bt = DetectEngineBufferTypeGetById(de_ctx, b->id);
+        if (bt != NULL && bt->frame && !DetectFrameBufferIsTxFrames(bt->name)) {
+            warned++;
+            SCLogWarning("rule %u: frame buffer %s is not created in the "
+                         "transaction's frame container, the frame part of a rule "
+                         "mixing frame and app-layer keywords can never match it",
+                    s->id, bt->name);
+        }
+    }
+    return warned;
+}
+
 static int SigValidateCheckBuffers(
         DetectEngineCtx *de_ctx, const Signature *s, int *ts_excl, int *tc_excl, int *dir_amb)
 {
     bool has_frame = false;
     bool has_pkt = false;
+    bool has_app = false; /**< non-frame, non-packet (app-layer) buffer present */
     bool has_pmatch = false;
 
     int nlists = 0;
@@ -3114,6 +3154,8 @@ static int SigValidateCheckBuffers(
         }
 
         has_frame |= bt->frame;
+        if (!bt->frame && !bt->packet)
+            has_app = true;
         has_pkt |= bt->packet;
 
         if ((s->flags & SIG_FLAG_REQUIRE_PACKET) && !bt->packet) {
@@ -3225,6 +3267,9 @@ static int SigValidateCheckBuffers(
     if (has_pkt && has_frame) {
         SCLogError("can't mix pkt buffer and frame inspection");
         SCReturnInt(0);
+    }
+    if (has_frame && has_app) {
+        (void)SigValidateMixedFrameLegacyWarn(de_ctx, s);
     }
 
     for (int x = 0; x < nlists; x++) {

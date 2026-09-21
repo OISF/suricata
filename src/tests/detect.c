@@ -4916,5 +4916,6 @@ void SigRegisterTests(void)
     UtRegisterTest("SigTestBug01", SigTestBug01);
 
     DetectEngineContentInspectionRegisterTests();
+    DetectFramePrefilterRegisterTests();
 }
 #endif /* UNITTESTS */
