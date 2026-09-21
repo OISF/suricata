@@ -79,7 +79,18 @@ Adding the field to `AppLayerTxData` required regenerating `rust/sys/src/sys.rs`
 (`make update-bindings` needs bindgen, not installed here). The generated file
 was patched by hand: the `frames` pointer appended to `AppLayerTxData`, plus an
 opaque `#[repr(C)] #[derive(Default)] pub struct FramesContainer` stub.
-**TODO: regenerate the bindings properly before upstreaming.**
+
+**Bindings verified (2026-09-21):** a fresh `bindgen 0.71.1` run against the
+current headers was diffed against the committed `sys.rs` after normalizing
+away formatting (the local toolchain's internal rustfmt step fails and
+emits single-line output, so the committed file is kept as the canonical
+layout): the identifier streams are token-identical apart from the header
+comment and a bindgen-internal `__BindgenOpaqueArray` helper. All four
+hand-maintained additions are present in the committed file (`frames` in
+`AppLayerTxData`, `close_progress` in `Frame`, `FramesContainer`, and
+`SCAppLayerFrameNewInTxByRelativeOffset`). A real `make update-bindings` on a
+machine with a working bindgen+rustfmt toolchain remains a pre-promotion
+sanity step (expected no-op modulo the header comment).
 
 ## Unit test
 
@@ -115,6 +126,19 @@ owns the container.
 3. **Per-container frame ids**: a fresh tx container restarts ids at 1,
    breaking `frame.id` consumers; fixed with the shared flow-level id counter
    above.
+4. **htp frame length on forced completion** (found by the http-frame-slide
+   work, 2026-09-21): `HTPCallback{Request,Response}Complete` set the frame
+   `len` from the data consumed *in the completing parse call*; when the
+   completion fires outside a data call (a forced EOF completion after
+   stream data loss - see the base stream limit note) the call consumed no
+   data and the frame ended up with `len 0`, which makes the frame part of
+   a rule dead (zero-length frame buffer). The length update is now guarded
+   (`abs_right_edge > start stamp`); a forced completion keeps the length
+   unknown (-1) so the frame inspection falls back to the stream window.
+   The normal case (completion in the data call that carries the last byte)
+   is unchanged: the per-call consumption position is an offset into that
+   call's slice, so `slice->offset + consumed` is the absolute end of the
+   response there.
 
 ## Test results
 
@@ -163,13 +187,15 @@ green:
   rule without an MPM (a tx non-prefilter candidate, inspected on every
   tx visit of the regular part's buffer direction) instead of hitting the
   load-time `BUG_ON(count_final_sm_list == 0)`. Two more limitations of
-  that path (POC, pre-promotion): the frame part is only checked on
-  visits of the regular part's direction, so a mixed rule whose frame
-  lives in the other direction stays a non-matching candidate (same-
-  direction mixing is the supported case); and the non-prefilter builder
-  stops at the first frame buffer, so a mixed rule with no MPM only gets
-  its tx registration from the app buffers listed before the first frame
-  keyword - with none of those it is not a tx candidate at all.
+  that path (both since fixed, 2026-09-21): the frame part was only
+  checked on visits of the regular part's direction - it is now evaluated
+  against the frames of both of the tx's direction containers (cross-
+  direction mixing, e.g. a request keyword + the response frame, works);
+  and the non-prefilter builder used to stop at the first frame buffer,
+  so a mixed rule with no MPM whose app buffers are all listed after the
+  first frame keyword was not a tx candidate at all - the builder now
+  continues past a frame buffer for rules that also have an app
+  inspection chain.
 
 The PDU frame's `close_progress` is the tx's per-direction done flag (SMB
 progress is a simple 0/1 done flag), so the frame closes when the tx is done
@@ -324,13 +350,26 @@ POC limitations / caveats:
   inspecting and restores it afterwards, so it is not affected by the frame
   prefilter having scanned the frame in the regular frame pass.
 * Same-direction mixing (regular keyword and frame in the same direction) is
-  the well-supported case; cross-direction mixing (e.g. a request keyword +
-  the response frame) is not fully supported yet.
+  the basic case; cross-direction mixing (e.g. a request keyword + the
+  response frame) is supported as well: the frame part is evaluated on
+  visits of the regular part's direction, against the frames in the other
+  direction's container (2026-09-21). Direction keywords constrain the
+  regular part; the frame part targets frames of the named type in either
+  container. A direction-less frame rule (no direction keyword and no
+  direction-implying buffer) targets frames of the type in either container;
+  a direction-constrained rule only matches frames of its direction.
+* A mixed rule whose frame buffer names a legacy (flow-level) frame type is
+  loaded with a warning naming the buffer: that part can never match (the
+  frame does not live in the tx's frame container). Frame-only rules on the
+  same type are unaffected (the legacy frame pass still covers them).
 * The frame part is re-checked on every visit where the regular part is done,
   which is acceptable POC cost but would need a proper revisit signal.
-* Verified by the `http-frame-mix` suricata-verify test (3 positive mixed
-  rules alert with tx + frame attribution; 2 negatives don't). Full suite:
-  2446 passed, 0 failed, 62 skipped.
+* Verified by the `http-frame-mix` suricata-verify test (same-direction and
+  cross-direction positive mixed rules alert with tx + frame attribution;
+  the negatives - absent frame content, absent regular part, absent
+  cross-direction frame content - don't; a frame-buffer-first mixed rule
+  proves the non-prefilter builder fix). Full suite: 2446 passed, 0 failed,
+  62 skipped (pre-extension; see the test results section).
 
 ### Per-frame completeness state
 
@@ -400,11 +439,12 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   pass.
 * Replace `Frame::inspect_progress` bookkeeping with tx progress where
   possible.
-* The Rust bindings for the tx-child frame API are hand-maintained
-  (`rust/sys/src/sys.rs`): the `FramesContainer` stub in there is not
-  bindgen output, and the `update-bindings` recipe still lacks the new
-  opaque type (`--allowlist-type`/`--opaque-type 'FramesContainer'`).
-  Run a real `make update-bindings` before promotion.
+* The Rust bindings for the tx-child frame API were hand-maintained
+  (`rust/sys/src/sys.rs`); they have since been verified against a fresh
+  bindgen run (token-identical identifier streams, see the FFI / Rust
+  section). A real `make update-bindings` on a machine with a working
+  bindgen+rustfmt toolchain remains a pre-promotion sanity step (expected
+  no-op modulo the header comment).
 * Extend the mixed-rule MPM fast-pattern fix to rules whose regular part
   has no content in a non-frame buffer (plain payload content, or app
   keywords without content terms), or make the tx pass admit them as
@@ -443,9 +483,26 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
 * Add unit-test coverage for the tx-child detection paths (DetectRunTxFrames,
   the mixed-rule frame part, the frame pass for skipped txs); unit tests
   cover frame creation, lookup and re-parenting (detach) today.
-* Add an SV repro with slide pressure (long flow, only tx-child frame rules
-  loaded, frame JSON output disabled) to pin the frame left-edge and
-  frame-id sequence behavior in that configuration.
+* Add an SV repro with slide pressure (long flow, only tx-child frame
+  rules loaded, frame JSON output disabled) to pin the frame left-edge and
+  frame-id sequence behavior in that configuration. (Done 2026-09-21 as
+  `tests/http-frame-slide`; see the note below on the base stream limit -
+  true slide pressure for C-htp flows is not reproducible on this base yet.)
+* BASE LIMITATION (found by the http-frame-slide work, 2026-09-21; pre-
+  existing on main, unrelated to the frame model): the stream engine only
+  slides when the app parser reports partial consumption
+  (`consumed != input_len` in `SCAppLayerParserParse`); the C htp driver
+  reports full consumption (it returns `APP_LAYER_OK` even when htp is
+  mid-body and wants more data), so `app_progress_rel` never advances for
+  HTTP and the reassembly window (8 streaming-buffer regions, ~64 KiB with
+  the default settings) starves any HTTP flow beyond it - verified with
+  and without frame rules (a 5 MiB response and multi-transaction flows
+  only parse their first ~64 KiB). Note `StreamTcpInit` (which wires
+  `stream.reassembly.max-regions` and the streaming-buffer config into
+  `stream_config`) is never called, so that config is dead on this base.
+  Needs a base fix (htp driver incomplete-consumption reporting and/or
+  slide trigger for full-consumption parsers) before long HTTP flows with
+  frame rules can be exercised end to end.
 * FFI contract (decided): the tx-child frame creation API should pass the
   tx pointer (or its `AppLayerTxData`) through the FFI instead of
   re-resolving it via `AppLayerParserGetTx`: for Rust parsers the
@@ -455,6 +512,12 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
 * Warn (or reject) at load time mixed rules that target frame types that
   still live in the legacy container (tls.data, smb*.hdr,
   smtp.command_line, http1.stream): they are accepted today but can never
-  match (the SV tests pin this as a negative).
+  match (the SV tests pin this as a negative). (Done 2026-09-21: the load
+  emits a per-buffer warning - `frame buffer %s is not created in the
+  transaction's frame container, the frame part of a rule mixing frame
+  and app-layer keywords can never match it` - using the registered
+  buffer names; the rule still loads, the frame-only rules on the same
+  type are unaffected, and the `smb1-frame-mix` negative pin remains
+  valid.)
 * Create a Redmine ticket before any upstream submission (none referenced
   for this inliniac POC).
