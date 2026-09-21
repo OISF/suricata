@@ -1734,15 +1734,19 @@ static int HTPCallbackRequestComplete(const htp_connp_t *connp, htp_tx_t *tx)
         Frame *frame = AppLayerFrameGetByIdInTx(hstate->f, hstate->f->alstate,
                 hstate->request_frame_tx_id, 0, hstate->request_frame_id);
         if (frame) {
-            const uint64_t request_size = abs_right_edge - hstate->last_request_data_stamp;
+            /* keep the length unknown when this call consumed no data
+             * (same reasoning as the response case) */
+            if (abs_right_edge > hstate->last_request_data_stamp) {
+                const uint64_t request_size = abs_right_edge - hstate->last_request_data_stamp;
 
-            SCLogDebug("HTTP request complete: data offset %" PRIu64 ", request_size %" PRIu64,
-                    hstate->last_request_data_stamp, request_size);
-            SCLogDebug("frame %p/%" PRIi64 " setting len to  %" PRIu64, frame, frame->id,
-                    request_size);
-            frame->len = (int64_t)request_size;
-            /* app-layer-frame-documentation tag end: updating frame->len */
+                SCLogDebug("HTTP request complete: data offset %" PRIu64 ", request_size %" PRIu64,
+                        hstate->last_request_data_stamp, request_size);
+                SCLogDebug("frame %p/%" PRIi64 " setting len to  %" PRIu64, frame, frame->id,
+                        request_size);
+                frame->len = (int64_t)request_size;
+            }
         }
+        /* app-layer-frame-documentation tag end: updating frame->len */
         hstate->request_frame_id = 0;
     }
 
@@ -1796,14 +1800,23 @@ static int HTPCallbackResponseComplete(const htp_connp_t *connp, htp_tx_t *tx)
     if (hstate->response_frame_id > 0) {
         Frame *frame = AppLayerFrameGetByIdInTx(hstate->f, hstate->f->alstate,
                 hstate->response_frame_tx_id, 1, hstate->response_frame_id);
-        if (frame) {
-            const uint64_t response_size = abs_right_edge - hstate->last_response_data_stamp;
+        /* the absolute right edge is derived from the data consumed in
+         * this parse call; a value not past the start stamp means no
+         * data was consumed in this call (e.g. a forced EOF completion
+         * after stream data loss). In that case keep the length
+         * unknown (-1) so the frame inspection falls back to the
+         * stream window instead of seeing a zero-length frame. */
+        if (abs_right_edge > hstate->last_response_data_stamp) {
+            if (frame) {
+                const uint64_t response_size = abs_right_edge - hstate->last_response_data_stamp;
 
-            SCLogDebug("HTTP response complete: data offset %" PRIu64 ", response_size %" PRIu64,
-                    hstate->last_response_data_stamp, response_size);
-            SCLogDebug("frame %p/%" PRIi64 " setting len to  %" PRIu64, frame, frame->id,
-                    response_size);
-            frame->len = (int64_t)response_size;
+                SCLogDebug("HTTP response complete: data offset %" PRIu64
+                           ", response_size %" PRIu64,
+                        hstate->last_response_data_stamp, response_size);
+                SCLogDebug("frame %p/%" PRIi64 " setting len to  %" PRIu64, frame, frame->id,
+                        response_size);
+                frame->len = (int64_t)response_size;
+            }
         }
         hstate->response_frame_id = 0;
     }

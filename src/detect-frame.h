@@ -36,5 +36,4 @@ void DetectFrameRegister(void);
  */
 bool DetectFrameBufferIsTxFrames(const char *buffer_name);
 
-
 #endif /* SURICATA_DETECT_FRAME_H */

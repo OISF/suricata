@@ -656,7 +656,6 @@ static bool SigMixesAppLayerBuffers(const DetectEngineCtx *de_ctx, const Signatu
     return false;
 }
 
-
 static void AppendFrameInspectEngine(DetectEngineCtx *de_ctx,
         const DetectEngineFrameInspectionEngine *u, Signature *s, SigMatchData *smd,
         const int mpm_list)
@@ -677,13 +676,13 @@ static void AppendFrameInspectEngine(DetectEngineCtx *de_ctx,
      * frame engines of frame-only rules. */
     if (!SigMixesAppLayerBuffers(de_ctx, s)) {
 
-    if (s->flags & SIG_FLAG_TOSERVER && !(s->flags & SIG_FLAG_TOCLIENT)) {
-        if (u->dir == 1)
-            return;
-    } else if (s->flags & SIG_FLAG_TOCLIENT && !(s->flags & SIG_FLAG_TOSERVER)) {
-        if (u->dir == 0)
-            return;
-    }
+        if (s->flags & SIG_FLAG_TOSERVER && !(s->flags & SIG_FLAG_TOCLIENT)) {
+            if (u->dir == 1)
+                return;
+        } else if (s->flags & SIG_FLAG_TOCLIENT && !(s->flags & SIG_FLAG_TOSERVER)) {
+            if (u->dir == 0)
+                return;
+        }
     }
 
     DetectEngineFrameInspectionEngine *new_engine =
