@@ -399,12 +399,133 @@ static int DetectFrameTestMixedRules(void)
     DetectEngineCtxFree(de_ctx);
     PASS;
 }
+/**
+ * \brief register the frame buffer of the given registered buffer name
+ *        through the frame: keyword (the real registration path) and check
+ *        that the name is a registered frame buffer - a typo or a stale
+ *        (removed/renamed) entry fails here.
+ */
+static int DetectFrameTestCheckBufferName(DetectEngineCtx *de_ctx, const char *name, int *sid)
+{
+    const char *dot = strchr(name, '.');
+    FAIL_IF_NOT(dot != NULL);
+    char proto[16] = { 0 };
+    strlcpy(proto, name, MIN((size_t)(dot - name) + 1, sizeof(proto)));
+    char sigstr[160] = { 0 };
+    /* the full registered name as the frame keyword (long form): this is
+     * what registers the "<proto>.<name>" buffer the whitelist uses (the
+     * short form would register under the rule proto's group name instead).
+     */
+    snprintf(sigstr, sizeof(sigstr),
+            "alert %s any any -> any any (frame:%s; content:\"a\"; sid:%d;)", proto, name,
+            (*sid)++);
+    SCLogDebug("registering %s via: %s", name, sigstr);
+    Signature *s = DetectEngineAppendSig(de_ctx, sigstr);
+    FAIL_IF_NULL(s);
+    const DetectBufferType *bt = DetectEngineBufferTypeLookupByName(de_ctx, name);
+    FAIL_IF_NULL(bt);
+    FAIL_IF(!bt->frame);
+    return 1;
+}
+
+static int DetectFrameTestTxFramesBuffers(void)
+{
+    /* POC tx-child frame model: the tx-child frame buffer whitelist
+     * (DetectFrameTxFramesBuffers) is what the load-time warning exempts
+     * (the frame part of a mixed rule can only match frames owned by the
+     * tx). Every whitelist entry is checked against the buffer registry so
+     * a typo or a stale (removed/renamed) entry fails. The known-legacy
+     * frame buffers are checked the other way: they must resolve and must
+     * not be in the whitelist. "smb.smb3.pdu" is on the legacy side: the
+     * SMB3 transform path still creates its PDU frames in the flow-level
+     * container. */
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+
+    const char *const legacy[] = {
+        "http1.stream",
+        "smtp.command_line",
+        "smb.smb1.hdr",
+        "smb.smb1.data",
+        "smb.smb2.hdr",
+        "smb.smb2.data",
+        "smb.smb3.hdr",
+        "smb.smb3.data",
+        "smb.smb3.pdu",
+        "smb.nbss.pdu",
+        "smb.nbss.hdr",
+        "smb.nbss.data",
+        "tls.hdr",
+        "tls.data",
+        "tls.alert",
+        "tls.heartbeat",
+        "tls.ssl2.hdr",
+        "enip.pdu",
+        "http2.pdu",
+        "dcerpc.pdu",
+    };
+
+    int sid = 1000;
+    for (const char *const *name = DetectFrameTxFramesBuffers; *name; name++) {
+        SCLogDebug("tx-child: %s", *name);
+        FAIL_IF_NOT(DetectFrameTestCheckBufferName(de_ctx, *name, &sid));
+        FAIL_IF(!DetectFrameBufferIsTxFrames(*name));
+    }
+    for (size_t i = 0; i < sizeof(legacy) / sizeof(legacy[0]); i++) {
+        SCLogDebug("legacy: %s", legacy[i]);
+        FAIL_IF_NOT(DetectFrameTestCheckBufferName(de_ctx, legacy[i], &sid));
+        FAIL_IF(DetectFrameBufferIsTxFrames(legacy[i]));
+    }
+    DetectEngineCtxFree(de_ctx);
+    PASS;
+}
+
+static int DetectFrameTestMixedRulesLegacyWarn(void)
+{
+    /* POC tx-child frame model: a rule mixing frame and app-layer keywords
+     * that targets a frame type still living in the flow-level container
+     * loads (it is accepted, with a load-time warning) and gets both
+     * inspection chains. */
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+
+    const char *const sigs[] = {
+        "alert tls any any -> any any (frame:tls.data; content:\"AAA\"; tls.sni; "
+        "content:\"example.com\"; sid:1;)",
+        "alert smb any any -> any any (frame:smb1.hdr; content:\"AAA\"; smb_named_pipe; "
+        "content:\"IPC$\"; sid:2;)",
+        "alert http any any -> any any (frame:http1.stream; content:\"AAA\"; http.uri; "
+        "content:\"/1\"; sid:3;)",
+        NULL,
+    };
+
+    for (int i = 0; sigs[i]; i++) {
+        Signature *s = DetectEngineAppendSig(de_ctx, sigs[i]);
+        FAIL_IF_NULL(s);
+    }
+
+    /* the inspection chains (frame and app) are built at build time */
+    FAIL_IF(SigGroupBuild(de_ctx) != 0);
+
+    for (uint32_t i = 0; i < de_ctx->sig_array_len; i++) {
+        const Signature *s = de_ctx->sig_array[i];
+        if (s == NULL)
+            continue;
+        FAIL_IF_NULL(s->frame_inspect);
+        FAIL_IF_NULL(s->app_inspect);
+    }
+
+    DetectEngineCtxFree(de_ctx);
+    PASS;
+}
 
 static void DetectFrameRegisterTests(void)
 {
     UtRegisterTest("DetectFrameTestBadRules", DetectFrameTestBadRules);
     UtRegisterTest("DetectFrameTestTxChild", DetectFrameTestTxChild);
     UtRegisterTest("DetectFrameTestDetachToFlow", DetectFrameTestDetachToFlow);
+    UtRegisterTest("DetectFrameTestTxFramesBuffers", DetectFrameTestTxFramesBuffers);
+    UtRegisterTest("DetectFrameTestMixedRulesLegacyWarn", DetectFrameTestMixedRulesLegacyWarn);
     UtRegisterTest("DetectFrameTestMixedRules", DetectFrameTestMixedRules);
 }
 #endif
