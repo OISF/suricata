@@ -425,8 +425,8 @@ int PrefilterAppendTxEngine(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
 }
 
 int PrefilterAppendFrameEngine(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
-        PrefilterFrameFn PrefilterFrameFunc, AppProto alproto, uint8_t frame_type, void *pectx,
-        void (*FreeFunc)(void *pectx), const char *name)
+        PrefilterFrameFn PrefilterFrameFunc, AppProto alproto, uint8_t frame_type,
+        const uint8_t frame_dir, void *pectx, void (*FreeFunc)(void *pectx), const char *name)
 {
     if (sgh == NULL || PrefilterFrameFunc == NULL || pectx == NULL)
         return -1;
@@ -437,6 +437,7 @@ int PrefilterAppendFrameEngine(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
     memset(e, 0x00, sizeof(*e));
 
     e->frame_type = frame_type;
+    e->frame_dir = frame_dir;
     e->alproto = alproto;
     e->PrefilterFrame = PrefilterFrameFunc;
     e->pectx = pectx;
@@ -701,8 +702,9 @@ static void PrefilterPktNonPFHookFlowStart(
  *  Checks the alproto and type as well.
  *  Direction needs no checking as the rule groups are per direction. */
 static void PrefilterFrameNonPF(DetectEngineThreadCtx *det_ctx, const void *pectx, Packet *p,
-        const Frames *frames, const Frame *frame)
+        const Frames *frames, const Frame *frame, const uint8_t dir)
 {
+    (void)dir; /* non-prefilter: no stream involved */
     DEBUG_VALIDATE_BUG_ON(p->flow == NULL);
     const uint16_t alproto = p->flow->alproto;
     const struct PrefilterNonPFData *data = (const struct PrefilterNonPFData *)pectx;
@@ -1088,10 +1090,15 @@ static int SetupNonPrefilter(DetectEngineCtx *de_ctx, SigGroupHead *sgh)
                     tx_non_pf = true;
                 }
             }
-            if (frame_non_pf) {
+            if (frame_non_pf && s->app_inspect == NULL) {
                 // we found a frame, do not look for other buffers
                 // which may include the same frame + transform
-                // but we only want 1 per signature
+                // but we only want 1 per signature. For rules mixing frame
+                // and app-layer buffers (s->app_inspect != NULL), keep
+                // iterating: app buffers listed after the first frame buffer
+                // still need their tx registration, otherwise such a rule
+                // would never be a tx candidate (the frame pass skips mixed
+                // rules) and silently dead.
                 break;
             }
         }
@@ -1262,7 +1269,8 @@ static int SetupNonPrefilter(DetectEngineCtx *de_ctx, SigGroupHead *sgh)
         memcpy((uint8_t *)&data->array, frame_non_pf_array,
                 frame_non_pf_array_size * sizeof(data->array[0]));
         if (PrefilterAppendFrameEngine(de_ctx, sgh, PrefilterFrameNonPF, ALPROTO_UNKNOWN,
-                    FRAME_ANY_TYPE, (void *)data, PrefilterNonPFDataFree, "frame:non_pf") < 0) {
+                    FRAME_ANY_TYPE, FRAME_DIR_ANY, (void *)data, PrefilterNonPFDataFree,
+                    "frame:non_pf") < 0) {
             SCFree(data);
             goto error;
         }
@@ -1478,6 +1486,7 @@ int PrefilterSetupRuleGroup(DetectEngineCtx *de_ctx, SigGroupHead *sgh)
         for (el = sgh->init->frame_engines; el != NULL; el = el->next) {
             e->local_id = el->id;
             e->ctx.frame_type = el->frame_type;
+            e->frame_dir = el->frame_dir;
             e->cb.PrefilterFrame = el->PrefilterFrame;
             e->alproto = el->alproto;
             e->pectx = el->pectx;

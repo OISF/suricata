@@ -153,6 +153,41 @@ static int DetectFrameSetup(DetectEngineCtx *de_ctx, Signature *s, const char *s
     s->init_data->init_flags |= SIG_FLAG_INIT_FRAME;
     return 0;
 }
+/**
+ * POC tx-child frame model: the frame buffers whose frames the parsers
+ * currently create in the transaction's frames container (tx-child frame
+ * model), by registered buffer name. When a parser migrates a frame type
+ * to the tx container, add the frame buffer name here.
+ * The SMB3 transform path still creates its PDU frames in the flow-level
+ * container (no tx attribution), so "smb.smb3.pdu" is not listed: a mixed
+ * rule on it gets the load-time warning instead of silently matching
+ * nothing.
+ * Note the registered names: a frame name the parser reports as
+ * multi-part (e.g. "smb1.pdu") is not itself a valid protocol name, so
+ * the buffer is registered with the rule's protocol prefixed
+ * ("smb.smb1.pdu"); single-part names register as
+ * "<proto>.<name>" ("http1.request", "tls.pdu").
+ */
+const char *const DetectFrameTxFramesBuffers[] = {
+    "http1.request",
+    "http1.response",
+    "smtp.data",
+    "smtp.response_line",
+    "tls.pdu",
+    "tls.ssl2.pdu",
+    "smb.smb1.pdu",
+    "smb.smb2.pdu",
+    NULL,
+};
+
+bool DetectFrameBufferIsTxFrames(const char *buffer_name)
+{
+    for (const char *const *n = DetectFrameTxFramesBuffers; *n; n++) {
+        if (strcmp(buffer_name, *n) == 0)
+            return true;
+    }
+    return false;
+}
 
 #ifdef UNITTESTS
 

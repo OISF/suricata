@@ -88,15 +88,14 @@ static inline void DetectRunPrefilterPkt(ThreadVars *tv, const DetectEngineCtx *
 static inline uint8_t DetectRulePacketRules(ThreadVars *const tv,
         const DetectEngineCtx *const de_ctx, DetectEngineThreadCtx *const det_ctx, Packet *const p,
         Flow *const pflow, const DetectRunScratchpad *scratch);
-static void DetectRunTx(ThreadVars *tv, DetectEngineCtx *de_ctx,
-        DetectEngineThreadCtx *det_ctx, Packet *p,
-        Flow *f, DetectRunScratchpad *scratch);
+static void DetectRunTx(ThreadVars *tv, DetectEngineCtx *de_ctx, DetectEngineThreadCtx *det_ctx,
+        Packet *p, Flow *f, DetectRunScratchpad *scratch);
 static void DetectRunTxFrames(ThreadVars *tv, DetectEngineCtx *de_ctx,
         DetectEngineThreadCtx *det_ctx, const SigGroupHead *sgh, Packet *p, Flow *f,
-        const uint8_t flow_flags, const DetectTransaction *tx);
+        const DetectTransaction *tx, const bool inspect_both);
 static void DetectRunFrameFrame(ThreadVars *tv, DetectEngineCtx *de_ctx,
         DetectEngineThreadCtx *det_ctx, const SigGroupHead *sgh, Packet *p, Flow *f,
-        const DetectTransaction *tx, Frames *frames, Frame *frame);
+        const DetectTransaction *tx, Frames *frames, const uint8_t dir, Frame *frame);
 static void DetectRunFrames(ThreadVars *tv, DetectEngineCtx *de_ctx, DetectEngineThreadCtx *det_ctx,
         Packet *p, Flow *f, DetectRunScratchpad *scratch);
 static inline void DetectRunPostRules(ThreadVars *tv, const DetectEngineCtx *de_ctx,
@@ -1346,13 +1345,20 @@ void *DetectGetInnerTx(void *tx_ptr, AppProto alproto, AppProto engine_alproto, 
 }
 
 /**
- * \brief does the rule's frame part target the given frame type? Mirrors the
- *  type check performed in DetectRunFrameInspectRule().
+ *  \brief check if the rule's frame part targets a frame of the given
+ *   type and direction. The rule's frame engines are direction filtered
+ *   at load time (AppendFrameInspectEngine), so a frame of the wrong
+ *   direction is not targeted even when the type matches.
  */
-static bool SigFrameTargets(const Signature *s, const uint8_t frame_type)
+static bool SigFrameTargetsDir(const Signature *s, const uint8_t frame_type, const uint8_t dir)
 {
+    /* a direction-less frame rule (no direction keyword and no
+     * direction-implying buffer) targets frames of the type in either of
+     * the tx's direction containers; the engine's dir only filters when
+     * the rule is direction-constrained. */
+    const bool dir_constrained = (s->flags & (SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT)) != 0;
     for (const DetectEngineFrameInspectionEngine *e = s->frame_inspect; e != NULL; e = e->next) {
-        if (e->type == frame_type)
+        if (e->type == frame_type && (!dir_constrained || e->dir == dir))
             return true;
     }
     return false;
@@ -1361,54 +1367,103 @@ static bool SigFrameTargets(const Signature *s, const uint8_t frame_type)
 /**
  * \brief POC tx-child frame model: run the frame part of a rule (which
  *  mixes frame keywords with regular keywords) against the frames owned
+ *
+ *  The frame part can target frames in either of the tx's direction
+ *  containers, independent of the direction of this tx visit: the rule's
+ *  frame engines are direction filtered at load time (AppendFrameInspect
+ *  Engine), so a mixed rule whose regular part lives in one direction's
+ *  buffers and whose frame part targets frames of the other direction is
+ *  evaluated on visits of the regular part's direction, against the
+ *  frames in the other container.
+ *
  *  by the given tx.
  *  \retval >=0 id of the frame that matched
  *  \retval -1 no frame matched. On no match, \c *found is set if a frame
- *         targeted by the rule was present, and \c *any_open is set if one
- *         of those frames may still grow (in which case the no-match is not
- *         final and the rule should be revisited).
+ *         targeted by the rule was present, and \c *any_open is set if the
+ *         frame part is not final yet: a targeted frame may still grow
+ *         (judged against the progress of the frame's own direction), or
+ *         no targeted frame has appeared while the tx is still open in a
+ *         direction (in which case the rule should be revisited).
  */
 static int64_t DetectRunTxFramePart(ThreadVars *tv, DetectEngineCtx *de_ctx,
         DetectEngineThreadCtx *det_ctx, Packet *p, Flow *f, const uint8_t flow_flags,
-        const Signature *s, const DetectTransaction *tx, bool *found, bool *any_open)
+        const Signature *s, const DetectTransaction *tx, bool *found, bool *any_open,
+        uint8_t *match_dir)
 {
     *found = false;
     *any_open = false;
-    if (tx->tx_data_ptr == NULL || tx->tx_data_ptr->frames == NULL)
+    const AppLayerTxData *const txd = tx->tx_data_ptr;
+    if (txd == NULL)
         return -1;
-    const Frames *frames = (flow_flags & STREAM_TOSERVER) ? &tx->tx_data_ptr->frames->toserver
-                                                          : &tx->tx_data_ptr->frames->toclient;
-    if (frames->cnt == 0)
-        return -1;
+    const uint8_t visit_dir = (flow_flags & STREAM_TOSERVER) ? 0 : 1;
+    const uint8_t other_dir = visit_dir ^ 1;
+    const uint8_t other_dir_flags = other_dir == 0 ? STREAM_TOSERVER : STREAM_TOCLIENT;
+    /* the tx's progress and end state in the direction other than this
+     * visit: frames in that container are judged closed against it, and a
+     * targeted frame may still appear there while the tx is open. Same
+     * tx_type end-state override as GetDetectTx() for the visit
+     * direction. */
+    const uint8_t other_progress = (uint8_t)AppLayerParserGetStateProgress(
+            f->proto, f->alproto, tx->tx_ptr, other_dir_flags);
+    const uint8_t other_end_state =
+            (txd->tx_type == 0) ? (uint8_t)AppLayerParserGetStateProgressCompletionStatus(
+                                          f->alproto, other_dir_flags)
+                                : (other_dir == 0 ? txd->tx_type_eop_ts : txd->tx_type_eop_tc);
 
-    for (uint32_t idx = 0; idx < frames->cnt; idx++) {
-        Frame *frame = FrameGetByIndex((Frames *)frames, idx);
-        if (frame == NULL)
+    for (uint8_t dir = 0; txd->frames != NULL && dir < 2; dir++) {
+        const Frames *frames = dir == 0 ? &txd->frames->toserver : &txd->frames->toclient;
+        if (frames->cnt == 0)
             continue;
-        if (!SigFrameTargets(s, frame->type))
-            continue; /* frames the rule doesn't target can neither match it
-                       * nor keep it open: found/any_open track the targeted
-                       * frames only. The "no targeted frame yet" case is
-                       * handled by the caller (revisit while the tx is
-                       * still open). */
-        *found = true;
 
-        /* The frame's inspect_progress may have been advanced by the frame
-         * prefilter running in the regular frame pass (it scans the frame to
-         * find candidates). That is not real rule inspection, and would make
-         * the inspection below see the frame as "entirely past". The tx-pass
-         * frame inspection is independent of that, so inspect the frame from
-         * its start and restore the stored progress afterwards. */
-        const uint64_t saved_inspect_progress = frame->inspect_progress;
-        frame->inspect_progress = 0;
-        const bool m = DetectRunFrameInspectRule(tv, det_ctx, s, f, p, frames, frame);
-        frame->inspect_progress = saved_inspect_progress;
-        if (m) {
-            SCLogDebug("sid %u: frame part matched on frame %" PRIi64, s->id, frame->id);
-            return frame->id;
+        const uint8_t d_progress = (dir == visit_dir) ? tx->tx_progress : other_progress;
+        const uint8_t d_end_state = (dir == visit_dir) ? tx->tx_end_state : other_end_state;
+
+        for (uint32_t idx = 0; idx < frames->cnt; idx++) {
+            Frame *frame = FrameGetByIndex((Frames *)frames, idx);
+            if (frame == NULL)
+                continue;
+            if (!SigFrameTargetsDir(s, frame->type, dir))
+                continue; /* frames the rule doesn't target (type or
+                           * direction) can neither match it nor keep it
+                           * open: found/any_open track the targeted
+                           * frames only. */
+            *found = true;
+
+            /* The frame's inspect_progress may have been advanced by the frame
+             * prefilter running in the regular frame pass (it scans the frame to
+             * find candidates). That is not real rule inspection, and would make
+             * the inspection below see the frame as "entirely past". The tx-pass
+             * frame inspection is independent of that, so inspect the frame from
+             * its start and restore the stored progress afterwards. */
+            const uint64_t saved_inspect_progress = frame->inspect_progress;
+            frame->inspect_progress = 0;
+            /* reset this rule's frame buffer lists (see
+             * InspectionBufferCleanupMulti): a second targeted frame in this
+             * pass would else be inspected against the first frame's bytes. */
+            for (const DetectEngineFrameInspectionEngine *e = s->frame_inspect; e != NULL;
+                    e = e->next) {
+                InspectionBufferCleanupMulti(det_ctx, e->sm_list);
+            }
+            const bool m = DetectRunFrameInspectRule(tv, det_ctx, s, f, p, frames, frame, dir);
+            frame->inspect_progress = saved_inspect_progress;
+            if (m) {
+                SCLogDebug("sid %u: frame part matched on frame %" PRIi64, s->id, frame->id);
+                *match_dir = dir;
+                return frame->id;
+            }
+            if (!FrameIsClosed(frame, d_progress, d_end_state))
+                *any_open = true; /* this targeted frame may still grow -> revisit */
         }
-        if (!FrameIsClosed(frame, tx->tx_progress, tx->tx_end_state))
-            *any_open = true; /* this targeted frame may still grow -> revisit */
+    }
+
+    /* no targeted frame found yet: the tx may still create one in either
+     * direction while it is open there. This decision does not depend on
+     * a frame container being present: an absent or empty container is
+     * not evidence that no targeted frame will appear, so while the tx
+     * is open the caller must revisit the rule rather than treat this
+     * pass as final. */
+    if (!*found && (tx->tx_progress < tx->tx_end_state || other_progress < other_end_state)) {
+        *any_open = true;
     }
     return -1;
 }
@@ -1690,8 +1745,8 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
 
         engine = engine->next;
     } while (engine != NULL);
-    TRACE_SID_TXS(s->id, tx, "inspect_flags %x, total_matches %u, engine %p",
-            inspect_flags, total_matches, engine);
+    TRACE_SID_TXS(s->id, tx, "inspect_flags %x, total_matches %u, engine %p", inspect_flags,
+            total_matches, engine);
 
     /* POC tx-child frame model: a rule mixing frame keywords with regular
      * keywords also needs the frame part to match on a frame owned by this
@@ -1706,7 +1761,11 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
      * but the http1.response frame then holds only the bytes parsed so far -
      * the body content ("TAIL") may still arrive in later packets. So the
      * frame part is (re)checked on every such visit until it matches or the
-     * tx reaches its end state. */
+     * tx reaches its end state. The frame part can target frames of either
+     * of the tx's directions (a mixed rule whose regular part and frame part
+     * live in different directions is evaluated on visits of the regular
+     * part's direction, against the frames in the other direction's
+     * container); see DetectRunTxFramePart(). */
     bool frame_matched = false;
     bool frame_pending = false;
     if (s->frame_inspect != NULL && engine == NULL &&
@@ -1726,16 +1785,18 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
         }
         if (regular_done) {
             bool found = false, any_open = false;
+            uint8_t match_dir = 0;
             const int64_t fid = DetectRunTxFramePart(
-                    tv, de_ctx, det_ctx, p, f, flow_flags, s, tx, &found, &any_open);
+                    tv, de_ctx, det_ctx, p, f, flow_flags, s, tx, &found, &any_open, &match_dir);
             if (fid >= 0) {
                 det_ctx->frame_id = fid;
+                det_ctx->frame_dir = match_dir;
                 frame_matched = true;
                 TRACE_SID_TXS(s->id, tx, "MATCH (frame part on frame %" PRIi64 ")", fid);
-            } else if (any_open || (!found && tx->tx_progress < tx->tx_end_state)) {
-                /* a targeted frame may still grow (any_open), or hasn't
-                 * appeared yet while the tx is still open (found == false):
-                 * revisit. */
+            } else if (any_open) {
+                /* a targeted frame may still grow (in its own direction), or
+                 * no targeted frame has appeared yet while the tx is still
+                 * open in a direction: revisit. */
                 frame_pending = true;
                 TRACE_SID_TXS(s->id, tx,
                         "regular part done, frame part pending (frame may still be "
@@ -1790,10 +1851,11 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
                     "mpm won't trigger for it anymore");
 
             if (inspect_flags & DE_STATE_FLAG_FILE_INSPECT) {
-                TRACE_SID_TXS(s->id, tx, "except that for new files, "
+                TRACE_SID_TXS(s->id, tx,
+                        "except that for new files, "
                         "we may have to revisit anyway");
-                DetectRunStoreStateTx(scratch->sgh, f, tx->tx_ptr, tx->tx_id, s,
-                        inspect_flags, flow_flags, file_no_match);
+                DetectRunStoreStateTx(scratch->sgh, f, tx->tx_ptr, tx->tx_id, s, inspect_flags,
+                        flow_flags, file_no_match);
             }
         } else if ((inspect_flags & DE_STATE_FLAG_FULL_INSPECT) == 0 && mpm_in_progress &&
                    !(other_dir_pending && total_matches) && !frame_pending) {
@@ -2858,8 +2920,7 @@ static void DetectRunTx(ThreadVars *tv,
 
         DetectTransaction tx = GetDetectTx(ipproto, alproto, ires.tx_id, ires.tx_ptr, flow_flags);
         if (tx.tx_ptr == NULL) {
-            SCLogDebug("%p/%"PRIu64" no transaction to inspect",
-                    tx.tx_ptr, tx_id_min);
+            SCLogDebug("%p/%" PRIu64 " no transaction to inspect", tx.tx_ptr, tx_id_min);
             /* tx-child frame model: the tx may be skipped for rule
              * inspection (not updated in this packet's direction, not at
              * its end state, no EOF), but its frames in this direction
@@ -2887,7 +2948,7 @@ static void DetectRunTx(ThreadVars *tv,
                     det_ctx->tx_id = ires.tx_id;
                     det_ctx->tx_id_set = true;
                     det_ctx->p = p;
-                    DetectRunTxFrames(tv, de_ctx, det_ctx, sgh, p, f, flow_flags, &ftx);
+                    DetectRunTxFrames(tv, de_ctx, det_ctx, sgh, p, f, &ftx, true);
                     det_ctx->tx_id = 0;
                     det_ctx->tx_id_set = false;
                     det_ctx->p = NULL;
@@ -2912,8 +2973,11 @@ static void DetectRunTx(ThreadVars *tv,
         det_ctx->p = p;
 
         /* tx-child frame model: inspect the frames owned by this tx, within
-         * the transaction pass. */
-        DetectRunTxFrames(tv, de_ctx, det_ctx, sgh, p, f, flow_flags, &tx);
+         * the transaction pass. Only the visit-direction container: the other
+         * container is inspected on its own direction visit (the deferred
+         * opposite-direction-record case is handled by the skipped-tx frame
+         * pass above, which inspects both containers). */
+        DetectRunTxFrames(tv, de_ctx, det_ctx, sgh, p, f, &tx, false);
 
         bool do_sort = false; // do we need to sort the tx candidate list?
         bool fw_lte_candidates = false; // does the list have a pending LTE rule?
@@ -3010,6 +3074,49 @@ static void DetectRunTx(ThreadVars *tv,
             do_sort |= (array_idx > old); // sort if continue list adds sids
             SCLogDebug("%p/%" PRIu64 " rules added from 'continue' list: %u", tx.tx_ptr, tx.tx_id,
                     array_idx - old);
+        }
+
+        /* tx-child frame model: rules stored non-final in the other
+         * direction with a frame part are candidates here too. A mixed
+         * rule whose regular part completed there while it waits for
+         * frames this direction can still create must be reachable even
+         * when that direction stops being visited: with IPS timing a
+         * to-server tx that reached its end state gets no further
+         * to-server visit, so a pending cross-direction frame part would
+         * else be lost. */
+        if (tx.tx_data_ptr->de_state != NULL) {
+            const uint8_t xdir = (flow_flags & STREAM_TOSERVER) ? 1 : 0;
+            DetectEngineStateDirection *xdir_state = &tx.tx_data_ptr->de_state->dir_state[xdir];
+            /* the merge writes from array_idx on, so the array has to fit
+             * the candidates already collected as well. */
+            const uint32_t xdir_needed = array_idx + xdir_state->cnt;
+            if (!RuleMatchCandidateTxArrayHasSpace(det_ctx, xdir_needed)) {
+                RuleMatchCandidateTxArrayExpand(det_ctx, xdir_needed);
+            }
+            const uint32_t old = array_idx;
+            SigIntId x_cnt = 0;
+            for (DeStateStore *x_store = xdir_state->head; x_store != NULL;
+                    x_store = x_store->next) {
+                for (uint32_t k = 0; k < DE_STATE_CHUNK_SIZE && x_cnt < xdir_state->cnt;
+                        k++, x_cnt++) {
+                    DeStateStoreItem *item = &x_store->store[k];
+                    const Signature *xs = de_ctx->sig_array[item->sid];
+                    if (xs->frame_inspect == NULL ||
+                            (item->flags & (DE_STATE_FLAG_FULL_INSPECT |
+                                                   DE_STATE_FLAG_SIG_CANT_MATCH)) != 0) {
+                        continue; /* not a frame rule, or final: nothing
+                                   * this visit can add for it */
+                    }
+                    det_ctx->tx_candidates[array_idx].s = xs;
+                    det_ctx->tx_candidates[array_idx].id = item->sid;
+                    det_ctx->tx_candidates[array_idx].flags = &item->flags;
+                    det_ctx->tx_candidates[array_idx].fw_lte_counted = false;
+                    det_ctx->tx_candidates[array_idx].fw_lte_header_ok = false;
+                    det_ctx->tx_candidates[array_idx].stream_reset = 0;
+                    array_idx++;
+                }
+            }
+            do_sort |= (array_idx > old); // sort if the other direction adds sids
         }
         if (do_sort) {
             qsort(det_ctx->tx_candidates, array_idx, sizeof(RuleMatchCandidateTx),
@@ -3300,7 +3407,7 @@ static void DetectRunTx(ThreadVars *tv,
  */
 static void DetectRunFrameFrame(ThreadVars *tv, DetectEngineCtx *de_ctx,
         DetectEngineThreadCtx *det_ctx, const SigGroupHead *sgh, Packet *p, Flow *f,
-        const DetectTransaction *tx, Frames *frames, Frame *frame)
+        const DetectTransaction *tx, Frames *frames, const uint8_t dir, Frame *frame)
 {
     const AppProto alproto = f->alproto;
 
@@ -3311,7 +3418,7 @@ static void DetectRunFrameFrame(ThreadVars *tv, DetectEngineCtx *de_ctx,
     /* run prefilter engines and merge results into a candidates array */
     if (sgh && sgh->frame_engines) {
         //            PACKET_PROFILING_DETECT_START(p, PROF_DETECT_PF_TX);
-        DetectRunPrefilterFrame(det_ctx, sgh, p, frames, frame, alproto);
+        DetectRunPrefilterFrame(det_ctx, sgh, p, frames, frame, alproto, dir);
         //            PACKET_PROFILING_DETECT_END(p, PROF_DETECT_PF_TX);
         SCLogDebug("%p/%" PRIi64 " rules added from prefilter: %u candidates", frame, frame->id,
                 det_ctx->pmq.rule_id_array_cnt);
@@ -3385,11 +3492,12 @@ static void DetectRunFrameFrame(ThreadVars *tv, DetectEngineCtx *de_ctx,
         RULE_PROFILING_START(p);
         bool r = DetectRunInspectRuleHeader(p, f, s, s->flags);
         if (r) {
-            r = DetectRunFrameInspectRule(tv, det_ctx, s, f, p, frames, frame);
+            r = DetectRunFrameInspectRule(tv, det_ctx, s, f, p, frames, frame, dir);
             if (r) {
                 /* match */
                 DetectRunPostMatch(tv, det_ctx, p, s);
                 det_ctx->frame_id = frame->id;
+                det_ctx->frame_dir = dir;
                 SCLogDebug("%p/%" PRIi64 " sig %u (%u) matched", frame, frame->id, s->id, s->iid);
                 const uint8_t alert_flags =
                         (PACKET_ALERT_FLAG_STATE_MATCH | PACKET_ALERT_FLAG_FRAME);
@@ -3435,10 +3543,25 @@ static void DetectRunFrameFrame(ThreadVars *tv, DetectEngineCtx *de_ctx,
  * Called from the DetectRunTx per-tx loop, so frames owned by a tx are
  * inspected within the transaction pass: same tx windowing, progress
  * tracking and dedup as regular tx rules.
+ *
+ * `inspect_both` selects how many direction containers are inspected:
+ * the regular per-tx pass inspects only the visit-direction container
+ * (the other container is inspected on its own direction visit), while
+ * the skipped-tx frame pass inspects both containers: a record-based
+ * parser can deliver a deferred record of the opposite direction on a
+ * packet that updates no tx in the frame's direction, and the frame
+ * pass must not wait for the next visit of the frame's direction, or
+ * the frame's stream data may be pruned before the frame is inspected.
+ * No current SV test exercises the regular-pass other-container case,
+ * so that second container iteration is not paid on the regular hot
+ * path; the frame prefilter and the buffer inspection select the stream
+ * from the frame's own direction (see DetectRunFrameFrame), so the
+ * cross-container visits are direction-correct. The per-frame inspect
+ * progress makes the extra visits a no-op for data already scanned.
  */
 static void DetectRunTxFrames(ThreadVars *tv, DetectEngineCtx *de_ctx,
         DetectEngineThreadCtx *det_ctx, const SigGroupHead *sgh, Packet *p, Flow *f,
-        const uint8_t flow_flags, const DetectTransaction *tx)
+        const DetectTransaction *tx, const bool inspect_both)
 {
     if (sgh == NULL || tx->tx_data_ptr == NULL)
         return;
@@ -3446,16 +3569,20 @@ static void DetectRunTxFrames(ThreadVars *tv, DetectEngineCtx *de_ctx,
     if (txd->frames == NULL)
         return;
 
-    const int dir = (flow_flags & STREAM_TOSERVER) ? 0 : 1;
-    const Frames *frames = dir == 0 ? &txd->frames->toserver : &txd->frames->toclient;
-    if (frames->cnt == 0)
-        return;
-
-    for (uint32_t idx = 0; idx < frames->cnt; idx++) {
-        Frame *frame = FrameGetByIndex((Frames *)frames, idx);
-        if (frame == NULL)
+    const uint8_t visit_dir = PKT_IS_TOSERVER(p) ? 0 : 1;
+    const uint8_t start = inspect_both ? 0 : visit_dir;
+    const uint8_t end = inspect_both ? 2 : visit_dir + 1;
+    for (uint8_t dir = start; dir < end; dir++) {
+        const Frames *frames = dir == 0 ? &txd->frames->toserver : &txd->frames->toclient;
+        if (frames->cnt == 0)
             continue;
-        DetectRunFrameFrame(tv, de_ctx, det_ctx, sgh, p, f, tx, (Frames *)frames, frame);
+
+        for (uint32_t idx = 0; idx < frames->cnt; idx++) {
+            Frame *frame = FrameGetByIndex((Frames *)frames, idx);
+            if (frame == NULL)
+                continue;
+            DetectRunFrameFrame(tv, de_ctx, det_ctx, sgh, p, f, tx, (Frames *)frames, dir, frame);
+        }
     }
 }
 
@@ -3477,6 +3604,7 @@ static void DetectRunFrames(ThreadVars *tv, DetectEngineCtx *de_ctx, DetectEngin
     if (frames_container == NULL) {
         return;
     }
+    const uint8_t dir = PKT_IS_TOSERVER(p) ? 0 : 1;
     Frames *frames;
     if (PKT_IS_TOSERVER(p)) {
         frames = &frames_container->toserver;
@@ -3490,7 +3618,7 @@ static void DetectRunFrames(ThreadVars *tv, DetectEngineCtx *de_ctx, DetectEngin
         if (frame == NULL) {
             continue;
         }
-        DetectRunFrameFrame(tv, de_ctx, det_ctx, sgh, p, f, NULL, frames, frame);
+        DetectRunFrameFrame(tv, de_ctx, det_ctx, sgh, p, f, NULL, frames, dir, frame);
     }
 }
 

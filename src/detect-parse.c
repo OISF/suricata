@@ -68,6 +68,7 @@
 #include "string.h"
 #include "detect-parse.h"
 #include "detect-engine-iponly.h"
+#include "detect-frame.h"
 #include "detect-engine-file.h"
 #include "app-layer-detect-proto.h"
 
@@ -148,7 +149,10 @@ typedef struct FirewallPolicyChain {
 
 const char *DetectListToHumanString(int list)
 {
-#define CASE_CODE_STRING(E, S)  case E: return S; break
+#define CASE_CODE_STRING(E, S)                                                                     \
+    case E:                                                                                        \
+        return S;                                                                                  \
+        break
     switch (list) {
         CASE_CODE_STRING(DETECT_SM_LIST_MATCH, "packet");
         CASE_CODE_STRING(DETECT_SM_LIST_PMATCH, "payload");
@@ -163,7 +167,9 @@ const char *DetectListToHumanString(int list)
     return "unknown";
 }
 
-#define CASE_CODE(E)  case E: return #E
+#define CASE_CODE(E)                                                                               \
+    case E:                                                                                        \
+        return #E
 const char *DetectListToString(int list)
 {
     switch (list) {
@@ -3061,11 +3067,46 @@ static int SigValidateFirewall(const DetectEngineCtx *de_ctx, const Signature *s
     SCReturnInt(1);
 }
 
+/**
+ * \brief POC tx-child frame model: reject mixed rules whose frame buffers
+ *        are not tx-child owned.
+ *
+ * The frame part of a rule mixing frame and app-layer keywords is
+ * evaluated against the frames owned by the tx (tx-child frame model).
+ * Frames of a type that the parser still creates in the flow-level
+ * container are never owned by a tx, so the frame part of such a rule can
+ * never match: a rule that would always be dead does not load, as on main
+ * (which rejected all mixed rules). Once a parser migrates its frames to
+ * the transaction, its buffer joins DetectFrameTxFramesBuffers and mixed
+ * rules on it load and work. Frame-only rules and hooks on the legacy
+ * types are unaffected: they keep being inspected by the frame pass.
+ *
+ * \param de_ctx detection engine ctx
+ * \param s signature with frame and non-frame app-layer buffers
+ * \retval true if the rule may load, false to reject it
+ */
+bool SigValidateMixedFrameLegacy(DetectEngineCtx *de_ctx, const Signature *s)
+{
+    for (uint32_t x = 0; x < s->init_data->buffer_index; x++) {
+        const SignatureInitDataBuffer *b = &s->init_data->buffers[x];
+        const DetectBufferType *bt = DetectEngineBufferTypeGetById(de_ctx, b->id);
+        if (bt != NULL && bt->frame && !DetectFrameBufferIsTxFrames(bt->name)) {
+            SCLogError("can't mix app-layer buffer and frame inspection: frame "
+                       "buffer %s is not created in the transaction's frame "
+                       "container, so the frame part of this rule can never match",
+                    bt->name);
+            return false;
+        }
+    }
+    return true;
+}
+
 static int SigValidateCheckBuffers(
         DetectEngineCtx *de_ctx, const Signature *s, int *ts_excl, int *tc_excl, int *dir_amb)
 {
     bool has_frame = false;
     bool has_pkt = false;
+    bool has_app = false; /**< non-frame, non-packet (app-layer) buffer present */
     bool has_pmatch = false;
 
     int nlists = 0;
@@ -3114,6 +3155,8 @@ static int SigValidateCheckBuffers(
         }
 
         has_frame |= bt->frame;
+        if (!bt->frame && !bt->packet)
+            has_app = true;
         has_pkt |= bt->packet;
 
         if ((s->flags & SIG_FLAG_REQUIRE_PACKET) && !bt->packet) {
@@ -3219,12 +3262,19 @@ static int SigValidateCheckBuffers(
         SCReturnInt(0);
     }
     /* POC tx-child frame model: mixing app-layer keywords with frame
-     * keywords is supported: the frame part is evaluated in the tx pass,
-     * at the point the regular part fully matches. Frame rules must still
-     * not mix with packet keywords (pkt) or pmatch. */
+     * keywords is supported for frame types the parsers create in the
+     * transaction (tx-child frame model): the frame part is evaluated in the
+     * tx pass, at the point the regular part fully matches. Mixed rules over
+     * frame types that still live in the flow-level container can never
+     * match their frame part, so they keep failing to load, as on main.
+     * Frame rules must still not mix with packet keywords (pkt) or pmatch. */
     if (has_pkt && has_frame) {
         SCLogError("can't mix pkt buffer and frame inspection");
         SCReturnInt(0);
+    }
+    if (has_frame && has_app) {
+        if (!SigValidateMixedFrameLegacy(de_ctx, s))
+            SCReturnInt(0);
     }
 
     for (int x = 0; x < nlists; x++) {

@@ -477,10 +477,19 @@ static void AlertAddAppLayer(const Packet *p, SCJsonBuilder *jb, const uint64_t 
     }
 }
 
-static void AlertAddFiles(const Packet *p, SCJsonBuilder *jb, const uint64_t tx_id)
+static void AlertAddFiles(const Packet *p, SCJsonBuilder *jb, const uint64_t tx_id,
+        const uint8_t alert_flags, const uint8_t frame_dir)
 {
+    /* the files belong to the direction of the content that produced the
+     * alert. For a frame alert that is the matched frame's direction, not the
+     * packet's: a frame of the other container can match on a packet of the
+     * opposite direction (DetectRunTxFrames inspects both containers), and its
+     * files live in that frame's direction file list. frame_dir uses the
+     * 0/1 container convention; the file API uses STREAM_* flags. */
     const uint8_t direction =
-            (p->flowflags & FLOW_PKT_TOSERVER) ? STREAM_TOSERVER : STREAM_TOCLIENT;
+            (alert_flags & PACKET_ALERT_FLAG_FRAME)
+                    ? (frame_dir == 0 ? STREAM_TOSERVER : STREAM_TOCLIENT)
+                    : ((p->flowflags & FLOW_PKT_TOSERVER) ? STREAM_TOSERVER : STREAM_TOCLIENT);
     FileContainer *ffc = NULL;
     if (p->flow->alstate != NULL) {
         void *tx = AppLayerParserGetTx(p->flow->proto, p->flow->alproto, p->flow->alstate, tx_id);
@@ -509,12 +518,16 @@ static void AlertAddFiles(const Packet *p, SCJsonBuilder *jb, const uint64_t tx_
 }
 
 static void AlertAddFrame(const Packet *p, const uint64_t tx_id, const int64_t frame_id,
-        SCJsonBuilder *jb, MemBuffer *buffer)
+        const uint8_t frame_dir, SCJsonBuilder *jb, MemBuffer *buffer)
 {
     if (p->flow == NULL || (p->proto == IPPROTO_TCP && p->flow->protoctx == NULL))
         return;
 
-    const int dir = PKT_IS_TOSERVER(p) ? 0 : 1;
+    /* the matched frame's direction, not the packet's: a mixed rule's frame
+     * part is direction-independent and may have matched a frame of the
+     * other direction's container (frame ids are per-direction, so looking
+     * the frame up in the packet's direction can return the wrong frame). */
+    const int dir = frame_dir;
 
     /* tx-child frame model: if the alert is attributed to a tx, the frame may
      * be owned by that tx. */
@@ -545,7 +558,7 @@ static void AlertAddFrame(const Packet *p, const uint64_t tx_id, const int64_t f
     TcpStream *stream = NULL;
     if (p->proto == IPPROTO_TCP) {
         TcpSession *ssn = p->flow->protoctx;
-        if (PKT_IS_TOSERVER(p)) {
+        if (dir == 0) {
             stream = &ssn->client;
             frames = &frames_container->toserver;
         } else {
@@ -557,7 +570,7 @@ static void AlertAddFrame(const Packet *p, const uint64_t tx_id, const int64_t f
             FrameJsonLogOneFrame(IPPROTO_TCP, frame, p->flow, stream, p, jb, buffer);
         }
     } else if (p->proto == IPPROTO_UDP) {
-        if (PKT_IS_TOSERVER(p)) {
+        if (dir == 0) {
             frames = &frames_container->toserver;
         } else {
             frames = &frames_container->toclient;
@@ -814,7 +827,7 @@ static int AlertJson(ThreadVars *tv, JsonAlertLogThread *aft, const Packet *p)
                 }
                 /* including fileinfo data is configured by the metadata setting */
                 if (json_output_ctx->flags & LOG_JSON_RULE_METADATA) {
-                    AlertAddFiles(p, jb, pa->tx_id);
+                    AlertAddFiles(p, jb, pa->tx_id, pa->flags, pa->frame_dir);
                 }
             }
 
@@ -874,7 +887,7 @@ static int AlertJson(ThreadVars *tv, JsonAlertLogThread *aft, const Packet *p)
         }
 
         if (pa->flags & PACKET_ALERT_FLAG_FRAME) {
-            AlertAddFrame(p, pa->tx_id, pa->frame_id, jb, aft->payload_buffer);
+            AlertAddFrame(p, pa->tx_id, pa->frame_id, pa->frame_dir, jb, aft->payload_buffer);
         }
 
         /* base64-encoded full packet */

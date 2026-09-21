@@ -1007,6 +1007,19 @@ impl SMBState {
         return None;
     }
 
+    /// Snapshot of the transactions for frame_tx_id_from_diff; empty (and
+    /// cheap) when no SMB frame type is enabled, since the diff result is
+    /// only used for frame creation then.
+    fn frame_tx_snapshot(&self) -> Vec<(u64, bool, bool)> {
+        if !crate::frames::proto_enabled(unsafe { ALPROTO_SMB }) {
+            return Vec::new();
+        }
+        self.transactions
+            .iter()
+            .map(|t| (t.id, t.request_done, t.response_done))
+            .collect()
+    }
+
     /// tx-child frame model (POC): from the before/after tx snapshots, find
     /// the C-side (0-based) tx id this record created (request) or updated
     /// (response).
@@ -1019,7 +1032,6 @@ impl SMBState {
     /// frame detection would silently miss it. `before` is a snapshot of
     /// (id, request_done, response_done) taken before the record function
     /// ran; both it and self.transactions are in id order.
-
     pub fn frame_tx_id_from_diff(
         &self, before: &[(u64, bool, bool)], is_request: bool,
     ) -> Option<u64> {
@@ -1706,11 +1718,7 @@ impl SMBState {
                                     SCLogDebug!("SMBv1 record");
                                     match parse_smb_record(nbss_hdr.data) {
                                         Ok((_, ref smb_record)) => {
-                                            let tx_snapshot: Vec<(u64, bool, bool)> = self
-                                                .transactions
-                                                .iter()
-                                                .map(|t| (t.id, t.request_done, t.response_done))
-                                                .collect();
+                                            let tx_snapshot = self.frame_tx_snapshot();
                                             if smb_record.is_request() {
                                                 smb1_request_record(self, smb_record);
                                             }
@@ -1775,13 +1783,7 @@ impl SMBState {
                                             Ok((nbss_data_rem, ref smb_record)) => {
                                                 let record_len =
                                                     (nbss_data.len() - nbss_data_rem.len()) as i64;
-                                                let tx_snapshot: Vec<(u64, bool, bool)> = self
-                                                    .transactions
-                                                    .iter()
-                                                    .map(|t| {
-                                                        (t.id, t.request_done, t.response_done)
-                                                    })
-                                                    .collect();
+                                                let tx_snapshot = self.frame_tx_snapshot();
                                                 if smb_record.is_request() {
                                                     smb2_request_record(self, smb_record);
                                                 }
@@ -2314,11 +2316,7 @@ impl SMBState {
                                         Ok((_, ref smb_record)) => {
                                             // see https://github.com/rust-lang/rust-clippy/issues/15158
                                             #[allow(clippy::collapsible_else_if)]
-                                            let tx_snapshot: Vec<(u64, bool, bool)> = self
-                                                .transactions
-                                                .iter()
-                                                .map(|t| (t.id, t.request_done, t.response_done))
-                                                .collect();
+                                            let tx_snapshot = self.frame_tx_snapshot();
                                             if smb_record.is_response() {
                                                 smb1_response_record(self, smb_record);
                                             }
@@ -2378,11 +2376,7 @@ impl SMBState {
                                                     (nbss_data.len() - nbss_data_rem.len()) as i64;
                                                 // see https://github.com/rust-lang/rust-clippy/issues/15158
                                                 #[allow(clippy::collapsible_else_if)]
-                                                let tx_snapshot: Vec<(u64, bool, bool)> = self
-                                                    .transactions
-                                                    .iter()
-                                                    .map(|t| (t.id, t.request_done, t.response_done))
-                                                    .collect();
+                                                let tx_snapshot = self.frame_tx_snapshot();
                                                 if smb_record.is_response() {
                                                     smb2_response_record(self, smb_record);
                                                 }

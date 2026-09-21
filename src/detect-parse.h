@@ -52,6 +52,14 @@ enum {
 
 /* prototypes */
 int SignatureInitDataBufferCheckExpand(Signature *s);
+
+/**
+ * \brief POC tx-child frame model: warn on frame buffers that the parsers
+ *        still create in the flow-level container (mixed rule's frame part
+ *        can never match them).
+ * \retval number of warned buffers
+ */
+bool SigValidateMixedFrameLegacy(DetectEngineCtx *de_ctx, const Signature *s);
 Signature *SigAlloc(void);
 void SigFree(DetectEngineCtx *de_ctx, Signature *s);
 Signature *SigInit(DetectEngineCtx *, const char *sigstr);

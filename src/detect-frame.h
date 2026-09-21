@@ -24,5 +24,17 @@
 
 /* Prototypes */
 void DetectFrameRegister(void);
+/**
+ *  \brief POC tx-child frame model: is the frame buffer one of the buffers
+ *   whose frames the parsers currently create in the transaction's frames
+ *   container (tx-child frame model)?
+ *   The frame part of a rule mixing frame keywords with app-layer keywords
+ *   can only match frames owned by the tx; for any other frame buffer the
+ *   frames still live in the flow-level container and the frame part can
+ *   never match (the load-time code warns about such rules).
+ *  \param buffer_name registered frame buffer name, lowercase
+ */
+bool DetectFrameBufferIsTxFrames(const char *buffer_name);
+
 
 #endif /* SURICATA_DETECT_FRAME_H */
