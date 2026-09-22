@@ -39,6 +39,7 @@ Suricata Rules
    ike-keywords
    http2-keywords
    quic-keywords
+   dtls-keywords
    nfs-keywords
    smtp-keywords
    imap-keywords
