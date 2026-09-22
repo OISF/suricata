@@ -19,7 +19,8 @@
 //! are parsed with the `tls_parser` crate and the shared `crate::tls`
 //! helpers, also used by the QUIC parser.
 
+pub mod detect;
+pub mod dtls;
 mod error;
 mod logger;
-pub mod dtls;
 pub mod parser;

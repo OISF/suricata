@@ -874,6 +874,7 @@ void SigTableSetup(void)
     SCDetectPgsqlRegister();
     SCDetectSshRegister();
     SCDetectQuicRegister();
+    SCDetectDtlsRegister();
     SCDetectSmbRegister();
     SCDetectIkeRegister();
     SCDetectDcerpcRegister();
