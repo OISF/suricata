@@ -214,10 +214,18 @@ tx-child frame lifetime, and found the following (all verified in code):
   becomes a candidate of the tx pass (frame-only candidate, skipped in
   the frame pass) — follow-up,
 * the id-based frame APIs (`SCAppLayerFrame{AddEvent,SetLength,SetTxId}
-  ById`) resolve frames through the flow-level container only, so they
-  are silent no-ops for tx-child frames (e.g. the SMB anomaly-direction
-  `add_event`); frame events are not consumed by detection today, but
-  the API surface needs tx-container lookup — follow-up,
+  ById`) resolve frames through the flow-level container only, so writes
+  against a tx-child frame are silent no-ops. The tx creation API was
+  added without touching the by-id mutators, so the SMB anomaly-direction
+  `frame.add_event(...)` sites this branch added (smb.rs, four call sites)
+  now target tx-child frames and their per-frame events are dropped - a
+  behavioural regression from before this branch, not a pre-existing
+  no-op. Frame events are not consumed by detection today (`output-json
+  -frame` emits no events field; only `FrameDebug` prints them), so nothing
+  user-visible breaks yet, but a silent no-op on a public API is how the
+  next parser migration loses data unnoticed. Deferred: extend the by-id
+  lookup to walk the tx containers (mirroring `AppLayerFrameGetLastOpenBy
+  Type`), or make the miss loud in the three mutators - follow-up,
 * an SMB1 response that matches no existing tx and carries events creates
   a fresh tx (`smb1_response_record_generic`); the response-side diff only
   sees false->true flips of existing txs, so the PDU frame of such a record
@@ -296,7 +304,17 @@ Two infrastructure changes were needed:
    and never inspected. `DetectRunTx` now runs the frame pass
    (`DetectRunTxFrames`) for a tx even when the tx itself is skipped for
    rule inspection, mirroring the legacy frame pass, which inspects all
-   frames on every app-layer updated packet.
+   frames on every app-layer updated packet. The skipped-tx frame pass
+   inspects both of the tx's direction containers (the deferred record of
+   the opposite direction completes a frame in the other container); the
+   regular per-tx pass inspects only the visit-direction container, because
+   no current SV test exercises the regular-pass other-container case
+   (disabling that second container iteration changes no test result), so
+   the cost is not paid on the regular hot path. A follow-up SV repro
+   (pipelined / out-of-order record, a frame-only `flow:to_client;
+   frame:<type>` rule asserting the frame fields) would pin the
+   deferred-record guarantee; until it lands, the both-containers scan is
+   load-bearing only on the skipped-tx path.
 
 A third fix came from the frame JSON logging:
 
@@ -431,7 +449,11 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   Rust parsers (DNS, HTTP/2, ...) to the tx API, then retire the legacy
   container. (SMB PDU, TLS PDU and SMTP data/response_line frames are
   migrated; SMTP command_line and SMB NBSS/hdr/data and TLS
-  hdr/data/alert/heartbeat frames are not.)
+  hdr/data/alert/heartbeat frames are not.) The promotion-time scope for
+  these - which frame types stay flow-level at promotion and which migrate
+  with it - is postponed for now (decided 2026-09-25); until they migrate,
+  the remaining types stay flow-level and frame-only rules on them keep
+  working through the frame pass.
 * Decide the model for protocols where frames and txs are not 1:1 (TLS
   records vs handshake txs; HTTP/2 frames vs request/response txs).
 * Revisit the "no mixing frame and non-frame keywords" restriction
@@ -445,17 +467,60 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   section). A real `make update-bindings` on a machine with a working
   bindgen+rustfmt toolchain remains a pre-promotion sanity step (expected
   no-op modulo the header comment).
-* Extend the mixed-rule MPM fast-pattern fix to rules whose regular part
-  has no content in a non-frame buffer (plain payload content, or app
-  keywords without content terms), or make the tx pass admit them as
-  candidates another way.
+* Mixed rules whose only fast pattern is in a frame buffer: reject at
+  load time instead of extending the fix (decided 2026-09-25: limit rules
+  to what can be safely loaded, error out on the rest for now). Plain
+  payload content plus a frame buffer is already rejected at parse time
+  ("can't mix pure content and frame inspection"). The remaining dead
+  shape - a fast pattern in a frame buffer plus a non-frame part that
+  carries no content term (app keywords all require content, but the
+  app-layer-state keyword - hook form and <state buffer form - and the
+  protocol:hook header syntax create a non-frame part without content, as
+  does an explicit fast_pattern on the frame content) - is rejected by
+  SigValidateMixedFrameMpm, but only where the rule really has no way to be
+  inspected: a rule with a non-negated MPM in a frame buffer plus a regular
+  app buffer is skipped by the frame pass (it inspects no rule with an app
+  chain) and the tx non-prefilter builder skips rules with a MPM; a rule
+  whose only non-frame part is an app-layer hook keeps being inspected by
+  the frame pass, so over a frame buffer still living in the flow container
+  it matches exactly as it does without the model and must load: main's
+  tests/firewall/ruletype-firewall-imap-fetch-streaming
+  (`accept:hook imap:response_in_progress ... frame:imap.pdu; content:...`)
+  is that rule, and the unqualified rejection made its sid 1 and sid 3 fail
+  to load (found by the rebase onto current main, 2026-12-04). The same
+  rejection was too broad for hook rules over frames the transaction owns:
+  the firewall hook form is still inspected on tx visits while the hook
+  state is current, and firewall traffic keeps visiting the tx (main's
+  tests/firewall/firewall-frames-both-directions,
+  `accept:hook ssh:request_started ... frame:ssh.record.pdu`, found by the
+  rebase onto main `3b001617` 2026-12-17: both its directions alert under
+  the model) - SigValidateMixedFrameMpm exempts firewall hook rules. The
+  app-layer-state form over a tx-child response buffer does stay dead - by
+  the time the response frames exist the request-side state is past - and
+  remains rejected. Frame-only
+  rules with a frame-buffer fast pattern (the frame pass inspects them) and
+  mixed rules without an MPM (tx non-prefilter candidate) still load.
 * Make the id-based frame APIs (`*ById`) look up tx-child frames (tx
   containers), or replace the SMB anomaly-direction `add_event` call
-  sites with a direct (non-id) variant.
+  sites with a direct (non-id) variant. (Postponed 2026-09-25: the SMB
+  sites this branch added are a behavioural regression - their per-frame
+  events are dropped; revisit at the parser migration / pre-promotion.)
 * Close the attribution gap for responses that create a new tx (diff the
-  created-tx set on the response side too).
-* The generic `<proto>.stream` frame has no natural tx owner; keep it in a
-  flow-level container or attach it to a synthetic flow-level tx.
+  created-tx set on the response side too). (Listed as a known issue for
+  now, 2026-09-25: such PDU frames stay in the legacy container, are
+  still detected by the frame pass, and simply lack the tx attribution.)
+* The generic `<proto>.stream` frame (decided 2026-09-25: stays in its
+  own lane): it keeps the flow-level container (no tx owner - the
+  framework creates it per direction on first parse, it outlives every
+  tx), frame-pass-only inspection, and no mixing with tx-based logic or
+  tx-owned frames. The load-time enforcement is the tx-frames buffer
+  whitelist (`DetectFrameTxFramesBuffers`): a `*.stream` buffer is never
+  added to it, so a mixed rule on a stream buffer loads with the "can
+  never match" warning, and a stream-frame MPM can not make a mixed rule
+  a frame-pass-only candidate (see the fast-pattern rejection above).
+  Wiring its detection like the implicit raw-content stream inspection
+  (`StreamReassembleRaw` data path, stream-level completeness) is parked
+  as an optional data-path improvement, not a requirement.
 * Frame-only rules whose content is below the frame-MPM threshold become
   candidates via the regular prefilter's list; the tx-child frames pass
   mirrors the legacy frame pass' candidate selection, but this deserves an
@@ -474,7 +539,10 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   buffers) instead of the separate frame pass run alongside the tx loop;
   the POC keeps the pass separate to mirror the legacy frame pass
   semantics (candidate selection, per-frame inspection state) with minimal
-  change to the tx engine loop.
+  change to the tx engine loop. (Decided 2026-09-25: the integrated
+  design is the promotion target; the rework lands on a new set of
+  branches (a follow-up MR series after this one), not in this MR - this
+  MR ships the verified separate-pass design as the base for the rework.)
 * Pre-promotion: replace the re-inspect-from-frame-start revisit of the
   mixed-rule frame part (O(n^2) over the frame while it stays open, e.g.
   multi-MB HTTP response bodies) by hooking frame inspection into the
@@ -521,3 +589,23 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   valid.)
 * Create a Redmine ticket before any upstream submission (none referenced
   for this inliniac POC).
+* IPS-timing behaviors observed in the frame tests, identical on main
+  (not model regressions; recorded here so a future pass can fix them
+  at the source): pipe-only `smb_named_pipe` rules alert with `-k none`
+  but not with `--simulate-ips` (the `smb1-frame-mix` sid 2 case: the
+  request-side named pipe state is gone by the first response-side tx
+  visit), and frame-only rules that match a still-open frame are
+  re-inspected on every revisit of the tx in IPS mode (the
+  `smtp-frame-mix` sid 3 case: 5 alerts on one data frame). Both are
+  the re-inspect-from-frame-start revisit story of this list, seen
+  through IPS packet timings rather than through a mixed rule.
+* IPS-timing survey of this branch's frame tests (2026-12-18 review,
+  per-sid counts IDS versus `--simulate-ips`): `dcerpc-frame-tx` sid 11
+  (2/6), `http-frame-slide` sids 200/201 (1/2, 1/3),
+  `ldap-udp-frame-malformed` sid 10 (3/1) and `smtp-frame-mix` sid 3
+  (2/5) count the same on main; `smb1-frame-mix` sid 2 (1/0) is already
+  the item above; `enip-frame-tx` sid 11 (2/1) loses the to-server
+  alert because `enip.product_name` only exists once the response is
+  parsed, and `rfb-failure-reason-frame-long` sid 2 (1/3) - neither
+  traceable to a mechanism yet, and not comparable to main (the frame
+  or rule is new here).
