@@ -399,6 +399,75 @@ static int DetectFrameTestMixedRules(void)
     DetectEngineCtxFree(de_ctx);
     PASS;
 }
+
+static int DetectFrameTestMixedRulesFrameMpm(void)
+{
+    /* POC tx-child frame model: a mixed rule whose MPM fast pattern lands
+     * in a frame buffer would only become a candidate of the frame pass
+     * (which skips mixed rules) and would never be inspected - reject it
+     * at load time. A mixed rule with its fast pattern in a regular
+     * buffer, or without an MPM at all (tx non-prefilter candidate),
+     * loads. */
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+
+    /* dead shapes: the only fast pattern is in the frame buffer and the
+     * rule has a non-frame part that leaves it no way to be inspected: an
+     * app-layer buffer (the frame pass skips rules with an inspection
+     * chain), or an app-layer hook over a frame buffer the transaction
+     * owns (the frame pass only walks the flow container). */
+    const char *const bad[] = {
+        "alert http1 any any -> any any (app-layer-state:request_line; "
+        "frame:http1.response; content:\"AAA\"; sid:100;)",
+        "alert http1 any any -> any any (app-layer-state:<request_line; "
+        "frame:http1.response; content:\"AAA\"; sid:101;)",
+        "alert http1 any any -> any any (app-layer-state:request_line; "
+        "frame:http1.response; content:\"AAA\"; fast_pattern; sid:102;)",
+        /* an app keyword with no content term is the other way to get a
+         * non-frame part that carries no content: rejected whichever
+         * container the frame buffer lives in. */
+        "alert http any any -> any any (http.host; "
+        "frame:http1.stream; content:\"AAA\"; sid:106;)",
+        NULL,
+    };
+
+    for (int i = 0; bad[i]; i++) {
+        SCLogDebug("bad sig %s", bad[i]);
+        Signature *s = DetectEngineAppendSig(de_ctx, bad[i]);
+        FAIL_IF_NOT_NULL(s);
+    }
+
+    /* safe shapes: fast pattern in a regular buffer (auto or explicit),
+     * or no MPM at all (regular-buffer content negated: the rule is a tx
+     * non-prefilter candidate, inspected on every tx visit). */
+    const char *const good[] = {
+        "alert http any any -> any any (http.content_type; content:\"text/html\"; "
+        "frame:http1.response; content:\"POCEND1\"; sid:103;)",
+        "alert http any any -> any any (http.content_type; content:\"text/html\"; "
+        "fast_pattern; frame:http1.response; content:\"AAA\"; sid:104;)",
+        "alert http any any -> any any (http.uri; content:! \"AAA\"; "
+        "frame:http1.response; content:\"BBB\"; sid:105;)",
+        /* A hook rule with no app-layer buffer is still inspected by the
+         * frame pass, so it is only dead over a tx-child frame buffer: over
+         * one the parser still creates in the flow container it matches the
+         * way it did before the model, and must load (main's
+         * tests/firewall/ruletype-firewall-imap-fetch-streaming). */
+        "alert http1 any any -> any any (app-layer-state:request_line; "
+        "frame:http1.stream; content:\"AAA\"; sid:107;)",
+        NULL,
+    };
+
+    for (int i = 0; good[i]; i++) {
+        SCLogDebug("good sig %s", good[i]);
+        Signature *s = DetectEngineAppendSig(de_ctx, good[i]);
+        FAIL_IF_NULL(s);
+    }
+
+    FAIL_IF(SigGroupBuild(de_ctx) != 0);
+
+    DetectEngineCtxFree(de_ctx);
+    PASS;
+}
 /**
  * \brief register the frame buffer of the given registered buffer name
  *        through the frame: keyword (the real registration path) and check
@@ -485,7 +554,9 @@ static int DetectFrameTestMixedRulesLegacyWarn(void)
     /* POC tx-child frame model: a rule mixing frame and app-layer keywords
      * that targets a frame type still living in the flow-level container
      * loads (it is accepted, with a load-time warning) and gets both
-     * inspection chains. */
+     * inspection chains. The warning condition itself is pinned by
+     * SigValidateMixedFrameLegacyWarn: one warned buffer per rule for the
+     * legacy frame types, none for a tx-child frame type. */
     DetectEngineCtx *de_ctx = DetectEngineCtxInit();
     FAIL_IF_NULL(de_ctx);
 
@@ -496,12 +567,17 @@ static int DetectFrameTestMixedRulesLegacyWarn(void)
         "content:\"IPC$\"; sid:2;)",
         "alert http any any -> any any (frame:http1.stream; content:\"AAA\"; http.uri; "
         "content:\"/1\"; sid:3;)",
+        "alert http any any -> any any (frame:http1.response; content:\"AAA\"; "
+        "http.content_type; content:\"text/html\"; sid:4;)",
         NULL,
     };
+
+    const int expected_warn[] = { 1, 1, 1, 0 };
 
     for (int i = 0; sigs[i]; i++) {
         Signature *s = DetectEngineAppendSig(de_ctx, sigs[i]);
         FAIL_IF_NULL(s);
+        FAIL_IF(SigValidateMixedFrameLegacyWarn(de_ctx, s) != expected_warn[i]);
     }
 
     /* the inspection chains (frame and app) are built at build time */
@@ -527,6 +603,7 @@ static void DetectFrameRegisterTests(void)
     UtRegisterTest("DetectFrameTestTxFramesBuffers", DetectFrameTestTxFramesBuffers);
     UtRegisterTest("DetectFrameTestMixedRulesLegacyWarn", DetectFrameTestMixedRulesLegacyWarn);
     UtRegisterTest("DetectFrameTestMixedRules", DetectFrameTestMixedRules);
+    UtRegisterTest("DetectFrameTestMixedRulesFrameMpm", DetectFrameTestMixedRulesFrameMpm);
 }
 #endif
 
