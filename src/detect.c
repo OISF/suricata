@@ -1414,6 +1414,16 @@ static int64_t DetectRunTxFramePart(ThreadVars *tv, DetectEngineCtx *de_ctx,
         const Frames *frames = dir == 0 ? &txd->frames->toserver : &txd->frames->toclient;
         if (frames->cnt == 0)
             continue;
+        /* A non-TCP (e.g. UDP) tx-child frame carries no stream of its own: its
+         * bytes are the payload of the packet that created them (BufferSetupUdp),
+         * so a frame in the other direction's container would be matched against
+         * this packet's datagram - the wrong bytes (and, in a debug build, an
+         * abort from frame->offset >= payload_len). TCP may visit both containers
+         * because the frame stream is selected from the frame's dir. Visiting the
+         * packet's own direction only is what the legacy UDP frame pass
+         * (DetectRunFrames) already does. */
+        if (p->proto != IPPROTO_TCP && dir != visit_dir)
+            continue;
 
         const uint8_t d_progress = (dir == visit_dir) ? tx->tx_progress : other_progress;
         const uint8_t d_end_state = (dir == visit_dir) ? tx->tx_end_state : other_end_state;
@@ -1437,6 +1447,10 @@ static int64_t DetectRunTxFramePart(ThreadVars *tv, DetectEngineCtx *de_ctx,
              * its start and restore the stored progress afterwards. */
             const uint64_t saved_inspect_progress = frame->inspect_progress;
             frame->inspect_progress = 0;
+            /* same convention as DetectRunFrameFrame(): start each frame's
+             * inspection from progress 0 so a value left by an earlier frame
+             * or rule does not carry over (BufferSetup only MAXes into it). */
+            det_ctx->frame_inspect_progress = 0;
             /* reset this rule's frame buffer lists (see
              * InspectionBufferCleanupMulti): a second targeted frame in this
              * pass would else be inspected against the first frame's bytes. */
@@ -3570,8 +3584,15 @@ static void DetectRunTxFrames(ThreadVars *tv, DetectEngineCtx *de_ctx,
         return;
 
     const uint8_t visit_dir = PKT_IS_TOSERVER(p) ? 0 : 1;
-    const uint8_t start = inspect_both ? 0 : visit_dir;
-    const uint8_t end = inspect_both ? 2 : visit_dir + 1;
+    /* The both-direction scan (inspect_both) is only safe for TCP: there the
+     * frame stream is selected from the frame's dir. For non-TCP (e.g. UDP) a
+     * frame's bytes are the packet's payload (BufferSetupUdp), so the opposite
+     * container's frames would be matched against the wrong datagram; visit the
+     * packet's own direction only, as the legacy frame pass (DetectRunFrames)
+     * does. */
+    const bool both = inspect_both && (p->proto == IPPROTO_TCP);
+    const uint8_t start = both ? 0 : visit_dir;
+    const uint8_t end = both ? 2 : visit_dir + 1;
     for (uint8_t dir = start; dir < end; dir++) {
         const Frames *frames = dir == 0 ? &txd->frames->toserver : &txd->frames->toclient;
         if (frames->cnt == 0)

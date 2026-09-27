@@ -169,6 +169,7 @@ static int DetectFrameSetup(DetectEngineCtx *de_ctx, Signature *s, const char *s
  * "<proto>.<name>" ("http1.request", "tls.pdu").
  */
 const char *const DetectFrameTxFramesBuffers[] = {
+    "dns.pdu",
     "http1.request",
     "http1.response",
     "smtp.data",
@@ -253,6 +254,18 @@ static int DetectFrameTestTxChild(void)
         .flags = STREAM_TOSERVER,
     };
 
+    /* the DNS parser may already have created its own PDU frame in the
+     * tx's container (when the frame type is enabled): baseline the counts
+     * so the test is independent of frame-type enablement order. */
+    void *tx = AppLayerParserGetTx(IPPROTO_UDP, ALPROTO_DNS, f.alstate, 0);
+    FAIL_IF_NULL(tx);
+    AppLayerTxData *txd = AppLayerParserGetTxData(IPPROTO_UDP, ALPROTO_DNS, tx);
+    FAIL_IF_NULL(txd);
+    /* the container is lazily allocated; it may not exist yet if the DNS
+     * parse created no frame (frame type not enabled at parse time). */
+    const uint16_t base_ts = (txd->frames != NULL) ? txd->frames->toserver.cnt : 0;
+    const uint16_t base_tc = (txd->frames != NULL) ? txd->frames->toclient.cnt : 0;
+
     /* create a frame owned by tx 0 */
     Frame *frame = AppLayerFrameNewInTxByAbsoluteOffset(&f, f.alstate, 0, &ss, 0, 8, 0, 42);
     FAIL_IF_NULL(frame);
@@ -268,14 +281,10 @@ static int DetectFrameTestTxChild(void)
     FAIL_IF_NULL(found);
     FAIL_IF(found != frame);
 
-    /* the tx owns the frames container */
-    void *tx = AppLayerParserGetTx(IPPROTO_UDP, ALPROTO_DNS, f.alstate, 0);
-    FAIL_IF_NULL(tx);
-    AppLayerTxData *txd = AppLayerParserGetTxData(IPPROTO_UDP, ALPROTO_DNS, tx);
-    FAIL_IF_NULL(txd);
+    /* the tx owns the frames container: the manual frame added one */
     FAIL_IF_NULL(txd->frames);
-    FAIL_IF(txd->frames->toserver.cnt != 1);
-    FAIL_IF(txd->frames->toclient.cnt != 0);
+    FAIL_IF(txd->frames->toserver.cnt != (base_ts + 1));
+    FAIL_IF(txd->frames->toclient.cnt != base_tc);
 
     AppLayerParserThreadCtxFree(alp_tctx);
     FLOW_DESTROY(&f);
@@ -315,8 +324,18 @@ static int DetectFrameTestDetachToFlow(void)
     /* make sure the frame type is enabled for creation */
     FrameConfigEnableAll();
 
-    /* the DNS-over-TCP parser may already have created legacy frames in
-     * the flow container: use the current count as a baseline */
+    /* the DNS-over-TCP parser may already have created its own PDU frame in
+     * the tx's container (tx-child, when the frame type is enabled): baseline
+     * the tx count so the test is independent of enablement order. */
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_DNS, f.alstate, 0);
+    FAIL_IF_NULL(tx);
+    AppLayerTxData *txd = AppLayerParserGetTxData(IPPROTO_TCP, ALPROTO_DNS, tx);
+    FAIL_IF_NULL(txd);
+    /* the container is lazily allocated; it may not exist yet if the DNS
+     * parse created no frame (frame type not enabled at parse time). */
+    const uint16_t tx_base_ts = (txd->frames != NULL) ? txd->frames->toserver.cnt : 0;
+
+    /* baseline the flow container too, in case of legacy frames */
     FramesContainer *fc0 = AppLayerFramesGetContainer(&f);
     const uint16_t base_ts = fc0 ? fc0->toserver.cnt : 0;
 
@@ -334,20 +353,17 @@ static int DetectFrameTestDetachToFlow(void)
     /* the detach clears the source frame: remember its id */
     const FrameId fid = frame->id;
 
-    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_DNS, f.alstate, 0);
-    FAIL_IF_NULL(tx);
-    AppLayerTxData *txd = AppLayerParserGetTxData(IPPROTO_TCP, ALPROTO_DNS, tx);
-    FAIL_IF_NULL(txd);
-    FAIL_IF(txd->frames->toserver.cnt != 1);
+    /* the manual frame added one to the tx container */
+    FAIL_IF(txd->frames->toserver.cnt != (tx_base_ts + 1));
 
-    /* detach: the frame moves to the flow container, the source is cleared */
+    /* detach: all tx frames move to the flow container, the source is cleared */
     AppLayerTxFramesDetachToFlow(&f, txd);
 
     FAIL_IF(txd->frames->toserver.cnt != 0);
     FAIL_IF(txd->frames->toclient.cnt != 0);
     FramesContainer *fc = AppLayerFramesGetContainer(&f);
     FAIL_IF_NULL(fc);
-    FAIL_IF(fc->toserver.cnt != (base_ts + 1));
+    FAIL_IF(fc->toserver.cnt != (base_ts + tx_base_ts + 1));
     FAIL_IF(fc->toclient.cnt != 0);
 
     /* the moved frame keeps its id, type and tx_id association */
