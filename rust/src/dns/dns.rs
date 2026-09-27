@@ -129,6 +129,12 @@ pub enum DNSRcode {
 
 pub(super) static mut ALPROTO_DNS: AppProto = ALPROTO_UNKNOWN;
 
+/// DNS is a stateless parser: the existence of a transaction means it is
+/// complete and `tx_get_alstate_progress` always returns this "done" value.
+/// The PDU frame is tied to this state (close_progress), so it is complete
+/// as soon as the owning tx exists.
+const DNS_TX_PROGRESS_DONE: u8 = 1;
+
 #[derive(AppLayerFrameType)]
 pub(crate) enum DnsFrameType {
     /// DNS PDU frame. For UDP DNS this is the complete UDP payload, for TCP
@@ -599,16 +605,36 @@ impl DNSState {
     }
 
     fn parse_request(
-        &mut self, input: &[u8], is_tcp: bool, frame: Option<Frame>, flow: *const Flow,
+        &mut self, input: &[u8], is_tcp: bool, flow: *mut Flow, stream_slice: &StreamSlice,
+        pre_frame: Option<Frame>,
     ) -> bool {
         match dns_parse_request(input, &self.variant) {
             Ok(mut tx) => {
                 self.tx_id += 1;
                 tx.id = self.tx_id;
-                if let Some(frame) = frame {
-                    frame.set_tx(flow, tx.id);
-                }
+                let tx_id = self.tx_id - 1;
                 self.transactions.push_back(tx);
+                /* tx-child frame model: the PDU frame is owned by the tx this
+                 * request created. For UDP the frame was already created over
+                 * the datagram in the flow container before parsing (so
+                 * malformed messages keep their frame for rules and logging,
+                 * as on main); it is moved into the tx's container here. For
+                 * TCP the frame is created now that a tx exists (parse errors
+                 * disable app-layer for the flow, so nothing is lost). A null
+                 * flow is a parse-only context (unit tests): no frame. */
+                if let Some(frame) = pre_frame {
+                    frame.attach_to_tx(flow, tx_id);
+                } else if !flow.is_null() {
+                    let _frame = Frame::new_in_tx(
+                        flow,
+                        stream_slice,
+                        input,
+                        input.len() as i64,
+                        DnsFrameType::Pdu as u8,
+                        tx_id,
+                        DNS_TX_PROGRESS_DONE,
+                    );
+                }
                 return true;
             }
             Err(e) => match e {
@@ -633,6 +659,8 @@ impl DNSState {
 
     pub(crate) fn parse_request_udp(&mut self, flow: *mut Flow, stream_slice: StreamSlice) -> bool {
         let input = stream_slice.as_slice();
+        /* Frame before parse, as on main: a datagram that fails to parse must
+         * still have its pdu frame for frame rules and frame logging. */
         let frame = Frame::new(
             flow,
             &stream_slice,
@@ -641,7 +669,7 @@ impl DNSState {
             DnsFrameType::Pdu as u8,
             None,
         );
-        self.parse_request(input, false, frame, flow)
+        self.parse_request(input, false, flow, &stream_slice, frame)
     }
 
     fn parse_response_udp(&mut self, flow: *mut Flow, stream_slice: StreamSlice) -> bool {
@@ -654,11 +682,12 @@ impl DNSState {
             DnsFrameType::Pdu as u8,
             None,
         );
-        self.parse_response(input, false, frame, flow)
+        self.parse_response(input, false, flow, &stream_slice, frame)
     }
 
     fn parse_response(
-        &mut self, input: &[u8], is_tcp: bool, frame: Option<Frame>, flow: *const Flow,
+        &mut self, input: &[u8], is_tcp: bool, flow: *mut Flow, stream_slice: &StreamSlice,
+        pre_frame: Option<Frame>,
     ) -> bool {
         match dns_parse_response(input) {
             Ok(mut tx) => {
@@ -671,10 +700,27 @@ impl DNSState {
                         }
                     }
                 }
-                if let Some(frame) = frame {
-                    frame.set_tx(flow, tx.id);
-                }
+                let tx_id = self.tx_id - 1;
                 self.transactions.push_back(tx);
+                /* tx-child frame model: the PDU frame is owned by the tx this
+                 * response created. For UDP the frame was created over the
+                 * datagram in the flow container before parsing (frame-first,
+                 * as on main) and is moved into the tx's container here; for
+                 * TCP it is created now. A null flow is a parse-only context
+                 * (unit tests): no frame. */
+                if let Some(frame) = pre_frame {
+                    frame.attach_to_tx(flow, tx_id);
+                } else if !flow.is_null() {
+                    let _frame = Frame::new_in_tx(
+                        flow,
+                        stream_slice,
+                        input,
+                        input.len() as i64,
+                        DnsFrameType::Pdu as u8,
+                        tx_id,
+                        DNS_TX_PROGRESS_DONE,
+                    );
+                }
                 return true;
             }
             Err(e) => match e {
@@ -722,15 +768,7 @@ impl DNSState {
             if size > 0 && cur_i.len() >= size + 2 {
                 let msg = &cur_i[2..(size + 2)];
                 sc_app_layer_parser_trigger_raw_stream_inspection(flow, Direction::ToServer as i32);
-                let frame = Frame::new(
-                    flow,
-                    &stream_slice,
-                    msg,
-                    msg.len() as i64,
-                    DnsFrameType::Pdu as u8,
-                    None,
-                );
-                if self.parse_request(msg, true, frame, flow) {
+                if self.parse_request(msg, true, flow, &stream_slice, None) {
                     cur_i = &cur_i[(size + 2)..];
                     consumed += size + 2;
                 } else {
@@ -784,15 +822,7 @@ impl DNSState {
             if size > 0 && cur_i.len() >= size + 2 {
                 let msg = &cur_i[2..(size + 2)];
                 sc_app_layer_parser_trigger_raw_stream_inspection(flow, Direction::ToClient as i32);
-                let frame = Frame::new(
-                    flow,
-                    &stream_slice,
-                    msg,
-                    msg.len() as i64,
-                    DnsFrameType::Pdu as u8,
-                    None,
-                );
-                if self.parse_response(msg, true, frame, flow) {
+                if self.parse_response(msg, true, flow, &stream_slice, None) {
                     cur_i = &cur_i[(size + 2)..];
                     consumed += size + 2;
                 } else {
@@ -1567,7 +1597,8 @@ mod tests {
             0x80,
         ];
         let mut state = DNSState::new();
-        assert!(state.parse_response(buf, false, None, std::ptr::null()));
+        let ss = StreamSlice::from_slice(buf, 0, 0);
+        assert!(state.parse_response(buf, false, std::ptr::null_mut(), &ss, None));
     }
 
     // Port of the C RustDNSUDPParserTest02 unit test.
@@ -1587,7 +1618,8 @@ mod tests {
             0x10,0x00,0x02,0xC0,0x85,0x00,0x00,0x29,0x05,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
         ];
         let mut state = DNSState::new();
-        assert!(state.parse_response(buf, false, None, std::ptr::null()));
+        let ss = StreamSlice::from_slice(buf, 0, 0);
+        assert!(state.parse_response(buf, false, std::ptr::null_mut(), &ss, None));
     }
 
     // Port of the C RustDNSUDPParserTest03 unit test.
@@ -1607,7 +1639,8 @@ mod tests {
             0x29,0x05,0x00,0x00,0x00,0x00,0x00,0x00,0x00
         ];
         let mut state = DNSState::new();
-        assert!(state.parse_response(buf, false, None, std::ptr::null()));
+        let ss = StreamSlice::from_slice(buf, 0, 0);
+        assert!(state.parse_response(buf, false, std::ptr::null_mut(), &ss, None));
     }
 
     // Port of the C RustDNSUDPParserTest04 unit test.
@@ -1631,7 +1664,8 @@ mod tests {
             0x6b,0x00,0x01,0x00,0x01,0x00,0x09,0x3a,0x80,0x00,0x04,0x0a,0x1e,0x1c,0x5f
         ];
         let mut state = DNSState::new();
-        assert!(state.parse_response(buf, false, None, std::ptr::null()));
+        let ss = StreamSlice::from_slice(buf, 0, 0);
+        assert!(state.parse_response(buf, false, std::ptr::null_mut(), &ss, None));
     }
 
     // Port of the C RustDNSUDPParserTest05 unit test.
@@ -1655,7 +1689,8 @@ mod tests {
             0x6b,0x00,0x01,0x00,0x01,0x00,0x09,0x3a,0x80,0x00,0x04,0x0a,0x1e,0x1c,0x5f
         ];
         let mut state = DNSState::new();
-        assert!(!state.parse_response(buf, false, None, std::ptr::null()));
+        let ss = StreamSlice::from_slice(buf, 0, 0);
+        assert!(!state.parse_response(buf, false, std::ptr::null_mut(), &ss, None));
     }
 
     // Port of the C RustDNSTCPParserTestMultiRecord unit test.

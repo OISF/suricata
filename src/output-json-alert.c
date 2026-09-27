@@ -527,7 +527,7 @@ static void AlertAddFrame(const Packet *p, const uint64_t tx_id, const int64_t f
      * part is direction-independent and may have matched a frame of the
      * other direction's container (frame ids are per-direction, so looking
      * the frame up in the packet's direction can return the wrong frame). */
-    const int dir = frame_dir;
+    const uint8_t dir = frame_dir;
 
     /* tx-child frame model: if the alert is attributed to a tx, the frame may
      * be owned by that tx. */
@@ -542,7 +542,10 @@ static void AlertAddFrame(const Packet *p, const uint64_t tx_id, const int64_t f
                     if (p->proto == IPPROTO_TCP && p->flow->protoctx != NULL) {
                         const TcpSession *ssn = p->flow->protoctx;
                         const TcpStream *stream = dir == 0 ? &ssn->client : &ssn->server;
-                        FrameJsonLogOneFrame(p->proto, frame, p->flow, stream, p, jb, buffer);
+                        FrameJsonLogOneFrame(p->proto, frame, dir, p->flow, stream, p, jb, buffer);
+                    } else if (p->proto == IPPROTO_UDP) {
+                        /* UDP has no stream: the frame is the datagram. */
+                        FrameJsonLogOneFrame(p->proto, frame, dir, p->flow, NULL, p, jb, buffer);
                     }
                     return;
                 }
@@ -567,7 +570,7 @@ static void AlertAddFrame(const Packet *p, const uint64_t tx_id, const int64_t f
         }
         Frame *frame = FrameGetById(frames, frame_id);
         if (frame != NULL) {
-            FrameJsonLogOneFrame(IPPROTO_TCP, frame, p->flow, stream, p, jb, buffer);
+            FrameJsonLogOneFrame(IPPROTO_TCP, frame, dir, p->flow, stream, p, jb, buffer);
         }
     } else if (p->proto == IPPROTO_UDP) {
         if (dir == 0) {
@@ -577,7 +580,7 @@ static void AlertAddFrame(const Packet *p, const uint64_t tx_id, const int64_t f
         }
         Frame *frame = FrameGetById(frames, frame_id);
         if (frame != NULL) {
-            FrameJsonLogOneFrame(IPPROTO_UDP, frame, p->flow, NULL, p, jb, buffer);
+            FrameJsonLogOneFrame(IPPROTO_UDP, frame, dir, p->flow, NULL, p, jb, buffer);
         }
     }
 }
