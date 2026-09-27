@@ -75,22 +75,20 @@ demand when missing, so the shared id counter always exists.
 
 ## FFI / Rust
 
-Adding the field to `AppLayerTxData` required regenerating `rust/sys/src/sys.rs`
-(`make update-bindings` needs bindgen, not installed here). The generated file
-was patched by hand: the `frames` pointer appended to `AppLayerTxData`, plus an
-opaque `#[repr(C)] #[derive(Default)] pub struct FramesContainer` stub.
+Adding the field to `AppLayerTxData` requires regenerating
+`rust/sys/src/sys.rs` - regenerate with `make -C rust update-bindings`
+(bindgen). The committed file is what that recipe produces: the `frames`
+pointer on `AppLayerTxData`, the opaque `#[repr(C)] #[derive(Default)]
+pub struct FramesContainer` stub, `close_progress` in `Frame`, and
+`SCAppLayerFrameNewInTxByRelativeOffset`. If the struct changes again,
+regenerate with the same recipe.
 
-**Bindings verified (2026-09-21):** a fresh `bindgen 0.71.1` run against the
-current headers was diffed against the committed `sys.rs` after normalizing
-away formatting (the local toolchain's internal rustfmt step fails and
-emits single-line output, so the committed file is kept as the canonical
-layout): the identifier streams are token-identical apart from the header
-comment and a bindgen-internal `__BindgenOpaqueArray` helper. All four
-hand-maintained additions are present in the committed file (`frames` in
-`AppLayerTxData`, `close_progress` in `Frame`, `FramesContainer`, and
-`SCAppLayerFrameNewInTxByRelativeOffset`). A real `make update-bindings` on a
-machine with a working bindgen+rustfmt toolchain remains a pre-promotion
-sanity step (expected no-op modulo the header comment).
+**Bindings verified (2026-09-28):** in a clean worktree, `make -C rust
+update-bindings` (bindgen 0.66.0) regenerated `rust/sys/src/sys.rs`
+byte-identically (`git status --porcelain` empty afterwards) - the expected
+no-op, confirmed. An earlier token-level diff (2026-09-21, bindgen 0.71.1)
+agrees: the identifier streams are token-identical apart from the header
+comment and a bindgen-internal `__BindgenOpaqueArray` helper.
 
 ## Unit test
 
@@ -314,7 +312,11 @@ Two infrastructure changes were needed:
    (pipelined / out-of-order record, a frame-only `flow:to_client;
    frame:<type>` rule asserting the frame fields) would pin the
    deferred-record guarantee; until it lands, the both-containers scan is
-   load-bearing only on the skipped-tx path.
+   load-bearing only on the skipped-tx path. (The both-containers visit is
+   direction-correct only because the frame stream is selected from the
+   frame's direction, which is a TCP property; for non-TCP a frame's bytes are
+   the packet's payload, so the opposite container is not visited - see the
+   DNS POC note.)
 
 A third fix came from the frame JSON logging:
 
@@ -346,6 +348,85 @@ Verified by the `smtp-frame-mix` suricata-verify test (mixed
 `data` rules, and value/frame-type mismatches as negatives), and by the
 pre-existing SMTP frame JSON tests (`smtp-bdat-*`, which pin the `tx_id`
 association of response frames of a transaction that is freed mid-flow).
+
+## POC: DNS PDU frames
+
+The DNS PDU frame is migrated to the tx-child model. DNS is a *stateless*
+parser: every message (request or response) is its own tx and the tx progress
+is always the "done" state (`tx_get_alstate_progress` returns 1), so the PDU
+frame is tied to `close_progress = DNS_TX_PROGRESS_DONE` (1) and is complete
+as soon as the owning tx exists.
+
+Both the request and response PDU frames are created with the tx-child API
+(`Frame::new_in_tx`) inside the tx's frames container, in the message's
+direction (request -> toserver, response -> toclient).
+
+* **Ordering**: the parser previously created the frame *before* the tx and
+  associated it with `frame.set_tx(flow, tx.id)`. The tx-child API requires
+  the tx (and its `AppLayerTxData` frames container) to exist first, so the
+  parse functions were restructured to create the tx first and then create the
+  PDU frame in that tx's container. The frame is only created on the success
+  path.
+* **tx id convention**: `new_in_tx` takes the 0-based framework tx id (the
+  same value the framework passes to `state_get_tx`), i.e. `tx.id - 1`. The
+  old `set_tx(flow, tx.id)` path stored the 1-based `tx.id` on the frame, an
+  off-by-one relative to the framework convention; the migration corrects it
+  (the alert's `frame.tx_id` and the top-level alert `tx_id` now agree).
+* **Whitelist**: `dns.pdu` is added to `DetectFrameTxFramesBuffers`
+  (`detect-frame.c`), so the frame buffer is inspected in the tx pass and the
+  mixed-rule legacy warning no longer applies to it.
+* **`AlertAddFrame` UDP gap** (`output-json-alert.c`): the tx-child frame path
+  only logged the matched frame for TCP (`p->proto == IPPROTO_TCP`), so a
+  UDP tx-child frame was found but never written to the alert. DNS is the
+  first UDP protocol with tx-child frames, which exposed the gap; the UDP case
+  is now logged (with a `NULL` stream, the frame is the datagram), mirroring
+  the legacy fallback.
+* **UDP both-container scan** (`detect.c`): the tx pass frame inspection visits
+  both of a tx's direction containers so a mixed rule's frame part can target
+  the opposite direction. That is direction-correct for TCP because the frame
+  stream is selected from the frame's `dir` (round-4 fix). For UDP there is no
+  stream - a frame's bytes are the packet's payload (`BufferSetupUdp`), so
+  visiting the opposite container would match a frame against the wrong
+  datagram. DNS is the first UDP tx-child parser and exposed this: on a
+  toclient packet the toserver (request) PDU frame was inspected against the
+  response datagram (a false positive/negative, and a debug `BUG_ON` abort when
+  `frame->offset >= payload_len`). Fix: for non-TCP, the frame loops
+  (`DetectRunTxFramePart` and the skipped-tx `inspect_both` arm of
+  `DetectRunTxFrames`) visit only the packet's own direction, matching the
+  legacy UDP frame pass (`DetectRunFrames`). The `dns-frame-mix` SV test (a
+  mixed rule whose frame part targets the opposite direction) pins the frame
+  attribution: the alert carries the toclient (response) PDU, not a toserver
+  frame matched against the response datagram. On the request/response pcap
+  the guard's presence or absence is not observably distinguishable (the
+  opposite PDU only sees the first <request-len> bytes of the datagram), so
+  the test is an attribution pin, not a guard discriminator; the UDP tx-child
+  fixes are discriminated by `dns-udp-frame-log` (it fails before the fix
+  with 0 UDP `frame` events, passes with 2).
+* **UDP `frame` event logging** (`output-json-frame.c`): the `frame` eve-log
+  type read only the legacy flow container for UDP (and skipped the packet
+  entirely when that container was empty - `JsonFrameLogCondition`), so DNS
+  PDU frames, which live in the tx containers, were never logged (measured:
+  2 UDP `frame` events on main, 0 on this branch). `FrameJsonUdp` now walks
+  the live tx containers as well (per datagram, bounded to the packet's own
+  direction like the inspect path, `FRAME_FLAG_LOGGED` prevents double
+  logging), and `JsonFrameLogCondition` checks the tx containers before
+  skipping. The walk hands the current packet's bytes (`p->payload`) to every
+  live frame it logs, so it is only correct because every UDP tx-child frame
+  is logged by the datagram that created it: by the time a later datagram
+  reaches the same flow the frame already carries `FRAME_FLAG_LOGGED` and is
+  skipped, so a frame is never logged with another datagram's bytes. That
+  per-datagram lifetime is load-bearing - if a frame could still be unlogged
+  at a later datagram (e.g. frame logging enabled after the frame was
+  created), the walk would have to be bounded to the tx(es) this packet
+  created instead of all live txs. Pinned by the `dns-udp-frame-log` SV test (asserts the 2 UDP `frame`
+  events with `direction` and `tx_id`, and the 4 TCP ones). Callout: `eve-log:
+  types: [frame]` output for UDP is empty until this fix is in - frame events
+  for UDP tx-child parsers are only available from the tx containers now.
+
+Verified by the `dns/dns-frames` suricata-verify test (frame-only
+`frame:dns.pdu` rules for both TCP and UDP), by the request/response frame
+direction and `tx_id` in the alert `frame` object (request: toserver / tx 0,
+response: toclient / tx 1), and by the full unit + SV suites.
 
 ## POC: rules mixing frame and app-layer keywords
 
@@ -446,14 +527,22 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
 ## Follow-ups for a real (non-prototype) implementation
 
 * Migrate the remaining C parser frame types (SMTP command_line) and the
-  Rust parsers (DNS, HTTP/2, ...) to the tx API, then retire the legacy
-  container. (SMB PDU, TLS PDU and SMTP data/response_line frames are
-  migrated; SMTP command_line and SMB NBSS/hdr/data and TLS
+  Rust parsers (HTTP/2, ...) to the tx API, then retire the legacy
+  container. (SMB PDU, TLS PDU, SMTP data/response_line and DNS PDU frames
+  are migrated; SMTP command_line and SMB NBSS/hdr/data and TLS
   hdr/data/alert/heartbeat frames are not.) The promotion-time scope for
   these - which frame types stay flow-level at promotion and which migrate
   with it - is postponed for now (decided 2026-09-25); until they migrate,
   the remaining types stay flow-level and frame-only rules on them keep
   working through the frame pass.
+* Hot-path cost of the tx-child frame bookkeeping: `AppLayerFramesGetLeftEdge()`
+  and `AppLayerFlowHasTxFrames()` (prune/slide path) and the `frame` eve-log
+  condition each iterate the flow's txs per packet/direction, where main read
+  one counter and one container. For keep-alive HTTP or SMB with many live
+  txs this is a new O(ntx)/packet cost. Record it in profiling before
+  promotion; the suggested mitigation is a per-flow, per-direction count of
+  tx containers holding frames (skip the walk when 0) plus a cached min left
+  edge.
 * Decide the model for protocols where frames and txs are not 1:1 (TLS
   records vs handshake txs; HTTP/2 frames vs request/response txs).
 * Revisit the "no mixing frame and non-frame keywords" restriction
@@ -461,12 +550,10 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   pass.
 * Replace `Frame::inspect_progress` bookkeeping with tx progress where
   possible.
-* The Rust bindings for the tx-child frame API were hand-maintained
-  (`rust/sys/src/sys.rs`); they have since been verified against a fresh
-  bindgen run (token-identical identifier streams, see the FFI / Rust
-  section). A real `make update-bindings` on a machine with a working
-  bindgen+rustfmt toolchain remains a pre-promotion sanity step (expected
-  no-op modulo the header comment).
+* The tx-child frame API is exposed to Rust through the generated bindings
+  (`rust/sys/src/sys.rs`); regenerate with `make -C rust update-bindings`
+  when the structs change (verified no-op at 2026-09-28, see the FFI / Rust
+  section).
 * Mixed rules whose only fast pattern is in a frame buffer: reject at
   load time instead of extending the fix (decided 2026-09-25: limit rules
   to what can be safely loaded, error out on the rest for now). Plain
@@ -587,8 +674,6 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   buffer names; the rule still loads, the frame-only rules on the same
   type are unaffected, and the `smb1-frame-mix` negative pin remains
   valid.)
-* Create a Redmine ticket before any upstream submission (none referenced
-  for this inliniac POC).
 * IPS-timing behaviors observed in the frame tests, identical on main
   (not model regressions; recorded here so a future pass can fix them
   at the source): pipe-only `smb_named_pipe` rules alert with `-k none`
