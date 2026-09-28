@@ -240,10 +240,10 @@ until the flow ends and is marked updated on every parsed record, in both
 directions), while records — and therefore frames — come one after the
 other for the flow's lifetime.
 
-The PDU frame of every record (`TLS_FRAME_PDU`, and the SSLv2
-`TLS_FRAME_SSLV2_PDU`) is now created in that tx's frames container
-(`AppLayerFrameNewInTxByAbsoluteOffset`, tx id 0); the record header, data,
-alert and heartbeat frames stay in the legacy container. Attribution is
+Every frame of every record (the PDU `TLS_FRAME_PDU` and the SSLv2
+`TLS_FRAME_SSLV2_PDU`, plus the record header, data, alert and heartbeat
+frames) is now created in that tx's frames container
+(`AppLayerFrameNewInTxByAbsoluteOffset`, tx id 0). Attribution is
 trivial (there is one tx), so no diffing is needed. The single tx is
 updated on every record, so its frames are inspected by the tx pass on the
 packet they are created in, including records created after the handshake.
@@ -528,9 +528,9 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
 
 * Migrate the remaining C parser frame types (SMTP command_line) and the
   Rust parsers (HTTP/2, ...) to the tx API, then retire the legacy
-  container. (SMB PDU, TLS PDU, SMTP data/response_line and DNS PDU frames
-  are migrated; SMTP command_line and SMB NBSS/hdr/data and TLS
-  hdr/data/alert/heartbeat frames are not.) The promotion-time scope for
+  container. (SMB PDU, all TLS frames, SMTP data/response_line and DNS PDU
+  frames are migrated; SMTP command_line and SMB NBSS/hdr/data are not.) The
+  promotion-time scope for
   these - which frame types stay flow-level at promotion and which migrate
   with it - is postponed for now (decided 2026-09-25); until they migrate,
   the remaining types stay flow-level and frame-only rules on them keep
@@ -665,8 +665,8 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   get_tx_by_id(&mut self)) while parse() holds its &mut self (see the NOTE
   in app-layer-frames.c).
 * Warn (or reject) at load time mixed rules that target frame types that
-  still live in the legacy container (tls.data, smb*.hdr,
-  smtp.command_line, http1.stream): they are accepted today but can never
+  still live in the legacy container (smb*.hdr, smtp.command_line,
+  http1.stream): they are accepted today but can never
   match (the SV tests pin this as a negative). (Done 2026-09-21: the load
   emits a per-buffer warning - `frame buffer %s is not created in the
   transaction's frame container, the frame part of a rule mixing frame
