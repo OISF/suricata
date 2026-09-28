@@ -3153,7 +3153,7 @@ static void DetectRunFrames(ThreadVars *tv, DetectEngineCtx *de_ctx, DetectEngin
         uint32_t total_rules = det_ctx->match_array_cnt;
 
         /* run prefilter engines and merge results into a candidates array */
-        if (sgh->frame_engines) {
+        if (sgh && sgh->frame_engines) {
             //            PACKET_PROFILING_DETECT_START(p, PROF_DETECT_PF_TX);
             DetectRunPrefilterFrame(det_ctx, sgh, p, frames, frame, alproto);
             //            PACKET_PROFILING_DETECT_END(p, PROF_DETECT_PF_TX);
