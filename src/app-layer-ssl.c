@@ -2363,7 +2363,10 @@ static struct SSLDecoderResult SSLv2Decode(uint8_t direction, SSLState *ssl_stat
         }
 
         SCLogDebug("record start: ssl2.hdr frame");
-        AppLayerFrameNewByPointer(ssl_state->f, &stream_slice, input,
+        /* tx-child: like the PDU, the sub-frames are owned by the (single)
+         * tx (id 0) and not tied to a progress state (close_progress 0). */
+        AppLayerFrameNewInTxByAbsoluteOffset(ssl_state->f, ssl_state->f->alstate, 0, &stream_slice,
+                stream_slice.offset + (uint64_t)(input - stream_slice.input),
                 ssl_state->curr_connp->record_lengths_length + 1, direction, TLS_FRAME_SSLV2_HDR);
     }
 
@@ -2596,8 +2599,10 @@ static struct SSLDecoderResult SSLv3Decode(uint8_t direction, SSLState *ssl_stat
 
         /* first the hdr frame at our first chance */
         if (first_call) {
-            AppLayerFrameNewByPointer(ssl_state->f, &stream_slice, input, SSLV3_RECORD_HDR_LEN,
-                    direction, TLS_FRAME_HDR);
+            /* tx-child: owned by the (single) tx, close_progress 0. */
+            AppLayerFrameNewInTxByAbsoluteOffset(ssl_state->f, ssl_state->f->alstate, 0,
+                    &stream_slice, stream_slice.offset + (uint64_t)(input - stream_slice.input),
+                    SSLV3_RECORD_HDR_LEN, direction, TLS_FRAME_HDR);
         }
 
         /* parser is streaming for the initial header, then switches to incomplete
@@ -2705,7 +2710,9 @@ static struct SSLDecoderResult SSLv3Decode(uint8_t direction, SSLState *ssl_stat
         return SSL_DECODER_OK(parsed);
     }
 
-    AppLayerFrameNewByPointer(ssl_state->f, &stream_slice, input + parsed,
+    /* tx-child: the record data frame is owned by the (single) tx, close_progress 0. */
+    AppLayerFrameNewInTxByAbsoluteOffset(ssl_state->f, ssl_state->f->alstate, 0, &stream_slice,
+            stream_slice.offset + (uint64_t)(input + parsed - stream_slice.input),
             ssl_state->curr_connp->record_length, direction, TLS_FRAME_DATA);
 
     switch (ssl_state->curr_connp->content_type) {
@@ -2724,7 +2731,10 @@ static struct SSLDecoderResult SSLv3Decode(uint8_t direction, SSLState *ssl_stat
             break;
 
         case SSLV3_ALERT_PROTOCOL: {
-            AppLayerFrameNewByPointer(ssl_state->f, &stream_slice, input + parsed,
+            /* tx-child: the alert data frame is owned by the (single) tx, close_progress 0. */
+            AppLayerFrameNewInTxByAbsoluteOffset(ssl_state->f, ssl_state->f->alstate, 0,
+                    &stream_slice,
+                    stream_slice.offset + (uint64_t)(input + parsed - stream_slice.input),
                     ssl_state->curr_connp->record_length, direction, TLS_FRAME_ALERT_DATA);
 
             int retval = SSLv3ParseAlertProtocol(ssl_state, input + parsed, record_len, direction);
@@ -2794,7 +2804,10 @@ static struct SSLDecoderResult SSLv3Decode(uint8_t direction, SSLState *ssl_stat
             break;
         }
         case SSLV3_HEARTBEAT_PROTOCOL: {
-            AppLayerFrameNewByPointer(ssl_state->f, &stream_slice, input + parsed,
+            /* tx-child: the heartbeat data frame is owned by the (single) tx, close_progress 0. */
+            AppLayerFrameNewInTxByAbsoluteOffset(ssl_state->f, ssl_state->f->alstate, 0,
+                    &stream_slice,
+                    stream_slice.offset + (uint64_t)(input + parsed - stream_slice.input),
                     ssl_state->curr_connp->record_length, direction, TLS_FRAME_HB_DATA);
             int retval = SSLv3ParseHeartbeatProtocol(ssl_state, input + parsed,
                                                  record_len, direction);

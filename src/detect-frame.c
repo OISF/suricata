@@ -176,6 +176,11 @@ const char *const DetectFrameTxFramesBuffers[] = {
     "smtp.response_line",
     "tls.pdu",
     "tls.ssl2.pdu",
+    "tls.hdr",
+    "tls.data",
+    "tls.alert",
+    "tls.heartbeat",
+    "tls.ssl2.hdr",
     "smb.smb1.pdu",
     "smb.smb2.pdu",
     NULL,
@@ -540,11 +545,6 @@ static int DetectFrameTestTxFramesBuffers(void)
         "smb.nbss.pdu",
         "smb.nbss.hdr",
         "smb.nbss.data",
-        "tls.hdr",
-        "tls.data",
-        "tls.alert",
-        "tls.heartbeat",
-        "tls.ssl2.hdr",
         "enip.pdu",
         "http2.pdu",
         "dcerpc.pdu",
@@ -572,7 +572,8 @@ static int DetectFrameTestMixedRulesLegacyWarn(void)
      * loads (it is accepted, with a load-time warning) and gets both
      * inspection chains. The warning condition itself is pinned by
      * SigValidateMixedFrameLegacyWarn: one warned buffer per rule for the
-     * legacy frame types, none for a tx-child frame type. */
+     * legacy frame types, none for a tx-child frame type. (tls.data is
+     * tx-child since the TLS sub-frame migration, so it no longer warns.) */
     DetectEngineCtx *de_ctx = DetectEngineCtxInit();
     FAIL_IF_NULL(de_ctx);
 
@@ -588,7 +589,7 @@ static int DetectFrameTestMixedRulesLegacyWarn(void)
         NULL,
     };
 
-    const int expected_warn[] = { 1, 1, 1, 0 };
+    const int expected_warn[] = { 0, 1, 1, 0 };
 
     for (int i = 0; sigs[i]; i++) {
         Signature *s = DetectEngineAppendSig(de_ctx, sigs[i]);
