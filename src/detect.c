@@ -1521,9 +1521,11 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
                 inspect_flags |= DE_STATE_FLAG_SIG_CANT_MATCH;
                 inspect_flags |= BIT_U32(engine->id);
             } else if (match == DETECT_ENGINE_INSPECT_SIG_CANT_MATCH_FILES) {
-                inspect_flags |= DE_STATE_FLAG_SIG_CANT_MATCH;
-                inspect_flags |= BIT_U32(engine->id);
+                /* The engine ran over all the files of the transaction without a
+                 * match, but another file may still show up. */
+                inspect_flags |= DE_STATE_FLAG_SIG_CANT_MATCH | DE_STATE_FLAG_FILE_INSPECT;
                 file_no_match = 1;
+                break;
             }
             /* implied DETECT_ENGINE_INSPECT_SIG_NO_MATCH */
             if (engine->mpm && mpm_before_progress) {
