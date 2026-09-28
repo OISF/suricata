@@ -4,7 +4,35 @@ Prototype of the tx-child frame data model (see `frame-tx-analysis.md` for the
 background analysis). Goal: frames become children of transactions — they live
 and die with their owning tx, and frame-rule detection for them runs inside the
 tx pass instead of a separate per-frame pass. HTTP/1 is the reference parser;
-all other protocols keep using the legacy frames container.
+the per-protocol migration status is summarized in the Protocol overview
+below.
+
+## Protocol overview (tx-child frame support)
+
+16 protocols create frames at runtime. Migration status (tx = the tx's
+frames container, legacy = the flow-level container):
+
+**Migrated** - the protocol's frame types live in the tx's frames container:
+
+* **HTTP/1**: `request`, `response` (the generic `http1.stream` frame stays
+  in the legacy container).
+* **TLS**: every frame type - `pdu`, `ssl2.pdu`, `hdr`, `ssl2.hdr`, `data`,
+  `alert`, `heartbeat`.
+* **DNS**: `pdu` (stateless parser: every message is its own tx).
+
+**Partially migrated** - the PDU is tx-child, the sub-frames still live in
+the legacy container:
+
+* **SMB**: `smb1.pdu`, `smb2.pdu` migrated; the `hdr`/`data` frames (SMB1/2/3),
+  `smb3.pdu` and the NBSS frames stay legacy.
+* **SMTP**: `data`, `response_line` migrated; `command_line` stays legacy.
+
+**Not migrated** - all frames in the legacy container (11 protocols):
+DCERPC, ENIP, HTTP/2, LDAP, MQTT, NFS, RFB, SIP, SSH, TELNET, WEBSOCKET.
+
+The generic `<proto>.stream` frame stays in the legacy container. The
+per-protocol POC notes below (SMB, TLS, SMTP, DNS) carry the rationale, the
+attribution model and the suricata-verify pins for the migrated protocols.
 
 ## Data model
 
