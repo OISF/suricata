@@ -183,6 +183,13 @@ const char *const DetectFrameTxFramesBuffers[] = {
     "tls.ssl2.hdr",
     "smb.smb1.pdu",
     "smb.smb2.pdu",
+    "sip.pdu",
+    "sip.request.line",
+    "sip.response.line",
+    "sip.request.headers",
+    "sip.response.headers",
+    "sip.request.body",
+    "sip.response.body",
     NULL,
 };
 

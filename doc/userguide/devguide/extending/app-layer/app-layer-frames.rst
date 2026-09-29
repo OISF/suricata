@@ -102,6 +102,18 @@ This section shows how Frame support is added in Rust, using examples from the `
     :start-after: // app-layer-frame-documentation tag start: function to add frames
     :end-before: // app-layer-frame-documentation tag end: function to add frames
 
+.. note::
+
+    **Frames owned by a transaction.** A parser whose transactions own their
+    frames (the tx-child frame model) creates the frames it knows belong to a
+    transaction with ``Frame::new_in_tx``, passing the transaction id and the
+    tx progress state at which the frame is complete. A frame that has to be
+    created *before* the transaction exists, such as the ``pdu`` frame above,
+    is created in the flow container and then moved into the transaction's
+    frames container with ``Frame::attach_to_tx`` as soon as the transaction
+    is formed. Parsers that keep their frames in the flow container use
+    ``Frame::new`` and need no attach step.
+
 **Register relevant frame callbacks.** As these are inferred from the ``#[derive(AppLayerFrameType)]`` statement, all that is needed is:
 
 .. literalinclude:: ../../../../../rust/src/sip/sip.rs
