@@ -19,6 +19,10 @@ frames container, legacy = the flow-level container):
 * **TLS**: every frame type - `pdu`, `ssl2.pdu`, `hdr`, `ssl2.hdr`, `data`,
   `alert`, `heartbeat`.
 * **DNS**: `pdu` (stateless parser: every message is its own tx).
+* **SIP**: every frame type - `pdu`, `request.line`, `response.line`,
+  `request.headers`, `response.headers`, `request.body`, `response.body`
+  (the deferred-attach prototype; the Pdu is attached to the tx after the tx
+  is formed).
 
 **Partially migrated** - the PDU is tx-child, the sub-frames still live in
 the legacy container:
@@ -27,12 +31,90 @@ the legacy container:
   `smb3.pdu` and the NBSS frames stay legacy.
 * **SMTP**: `data`, `response_line` migrated; `command_line` stays legacy.
 
-**Not migrated** - all frames in the legacy container (11 protocols):
-DCERPC, ENIP, HTTP/2, LDAP, MQTT, NFS, RFB, SIP, SSH, TELNET, WEBSOCKET.
+**Not migrated** - all frames in the legacy container (10 protocols):
+DCERPC, ENIP, HTTP/2, LDAP, MQTT, NFS, RFB, SSH, TELNET, WEBSOCKET.
 
 The generic `<proto>.stream` frame stays in the legacy container. The
-per-protocol POC notes below (SMB, TLS, SMTP, DNS) carry the rationale, the
-attribution model and the suricata-verify pins for the migrated protocols.
+per-protocol POC notes below (SMB, TLS, SMTP, DNS, SIP) carry the rationale,
+the attribution model and the suricata-verify pins for the migrated protocols.
+
+## The tx-child contract and the frame-first problem
+
+The tx-child model imposes a lifecycle constraint: a frame is created in the
+frames container of its owning tx, so **the tx must already exist (and be
+reachable) when the frame is created**. Detection then runs inside the tx pass:
+the tx's frames container is walked when the tx is inspected, and the frame's
+`tx_id` (0-based, matching `AppLayerParserGetTx`) resolves the owning tx. A
+frame and its tx live and die together.
+
+This splits the parsers into two lifecycle classes:
+
+* **tx-first** - the tx is created (and pushed to the parser's tx list) before
+  the frame. The frame is created in the tx's container directly
+  (`Frame::new_in_tx` / `AppLayerFrameNewInTxByAbsoluteOffset`). Migration is
+  a reorder plus an API swap. Every migrated parser so far (HTTP/1, TLS, DNS,
+  and the SIP sub-frames) belongs to this class.
+* **frame-first** - the frame is created before the tx exists. The frame is
+  seen (and parsed into its fields) as part of forming the tx, so the tx is
+  only known after the frame. The frame is created in the flow container and,
+  at best, annotated with the tx id after the fact. A straight `new_in_tx`
+  swap is not possible: the tx is not reachable yet.
+
+### Per-parser survey (the unmigrated protocols)
+
+Classified by the tx id the parser has at frame creation (`None`/unset =
+frame-first, a value = tx-known). The Rust `Frame::new(..., tx_id)` takes an
+optional 0-based tx id; the C parsers create frames in the flow container and
+annotate the tx id later (frame-first).
+
+| Parser    | Frame creation at parse             | Class      |
+|-----------|-------------------------------------|------------|
+| ENIP      | `Some(tx_id)` (PDU frame)           | tx-known   |
+| SSH       | `Some(0)` (single tx, like TLS)     | tx-known   |
+| WEBSOCKET | `Some(tx.tx_id)`                    | tx-known   |
+| DCERPC    | `None` (frame at parse, tx pushed after) | frame-first |
+| HTTP/2    | `None`                              | frame-first |
+| LDAP      | `None`                              | frame-first |
+| MQTT      | `None`                              | frame-first |
+| NFS       | `None`                              | frame-first |
+| RFB       | `None`                              | frame-first |
+| TELNET    | `None` (state-level frame fields)   | frame-first |
+| SIP       | Pdu `None`; sub-frames `Some(tx_id)`| mixed      |
+
+* **tx-known (3)** - ENIP, SSH, WEBSOCKET. The tx id is known at frame
+  creation. Migration is a reorder (push the tx first) plus the `new_in_tx`
+  swap; no lifecycle restructure.
+* **frame-first (7)** - DCERPC, HTTP/2, LDAP, MQTT, NFS, RFB, TELNET. The
+  frame is created before the tx. A straight migration needs either a parser
+  restructure (create the tx first, defer the frame) or a deferred-attach path
+  (create the frame in the flow container, attach it to the tx once the tx is
+  formed).
+* **mixed (1)** - SIP. The Pdu is frame-first, the sub-frames (line / headers /
+  body) are tx-known. SIP is the deferred-attach prototype (below).
+
+### Design branching points
+
+Three ways to handle the frame-first frames:
+
+1. **Strict** - restructure every parser so the tx is created before any
+   frame. Uniform, keeps the contract simple (the tx always precedes the
+   frame), but is invasive for the 7 frame-first parsers: the frame fields are
+   needed to form the tx, so the tx cannot be created without first parsing
+   the frame.
+2. **Relaxed (deferred-attach)** - a frame may be created in the flow
+   container before the tx exists, then **attached** to the tx's frames
+   container once the tx is formed. The frame is moved (not copied) from the
+   flow container into the tx container. Adds a new API
+   (`AppLayerFrameAttachToTx`) and a move/compact step, but lets a parser keep
+   its natural frame-first flow. Prototyped on SIP (below).
+3. **Hybrid (current POC)** - strict for the PDU where the reorder is cheap,
+   legacy for the frame-first sub-frames that can't be reordered. This is what
+   the POC does today (SMB/SMTP keep their frame-first sub-frames in the
+   legacy container).
+
+The SIP prototype exercises the relaxed path end to end (new C API, FFI, and
+parser changes) to gauge how invasive it is before deciding which class of
+parser takes which path.
 
 ## Data model
 
@@ -60,6 +142,13 @@ AppLayerTxData {
   (called alongside `AppLayerFramesSlide` in `StreamTcpPruneSession`).
 * `AppLayerFramesGetLeftEdge(f, dir)` — min left edge across the legacy
   container and all tx containers (see "Bugs found" for the semantics).
+* `AppLayerTxFramesDetachToFlow(f, txd)` — move a freed tx's frames into the
+  flow container (called by the framework right before the tx is freed, so
+  the frames of a tx freed in the same packet as their completion stay
+  visible; see the DNS POC section). The reverse of the attach below.
+* `AppLayerFrameAttachToTx(f, alstate, tx_id, dir, frame_id)` — deferred-
+  attach: move a flow-container frame into the owning tx's frames container
+  (the relaxed path for frame-first parsers; see the SIP POC section).
 * `TxFramesForEach()` — internal iterator over a flow's tx-owned containers.
 * `FramesPrune()` now also prunes tx-owned containers (`TxFramesPrune`), and
   frees them all when the app layer is disabled (`TxFramesFreeAll`).
@@ -117,6 +206,11 @@ byte-identically (`git status --porcelain` empty afterwards) - the expected
 no-op, confirmed. An earlier token-level diff (2026-09-21, bindgen 0.71.1)
 agrees: the identifier streams are token-identical apart from the header
 comment and a bindgen-internal `__BindgenOpaqueArray` helper.
+
+The deferred-attach FFI binding (`SCAppLayerFrameAttachToTx`) is added by
+hand to `rust/sys/src/sys.rs` (matching the existing `SCAppLayerFrame*` FFI
+entries) and exposed to the Rust parsers as `Frame::attach_to_tx()`
+(`rust/src/frames.rs`, with a `#[cfg(test)]` no-op variant).
 
 ## Unit test
 
@@ -456,6 +550,61 @@ Verified by the `dns/dns-frames` suricata-verify test (frame-only
 direction and `tx_id` in the alert `frame` object (request: toserver / tx 0,
 response: toclient / tx 1), and by the full unit + SV suites.
 
+## POC: SIP frames (deferred-attach)
+
+SIP is the prototype for the relaxed (deferred-attach) path (see the tx-child
+contract section above). SIP has a Pdu frame that is created before the tx
+(frame-first: the whole PDU is parsed into the request/response before the tx
+is formed) and sub-frames (request/response line, headers, body) that are
+tx-known.
+
+Migration:
+
+* **Pdu (deferred-attach)** - created in the flow container as before
+  (`Frame::new(..., None)`), then moved into the owning tx's frames container
+  via `AppLayerFrameAttachToTx()` once the tx is pushed. The attach is the
+  reverse of `AppLayerTxFramesDetachToFlow()`: it resolves the tx
+  (`AppLayerParserGetTx`, 0-based `tx_id`), copies the frame into the tx's
+  container (`FrameNewWithId` + `FrameCopy` + `AppLayerFrameSetTxId`), and
+  removes the original from the flow container (compact in place via the
+  static `FrameRemoveById`).
+* **sub-frames (tx-child)** - the tx is pushed before the sub-frames are
+  created, and they are created in the tx's container via `Frame::new_in_tx`
+  (`sip_frames_ts_in_tx` / `sip_frames_tc_in_tx`). The request/response is
+  set on the pushed tx via `back_mut()`, because it is moved out of the local
+  `tx` before the sub-frames are created.
+
+New API (`src/app-layer-frames.c`):
+
+* `AppLayerFrameAttachToTx(Flow *f, void *alstate, uint64_t tx_id, int dir,
+  FrameId id)` - move a flow-container frame into the tx's frames container.
+  Returns 0 on success, -1 on failure.
+* `SCAppLayerFrameAttachToTx(Flow *f, uint64_t tx_id, int dir, FrameId id)` -
+  FFI wrapper (uses the flow's app-layer state), exposed to Rust as
+  `Frame::attach_to_tx()` (`rust/src/frames.rs`).
+* `FrameRemoveById(Frames *, FrameId)` - static compact-in-place removal,
+  the inverse of the `FramePrune` compaction pattern.
+
+All 7 SIP frame types (`sip.pdu`, `sip.request.line`, `sip.response.line`,
+`sip.request.headers`, `sip.response.headers`, `sip.request.body`,
+`sip.response.body`) are added to `DetectFrameTxFramesBuffers` so mixed-rule
+loading treats them as tx-child.
+
+Tests:
+
+* `DetectFrameTestAttachToTx` (C unit) - mirrors `DetectFrameTestDetachToFlow`
+  in the flow→tx direction: a flow-created frame is attached to the tx, the
+  flow container loses it and the tx container gains it, and the frame keeps
+  its id/type and gains the `tx_id` association.
+* suricata-verify: the SIP frame tests (`sip-body-frames` and the SIP
+  detection tests) pass; the frames are detected through the tx pass.
+
+This is a prototype: the deferred-attach mechanism (the new C API, the
+move/compact, and the parser reorder) is demonstrated, but the per-parser
+decision (which frame-first parser takes the relaxed path vs a strict
+restructure) is not made until the invasiveness across the 7 frame-first
+parsers is assessed.
+
 ## POC: rules mixing frame and app-layer keywords
 
 On top of the tx-child data model, the "no mixing frame and non-frame
@@ -556,13 +705,18 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
 
 * Migrate the remaining C parser frame types (SMTP command_line) and the
   Rust parsers (HTTP/2, ...) to the tx API, then retire the legacy
-  container. (SMB PDU, all TLS frames, SMTP data/response_line and DNS PDU
-  frames are migrated; SMTP command_line and SMB NBSS/hdr/data are not.) The
-  promotion-time scope for
-  these - which frame types stay flow-level at promotion and which migrate
-  with it - is postponed for now (decided 2026-09-25); until they migrate,
-  the remaining types stay flow-level and frame-only rules on them keep
-  working through the frame pass.
+  container. (SMB PDU, all TLS frames, SMTP data/response_line, DNS PDU and
+  all SIP frames are migrated; SMTP command_line and SMB NBSS/hdr/data are
+  not.) SIP is the first frame-first migration, via the deferred-attach
+  prototype (`AppLayerFrameAttachToTx`, see the tx-child contract section):
+  the 3 tx-known parsers (ENIP, SSH, WEBSOCKET) are a simple reorder +
+  `new_in_tx` swap, while the 7 frame-first parsers (DCERPC, HTTP/2, LDAP,
+  MQTT, NFS, RFB, TELNET) need either a strict restructure or the deferred
+  attach - decide per parser. The promotion-time scope for these - which
+  frame types stay flow-level at promotion and which migrate with it - is
+  postponed for now (decided 2026-09-25); until they migrate, the remaining
+  types stay flow-level and frame-only rules on them keep working through the
+  frame pass.
 * Hot-path cost of the tx-child frame bookkeeping: `AppLayerFramesGetLeftEdge()`
   and `AppLayerFlowHasTxFrames()` (prune/slide path) and the `frame` eve-log
   condition each iterate the flow's txs per packet/direction, where main read
