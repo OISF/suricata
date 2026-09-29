@@ -773,6 +773,14 @@ Frame *SCAppLayerFrameNewInTxByRelativeOffset(Flow *f, const uint64_t tx_id, con
     return r;
 }
 
+/** tx-child frame model (FFI): attach a frame created in the flow container
+ *  to the given tx's frames container (deferred-attach). Uses the flow's
+ *  app-layer state. See AppLayerFrameAttachToTx(). */
+int SCAppLayerFrameAttachToTx(Flow *f, const uint64_t tx_id, const int dir, const FrameId id)
+{
+    return AppLayerFrameAttachToTx(f, f->alstate, tx_id, dir, id);
+}
+
 void AppLayerFrameDump(Flow *f)
 {
 #ifdef DEBUG
@@ -1278,6 +1286,96 @@ void AppLayerTxFramesDetachToFlow(Flow *f, const AppLayerTxData *txd)
     }
     FramesClear((Frames *)&txd->frames->toserver);
     FramesClear((Frames *)&txd->frames->toclient);
+}
+
+/** Remove the frame with the given id from a container, compacting the
+ *  frame array (the slots after it are shifted down). Used by
+ *  AppLayerFrameAttachToTx.
+ *  \retval 0 if removed, -1 if not found. */
+static int FrameRemoveById(Frames *frames, const FrameId id)
+{
+    const uint16_t original = frames->cnt;
+    uint16_t x = 0;
+    for (uint16_t i = 0; i < frames->cnt; i++) {
+        Frame *frame = FrameGetByIndex(frames, i);
+        if (frame == NULL)
+            continue;
+        if (frame->id == id) {
+            FrameClean(frame);
+            continue;
+        }
+        Frame *nframe = FrameGetByIndex(frames, x);
+        if (nframe == NULL) {
+            /* can not happen: x <= i < cnt, so slot x is a live frame; the
+             * check keeps FrameCopy from being fed a NULL dst on paper. */
+            continue;
+        }
+        if (frame != nframe) {
+            FrameCopy(nframe, frame);
+            FrameClean(frame);
+        }
+        x++;
+    }
+    frames->cnt = x;
+    return (x == original - 1) ? 0 : -1;
+}
+
+/**
+ * \brief Attach a frame created in the flow container to a tx's frames
+ *        container (deferred-attach, relaxed tx-child contract).
+ *
+ * Some parsers create a frame before the owning tx exists (the frame/line
+ * is what triggers the tx). This moves the frame from the flow container
+ * into the tx's frames container once the tx is formed, so the frame lives
+ * and dies with the tx and is inspected in the tx pass. The frame keeps
+ * its id, type and offset; its tx_id is set to the owning tx (0-based, as
+ * in the tx-child creation API). This is the reverse of
+ * AppLayerTxFramesDetachToFlow.
+ *
+ * \param f flow
+ * \param alstate app-layer state
+ * \param tx_id the owning tx's id (0-based)
+ * \param dir direction (0=toserver, 1=toclient)
+ * \param id the frame's id (flow-level)
+ * \retval 0 on success, -1 on failure (frame or tx container not found)
+ */
+int AppLayerFrameAttachToTx(
+        Flow *f, void *alstate, const uint64_t tx_id, const int dir, const FrameId id)
+{
+    if (f == NULL || alstate == NULL)
+        return -1;
+
+    FramesContainer *fc = AppLayerFramesGetContainer(f);
+    if (fc == NULL)
+        return -1;
+    Frames *frames = (dir == 0) ? &fc->toserver : &fc->toclient;
+    Frame *frame = FrameGetById(frames, id);
+    if (frame == NULL)
+        return -1;
+
+    void *tx = AppLayerParserGetTx(f->proto, f->alproto, alstate, tx_id);
+    if (tx == NULL)
+        return -1;
+    AppLayerTxData *txd = AppLayerParserGetTxData(f->proto, f->alproto, tx);
+    if (txd == NULL)
+        return -1;
+    FramesContainer *tx_fc = TxFrameContainerGet(f, txd);
+    if (tx_fc == NULL)
+        return -1;
+    Frames *tx_frames = (dir == 0) ? &tx_fc->toserver : &tx_fc->toclient;
+
+    Frame *nf = FrameNewWithId(tx_frames, frame->offset, frame->len, frame->id);
+    if (nf == NULL)
+        return -1;
+    FrameCopy(nf, frame);
+    AppLayerFrameSetTxId(nf, tx_id);
+    FrameDebug("attach_to_tx", tx_frames, nf);
+
+    /* move: drop the original from the flow container */
+    if (FrameRemoveById(frames, id) != 0)
+        return -1;
+
+    return 0;
 }
 
 void FramesPrune(Flow *f, Packet *p)
