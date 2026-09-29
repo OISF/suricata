@@ -124,6 +124,14 @@ Frame *AppLayerFrameNewInTxByAbsoluteOffset(Flow *f, void *alstate, const uint64
         uint8_t frame_type);
 Frame *AppLayerFrameGetByIdInTx(
         const Flow *f, void *alstate, const uint64_t tx_id, const int dir, const FrameId frame_id);
+/** tx-child frame model (deferred-attach, relaxed contract): move a frame
+ *  created in the flow container into the given tx's frames container
+ *  (the reverse of AppLayerTxFramesDetachToFlow). tx_id is 0-based.
+ *  \retval 0 on success, -1 on failure. */
+int AppLayerFrameAttachToTx(
+        Flow *f, void *alstate, const uint64_t tx_id, const int dir, const FrameId id);
+/** FFI wrapper for AppLayerFrameAttachToTx (uses the flow's app-layer state). */
+int SCAppLayerFrameAttachToTx(Flow *f, const uint64_t tx_id, const int dir, const FrameId id);
 void AppLayerFrameDump(Flow *f);
 
 /**

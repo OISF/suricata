@@ -1910,6 +1910,12 @@ extern "C" {
     ) -> *mut Frame;
 }
 extern "C" {
+    #[doc = " FFI wrapper for AppLayerFrameAttachToTx (uses the flow's app-layer state)."]
+    pub fn SCAppLayerFrameAttachToTx(
+        f: *mut Flow, tx_id: u64, dir: ::std::os::raw::c_int, id: FrameId,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
     pub fn SCAppLayerFrameAddEventById(
         f: *const Flow, dir: ::std::os::raw::c_int, id: FrameId, e: u8,
     );

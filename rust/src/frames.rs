@@ -30,8 +30,8 @@ use std::os::raw::c_void;
 use suricata_sys::sys::{SCAppLayerFrameAddEventById, SCAppLayerFrameSetLengthById};
 #[cfg(not(test))]
 use suricata_sys::sys::{
-    SCAppLayerFrameNewByRelativeOffset, SCAppLayerFrameNewInTxByRelativeOffset,
-    SCAppLayerFrameSetTxIdById,
+    SCAppLayerFrameAttachToTx, SCAppLayerFrameNewByRelativeOffset,
+    SCAppLayerFrameNewInTxByRelativeOffset, SCAppLayerFrameSetTxIdById,
 };
 
 pub struct Frame {
@@ -179,6 +179,23 @@ impl Frame {
     /// linkage.
     #[cfg(test)]
     pub fn set_tx(&self, _flow: *const Flow, _tx_id: u64) {}
+
+    /// Attach this frame (created in the flow container) to a tx's frames
+    /// container (deferred-attach, relaxed tx-child contract). The frame
+    /// is moved from the flow container into the tx's container and its
+    /// tx_id is set to the owning tx (0-based).
+    #[cfg(not(test))]
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn attach_to_tx(&self, flow: *mut Flow, tx_id: u64) {
+        unsafe {
+            SCAppLayerFrameAttachToTx(flow, tx_id, self.direction(), self.id);
+        };
+    }
+
+    /// A variation of `attach_to_tx` for use when running Rust unit tests as
+    /// the C functions for building a frame are not available for linkage.
+    #[cfg(test)]
+    pub fn attach_to_tx(&self, _flow: *mut Flow, _tx_id: u64) {}
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn add_event(&self, flow: *const Flow, event: u8) {
