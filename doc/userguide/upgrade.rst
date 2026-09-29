@@ -246,6 +246,9 @@ Default Changes
 
 Other Changes
 ~~~~~~~~~~~~~
+- Dataset ``load:`` or ``state:`` files: an unreadable line or invalid
+  UTF-8 now fails the dataset load and the rule using it; previously the
+  loader stopped at the error and left the dataset partly loaded.
 - ``engine-analysis`` output has been changed for keywords that now use the generic integers framework
 
   - icmp_id
