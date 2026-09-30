@@ -1735,11 +1735,40 @@ static inline void StreamTcp3whsSynAckToNode(Packet *p, TcpExceptionState *q)
 }
 
 /** \internal
+ *  \brief take the oldest element in the list and replace it with the new data
+ */
+static void AddAndRotate(TcpSession *ssn, TcpExceptionState *tail, TcpExceptionState *search)
+{
+    TcpExceptionState *old_head = ssn->exception;
+    /* the urgent nodes hang behind the handshake ones; the rotation only
+     * reorders handshake nodes, so keep that run attached. */
+    TcpExceptionState *urg = tail->next;
+
+    if (tail == old_head) {
+        /* single-element list: overwrite in place */
+        *old_head = *search;
+        old_head->next = urg;
+        return;
+    }
+
+    /* multi-element list: pop head, append after tail, reuse as new tail */
+    ssn->exception = old_head->next;
+    tail->next = old_head;
+
+    *old_head = *search;
+    old_head->next = urg;
+}
+
+/** \internal
  *  \brief Find the Queued SYN/ACK that is the same as this SYN/ACK
+ *  \param[out] ret_tail if no match is found, receives the last handshake node in
+ *             the list, so the caller can rotate it. May be NULL.
  *  \retval q or NULL */
-static TcpExceptionState *StreamTcp3whsFindSynAckBySynAck(TcpSession *ssn, Packet *p)
+static TcpExceptionState *StreamTcp3whsFindSynAckBySynAck(
+        TcpSession *ssn, Packet *p, TcpExceptionState **ret_tail)
 {
     TcpExceptionState *q = ssn->exception;
+    TcpExceptionState *last = NULL;
     TcpExceptionState search;
 
     StreamTcp3whsSynAckToNode(p, &search);
@@ -1751,22 +1780,44 @@ static TcpExceptionState *StreamTcp3whsFindSynAckBySynAck(TcpSession *ssn, Packe
             return q;
         }
 
+        if (q->type == TCP_EXCEPTION_HANDSHAKE)
+            last = q;
         q = q->next;
     }
+
+    if (ret_tail)
+        *ret_tail = last;
 
     return q;
 }
 
+/** \internal
+ *  \brief queue a SYN/ACK with a new state
+ *
+ *  The queue is bounded by \a stream.max-synack-queued. On a full queue the
+ *  oldest candidate is evicted and the flood event is raised.
+ *  \retval 0 the state is in the queue
+ *  \retval -1 the state could not be queued */
 static int StreamTcp3whsQueueSynAck(TcpSession *ssn, Packet *p)
 {
+    TcpExceptionState *tail = NULL;
+
     /* first see if this is already in our list */
-    if (StreamTcp3whsFindSynAckBySynAck(ssn, p) != NULL)
+    if (StreamTcp3whsFindSynAckBySynAck(ssn, p, &tail) != NULL)
         return 0;
 
     if (ssn->hs_count == stream_config.max_synack_queued) {
-        SCLogDebug("ssn %p: =~ SYN/ACK queue limit reached", ssn);
+        SCLogDebug("ssn %p: =~ SYN/ACK queue limit reached, rotate", ssn);
         StreamTcpSetEvent(p, STREAM_3WHS_SYNACK_FLOOD);
-        return -1;
+
+        if (tail == NULL)
+            return -1;
+
+        TcpExceptionState search;
+        memset(&search, 0, sizeof(search));
+        StreamTcp3whsSynAckToNode(p, &search);
+        AddAndRotate(ssn, tail, &search);
+        return 0;
     }
 
     if (StreamTcpCheckMemcap((uint32_t)sizeof(TcpExceptionState)) == 0) {
@@ -1783,16 +1834,23 @@ static int StreamTcp3whsQueueSynAck(TcpSession *ssn, Packet *p)
 
     StreamTcp3whsSynAckToNode(p, q);
 
-    /* prepend: handshake nodes stay in front of the urgent ones, so the head
-     * keeps meaning "there is a 3WHS candidate" */
-    q->next = ssn->exception;
-    ssn->exception = q;
+    /* append after the last candidate, as StreamTcp3whsStoreSyn does: the head
+     * is then the oldest entry, which is what AddAndRotate() evicts */
+    if (tail != NULL) {
+        q->next = tail->next; /* keep the urgent run behind the candidates */
+        tail->next = q;
+    } else {
+        q->next = ssn->exception;
+        ssn->exception = q;
+    }
     ssn->hs_count++;
     return 0;
 }
 
 /** \internal
  *  \brief Find the Queued SYN/ACK that goes with this ACK
+ *
+ *  Candidates are stored oldest first; the last match is the newest one.
  *  \retval q or NULL */
 static TcpExceptionState *StreamTcp3whsFindSynAckByAck(TcpSession *ssn, Packet *p)
 {
@@ -1800,16 +1858,17 @@ static TcpExceptionState *StreamTcp3whsFindSynAckByAck(TcpSession *ssn, Packet *
     const uint32_t ack = TCP_GET_RAW_SEQ(tcph);
     const uint32_t seq = TCP_GET_RAW_ACK(tcph) - 1;
     TcpExceptionState *q = ssn->exception;
+    TcpExceptionState *found = NULL;
 
     while (q != NULL) {
         if (q->type == TCP_EXCEPTION_HANDSHAKE && seq == q->seq && ack == q->ack) {
-            return q;
+            found = q;
         }
 
         q = q->next;
     }
 
-    return NULL;
+    return found;
 }
 
 /** \internal
@@ -2073,31 +2132,6 @@ static const TcpExceptionState *StreamTcp3whsFindSyn(const TcpSession *ssn, TcpE
     if (ret_tail)
         *ret_tail = last;
     return NULL;
-}
-
-/** \internal
- *  \brief take oldest element in the list and replace it with the new data
- */
-static void AddAndRotate(TcpSession *ssn, TcpExceptionState *tail, TcpExceptionState *search)
-{
-    TcpExceptionState *old_head = ssn->exception;
-    /* the urgent nodes hang behind the handshake ones; the rotation only
-     * reorders handshake nodes, so keep that run attached. */
-    TcpExceptionState *urg = tail->next;
-
-    if (tail == old_head) {
-        /* single-element list: overwrite in place */
-        *old_head = *search;
-        old_head->next = urg;
-        return;
-    }
-
-    /* multi-element list: pop head, append after tail, reuse as new tail */
-    ssn->exception = old_head->next;
-    tail->next = old_head;
-
-    *old_head = *search;
-    old_head->next = urg;
 }
 
 static int StreamTcp3whsStoreSyn(TcpSession *ssn, Packet *p)

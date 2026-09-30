@@ -3297,7 +3297,9 @@ end:
     return ret;
 }
 
-/** \test multiple different SYN/ACK, over the limit */
+/** \test multiple different SYN/ACK, over the queue limit.
+ * The newest state is retained by evicting the oldest queued one, so that the
+ * final ACK of the handshake can still be reconciled. */
 static int StreamTcpTest45(void)
 {
     int ret = 0;
@@ -3359,17 +3361,27 @@ static int StreamTcpTest45(void)
     if (StreamTcpPacket(&tv, p, &stt, &pq) == -1)
         goto end;
 
-    /* SYN/ACK */
+    /* SYN/ACK: over the limit, so the oldest queued state is evicted to make
+     * room for this one: it is the one the client is most likely to ack. */
     tcph.th_seq = htonl(3000);
     tcph.th_ack = htonl(101);
     tcph.th_flags = TH_SYN | TH_ACK;
     p->flowflags = FLOW_PKT_TOCLIENT;
 
-    if (StreamTcpPacket(&tv, p, &stt, &pq) != -1)
+    if (StreamTcpPacket(&tv, p, &stt, &pq) == -1)
         goto end;
 
+    ssn = p->flow->protoctx;
+
+    /* rotating in place must not grow the queue */
+    if (ssn->hs_count != stream_config.max_synack_queued) {
+        printf("hs_count %u != max_synack_queued %u: ", (unsigned)ssn->hs_count,
+                (unsigned)stream_config.max_synack_queued);
+        goto end;
+    }
+
     /* ACK */
-    tcph.th_ack = htonl(1001);
+    tcph.th_ack = htonl(3001);
     tcph.th_seq = htonl(101);
     tcph.th_flags = TH_ACK;
     p->flowflags = FLOW_PKT_TOSERVER;
@@ -3377,15 +3389,13 @@ static int StreamTcpTest45(void)
     if (StreamTcpPacket(&tv, p, &stt, &pq) == -1)
         goto end;
 
-    ssn = p->flow->protoctx;
-
     if (ssn->state != TCP_ESTABLISHED) {
         printf("state not TCP_ESTABLISHED: ");
         goto end;
     }
 
-    if (ssn->server.isn != 1000) {
-        SCLogDebug("ssn->server.isn %" PRIu32 " != %" PRIu32 "", ssn->server.isn, 1000);
+    if (ssn->server.isn != 3000) {
+        SCLogDebug("ssn->server.isn %" PRIu32 " != %" PRIu32 "", ssn->server.isn, 3000);
         goto end;
     }
     if (ssn->client.isn != 100) {
@@ -3400,6 +3410,67 @@ end:
     PacketFree(p);
     StreamTcpUTDeinit(stt.ra_ctx);
     return ret;
+}
+
+/** \test SYN/ACK queue over the limit: the rotation evicts the oldest queued
+ *  candidate and keeps the ones queued after it */
+static int StreamTcpTest45b(void)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+
+    StreamTcpUTInit(&stt.ra_ctx);
+    stream_config.max_synack_queued = 2;
+
+    FLOW_INITIALIZE(&f);
+    UTHSetTCPHdr(p, &tcph);
+    tcph.th_win = htons(5480);
+    p->flow = &f;
+
+    tcph.th_flags = TH_SYN;
+    tcph.th_seq = htonl(100);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* 500 becomes the session state, 1000 and 2000 fill the queue, 3000
+     * rotates out the oldest queued one: 1000 */
+    const uint32_t synacks[] = { 500, 1000, 2000, 3000 };
+    for (size_t i = 0; i < sizeof(synacks) / sizeof(synacks[0]); i++) {
+        tcph.th_seq = htonl(synacks[i]);
+        tcph.th_ack = htonl(101);
+        tcph.th_flags = TH_SYN | TH_ACK;
+        p->flowflags = FLOW_PKT_TOCLIENT;
+        FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    }
+
+    TcpSession *ssn = p->flow->protoctx;
+    FAIL_IF_NOT(ssn->hs_count == 2);
+    bool has1000 = false, has2000 = false, has3000 = false;
+    for (const TcpExceptionState *q = ssn->exception; q != NULL; q = q->next) {
+        has1000 |= q->seq == 1000;
+        has2000 |= q->seq == 2000;
+        has3000 |= q->seq == 3000;
+    }
+    FAIL_IF(has1000);
+    FAIL_IF_NOT(has2000);
+    FAIL_IF_NOT(has3000);
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
 }
 
 /**
@@ -3597,6 +3668,8 @@ void StreamTcpRegisterTests(void)
     UtRegisterTest("StreamTcpTest43 -- SYN/ACK queue", StreamTcpTest43);
     UtRegisterTest("StreamTcpTest44 -- SYN/ACK queue", StreamTcpTest44);
     UtRegisterTest("StreamTcpTest45 -- SYN/ACK queue", StreamTcpTest45);
+    UtRegisterTest(
+            "StreamTcpTest45b -- SYN/ACK queue rotation evicts the oldest", StreamTcpTest45b);
 
     UtRegisterTest("StreamTcpTest46 -- ACK tracking past a stale reassembly base", StreamTcpTest46);
     UtRegisterTest("StreamTcpTest47 -- ACK bound by base_seq while reassembling", StreamTcpTest47);
