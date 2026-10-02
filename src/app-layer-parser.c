@@ -1725,6 +1725,9 @@ int AppLayerParserParse(ThreadVars *tv, AppLayerParserThreadCtx *alp_tctx, Flow 
      * the stream in this Flow */
     if (f->proto == IPPROTO_TCP) {
         StreamTcpDisableAppLayer(f);
+        /* an errored parser has no use for a protocol specific depth */
+        if (f->protoctx != NULL)
+            TcpSessionResetReassemblyDepth(f->protoctx);
     }
     if (pstate != NULL) {
         AppLayerParserSetEOF(pstate);
@@ -2085,6 +2088,97 @@ uint16_t SCAppLayerParserStateIssetFlag(AppLayerParserState *pstate, uint16_t fl
 
 #ifdef UNITTESTS
 #include "util-unittest-helper.h"
+#include "stream-tcp.h"
+
+/* a modbus read coils request, used to drive the parser without an error */
+static uint8_t ap_lp_read_coils_req[] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x01, 0x78,
+    0x90, 0x00, 0x13 };
+
+#define AP_LP_ELEVATED_DEPTH (4u * 1024u * 1024u)
+
+/** \brief set up a TCP flow whose session carries a protocol specific depth */
+static void AppLayerParserDepthTestSetup(Flow *f, TcpSession *ssn)
+{
+    memset(f, 0, sizeof(*f));
+    memset(ssn, 0, sizeof(*ssn));
+    FLOW_INITIALIZE(f);
+    f->protoctx = ssn;
+    f->proto = IPPROTO_TCP;
+    f->alproto = ALPROTO_MODBUS;
+    f->protomap = FlowGetProtoMapping(IPPROTO_TCP);
+    ssn->reassembly_depth = stream_config.reassembly_depth;
+    /* what completing protocol detection does for a protocol with its own depth */
+    SCAppLayerParserSetStreamDepth(IPPROTO_TCP, ALPROTO_MODBUS, AP_LP_ELEVATED_DEPTH);
+    TcpSessionSetReassemblyDepth(ssn, AppLayerParserGetStreamDepth(f));
+}
+
+static void AppLayerParserDepthTestTidy(Flow *f)
+{
+    SCAppLayerParserSetStreamDepth(IPPROTO_TCP, ALPROTO_MODBUS, stream_config.reassembly_depth);
+    FLOW_DESTROY(f);
+}
+
+/** \test an errored parser falls back to the configured depth
+ *  A parser that does not accept gaps goes into its error state on one, and the
+ *  elevated depth it asked for as a protocol has no meaning after that. */
+static int AppLayerParserStreamDepthResetOnErrorTest(void)
+{
+    Flow f;
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    FAIL_IF_NULL(alp_tctx);
+    StreamTcpInitConfig(true);
+
+    AppLayerParserDepthTestSetup(&f, &ssn);
+
+    int r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_MODBUS, STREAM_TOSERVER,
+            ap_lp_read_coils_req, sizeof(ap_lp_read_coils_req));
+    uint32_t elevated_depth = ssn.reassembly_depth;
+
+    /* a gap where none is accepted puts the parser in its error state */
+    int r2 = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_MODBUS, STREAM_TOSERVER | STREAM_GAP,
+            ap_lp_read_coils_req, sizeof(ap_lp_read_coils_req));
+    uint32_t depth = ssn.reassembly_depth;
+
+    /* tidy before asserting, as every assert below returns early and the setup
+     * raised the modbus depth in the global parser context */
+    AppLayerParserDepthTestTidy(&f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+
+    FAIL_IF(r != 0);
+    FAIL_IF(r2 != -1);
+    FAIL_IF(elevated_depth != AP_LP_ELEVATED_DEPTH);
+    /* the protocol specific depth is gone, the configured one applies again */
+    FAIL_IF(depth != stream_config.reassembly_depth);
+    PASS;
+}
+
+/** \test a flow the parser is fine with keeps its elevated depth */
+static int AppLayerParserStreamDepthKeptOnNoErrorTest(void)
+{
+    Flow f;
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    FAIL_IF_NULL(alp_tctx);
+    StreamTcpInitConfig(true);
+
+    AppLayerParserDepthTestSetup(&f, &ssn);
+
+    int r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_MODBUS, STREAM_TOSERVER,
+            ap_lp_read_coils_req, sizeof(ap_lp_read_coils_req));
+    uint32_t depth = ssn.reassembly_depth;
+
+    /* tidy before asserting, see AppLayerParserStreamDepthResetOnErrorTest */
+    AppLayerParserDepthTestTidy(&f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+
+    FAIL_IF(r != 0);
+    /* no error, so the depth the protocol asked for is still in force */
+    FAIL_IF(depth != AP_LP_ELEVATED_DEPTH);
+    PASS;
+}
 
 void AppLayerParserRegisterProtocolUnittests(uint8_t ipproto, AppProto alproto,
                                   void (*RegisterUnittests)(void))
@@ -2110,6 +2204,11 @@ void AppLayerParserRegisterUnittests(void)
             ctx->RegisterUnittests();
         }
     }
+
+    UtRegisterTest(
+            "AppLayerParserStreamDepthResetOnError", AppLayerParserStreamDepthResetOnErrorTest);
+    UtRegisterTest(
+            "AppLayerParserStreamDepthKeptOnNoError", AppLayerParserStreamDepthKeptOnNoErrorTest);
 
     SCReturn;
 }

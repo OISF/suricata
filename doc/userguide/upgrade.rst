@@ -270,6 +270,8 @@ Other Changes
 - A FIN without ACK is rejected in the synchronized states, as endpoints drop it:
   ``stream.fin_invalid_ack`` is raised and its payload is not reassembled. In IPS
   mode ``stream.drop-invalid`` drops it.
+- When an app-layer parser enters its error state, a reassembly depth the protocol
+  raised above ``stream.reassembly.depth`` falls back to it.
 - The ``linux`` ``host-os-policy`` validates RSTs like Linux 3.6 and later do:
   only a RST at exactly the next expected sequence number, or the one before it
   after the sender's FIN, closes a session. Use ``old-linux`` for hosts running

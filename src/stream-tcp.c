@@ -7648,6 +7648,11 @@ void TcpSessionSetReassemblyDepth(TcpSession *ssn, uint32_t size)
     }
 }
 
+void TcpSessionResetReassemblyDepth(TcpSession *ssn)
+{
+    ssn->reassembly_depth = stream_config.reassembly_depth;
+}
+
 const char *StreamTcpStateAsString(const enum TcpState state)
 {
     const char *tcp_state = NULL;

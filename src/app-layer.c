@@ -643,6 +643,8 @@ static int TCPProtoDetect(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx,
                     ssn->data_first_seen_dir = APP_LAYER_DATA_ALREADY_SENT_TO_APP_LAYER;
 
                 if (*alproto_otherdir != ALPROTO_FAILED) {
+                    /* before the parse: a parser error resets the depth */
+                    TcpSessionSetReassemblyDepth(ssn, AppLayerParserGetStreamDepth(f));
                     PACKET_PROFILING_APP_START(app_tctx, f->alproto);
                     int r = AppLayerParserParse(tv, app_tctx->alp_tctx, f,
                             f->alproto, flags,
@@ -655,8 +657,6 @@ static int TCPProtoDetect(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx,
 
                     SCAppLayerDecoderEventsSetEventRaw(
                             &p->app_layer_events, APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION);
-                    TcpSessionSetReassemblyDepth(ssn,
-                            AppLayerParserGetStreamDepth(f));
                     AppLayerIncFlowCounter(tv, f);
 
                     *alproto = *alproto_otherdir;

@@ -140,6 +140,7 @@ int StreamTcpSegmentForSession(
         const Packet *p, uint8_t flag, StreamSegmentCallback CallbackFunc, void *data);
 void StreamTcpReassembleConfigEnableOverlapCheck(void);
 void TcpSessionSetReassemblyDepth(TcpSession *ssn, uint32_t size);
+void TcpSessionResetReassemblyDepth(TcpSession *ssn);
 
 typedef int (*StreamReassembleRawFunc)(
         void *data, const uint8_t *input, const uint32_t input_len, const uint64_t offset);
