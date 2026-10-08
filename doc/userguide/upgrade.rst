@@ -262,6 +262,9 @@ Other Changes
 - An invalid ``stream.reassembly`` setting, such as ``max-regions`` or
   ``segment-prealloc``, now stops startup. Before, Suricata logged an error and
   ran on with stream buffers outside the reassembly memcap.
+- A RST that closes an established session no longer ends inspection when the RST's
+  sender continues: its data resumes the session and raises
+  ``stream.suspected_rst_inject``.
 - `alert pkthdr` is now only available for decoder event rules. Previously it acted
   like `alert ip`.
 - With Landlock enabled, recent kernels also restrict TCP connect/bind and

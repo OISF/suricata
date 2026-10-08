@@ -3611,6 +3611,381 @@ static int StreamTcpTest52(void)
     PASS;
 }
 
+/**
+ *  \test   After a RST from the client, data from the server does not resume the
+ *          session: a genuine RST is followed by the data the server had in flight.
+ */
+static int StreamTcpTest49Peer(void)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    uint8_t payload[] = { 0x41, 0x42, 0x43 };
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    FLOW_INITIALIZE(&f);
+    UTHSetTCPHdr(p, &tcph);
+    tcph.th_win = htons(5480);
+    p->flow = &f;
+
+    tcph.th_seq = htonl(100);
+    tcph.th_flags = TH_SYN;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    tcph.th_seq = htonl(500);
+    tcph.th_ack = htonl(101);
+    tcph.th_flags = TH_SYN | TH_ACK;
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    TcpSession *ssn = (TcpSession *)f.protoctx;
+    FAIL_IF_NULL(ssn);
+    FAIL_IF(ssn->state != TCP_ESTABLISHED);
+
+    tcph.th_flags = TH_RST | TH_ACK;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->state != TCP_CLOSED);
+
+    /* the rest of a response the server had in flight */
+    tcph.th_seq = htonl(501);
+    tcph.th_ack = htonl(101);
+    tcph.th_flags = TH_PUSH | TH_ACK;
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    p->payload = payload;
+    p->payload_len = sizeof(payload);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->state != TCP_CLOSED);
+    FAIL_IF(ssn->server.next_seq != 501);
+    for (uint8_t i = 0; i < p->events.cnt; i++) {
+        FAIL_IF(p->events.events[i] == STREAM_SUSPECTED_RST_INJECT);
+    }
+    FAIL_IF_NOT(ssn->server.flags & STREAMTCP_STREAM_FLAG_RST_RECV);
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/**
+ *  \test   A RST that closes an established session has to arm the post-RST
+ *          tracking, so that traffic from the peer that sent the RST resumes
+ *          inspection and raises stream.suspected_rst_inject.
+ *
+ *  \retval On success it returns 1 and on failure 0.
+ */
+static int StreamTcpTest49(void)
+{
+    bool event_found = false;
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    uint8_t payload[] = { 0x41, 0x42, 0x43 };
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    TcpSession *ssn;
+
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    FLOW_INITIALIZE(&f);
+    UTHSetTCPHdr(p, &tcph);
+    tcph.th_win = htons(5480);
+    p->flow = &f;
+
+    /* SYN */
+    tcph.th_seq = htonl(100);
+    tcph.th_flags = TH_SYN;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* SYN/ACK */
+    tcph.th_seq = htonl(500);
+    tcph.th_ack = htonl(101);
+    tcph.th_flags = TH_SYN | TH_ACK;
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* ACK */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    ssn = (TcpSession *)f.protoctx;
+    FAIL_IF_NULL(ssn);                      // no session established
+    FAIL_IF(ssn->state != TCP_ESTABLISHED); // state not TCP_ESTABLISHED
+
+    /* a RST from the client: the engine accepts it and closes the session */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_RST | TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = NULL;
+    p->payload_len = 0;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    FAIL_IF(ssn->state != TCP_CLOSED);                      // RST did not close the session
+    FAIL_IF_NOT(ssn->flags & STREAMTCP_FLAG_CLOSED_BY_RST); // CLOSED_BY_RST not set
+
+    /* The stream that received the RST has to carry the marker; without it
+     * neither StreamTcpPacketStateClosed() nor
+     * StreamTcpPacketCheckPostRst() can act on this session. */
+    FAIL_IF_NOT(ssn->server.flags & STREAMTCP_STREAM_FLAG_RST_RECV);
+
+    /* ... but the client ignores the RST and keeps talking */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_PUSH | TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = payload;
+    p->payload_len = sizeof(payload);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* inspection of the session resumes */
+    FAIL_IF(ssn->state != TCP_ESTABLISHED);             // session not recovered
+    FAIL_IF(ssn->flags & STREAMTCP_FLAG_CLOSED_BY_RST); // CLOSED_BY_RST still set
+
+    for (uint8_t i = 0; i < p->events.cnt; i++) {
+        if (p->events.events[i] == STREAM_SUSPECTED_RST_INJECT)
+            event_found = true;
+    }
+    FAIL_IF_NOT(event_found); // stream.suspected_rst_inject event not set
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/**
+ *  \test   A keep-alive from the peer that sent the RST must not disarm the
+ *          post-RST tracking: the session has to stay recoverable so that the
+ *          next packet with payload is inspected again.
+ *
+ *  \retval On success it returns 1 and on failure 0.
+ */
+static int StreamTcpTest50(void)
+{
+    bool event_found = false;
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    uint8_t payload[] = { 0x41, 0x42, 0x43 };
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    TcpSession *ssn;
+
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    FLOW_INITIALIZE(&f);
+    UTHSetTCPHdr(p, &tcph);
+    tcph.th_win = htons(5480);
+    p->flow = &f;
+
+    /* SYN */
+    tcph.th_seq = htonl(100);
+    tcph.th_flags = TH_SYN;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* SYN/ACK */
+    tcph.th_seq = htonl(500);
+    tcph.th_ack = htonl(101);
+    tcph.th_flags = TH_SYN | TH_ACK;
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* ACK */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    ssn = (TcpSession *)f.protoctx;
+    FAIL_IF_NULL(ssn);
+    FAIL_IF(ssn->state != TCP_ESTABLISHED);
+
+    /* RST from the client, accepted: session closed */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_RST | TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = NULL;
+    p->payload_len = 0;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->state != TCP_CLOSED);
+    FAIL_IF_NOT(ssn->server.flags & STREAMTCP_STREAM_FLAG_RST_RECV);
+
+    /* A keep-alive from the same sender: seq one before next_seq, ack the
+     * peer's last_ack. It carries no data, so it takes a skip path and must
+     * leave the session recoverable. */
+    tcph.th_seq = htonl(100);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = NULL;
+    p->payload_len = 0;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    FAIL_IF_NOT(
+            ssn->server.flags & STREAMTCP_STREAM_FLAG_RST_RECV); // keep-alive disarmed the tracking
+
+    for (uint8_t i = 0; i < p->events.cnt; i++) {
+        if (p->events.events[i] == STREAM_SUSPECTED_RST_INJECT)
+            event_found = true;
+    }
+    /* the keep-alive alone proves the peer survived the RST, so the event may
+     * already be raised here; what must not happen is disarming the recovery. */
+
+    /* the client keeps talking */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_PUSH | TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = payload;
+    p->payload_len = sizeof(payload);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    FAIL_IF(ssn->state != TCP_ESTABLISHED); // session not recovered after keep-alive
+
+    for (uint8_t i = 0; i < p->events.cnt; i++) {
+        if (p->events.events[i] == STREAM_SUSPECTED_RST_INJECT)
+            event_found = true;
+    }
+    FAIL_IF_NOT(event_found); // stream.suspected_rst_inject event not set
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/**
+ *  \test   Resuming a session that a RST closed has to bring the flow state
+ *          along, otherwise it keeps the closed timeout and reports closed.
+ *
+ *  \retval On success it returns 1 and on failure 0.
+ */
+static int StreamTcpTest51(void)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    uint8_t payload[] = { 0x41, 0x42, 0x43 };
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    TcpSession *ssn;
+
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    FLOW_INITIALIZE(&f);
+    UTHSetTCPHdr(p, &tcph);
+    tcph.th_win = htons(5480);
+    p->flow = &f;
+
+    /* SYN */
+    tcph.th_seq = htonl(100);
+    tcph.th_flags = TH_SYN;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* SYN/ACK */
+    tcph.th_seq = htonl(500);
+    tcph.th_ack = htonl(101);
+    tcph.th_flags = TH_SYN | TH_ACK;
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* ACK */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    ssn = (TcpSession *)f.protoctx;
+    FAIL_IF_NULL(ssn);
+    FAIL_IF(ssn->state != TCP_ESTABLISHED);
+    FAIL_IF(f.flow_state != FLOW_STATE_ESTABLISHED); // flow not established before the RST
+
+    /* RST from the client, accepted: session closed */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_RST | TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = NULL;
+    p->payload_len = 0;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->state != TCP_CLOSED);
+    FAIL_IF(f.flow_state != FLOW_STATE_CLOSED); // flow state did not follow the RST
+
+    /* the client ignores the RST and keeps talking: the session resumes */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    tcph.th_flags = TH_PUSH | TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = payload;
+    p->payload_len = sizeof(payload);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    FAIL_IF(ssn->state != TCP_ESTABLISHED); // session not recovered
+    FAIL_IF(f.flow_state !=
+            FLOW_STATE_ESTABLISHED); // resumed session keeps the closed flow timeout
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
 void StreamTcpRegisterTests(void)
 {
     UtRegisterTest("StreamTcpTest01 -- TCP session allocation", StreamTcpTest01);
@@ -3675,6 +4050,16 @@ void StreamTcpRegisterTests(void)
     UtRegisterTest("StreamTcpTest47 -- ACK bound by base_seq while reassembling", StreamTcpTest47);
     UtRegisterTest("StreamTcpTest48 -- #6865 ack shape on a stopped direction", StreamTcpTest48);
     UtRegisterTest("StreamTcpTest52 -- queued SYN keeps urgent state", StreamTcpTest52);
+    UtRegisterTest("StreamTcpTest49 -- RST in established state arms the "
+                   "post-RST check",
+            StreamTcpTest49);
+    UtRegisterTest("StreamTcpTest49Peer -- data from the RST receiver does not resume the session",
+            StreamTcpTest49Peer);
+    UtRegisterTest("StreamTcpTest50 -- keep-alive from the RST sender must not "
+                   "disarm the post-RST check",
+            StreamTcpTest50);
+    UtRegisterTest(
+            "StreamTcpTest51 -- resuming after a RST restores the flow state", StreamTcpTest51);
 
     /* set up the reassembly tests as well */
     StreamTcpReassembleRegisterTests();
