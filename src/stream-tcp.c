@@ -1096,18 +1096,12 @@ static TcpSession *StreamTcpNewSession(ThreadVars *tv, StreamTcpThread *stt, Pac
     return ssn;
 }
 
-static void StreamTcpPacketSetState(Packet *p, TcpSession *ssn,
-                                           uint8_t state)
+/* Reflect the TCP state in the flow. Shared by StreamTcpPacketSetState() and the
+ * post-RST resume path, which cannot call SetState: that would store TCP_CLOSED
+ * as the previous state. */
+static void StreamTcpFlowStateUpdate(Packet *p, TcpSession *ssn)
 {
-    if (state == ssn->state || PKT_IS_PSEUDOPKT(p))
-        return;
-
-    ssn->pstate = ssn->state;
-    ssn->state = state;
-    STREAM_PKT_FLAG_SET(p, STREAM_PKT_FLAG_STATE_UPDATE);
-
-    /* update the flow state */
-    switch(ssn->state) {
+    switch (ssn->state) {
         case TCP_ESTABLISHED:
         case TCP_FIN_WAIT1:
         case TCP_FIN_WAIT2:
@@ -1120,7 +1114,21 @@ static void StreamTcpPacketSetState(Packet *p, TcpSession *ssn,
         case TCP_CLOSED:
             FlowUpdateState(p->flow, FLOW_STATE_CLOSED);
             break;
+        default:
+            break;
     }
+}
+
+static void StreamTcpPacketSetState(Packet *p, TcpSession *ssn, uint8_t state)
+{
+    if (state == ssn->state || PKT_IS_PSEUDOPKT(p))
+        return;
+
+    ssn->pstate = ssn->state;
+    ssn->state = state;
+    STREAM_PKT_FLAG_SET(p, STREAM_PKT_FLAG_STATE_UPDATE);
+
+    StreamTcpFlowStateUpdate(p, ssn);
 }
 
 /**
@@ -1249,6 +1257,15 @@ static inline bool StreamTcpBaseSeqBoundsAck(const TcpStream *stream)
 static inline void StreamTcpCloseSsnWithReset(Packet *p, TcpSession *ssn)
 {
     ssn->flags |= STREAMTCP_FLAG_CLOSED_BY_RST;
+    /* Mark the stream that received the RST as reset. This is what lets
+     * StreamTcpPacketStateClosed() resume processing from ssn->pstate and
+     * StreamTcpPacketCheckPostRst() raise stream.suspected_rst_inject if the
+     * peer that sent the RST keeps talking. It has to happen for every state
+     * that closes on a RST, not just SYN_SENT: an endpoint that ignores a
+     * spoofed RST would otherwise silently end inspection of the session. */
+    TcpStream *receiver_stream = PKT_IS_TOSERVER(p) ? &ssn->server : &ssn->client;
+    receiver_stream->flags |= STREAMTCP_STREAM_FLAG_RST_RECV;
+    ssn->flags &= ~STREAMTCP_FLAG_RST_INJECT_ALERTED;
     StreamTcpPacketSetState(p, ssn, TCP_CLOSED);
     SCLogDebug("ssn %p: (state: %s) Reset received and state changed to "
             "TCP_CLOSED", ssn, StreamTcpStateAsString(ssn->state));
@@ -2480,14 +2497,10 @@ static int StreamTcpPacketStateSynSent(
             if (SEQ_EQ(TCP_GET_RAW_SEQ(tcph), ssn->client.isn) &&
                     SEQ_EQ(TCP_GET_RAW_WINDOW(tcph), 0) &&
                     SEQ_EQ(TCP_GET_RAW_ACK(tcph), (ssn->client.isn + 1))) {
-                SCLogDebug("ssn->server.flags |= STREAMTCP_STREAM_FLAG_RST_RECV");
-                ssn->server.flags |= STREAMTCP_STREAM_FLAG_RST_RECV;
                 StreamTcpCloseSsnWithReset(p, ssn);
                 StreamTcp3whsFreeCandidates(ssn);
             }
         } else {
-            ssn->client.flags |= STREAMTCP_STREAM_FLAG_RST_RECV;
-            SCLogDebug("ssn->client.flags |= STREAMTCP_STREAM_FLAG_RST_RECV");
             StreamTcpCloseSsnWithReset(p, ssn);
             StreamTcp3whsFreeCandidates(ssn);
         }
@@ -5460,8 +5473,12 @@ static int StreamTcpPacketStateClosed(
             if (StreamTcpStateDispatch(tv, p, stt, ssn, ssn->pstate) < 0)
                 return -1;
             /* if state is still "closed", it wasn't updated by our dispatch. */
-            if (ssn->state == TCP_CLOSED)
+            if (ssn->state == TCP_CLOSED) {
                 ssn->state = ssn->pstate;
+                /* the bare assignment above leaves the flow on the closed state,
+                 * so on its closed timeout and logged as closed: bring it along. */
+                StreamTcpFlowStateUpdate(p, ssn);
+            }
         }
     }
     return 0;
@@ -5486,11 +5503,23 @@ static void StreamTcpPacketCheckPostRst(TcpSession *ssn, Packet *p)
     }
 
     if (ostream->flags & STREAMTCP_STREAM_FLAG_RST_RECV) {
-        SCLogDebug("regular packet %"PRIu64" from same sender as "
-                "the previous RST. Looks like it injected!", p->pcap_cnt);
-        ostream->flags &= ~STREAMTCP_STREAM_FLAG_RST_RECV;
-        ssn->flags &= ~STREAMTCP_FLAG_CLOSED_BY_RST;
-        StreamTcpSetEvent(p, STREAM_SUSPECTED_RST_INJECT);
+        SCLogDebug("regular packet %" PRIu64 " from same sender as "
+                   "the previous RST. Looks like it injected!",
+                p->pcap_cnt);
+        if (!(ssn->flags & STREAMTCP_FLAG_RST_INJECT_ALERTED)) {
+            ssn->flags |= STREAMTCP_FLAG_RST_INJECT_ALERTED;
+            StreamTcpSetEvent(p, STREAM_SUSPECTED_RST_INJECT);
+        }
+        /* Only disarm once the session actually resumed. Packets that take a
+         * skip path before the state dispatch - keep-alives, zero window probe
+         * acks, ignored window updates - reach here with the session still
+         * closed, so disarming there would drop the recovery for the rest of
+         * the session and let the injected RST win after all. */
+        if (ssn->state != TCP_CLOSED) {
+            ostream->flags &= ~STREAMTCP_STREAM_FLAG_RST_RECV;
+            ssn->flags &= ~STREAMTCP_FLAG_CLOSED_BY_RST;
+            ssn->flags &= ~STREAMTCP_FLAG_RST_INJECT_ALERTED;
+        }
         return;
     }
 }
@@ -6528,6 +6557,7 @@ static int StreamTcpValidateRst(TcpSession *ssn, Packet *p)
         }
         SCLogDebug("ssn %p: setting STREAMTCP_STREAM_FLAG_RST_RECV on receiver stream", ssn);
         receiver_stream->flags |= STREAMTCP_STREAM_FLAG_RST_RECV;
+        ssn->flags &= ~STREAMTCP_FLAG_RST_INJECT_ALERTED;
     }
 
     if (ssn->flags & STREAMTCP_FLAG_ASYNC) {

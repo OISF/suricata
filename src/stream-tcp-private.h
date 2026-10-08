@@ -262,6 +262,10 @@ enum TcpState {
 #define STREAMTCP_FLAG_ASYMMETRIC BIT_U32(19)
 /** Flag set when the region size limit was hit and the policy was applied */
 #define STREAMTCP_FLAG_REGION_SIZE BIT_U32(20)
+/* stream.suspected_rst_inject already raised for the current post-RST episode:
+ * the tracking stays armed until the session really resumes, so the alert has
+ * to be raised once only. */
+#define STREAMTCP_FLAG_RST_INJECT_ALERTED BIT_U32(21)
 
 /*
  * Per STREAM flags

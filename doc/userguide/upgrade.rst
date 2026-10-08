@@ -108,6 +108,10 @@ Other Changes
   urgent pointer aims at, not the segment's last octet; for ``linux`` and ``old-linux``
   host-os-policy also when it arrives in a later segment. See :ref:`tcp-urgent-handling`.
 
+- A RST that closes an established session no longer ends inspection when the RST's
+  sender continues: its data resumes the session and raises
+  ``stream.suspected_rst_inject``.
+
 Changes for Plugin Developers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
