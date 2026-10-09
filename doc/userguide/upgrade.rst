@@ -59,6 +59,18 @@ Major Changes
 - IMAP is now parsed and logged by default, with unlimited reassembly unless
   ``app-layer.protocols.imap.stream-depth`` is set. Configurations that keep
   ``enabled: detection-only`` are unchanged. See :ref:`suricata-yaml-configure-imap`.
+- HTTP trailer fields are no longer part of the header buffers. They have buffers of
+  their own: ``http.trailer``, ``http.trailer.raw`` and ``http.trailer_names``. A rule
+  that matched trailer content through ``http.header``, ``http.header.raw``,
+  ``http.header_names`` or a field keyword such as ``http.user_agent`` stops matching
+  and needs one of the trailer buffers. This also closes a hole where a trailer could
+  extend a header value that detection and logging had already accepted.
+  For HTTP/1 they also drop out of the ``http.request_headers`` and
+  ``http.response_headers`` EVE arrays; no EVE key for trailer fields exists yet.
+  The Lua http library loses them the same way: ``tx:request_header()``,
+  ``tx:request_headers()``, ``tx:request_headers_raw()`` and the response twins read the
+  header tables and the raw header buffer, and that library has no trailer accessor.
+
 - ``pgsql`` is no longer enabled by default. Previously, if the
   ``app-layer.protocols.pgsql`` section was absent from suricata.yaml, the
   parser would be enabled. It's now disabled by default. Simply enabling its EVE
