@@ -22,7 +22,7 @@ use crate::detect::{
     helper_keyword_register_multi_buffer, helper_keyword_register_sticky_buffer,
     SigTableElmtStickyBuffer,
 };
-use crate::direction::Direction;
+use crate::sdp::parser::SdpMessage;
 use crate::sip::sip::{SIPTransaction, ALPROTO_SIP};
 use std::os::raw::{c_int, c_void};
 use std::ptr;
@@ -50,6 +50,14 @@ static mut G_SDP_MEDIA_DESC_SESSION_INFO_BUFFER_ID: c_int = 0;
 static mut G_SDP_MEDIA_DESC_CONNECTION_DATA_BUFFER_ID: c_int = 0;
 static mut G_SDP_MEDIA_DESC_ENCRYPTION_KEY_BUFFER_ID: c_int = 0;
 
+fn sip_tx_sdp(tx: &SIPTransaction) -> Option<&SdpMessage> {
+    tx.request
+        .as_ref()
+        .map(|r| &r.body)
+        .or_else(|| tx.response.as_ref().map(|r| &r.body))?
+        .as_ref()
+}
+
 unsafe extern "C" fn sdp_session_name_setup(
     de: *mut DetectEngineCtx, s: *mut Signature, _raw: *const std::os::raw::c_char,
 ) -> c_int {
@@ -63,13 +71,10 @@ unsafe extern "C" fn sdp_session_name_setup(
 }
 
 unsafe extern "C" fn sdp_session_name_get(
-    tx: *const c_void, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: *const c_void, _direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    let sdp_message = match direction.into() {
-        Direction::ToServer => tx.request.as_ref().and_then(|req| req.body.as_ref()),
-        Direction::ToClient => tx.response.as_ref().and_then(|resp| resp.body.as_ref()),
-    };
+    let sdp_message = sip_tx_sdp(tx);
     if let Some(sdp) = sdp_message {
         let session_name = &sdp.session_name;
         if !session_name.is_empty() {
@@ -96,13 +101,10 @@ unsafe extern "C" fn sdp_session_info_setup(
 }
 
 unsafe extern "C" fn sdp_session_info_get(
-    tx: *const c_void, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: *const c_void, _direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    let sdp_message = match direction.into() {
-        Direction::ToServer => tx.request.as_ref().and_then(|req| req.body.as_ref()),
-        Direction::ToClient => tx.response.as_ref().and_then(|resp| resp.body.as_ref()),
-    };
+    let sdp_message = sip_tx_sdp(tx);
     if let Some(sdp) = sdp_message {
         if let Some(ref s) = sdp.session_info {
             *buffer = s.as_ptr();
@@ -128,13 +130,10 @@ unsafe extern "C" fn sdp_origin_setup(
 }
 
 unsafe extern "C" fn sdp_origin_get(
-    tx: *const c_void, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: *const c_void, _direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    let sdp_option = match direction.into() {
-        Direction::ToServer => tx.request.as_ref().and_then(|req| req.body.as_ref()),
-        Direction::ToClient => tx.response.as_ref().and_then(|resp| resp.body.as_ref()),
-    };
+    let sdp_option = sip_tx_sdp(tx);
     if let Some(sdp) = sdp_option {
         let origin = &sdp.origin;
         if !origin.is_empty() {
@@ -161,13 +160,10 @@ unsafe extern "C" fn sdp_uri_setup(
 }
 
 unsafe extern "C" fn sdp_uri_get(
-    tx: *const c_void, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: *const c_void, _direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    let sdp_option = match direction.into() {
-        Direction::ToServer => tx.request.as_ref().and_then(|req| req.body.as_ref()),
-        Direction::ToClient => tx.response.as_ref().and_then(|resp| resp.body.as_ref()),
-    };
+    let sdp_option = sip_tx_sdp(tx);
     if let Some(sdp) = sdp_option {
         if let Some(ref u) = sdp.uri {
             *buffer = u.as_ptr();
@@ -193,13 +189,10 @@ unsafe extern "C" fn sdp_email_setup(
 }
 
 unsafe extern "C" fn sdp_email_get(
-    tx: *const c_void, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: *const c_void, _direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    let sdp_option = match direction.into() {
-        Direction::ToServer => tx.request.as_ref().and_then(|req| req.body.as_ref()),
-        Direction::ToClient => tx.response.as_ref().and_then(|resp| resp.body.as_ref()),
-    };
+    let sdp_option = sip_tx_sdp(tx);
     if let Some(sdp) = sdp_option {
         if let Some(ref e) = sdp.email {
             *buffer = e.as_ptr();
@@ -225,13 +218,10 @@ unsafe extern "C" fn sdp_phone_number_setup(
 }
 
 unsafe extern "C" fn sdp_phone_number_get(
-    tx: *const c_void, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: *const c_void, _direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    let sdp_option = match direction.into() {
-        Direction::ToServer => tx.request.as_ref().and_then(|req| req.body.as_ref()),
-        Direction::ToClient => tx.response.as_ref().and_then(|resp| resp.body.as_ref()),
-    };
+    let sdp_option = sip_tx_sdp(tx);
     if let Some(sdp) = sdp_option {
         if let Some(ref p) = sdp.phone_number {
             *buffer = p.as_ptr();
@@ -257,13 +247,10 @@ unsafe extern "C" fn sdp_conn_data_setup(
 }
 
 unsafe extern "C" fn sdp_conn_data_get(
-    tx: *const c_void, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: *const c_void, _direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    let sdp_option = match direction.into() {
-        Direction::ToServer => tx.request.as_ref().and_then(|req| req.body.as_ref()),
-        Direction::ToClient => tx.response.as_ref().and_then(|resp| resp.body.as_ref()),
-    };
+    let sdp_option = sip_tx_sdp(tx);
     if let Some(sdp) = sdp_option {
         if let Some(ref c) = sdp.connection_data {
             *buffer = c.as_ptr();
@@ -289,15 +276,11 @@ unsafe extern "C" fn sdp_bandwidth_setup(
 }
 
 unsafe extern "C" fn sip_bandwidth_get_data(
-    _de: *mut DetectEngineThreadCtx, tx: *const c_void, flow_flags: u8, local_id: u32,
+    _de: *mut DetectEngineThreadCtx, tx: *const c_void, _flow_flags: u8, local_id: u32,
     buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    let direction = flow_flags.into();
-    let sdp_option = match direction {
-        Direction::ToServer => tx.request.as_ref().and_then(|req| req.body.as_ref()),
-        Direction::ToClient => tx.response.as_ref().and_then(|resp| resp.body.as_ref()),
-    };
+    let sdp_option = sip_tx_sdp(tx);
     if let Some(sdp) = sdp_option {
         if let Some(ref b) = sdp.bandwidths {
             if (local_id as usize) < b.len() {
@@ -326,15 +309,11 @@ unsafe extern "C" fn sdp_time_setup(
 }
 
 unsafe extern "C" fn sdp_time_get_data(
-    _de: *mut DetectEngineThreadCtx, tx: *const c_void, flow_flags: u8, local_id: u32,
+    _de: *mut DetectEngineThreadCtx, tx: *const c_void, _flow_flags: u8, local_id: u32,
     buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    let direction = flow_flags.into();
-    let sdp_option = match direction {
-        Direction::ToServer => tx.request.as_ref().and_then(|req| req.body.as_ref()),
-        Direction::ToClient => tx.response.as_ref().and_then(|resp| resp.body.as_ref()),
-    };
+    let sdp_option = sip_tx_sdp(tx);
     if let Some(sdp) = sdp_option {
         if (local_id as usize) < sdp.time_description.len() {
             let time = &sdp.time_description[local_id as usize].time;
@@ -361,15 +340,11 @@ unsafe extern "C" fn sdp_repeat_time_setup(
 }
 
 unsafe extern "C" fn sdp_repeat_time_get_data(
-    _de: *mut DetectEngineThreadCtx, tx: *const c_void, flow_flags: u8, local_id: u32,
+    _de: *mut DetectEngineThreadCtx, tx: *const c_void, _flow_flags: u8, local_id: u32,
     buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    let direction = flow_flags.into();
-    let sdp_option = match direction {
-        Direction::ToServer => tx.request.as_ref().and_then(|req| req.body.as_ref()),
-        Direction::ToClient => tx.response.as_ref().and_then(|resp| resp.body.as_ref()),
-    };
+    let sdp_option = sip_tx_sdp(tx);
     if let Some(sdp) = sdp_option {
         if (local_id as usize) < sdp.time_description.len() {
             let time_desc = &sdp.time_description[local_id as usize];
@@ -398,13 +373,10 @@ unsafe extern "C" fn sdp_timezone_setup(
 }
 
 unsafe extern "C" fn sdp_timezone_get(
-    tx: *const c_void, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: *const c_void, _direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    let sdp_option = match direction.into() {
-        Direction::ToServer => tx.request.as_ref().and_then(|req| req.body.as_ref()),
-        Direction::ToClient => tx.response.as_ref().and_then(|resp| resp.body.as_ref()),
-    };
+    let sdp_option = sip_tx_sdp(tx);
     if let Some(sdp) = sdp_option {
         if let Some(z) = &sdp.time_zone {
             *buffer = z.as_ptr();
@@ -430,13 +402,10 @@ unsafe extern "C" fn sdp_encryption_key_setup(
 }
 
 unsafe extern "C" fn sdp_encryption_key_get(
-    tx: *const c_void, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: *const c_void, _direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    let sdp_option = match direction.into() {
-        Direction::ToServer => tx.request.as_ref().and_then(|req| req.body.as_ref()),
-        Direction::ToClient => tx.response.as_ref().and_then(|resp| resp.body.as_ref()),
-    };
+    let sdp_option = sip_tx_sdp(tx);
     if let Some(sdp) = sdp_option {
         if let Some(k) = &sdp.encryption_key {
             *buffer = k.as_ptr();
@@ -462,15 +431,11 @@ unsafe extern "C" fn sdp_attribute_setup(
 }
 
 unsafe extern "C" fn sip_attribute_get_data(
-    _de: *mut DetectEngineThreadCtx, tx: *const c_void, flow_flags: u8, local_id: u32,
+    _de: *mut DetectEngineThreadCtx, tx: *const c_void, _flow_flags: u8, local_id: u32,
     buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    let direction = flow_flags.into();
-    let sdp_option = match direction {
-        Direction::ToServer => tx.request.as_ref().and_then(|req| req.body.as_ref()),
-        Direction::ToClient => tx.response.as_ref().and_then(|resp| resp.body.as_ref()),
-    };
+    let sdp_option = sip_tx_sdp(tx);
     if let Some(sdp) = sdp_option {
         if let Some(ref a) = sdp.attributes {
             if (local_id as usize) < a.len() {
@@ -499,15 +464,11 @@ unsafe extern "C" fn sdp_media_desc_media_setup(
 }
 
 unsafe extern "C" fn sip_media_desc_media_get_data(
-    _de: *mut DetectEngineThreadCtx, tx: *const c_void, flow_flags: u8, local_id: u32,
+    _de: *mut DetectEngineThreadCtx, tx: *const c_void, _flow_flags: u8, local_id: u32,
     buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    let direction = flow_flags.into();
-    let sdp_option = match direction {
-        Direction::ToServer => tx.request.as_ref().and_then(|req| req.body.as_ref()),
-        Direction::ToClient => tx.response.as_ref().and_then(|resp| resp.body.as_ref()),
-    };
+    let sdp_option = sip_tx_sdp(tx);
     if let Some(sdp) = sdp_option {
         if let Some(ref m) = sdp.media_description {
             if (local_id as usize) < m.len() {
@@ -536,15 +497,11 @@ unsafe extern "C" fn sdp_media_desc_session_info_setup(
 }
 
 unsafe extern "C" fn sip_media_desc_session_info_get_data(
-    _de: *mut DetectEngineThreadCtx, tx: *const c_void, flow_flags: u8, local_id: u32,
+    _de: *mut DetectEngineThreadCtx, tx: *const c_void, _flow_flags: u8, local_id: u32,
     buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    let direction = flow_flags.into();
-    let sdp_option = match direction {
-        Direction::ToServer => tx.request.as_ref().and_then(|req| req.body.as_ref()),
-        Direction::ToClient => tx.response.as_ref().and_then(|resp| resp.body.as_ref()),
-    };
+    let sdp_option = sip_tx_sdp(tx);
     if let Some(sdp) = sdp_option {
         if let Some(ref m) = sdp.media_description {
             if (local_id as usize) < m.len() {
@@ -574,15 +531,11 @@ unsafe extern "C" fn sdp_media_desc_connection_data_setup(
 }
 
 unsafe extern "C" fn sip_media_desc_connection_data_get_data(
-    _de: *mut DetectEngineThreadCtx, tx: *const c_void, flow_flags: u8, local_id: u32,
+    _de: *mut DetectEngineThreadCtx, tx: *const c_void, _flow_flags: u8, local_id: u32,
     buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    let direction = flow_flags.into();
-    let sdp_option = match direction {
-        Direction::ToServer => tx.request.as_ref().and_then(|req| req.body.as_ref()),
-        Direction::ToClient => tx.response.as_ref().and_then(|resp| resp.body.as_ref()),
-    };
+    let sdp_option = sip_tx_sdp(tx);
     if let Some(sdp) = sdp_option {
         if let Some(ref m) = sdp.media_description {
             if (local_id as usize) < m.len() {
@@ -612,15 +565,11 @@ unsafe extern "C" fn sdp_media_desc_encryption_key_setup(
 }
 
 unsafe extern "C" fn sip_media_desc_encryption_key_get_data(
-    _de: *mut DetectEngineThreadCtx, tx: *const c_void, flow_flags: u8, local_id: u32,
+    _de: *mut DetectEngineThreadCtx, tx: *const c_void, _flow_flags: u8, local_id: u32,
     buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    let direction = flow_flags.into();
-    let sdp_option = match direction {
-        Direction::ToServer => tx.request.as_ref().and_then(|req| req.body.as_ref()),
-        Direction::ToClient => tx.response.as_ref().and_then(|resp| resp.body.as_ref()),
-    };
+    let sdp_option = sip_tx_sdp(tx);
     if let Some(sdp) = sdp_option {
         if let Some(ref m) = sdp.media_description {
             if (local_id as usize) < m.len() {

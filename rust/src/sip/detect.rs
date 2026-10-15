@@ -22,7 +22,6 @@ use crate::detect::{
     helper_keyword_register_multi_buffer, helper_keyword_register_sticky_buffer,
     SigTableElmtStickyBuffer,
 };
-use crate::direction::Direction;
 use crate::sip::sip::{SIPTransaction, ALPROTO_SIP};
 use std::os::raw::{c_int, c_void};
 use std::ptr;
@@ -95,29 +94,19 @@ unsafe extern "C" fn sip_protocol_setup(
 }
 
 unsafe extern "C" fn sip_protocol_get(
-    tx: *const c_void, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: *const c_void, _direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    match direction.into() {
-        Direction::ToServer => {
-            if let Some(ref r) = tx.request {
-                let v = &r.version;
-                if !v.is_empty() {
-                    *buffer = v.as_ptr();
-                    *buffer_len = v.len() as u32;
-                    return true;
-                }
-            }
-        }
-        Direction::ToClient => {
-            if let Some(ref r) = tx.response {
-                let v = &r.version;
-                if !v.is_empty() {
-                    *buffer = v.as_ptr();
-                    *buffer_len = v.len() as u32;
-                    return true;
-                }
-            }
+    let version = tx
+        .request
+        .as_ref()
+        .map(|r| &r.version)
+        .or_else(|| tx.response.as_ref().map(|r| &r.version));
+    if let Some(v) = version {
+        if !v.is_empty() {
+            *buffer = v.as_ptr();
+            *buffer_len = v.len() as u32;
+            return true;
         }
     }
     *buffer = ptr::null();
@@ -239,13 +228,12 @@ unsafe extern "C" fn sip_response_line_get(
     return false;
 }
 
-fn sip_get_header_value<'a>(
-    tx: &'a SIPTransaction, i: u32, direction: Direction, s: &str,
-) -> Option<&'a [u8]> {
-    let headers = match direction {
-        Direction::ToServer => tx.request.as_ref().map(|r| &r.headers),
-        Direction::ToClient => tx.response.as_ref().map(|r| &r.headers),
-    };
+fn sip_get_header_value<'a>(tx: &'a SIPTransaction, i: u32, s: &str) -> Option<&'a [u8]> {
+    let headers = tx
+        .request
+        .as_ref()
+        .map(|r| &r.headers)
+        .or_else(|| tx.response.as_ref().map(|r| &r.headers));
     if let Some(headers) = headers {
         if let Some(header_vals) = headers.get(s) {
             if (i as usize) < header_vals.len() {
@@ -270,11 +258,11 @@ unsafe extern "C" fn sip_from_hdr_setup(
 }
 
 unsafe extern "C" fn sip_from_hdr_get_data(
-    _de: *mut DetectEngineThreadCtx, tx: *const c_void, flow_flags: u8, local_id: u32,
+    _de: *mut DetectEngineThreadCtx, tx: *const c_void, _flow_flags: u8, local_id: u32,
     buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    if let Some(value) = sip_get_header_value(tx, local_id, flow_flags.into(), "From") {
+    if let Some(value) = sip_get_header_value(tx, local_id, "From") {
         *buffer = value.as_ptr();
         *buffer_len = value.len() as u32;
         return true;
@@ -297,11 +285,11 @@ unsafe extern "C" fn sip_to_hdr_setup(
 }
 
 unsafe extern "C" fn sip_to_hdr_get_data(
-    _de: *mut DetectEngineThreadCtx, tx: *const c_void, flow_flags: u8, local_id: u32,
+    _de: *mut DetectEngineThreadCtx, tx: *const c_void, _flow_flags: u8, local_id: u32,
     buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    if let Some(value) = sip_get_header_value(tx, local_id, flow_flags.into(), "To") {
+    if let Some(value) = sip_get_header_value(tx, local_id, "To") {
         *buffer = value.as_ptr();
         *buffer_len = value.len() as u32;
         return true;
@@ -324,11 +312,11 @@ unsafe extern "C" fn sip_via_hdr_setup(
 }
 
 unsafe extern "C" fn sip_via_hdr_get_data(
-    _de: *mut DetectEngineThreadCtx, tx: *const c_void, flow_flags: u8, local_id: u32,
+    _de: *mut DetectEngineThreadCtx, tx: *const c_void, _flow_flags: u8, local_id: u32,
     buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    if let Some(value) = sip_get_header_value(tx, local_id, flow_flags.into(), "Via") {
+    if let Some(value) = sip_get_header_value(tx, local_id, "Via") {
         *buffer = value.as_ptr();
         *buffer_len = value.len() as u32;
         return true;
@@ -351,11 +339,11 @@ unsafe extern "C" fn sip_ua_hdr_setup(
 }
 
 unsafe extern "C" fn sip_ua_hdr_get_data(
-    _de: *mut DetectEngineThreadCtx, tx: *const c_void, flow_flags: u8, local_id: u32,
+    _de: *mut DetectEngineThreadCtx, tx: *const c_void, _flow_flags: u8, local_id: u32,
     buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    if let Some(value) = sip_get_header_value(tx, local_id, flow_flags.into(), "User-Agent") {
+    if let Some(value) = sip_get_header_value(tx, local_id, "User-Agent") {
         *buffer = value.as_ptr();
         *buffer_len = value.len() as u32;
         return true;
@@ -378,11 +366,11 @@ unsafe extern "C" fn sip_content_type_hdr_setup(
 }
 
 unsafe extern "C" fn sip_content_type_hdr_get_data(
-    _de: *mut DetectEngineThreadCtx, tx: *const c_void, flow_flags: u8, local_id: u32,
+    _de: *mut DetectEngineThreadCtx, tx: *const c_void, _flow_flags: u8, local_id: u32,
     buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    if let Some(value) = sip_get_header_value(tx, local_id, flow_flags.into(), "Content-Type") {
+    if let Some(value) = sip_get_header_value(tx, local_id, "Content-Type") {
         *buffer = value.as_ptr();
         *buffer_len = value.len() as u32;
         return true;
@@ -405,11 +393,11 @@ unsafe extern "C" fn sip_content_length_hdr_setup(
 }
 
 unsafe extern "C" fn sip_content_length_hdr_get_data(
-    _de: *mut DetectEngineThreadCtx, tx: *const c_void, flow_flags: u8, local_id: u32,
+    _de: *mut DetectEngineThreadCtx, tx: *const c_void, _flow_flags: u8, local_id: u32,
     buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
     let tx = cast_pointer!(tx, SIPTransaction);
-    if let Some(value) = sip_get_header_value(tx, local_id, flow_flags.into(), "Content-Length") {
+    if let Some(value) = sip_get_header_value(tx, local_id, "Content-Length") {
         *buffer = value.as_ptr();
         *buffer_len = value.len() as u32;
         return true;
@@ -445,7 +433,7 @@ pub unsafe extern "C" fn SCDetectSipRegister() {
         b"sip.stat_code\0".as_ptr() as *const libc::c_char,
         b"sip.stat_code\0".as_ptr() as *const libc::c_char,
         ALPROTO_SIP,
-        STREAM_TOCLIENT,
+        STREAM_TOSERVER | STREAM_TOCLIENT,
         Some(sip_stat_code_get),
     );
     let kw = SigTableElmtStickyBuffer {
@@ -459,7 +447,7 @@ pub unsafe extern "C" fn SCDetectSipRegister() {
         b"sip.stat_msg\0".as_ptr() as *const libc::c_char,
         b"sip.stat_msg\0".as_ptr() as *const libc::c_char,
         ALPROTO_SIP,
-        STREAM_TOCLIENT,
+        STREAM_TOSERVER | STREAM_TOCLIENT,
         Some(sip_stat_msg_get),
     );
     let kw = SigTableElmtStickyBuffer {
@@ -473,7 +461,7 @@ pub unsafe extern "C" fn SCDetectSipRegister() {
         b"sip.request_line\0".as_ptr() as *const libc::c_char,
         b"sip.request_line\0".as_ptr() as *const libc::c_char,
         ALPROTO_SIP,
-        STREAM_TOSERVER,
+        STREAM_TOSERVER | STREAM_TOCLIENT,
         Some(sip_request_line_get),
     );
     let kw = SigTableElmtStickyBuffer {
@@ -487,7 +475,7 @@ pub unsafe extern "C" fn SCDetectSipRegister() {
         b"sip.response_line\0".as_ptr() as *const libc::c_char,
         b"sip.response_line\0".as_ptr() as *const libc::c_char,
         ALPROTO_SIP,
-        STREAM_TOCLIENT,
+        STREAM_TOSERVER | STREAM_TOCLIENT,
         Some(sip_response_line_get),
     );
     let kw = SigTableElmtStickyBuffer {
