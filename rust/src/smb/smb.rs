@@ -2359,9 +2359,7 @@ impl SMBState {
 
         if consumed < gap_size {
             let new_gap_size = gap_size - consumed;
-            let gap = vec![0; new_gap_size as usize];
-
-            let consumed2 = self.filetracker_update(Direction::ToServer, &gap, new_gap_size);
+            let consumed2 = self.filetracker_gap(Direction::ToServer, new_gap_size);
             if consumed2 > new_gap_size {
                 SCLogDebug!(
                     "consumed more than GAP size: {} > {}",
@@ -2392,9 +2390,7 @@ impl SMBState {
 
         if consumed < gap_size {
             let new_gap_size = gap_size - consumed;
-            let gap = vec![0; new_gap_size as usize];
-
-            let consumed2 = self.filetracker_update(Direction::ToClient, &gap, new_gap_size);
+            let consumed2 = self.filetracker_gap(Direction::ToClient, new_gap_size);
             if consumed2 > new_gap_size {
                 SCLogDebug!(
                     "consumed more than GAP size: {} > {}",
