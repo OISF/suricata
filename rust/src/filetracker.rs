@@ -269,8 +269,7 @@ impl FileTransferTracker {
         0
     }
 
-    /// update the file tracker
-    /// If gap_size > 0 'data' should not be used.
+    /// update the file tracker with file data
     /// return how much we consumed of data
     pub fn update(
         &mut self, config: &'static SuricataFileContext, data: &[u8], gap_size: u32,
@@ -475,6 +474,34 @@ impl FileTransferTracker {
         consumed as u32
     }
 
+    /// Advance the tracker over a reassembly gap of `gap_len` bytes.
+    ///
+    /// A gap is represented by its length only: the bytes are missing from
+    /// the stream, so there is nothing to pass in. While a chunk is active
+    /// its remaining bytes are still stored into the reconstructed file as
+    /// gap data (FILE_HAS_GAPS, bounded by the file memcap); the zero data
+    /// that reaches `update()` comes from a fixed-size chunk, never from a
+    /// buffer sized by `gap_len`.
+    /// return how much of the gap we consumed
+    pub fn gap(&mut self, config: &'static SuricataFileContext, gap_len: u32) -> u32 {
+        const GAP_CHUNK: usize = 64 * 1024;
+        static ZEROS: [u8; GAP_CHUNK] = [0; GAP_CHUNK];
+
+        let mut left = gap_len;
+        let mut consumed = 0_u32;
+        while left > 0 {
+            let len = std::cmp::min(left as usize, GAP_CHUNK);
+            let n = self.update(config, &ZEROS[..len], len as u32);
+            consumed += n;
+            if n < len as u32 {
+                // the tracker cannot take more (no active chunk left)
+                break;
+            }
+            left -= n;
+        }
+        consumed
+    }
+
     pub fn get_queued_size(&self) -> u64 {
         self.cur_ooo
     }
@@ -623,5 +650,32 @@ mod tests {
         let frag3 = vec![0xCCu8; 100];
         ft.new_chunk(&TEST_FC, b"f", &frag3, 7168, 100, 0, false, &xid);
         assert_eq!(ft.tracked, 7268);
+    }
+
+    #[test]
+    fn test_gap_advances_by_length_only() {
+        // a 1 MiB chunk of which 3 bytes arrived: the remaining 1 MiB - 3
+        // bytes are a gap. The 128 MiB gap must advance the chunk by exactly
+        // that remainder (its bytes are stored as gap data), never allocate
+        // 128 MiB, and ignore the part of the gap past the chunk.
+        let xid: u32 = 0x46;
+        let mut ft = FileTransferTracker::new();
+        let head = vec![0xAAu8; 4096];
+        ft.new_chunk(&TEST_FC, b"f", &head, 0, 4096, 0, false, &xid);
+        assert_eq!(ft.tracked, 4096);
+
+        let frag = vec![0xBBu8; 3];
+        ft.new_chunk(&TEST_FC, b"g", &frag, 4096, 1 << 20, 0, false, &xid);
+        assert_eq!(ft.tracked, 4099);
+        assert_eq!(ft.get_chunk_left(), (1 << 20) - 3);
+
+        let consumed = ft.gap(&TEST_FC, 128 << 20);
+        assert_eq!(consumed, (1 << 20) - 3);
+        assert_eq!(ft.get_chunk_left(), 0);
+        assert_eq!(ft.tracked, 4096 + (1 << 20));
+
+        // a gap with no active chunk advances nothing
+        assert_eq!(ft.gap(&TEST_FC, 4096), 0);
+        assert_eq!(ft.tracked, 4096 + (1 << 20));
     }
 }

@@ -396,6 +396,14 @@ fn filetracker_update(ft: &mut FileTransferTracker, data: &[u8], gap_size: u32) 
     }
 }
 
+fn filetracker_gap(ft: &mut FileTransferTracker, gap_len: u32) -> u32 {
+    if let Some(sfcm) = unsafe { SURICATA_NFS_FILE_CONFIG } {
+        ft.gap(sfcm, gap_len)
+    } else {
+        0
+    }
+}
+
 /// Event to raise if enqueuing `len` bytes at `offset` (read direction) would
 /// exceed the limits. OOO data at a new offset grows the queue; in-order appends drain it.
 pub(crate) fn read_queue_limit_event(
@@ -1701,7 +1709,25 @@ impl NFSState {
 
     // update in progress chunks for file transfers
     // return how much data we consumed
-    fn filetracker_update(&mut self, flow: *mut Flow, direction: Direction, data: &[u8], gap_size: u32) -> u32 {
+    fn filetracker_update(
+        &mut self, flow: *mut Flow, direction: Direction, data: &[u8], gap_size: u32,
+    ) -> u32 {
+        self.filetracker_advance(flow, direction, data.len() as u32, |ft| {
+            filetracker_update(ft, data, gap_size)
+        })
+    }
+
+    // advance in-progress file transfers over a reassembly gap: the gap is
+    // passed by length only, so nothing is materialized
+    // return how much of the gap we consumed
+    fn filetracker_gap(&mut self, flow: *mut Flow, direction: Direction, gap_len: u32) -> u32 {
+        self.filetracker_advance(flow, direction, gap_len, |ft| filetracker_gap(ft, gap_len))
+    }
+
+    fn filetracker_advance(
+        &mut self, flow: *mut Flow, direction: Direction, len: u32,
+        update: impl FnOnce(&mut FileTransferTracker) -> u32,
+    ) -> u32 {
         // The chunk promise is the unbuffered tail of the record that armed it
         // (file data + its XDR fill, see record_tail): chunk_left bounds the
         // file data still missing for the chunk, chunk_tail bounds the stream
@@ -1721,7 +1747,7 @@ impl NFSState {
         // handle can hide a queue); runs when the call feeds data: app-layer
         // OOO needs no stream gap to grow a queue, an empty call grows none.
         // A queue can only exist inside a held file tx.
-        if !data.is_empty() && self.file_tx_count > 0 {
+        if len > 0 && self.file_tx_count > 0 {
             // Last-resort cap for OOO data: configured size/count
             // (1 GiB / 1024 when limits are off).
             let backstop = ooo_queue_backstop(direction);
@@ -1766,13 +1792,13 @@ impl NFSState {
         SCLogDebug!(
             "filetracker_update: chunk left {}, input {} chunk_xid {:04X}",
             chunk_left,
-            data.len(),
+            len,
             xid
         );
 
         let file_handle;
         // we have the data that we expect
-        if chunk_left <= data.len() as u32 {
+        if chunk_left <= len {
             chunk_left = 0;
             // chunk_tail is reduced by what is consumed below: if the record's
             // XDR padding is not (all) in this input, the chunk stays active
@@ -1790,7 +1816,7 @@ impl NFSState {
                 self.requestmap.pop(&xid);
             }
         } else {
-            chunk_left -= data.len() as u32;
+            chunk_left -= len;
 
             file_handle = if direction == Direction::ToServer {
                 self.ts_chunk_fh.to_vec()
@@ -1824,8 +1850,11 @@ impl NFSState {
                     // the operator max-{read,write}-queue-size/cnt directly;
                     // overflow -> event + skip. The add counts file data only:
                     // the tracker's remaining chunk bytes cap the record tail.
-                    let add =
-                        chunk_queue_add(chunk_tail, data.len(), tdf.file_tracker.get_chunk_left());
+                    let add = chunk_queue_add(
+                        chunk_tail,
+                        len as usize,
+                        tdf.file_tracker.get_chunk_left(),
+                    );
                     if add > 0 && tdf.file_tracker.current_chunk_is_ooo() {
                         // Only an active OOO chunk continuation grows the queue; in-order
                         // data drains it, so it is never rejected here.
@@ -1847,11 +1876,11 @@ impl NFSState {
                             // promise runs the consume/skip past the record into
                             // the next RPC
                             let total = chunk_tail0;
-                            if total > data.len() as u32 {
+                            if total > len {
                                 // all of this segment is record tail; the rest is
                                 // skipped on later calls
-                                consumed = data.len() as u32;
-                                limit_skip = total - data.len() as u32;
+                                consumed = len;
+                                limit_skip = total - len;
                             } else {
                                 // consume exactly the tail: the stream lands on
                                 // the next RPC boundary
@@ -1875,7 +1904,7 @@ impl NFSState {
                         // bookkeeping; capture before the update (tracker consumes it)
                         let is_last_chunk = tdf.file_tracker.get_chunk_is_last()
                             && !tdf.file_tracker.is_truncated();
-                        let cs = filetracker_update(&mut tdf.file_tracker, data, gap_size);
+                        let cs = update(&mut tdf.file_tracker);
                         /* see if we need to close the tx. A truncated tracker is
                          * never done, so also close it when the data of its last
                          * chunk is complete. */
@@ -1933,9 +1962,9 @@ impl NFSState {
             // tx gone (closed/evicted, or not a file tx): release the promise
             // from the call-start tail (the completion branch may have zeroed
             // the local); the chunk state is dropped below
-            if chunk_tail0 > data.len() as u32 {
-                consumed = data.len() as u32;
-                self.set_skip(direction, chunk_tail0 - data.len() as u32);
+            if chunk_tail0 > len {
+                consumed = len;
+                self.set_skip(direction, chunk_tail0 - len);
             } else {
                 consumed = chunk_tail0;
             }
@@ -1954,7 +1983,7 @@ impl NFSState {
         // is not parsed as an RPC record: the slack of a record can start in
         // an input that also carries file bytes, without the record ending
         if limit_event.is_none() && chunk_tail > 0 {
-            let rest = cmp::min(chunk_tail, (data.len() as u32).saturating_sub(consumed));
+            let rest = cmp::min(chunk_tail, (len).saturating_sub(consumed));
             consumed += rest;
             chunk_tail -= rest;
         }
@@ -2393,13 +2422,7 @@ impl NFSState {
         }
         if consumed < gap_size {
             let new_gap_size = gap_size - consumed;
-            let gap = vec![0; new_gap_size as usize];
-            self.filetracker_update(
-                std::ptr::null_mut(),
-                Direction::ToServer,
-                &gap,
-                new_gap_size,
-            );
+            self.filetracker_gap(std::ptr::null_mut(), Direction::ToServer, new_gap_size);
         }
         SCLogDebug!("parse_tcp_data_ts_gap ({}) done", gap_size);
         return AppLayerResult::ok();
@@ -2418,13 +2441,7 @@ impl NFSState {
         }
         if consumed < gap_size {
             let new_gap_size = gap_size - consumed;
-            let gap = vec![0; new_gap_size as usize];
-            self.filetracker_update(
-                std::ptr::null_mut(),
-                Direction::ToClient,
-                &gap,
-                new_gap_size,
-            );
+            self.filetracker_gap(std::ptr::null_mut(), Direction::ToClient, new_gap_size);
         }
         SCLogDebug!("parse_tcp_data_tc_gap ({}) done", gap_size);
         return AppLayerResult::ok();

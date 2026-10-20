@@ -86,6 +86,14 @@ fn filetracker_update(ft: &mut FileTransferTracker, data: &[u8], gap_size: u32) 
     }
 }
 
+fn filetracker_gap(ft: &mut FileTransferTracker, gap_len: u32) -> u32 {
+    if let Some(sfcm) = unsafe { SURICATA_SMB_FILE_CONFIG } {
+        ft.gap(sfcm, gap_len)
+    } else {
+        0
+    }
+}
+
 impl SMBState {
     pub fn new_file_tx(&mut self, fuid: &[u8], file_name: &[u8], direction: Direction)
         -> Option<&mut SMBTransaction>
@@ -207,6 +215,22 @@ impl SMBState {
     // update in progress chunks for file transfers
     // return how much data we consumed
     pub fn filetracker_update(&mut self, direction: Direction, data: &[u8], gap_size: u32) -> u32 {
+        self.filetracker_advance(direction, data.len() as u32, |ft, len| {
+            filetracker_update(ft, &data[..len as usize], gap_size)
+        })
+    }
+
+    // advance in-progress file transfers over a reassembly gap: the gap is
+    // passed by length only, so nothing is materialized
+    // return how much of the gap we consumed
+    pub fn filetracker_gap(&mut self, direction: Direction, gap_len: u32) -> u32 {
+        self.filetracker_advance(direction, gap_len, filetracker_gap)
+    }
+
+    fn filetracker_advance(
+        &mut self, direction: Direction, len: u32,
+        update: impl FnOnce(&mut FileTransferTracker, u32) -> u32,
+    ) -> u32 {
         let mut chunk_left = if direction == Direction::ToServer {
             self.file_ts_left
         } else {
@@ -216,7 +240,7 @@ impl SMBState {
         // handle can hide a queue); runs when the call feeds data: app-layer
         // OOO needs no stream gap to grow a queue, an empty call grows none.
         // A queue can only exist inside a held file tx.
-        if !data.is_empty() && self.file_tx_count > 0 {
+        if len > 0 && self.file_tx_count > 0 {
             let backstop = Self::ooo_queue_backstop(direction);
             let cnt_backstop = Self::ooo_queue_backstop_cnt(direction);
             for tx in &mut self.transactions {
@@ -247,7 +271,7 @@ impl SMBState {
         if chunk_left == 0 {
             return 0;
         }
-        SCLogDebug!("chunk_left {} data {}", chunk_left, data.len());
+        SCLogDebug!("chunk_left {} input {}", chunk_left, len);
         // the backstop above no longer needs the handle: allocate it only
         // when a chunk is in flight
         let file_handle = if direction == Direction::ToServer {
@@ -256,16 +280,12 @@ impl SMBState {
             self.file_tc_guid.to_vec()
         };
 
-        let data_to_handle_len = if chunk_left as usize >= data.len() {
-            data.len()
-        } else {
-            chunk_left as usize
-        };
+        let data_to_handle_len = std::cmp::min(chunk_left, len);
 
-        if chunk_left <= data.len() as u32 {
+        if chunk_left <= len {
             chunk_left = 0;
         } else {
-            chunk_left -= data.len() as u32;
+            chunk_left -= len;
         }
 
         if direction == Direction::ToServer {
@@ -283,8 +303,7 @@ impl SMBState {
                         tdf.post_gap_ts = 0;
                     }
 
-                    let file_data = &data[0..data_to_handle_len];
-                    filetracker_update(&mut tdf.file_tracker, file_data, gap_size)
+                    update(&mut tdf.file_tracker, data_to_handle_len)
                 } else {
                     0
                 }
