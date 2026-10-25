@@ -1305,8 +1305,12 @@ app-layer:
 
     quic:
       enabled: yes
-      # track-only keeps QUIC parsing active, full also keeps raw payload
-      # inspection, and bypass stops inspecting the UDP flow after both Hellos.
+      # Maximum independent QUIC connections tracked per UDP flow.
+      #max-connections: 64
+      # Remove idle connections after this many seconds.
+      #connection-idle-timeout: 60
+      # one of "track-only", "bypass" or "full"; see the
+      # "Encrypted traffic" section of the documentation
       #encryption-handling: track-only
 
     dhcp:

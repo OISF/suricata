@@ -42,6 +42,8 @@ Major Changes
 ~~~~~~~~~~~~~
 - QUIC ``track-only`` now continues checking later QUIC connections on the same
   UDP flow. See :ref:`quic-encryption-handling` for the behavior of each mode.
+- The QUIC parser now tracks several connections per UDP flow. See
+  :ref:`suricata-yaml-configure-quic` for the new options and events.
 - Default value for ``stream.reassembly.depth`` when the value is not specified in
   suricata.yaml is now 1 MiB instead of 0/unlimited.
 - Default value for ``app-layer.protocols.ftp.memcap`` when the value is not
