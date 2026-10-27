@@ -157,5 +157,11 @@ pub unsafe extern "C" fn SCQuicLogJson(
     tx: *mut std::os::raw::c_void, js: &mut JsonBuilder,
 ) -> bool {
     let tx = cast_pointer!(tx, QuicTransaction);
+    // A placeholder transaction carries only an event, and the anomaly record
+    // already reports it. Returning false keeps the header-only record away,
+    // like the SSH logger does.
+    if tx.skip_log {
+        return false;
+    }
     log_quic(tx, js).is_ok()
 }
