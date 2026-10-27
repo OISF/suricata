@@ -859,8 +859,8 @@ static int AlertJson(ThreadVars *tv, JsonAlertLogThread *aft, const Packet *p)
             EvePacket(p, jb, 0);
         }
 
-        char *pcap_filename = PcapLogGetFilename();
-        if (pcap_filename != NULL) {
+        char pcap_filename[PATH_MAX];
+        if (PcapLogGetFilename(pcap_filename, sizeof(pcap_filename))) {
             SCJbSetString(jb, "capture_file", pcap_filename);
         }
 
@@ -916,8 +916,8 @@ static int AlertJsonDecoderEvent(ThreadVars *tv, JsonAlertLogThread *aft, const 
             EvePacket(p, jb, 0);
         }
 
-        char *pcap_filename = PcapLogGetFilename();
-        if (pcap_filename != NULL) {
+        char pcap_filename[PATH_MAX];
+        if (PcapLogGetFilename(pcap_filename, sizeof(pcap_filename))) {
             SCJbSetString(jb, "capture_file", pcap_filename);
         }
 

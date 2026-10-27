@@ -1846,13 +1846,26 @@ error:
     return -1;
 }
 
-char *PcapLogGetFilename(void)
+bool PcapLogGetFilename(char *buf, size_t buflen)
 {
-    /* return pcap filename per thread */
-    if (pcap_file_thread != NULL) {
-        return pcap_file_thread;
+    /* normal mode: all threads share g_pcap_data. take filename from there */
+    if (g_pcap_data != NULL && g_pcap_data->mode == LOGMODE_NORMAL) {
+        bool ok = false;
+        SCMutexLock(&g_pcap_data->plog_lock);
+        if (g_pcap_data->filename != NULL) {
+            strlcpy(buf, g_pcap_data->filename, buflen);
+            ok = true;
+        }
+        SCMutexUnlock(&g_pcap_data->plog_lock);
+        return ok;
     }
-    return NULL;
+    /* multi mode: filename per thread*/
+    else if (pcap_file_thread != NULL) {
+        strlcpy(buf, pcap_file_thread, buflen);
+        return true;
+    }
+
+    return false;
 }
 
 static int profiling_pcaplog_enabled = 0;
