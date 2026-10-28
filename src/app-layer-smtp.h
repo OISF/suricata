@@ -73,6 +73,7 @@ enum {
 
     SMTP_DECODER_EVENT_BDAT_LAST_MISSING,
     SMTP_DECODER_EVENT_BDAT_INCOMPLETE_CHUNK,
+    SMTP_DECODER_EVENT_BDAT_MAX_CHUNK_LEN_EXCEEDED,
 };
 
 typedef struct SMTPString_ {
@@ -138,6 +139,8 @@ typedef struct SMTPConfig {
     uint64_t max_tx;
     /** limit on the memory used by recipients of a flow's live transactions, 0 for no limit */
     uint32_t max_rcpt_size;
+    /** 0 means no limit on the octet count a BDAT command may declare */
+    uint32_t max_bdat_chunk_len;
 
     bool raw_extraction;
     /** limit on the number of recipients of a flow's live transactions, 0 for no limit */
