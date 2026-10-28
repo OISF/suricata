@@ -1064,6 +1064,10 @@ app-layer:
       # Maximum number of RCPT TO recipients of a flow's live transactions.
       # Set to 0 to remove the limit.
       # max-rcpt: 1000
+      # Maximum chunk length a BDAT command may declare. A larger value is
+      # flagged as an anomaly, but the octets behind the command are still read
+      # as the chunk it declares. 0 disables the limit.
+      # max-bdat-chunk-len: 1 GB
       # Configure SMTP-MIME Decoder
       mime:
         # Decode MIME messages from SMTP transactions

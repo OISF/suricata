@@ -2213,6 +2213,10 @@ command once a chunk has been delivered, or ending the connection there, raises
 ``smtp.bdat_incomplete_chunk``. ``RSET``, ``QUIT`` and a mid-session ``HELO`` or
 ``EHLO`` drop the message the way ``LAST`` ends it, so they raise nothing.
 
+The ``max-bdat-chunk-len`` parameter caps the length a single ``BDAT`` command
+may declare; a larger value raises ``smtp.bdat_max_chunk_len_exceeded``. The
+default is 1 GB; set it to 0 to disable the check.
+
 The memory used to store ``RCPT TO`` recipients is limited by
 ``max-rcpt-size``, which applies to all live transactions of a flow and
 defaults to 64 KiB. Each recipient counts as its length plus the size of its
@@ -2236,6 +2240,7 @@ sooner.
 ::
 
       smtp:
+        max-bdat-chunk-len: 1 GB
         max-rcpt-size: 64KiB
         max-rcpt: 1000
 
