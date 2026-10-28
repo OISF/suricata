@@ -70,6 +70,9 @@ enum {
     SMTP_DECODER_EVENT_MIME_MAX_BOUNDARIES,
     SMTP_DECODER_EVENT_MIME_MAX_ATTACHMENTS,
     SMTP_DECODER_EVENT_MIME_TRUNCATED_HEADER_VALUE,
+
+    SMTP_DECODER_EVENT_BDAT_LAST_MISSING,
+    SMTP_DECODER_EVENT_BDAT_INCOMPLETE_CHUNK,
 };
 
 typedef struct SMTPString_ {
@@ -166,6 +169,10 @@ typedef struct SMTPState_ {
     uint32_t bdat_chunk_idx;
     /** memory used by the recipients of all live transactions */
     uint32_t rcpt_to_size;
+    /** a chunked message is waiting for the "BDAT <n> LAST" that ends it. Not
+     * derived from current_command: a command that changes no mail transaction
+     * state (NOOP, VRFY, EXPN, HELP) overwrites that while leaving the message. */
+    bool bdat_message_open;
 
     /* the request commands are store here and the reply handler uses these
      * stored command in the buffer to match the reply(ies) with the command */
