@@ -586,7 +586,7 @@ fn mime_smtp_store_header(ctx: &mut MimeStateSMTP, h: MimeHeader) {
 }
 
 fn mime_smtp_parse_line(
-    ctx: &mut MimeStateSMTP, i: &[u8], full: &[u8],
+    ctx: &mut MimeStateSMTP, i: &[u8], full: &[u8], continuation: bool,
 ) -> (MimeSmtpParserResult, u32) {
     if ctx.md5_state == MimeSmtpMd5State::MimeSmtpMd5Started {
         ctx.md5.update(full);
@@ -666,7 +666,7 @@ fn mime_smtp_parse_line(
             }
             let boundary = ctx.boundaries.last();
             if let Some(b) = boundary {
-                if i.len() >= b.len() && &i[..b.len()] == b {
+                if !continuation && i.len() >= b.len() && &i[..b.len()] == b {
                     if ctx.encoding == MimeSmtpEncoding::Base64
                         && unsafe { MIME_SMTP_CONFIG_DECODE_BASE64 }
                     {
@@ -752,7 +752,7 @@ fn mime_smtp_parse_line(
                                 ctx.files,
                                 ctx.sbcfg,
                                 ctx.bufeol.as_ptr(),
-                                ctx.bufeol.len() as u32,
+                                ctx.bufeolen as u32,
                             );
                         }
                     }
@@ -884,9 +884,17 @@ fn mime_smtp_parse_line(
 pub unsafe extern "C" fn SCSmtpMimeParseLine(
     input: *const u8, input_len: u32, delim_len: u8, warnings: *mut u32, ctx: &mut MimeStateSMTP,
 ) -> MimeSmtpParserResult {
+    SCSmtpMimeParseLineEx(input, input_len, delim_len, warnings, ctx, false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn SCSmtpMimeParseLineEx(
+    input: *const u8, input_len: u32, delim_len: u8, warnings: *mut u32, ctx: &mut MimeStateSMTP,
+    continuation: bool,
+) -> MimeSmtpParserResult {
     let full_line = build_slice!(input, input_len as usize + delim_len as usize);
     let line = &full_line[..input_len as usize];
-    let (r, w) = mime_smtp_parse_line(ctx, line, full_line);
+    let (r, w) = mime_smtp_parse_line(ctx, line, full_line, continuation);
     *warnings = w;
     if input_len > MAX_LINE_LEN {
         *warnings |= MIME_ANOM_LONG_LINE;

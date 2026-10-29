@@ -1055,6 +1055,7 @@ app-layer:
       #compression-bomb-limit: 1MiB
     smtp:
       enabled: yes
+      # Does not store BDAT chunked messages.
       raw-extraction: no
       # Maximum number of live SMTP transactions per flow
       # max-tx: 256
@@ -1068,8 +1069,9 @@ app-layer:
       # flagged as an anomaly, but the octets behind the command are still read
       # as the chunk it declares: they skip MIME decoding and file extraction
       # and the open file is logged truncated, so lowering the limit leaves
-      # oversized messages uninspected rather than rejecting them. 0 disables
-      # the limit.
+      # oversized messages uninspected rather than rejecting them. Every later
+      # chunk of that message skips inspection too, even within the limit.
+      # raw-extraction does not store chunked messages. 0 disables the limit.
       # max-bdat-chunk-len: 1 GB
       # Configure SMTP-MIME Decoder
       mime:
