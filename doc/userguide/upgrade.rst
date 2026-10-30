@@ -260,6 +260,9 @@ Other Changes
 - LDAP messages whose operation or top-level search filter uses an
   indefinite-length encoding are now rejected, and LDAP parsing stops
   for the rest of the flow.
+- ``modbus`` now recovers from TCP gaps. A gap no longer ends Modbus parsing
+  for the rest of the flow: the parser resumes at the next plausible MBAP
+  header.
 - Hyperscan caching (`detect.sgh-mpm-caching`), when enabled, prunes
   cache files that have not been used in the last 7 days by default.
   See :ref:`Hyperscan caching configuration
