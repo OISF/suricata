@@ -543,6 +543,9 @@ unsafe extern "C" fn sip_parse_response_tcp(
     state.parse_response_tcp(flow, stream_slice)
 }
 
+// enough for the longest probed method, the separator and the scheme
+const SIP_PROBE_MAX_LEN: u16 = 32;
+
 unsafe extern "C" fn sip_probing_parser(
     _f: *const Flow, _direction: u8, input: *const u8, input_len: u32, _rdir: *mut u8,
 ) -> AppProto {
@@ -603,7 +606,7 @@ fn register_pattern_probe(proto: u8) -> i8 {
                 Direction::ToServer as u8,
                 Some(sip_probing_parser),
                 0,
-                0,
+                SIP_PROBE_MAX_LEN,
             );
         }
 
