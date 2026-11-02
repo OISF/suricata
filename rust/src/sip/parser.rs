@@ -18,8 +18,9 @@
 // written by Giuseppe Longo <giuseppe@glongo.it>
 
 use crate::sdp::parser::{sdp_parse_message, SdpMessage};
-use nom7::bytes::streaming::{tag, take, take_until, take_while, take_while1};
-use nom7::character::streaming::{char, crlf};
+use nom7::branch::alt;
+use nom7::bytes::streaming::{tag, tag_no_case, take, take_until, take_while, take_while1};
+use nom7::character::streaming::{char, crlf, space1};
 use nom7::character::{is_alphabetic, is_alphanumeric, is_digit, is_space};
 use nom7::combinator::{map, map_res, opt};
 use nom7::error::{Error, ErrorKind};
@@ -122,11 +123,18 @@ pub fn sip_probe_protocol(input: &[u8]) -> IResult<&[u8], ()> {
         return Ok((input, ()));
     }
 
-    if take_until::<_, _, Error<&[u8]>>("SIP/")(i).is_ok() {
-        Ok((input, ()))
-    } else {
-        Err(Err::Error(Error::new(i, ErrorKind::Tag)))
-    }
+    // a request: a method followed by a Request-URI with a scheme used in SIP
+    let (i, _) = parse_method(i)?;
+    let (i, _) = space1(i)?;
+    alt((
+        tag_no_case::<_, _, Error<&[u8]>>("sip:"),
+        tag_no_case("sips:"),
+        tag_no_case("tel:"),
+        tag_no_case("urn:"),
+        tag_no_case("pres:"),
+        tag_no_case("im:"),
+    ))(i)?;
+    Ok((input, ()))
 }
 
 pub fn parse_request(oi: &[u8]) -> IResult<&[u8], Request> {
@@ -393,6 +401,72 @@ mod tests {
     fn test_probe_sip_request() {
         let buf = b"REGISTER sip:sip.example.com SIP/2.0\r\n";
         assert!(sip_probe_protocol(buf).is_ok());
+    }
+
+    #[test]
+    fn test_probe_sip_request_scheme() {
+        let buf = b"OPTIONS sip:bob@example.com SIP/2.0\r\n";
+        assert!(sip_probe_protocol(&buf[..12]).is_ok());
+        assert!(matches!(
+            sip_probe_protocol(&buf[..8]),
+            Err(Err::Incomplete(_))
+        ));
+        assert!(matches!(
+            sip_probe_protocol(&buf[..10]),
+            Err(Err::Incomplete(_))
+        ));
+        let buf = b"UPDATE SIPS:bob@example.com SIP/2.0\r\n";
+        assert!(sip_probe_protocol(buf).is_ok());
+        let buf = b"OPTIONS tel:+15551234567 SIP/2.0\r\n";
+        assert!(sip_probe_protocol(buf).is_ok());
+        assert!(matches!(
+            sip_probe_protocol(&buf[..10]),
+            Err(Err::Incomplete(_))
+        ));
+        let buf = b"SUBSCRIBE urn:service:sos SIP/2.0\r\n";
+        assert!(sip_probe_protocol(buf).is_ok());
+        let buf = b"SUBSCRIBE pres:bob@example.com SIP/2.0\r\n";
+        assert!(sip_probe_protocol(buf).is_ok());
+        let buf = b"OPTIONS im:bob@example.com SIP/2.0\r\n";
+        assert!(sip_probe_protocol(buf).is_ok());
+        let buf = b"OPTIONS sipx:bob@example.com SIP/2.0\r\n";
+        assert!(matches!(sip_probe_protocol(buf), Err(Err::Error(_))));
+        let buf = b"OPTIONS imap://example.com/ SIP/2.0\r\n";
+        assert!(matches!(sip_probe_protocol(buf), Err(Err::Error(_))));
+    }
+
+    #[test]
+    fn test_probe_http_request() {
+        let buf = b"OPTIONS * HTTP/1.1\r\n";
+        assert!(matches!(sip_probe_protocol(&buf[..9]), Err(Err::Error(_))));
+        let buf = b"UPDATE /SIP/2.0 HTTP/1.1\r\n";
+        assert!(matches!(sip_probe_protocol(&buf[..8]), Err(Err::Error(_))));
+        let buf = b"UPDATE http://example.com/ SIP/2.0\r\n";
+        assert!(matches!(sip_probe_protocol(&buf[..8]), Err(Err::Error(_))));
+        let buf = b"OPTIONS\t/ HTTP/1.1\r\n";
+        assert!(matches!(sip_probe_protocol(&buf[..9]), Err(Err::Error(_))));
+        let buf = b"OPTIONS rtsp://example.com/ RTSP/1.0\r\n";
+        assert!(matches!(sip_probe_protocol(buf), Err(Err::Error(_))));
+        let buf = b"ACK\x00\x01";
+        assert!(matches!(sip_probe_protocol(buf), Err(Err::Error(_))));
+    }
+
+    #[test]
+    fn test_probe_sip_request_non_ascii() {
+        let buf = b"ACKSIP\xff";
+        assert!(matches!(sip_probe_protocol(buf), Err(Err::Error(_))));
+        let buf = b"OPTIONS \x80";
+        assert!(matches!(sip_probe_protocol(buf), Err(Err::Error(_))));
+    }
+
+    #[test]
+    fn test_probe_sip_request_separator() {
+        let buf = b"OPTIONS\tsip:sip.example.com SIP/2.0\r\n";
+        assert!(sip_probe_protocol(buf).is_ok());
+        let buf = b"OPTIONS  sip:sip.example.com SIP/2.0\r\n";
+        assert!(sip_probe_protocol(buf).is_ok());
+        let buf = b"OPTIONSsip:sip.example.com SIP/2.0\r\n";
+        assert!(sip_probe_protocol(buf).is_err());
     }
 
     #[test]
