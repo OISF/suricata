@@ -1208,13 +1208,15 @@ fn register_pattern_probe() -> i8 {
     unsafe {
         if SCAppLayerProtoDetectPMRegisterPatternCSwPP(IPPROTO_TCP, ALPROTO_DCERPC,
                                                      b"|05 00|\0".as_ptr() as *const std::os::raw::c_char, 2, 0,
-                                                     Direction::ToServer.into(), Some(probe_tcp), 0, 0) < 0 {
+                                                     Direction::ToServer.into(), Some(probe_tcp),
+                                                     DCERPC_HDR_LEN, DCERPC_HDR_LEN) < 0 {
             SCLogDebug!("TOSERVER => SCAppLayerProtoDetectPMRegisterPatternCSwPP FAILED");
             return -1;
         }
         if SCAppLayerProtoDetectPMRegisterPatternCSwPP(IPPROTO_TCP, ALPROTO_DCERPC,
                                                      b"|05 00|\0".as_ptr() as *const std::os::raw::c_char, 2, 0,
-                                                     Direction::ToClient.into(), Some(probe_tcp), 0, 0) < 0 {
+                                                     Direction::ToClient.into(), Some(probe_tcp),
+                                                     DCERPC_HDR_LEN, DCERPC_HDR_LEN) < 0 {
             SCLogDebug!("TOCLIENT => SCAppLayerProtoDetectPMRegisterPatternCSwPP FAILED");
             return -1;
         }
