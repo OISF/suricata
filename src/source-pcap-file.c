@@ -226,7 +226,6 @@ TmEcode ReceivePcapFileLoop(ThreadVars *tv, void *data, void *slot)
     } else {
         SCLogInfo("Starting directory run for %s", ptv->behavior.directory->filename);
         PcapDirectoryDispatch(ptv->behavior.directory);
-        CleanupPcapDirectoryFromThreadVars(ptv, ptv->behavior.directory);
     }
 
     SCLogDebug("Pcap file loop complete with status %u", status);

@@ -438,12 +438,14 @@ TmEcode PcapDirectoryDispatchForTimeRange(PcapFileDirectoryVars *pv,
                     CleanupPcapFileFileVars(pftv);
                     status = TM_ECODE_OK;
                 } else {
+                    /* keep the last file until the next one starts, or thread
+                     * deinit, so late pseudo packet alerts count against it */
+                    if (pv->current_file != NULL) {
+                        CleanupPcapFileFileVars(pv->current_file);
+                    }
                     pv->current_file = pftv;
 
                     status = PcapFileDispatch(pftv);
-
-                    CleanupPcapFileFileVars(pftv);
-                    pv->current_file = NULL;
 
                     if (status == TM_ECODE_FAILED) {
                         CleanupPendingFile(current_file);
