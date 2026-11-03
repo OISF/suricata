@@ -433,7 +433,7 @@ static void *DetectLuaThreadInit(void *data)
         }
     } else {
 #endif
-        status = luaL_loadfile(t->luastate, lua->filename);
+        status = luaL_loadfilex(t->luastate, lua->filename, "t");
         if (status) {
             SCLogError("couldn't load file: %s", lua_tostring(t->luastate, -1));
             goto error;
@@ -565,7 +565,7 @@ static int DetectLuaSetupPrime(DetectEngineCtx *de_ctx, DetectLuaData *ld, const
         }
     } else {
 #endif
-        status = luaL_loadfile(luastate, ld->filename);
+        status = luaL_loadfilex(luastate, ld->filename, "t");
         if (status) {
             SCLogError("couldn't load file: %s", lua_tostring(luastate, -1));
             goto error;

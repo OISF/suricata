@@ -64,6 +64,9 @@ Keyword Changes
 Other Changes
 ~~~~~~~~~~~~~
 
+- Lua scripts used by the ``lua`` and ``luaxform`` rule keywords must now
+  be Lua source. Precompiled Lua bytecode (``luac`` output) is now rejected.
+
 - ``dnp3`` now recovers from TCP gaps. A gap no longer ends DNP3 parsing
   for the rest of the flow: the partial frame is dropped, open transactions
   in that direction are closed, and the parser resynchronizes on the next
