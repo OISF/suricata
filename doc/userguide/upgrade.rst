@@ -242,6 +242,8 @@ Other Changes
   connecting to external Unix sockets. Allow the needed ports, such as the
   Redis output one, and sockets under ``security.landlock``. See
   :ref:`landlock`.
+- Lua scripts used by the ``lua`` and ``luaxform`` rule keywords must now
+  be Lua source. Precompiled Lua bytecode (``luac`` output) is now rejected.
 
 Changes for Library Users and Plugin Developers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

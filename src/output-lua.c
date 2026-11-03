@@ -517,6 +517,7 @@ static int LuaScriptInit(const char *filename, LogLuaScriptOptions *options, Log
     SCLuaRequirefBuiltIns(luastate);
     LuaSetPaths(luastate, ctx);
 
+    /* Output scripts allow Lua bytecode. */
     int status = luaL_loadfile(luastate, filename);
     if (status) {
         SCLogError("couldn't load file: %s", lua_tostring(luastate, -1));
@@ -660,6 +661,7 @@ static lua_State *LuaScriptSetup(const char *filename, LogLuaMasterCtx *ctx)
     SCLuaRequirefBuiltIns(luastate);
     LuaSetPaths(luastate, ctx);
 
+    /* Output scripts allow Lua bytecode. */
     int status = luaL_loadfile(luastate, filename);
     if (status) {
         SCLogError("couldn't load file: %s", lua_tostring(luastate, -1));

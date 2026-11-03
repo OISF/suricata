@@ -114,7 +114,7 @@ static int DetectTransformLuaxformSetupPrime(
         SCLuaSbLoadLibs(luastate);
     }
 
-    int status = luaL_loadfile(luastate, ld->filename);
+    int status = luaL_loadfilex(luastate, ld->filename, "t");
     if (status) {
         SCLogError("couldn't load file: %s", lua_tostring(luastate, -1));
         goto error;
@@ -211,7 +211,7 @@ static void *DetectLuaxformThreadInit(void *data)
         SCLuaSbLoadLibs(t->luastate);
     }
 
-    int status = luaL_loadfile(t->luastate, lua->filename);
+    int status = luaL_loadfilex(t->luastate, lua->filename, "t");
     if (status) {
         SCLogError("couldn't load file: %s", lua_tostring(t->luastate, -1));
         goto error;
