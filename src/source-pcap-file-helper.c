@@ -32,6 +32,7 @@
 #include "conf-yaml-loader.h"
 #include "capture-hooks.h"
 #include "threads.h"
+#include "tmqh-packetpool.h"
 
 extern uint32_t max_pending_packets;
 extern PcapFileGlobalVars pcap_g;
@@ -47,6 +48,7 @@ static void PcapFileReleasePacket(Packet *p)
         PcapFileFinalizePacket(pfv);
     }
 
+    p->pcap_v.pfv = NULL;
     PacketFreeOrRelease(p);
 }
 
@@ -61,6 +63,7 @@ void PcapFileReleasePseudoPacket(Packet *p)
             CleanupPcapFileFileVars(pfv);
         }
     }
+    p->pcap_v.pfv = NULL;
     PacketFreeOrRelease(p);
 }
 
@@ -1022,6 +1025,36 @@ static int SourcePcapFileHelperTest15(void)
     PASS;
 }
 
+/** \test Both PCAP release paths clear the file pointer before pool reuse. */
+static int SourcePcapFilePacketPoolReuseTest(void)
+{
+    void (*const release[])(Packet *) = { PcapFileReleasePacket, PcapFileReleasePseudoPacket };
+    char filename[] = "packet-pool-test.pcap";
+    PcapFileFileVars pfv = { .filename = filename };
+    SC_ATOMIC_INIT(pfv.ref_cnt);
+
+    for (size_t i = 0; i < ARRAY_SIZE(release); i++) {
+        Packet *p = PacketPoolGetPacket();
+        FAIL_IF_NULL(p);
+        SC_ATOMIC_SET(pfv.ref_cnt, 1);
+        p->pcap_v.pfv = &pfv;
+        release[i](p);
+
+        Packet *reused = PacketPoolGetPacket();
+        FAIL_IF_NULL(reused);
+        const bool same_packet = reused == p;
+        const bool pfv_cleared = reused->pcap_v.pfv == NULL;
+        /* Do not leave a pointer to the stack object in the pool on failure. */
+        reused->pcap_v.pfv = NULL;
+        PacketPoolReturnPacket(reused);
+
+        FAIL_IF_NOT(same_packet);
+        FAIL_IF_NOT(pfv_cleared);
+        FAIL_IF(SC_ATOMIC_GET(pfv.ref_cnt) != 0);
+    }
+    PASS;
+}
+
 /**
  * \brief Register unit tests for pcap file helper
  */
@@ -1042,5 +1075,6 @@ void SourcePcapFileHelperRegisterTests(void)
     UtRegisterTest("SourcePcapFileHelperTest13", SourcePcapFileHelperTest13);
     UtRegisterTest("SourcePcapFileHelperTest14", SourcePcapFileHelperTest14);
     UtRegisterTest("SourcePcapFileHelperTest15", SourcePcapFileHelperTest15);
+    UtRegisterTest("SourcePcapFilePacketPoolReuseTest", SourcePcapFilePacketPoolReuseTest);
 }
 #endif /* UNITTESTS */
