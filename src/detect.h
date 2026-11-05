@@ -1788,6 +1788,8 @@ typedef struct SigGroupHead_ {
 #define SIGMATCH_SUPPORT_DIR BIT_U16(13)
 /** keyword cannot be used in td rules with firewall mode */
 #define SIGMATCH_BAN_TD_FIREWALL_MODE BIT_U16(14)
+/** keyword is only supported in firewall rules with accept:flow */
+#define SIGMATCH_FIREWALL_ACCEPT_FLOW_ONLY BIT_U16(15)
 
 enum DetectEngineTenantSelectors
 {
