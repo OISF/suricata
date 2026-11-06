@@ -53,6 +53,13 @@ Other Changes
   in that direction are closed, and the parser resynchronizes on the next
   link-layer start bytes.
 
+Changes for Plugin Developers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- A probing parser registered with a pattern that needs more data must
+  return ``ALPROTO_UNKNOWN`` within its maximum depth, or set a minimum
+  depth, instead of ``ALPROTO_FAILED``. See :ref:`Protocol detection`.
+
 Upgrading to 8.0.8
 ------------------
 
