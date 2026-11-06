@@ -242,6 +242,9 @@ Changes for Library Users and Plugin Developers
   specific run-mode. See the example, ``examples/lib/custom`` for an
   example. For more details, see
   https://redmine.openinfosecfoundation.org/issues/8259.
+- A probing parser registered with a pattern that needs more data must
+  return ``ALPROTO_UNKNOWN`` within its maximum depth, or set a minimum
+  depth, instead of ``ALPROTO_FAILED``. See :ref:`Protocol detection`.
 
 Upgrading to 8.0.1
 ------------------
