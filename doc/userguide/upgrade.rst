@@ -66,6 +66,10 @@ Other Changes
 
 - Lua scripts used by the ``lua`` and ``luaxform`` rule keywords must now
   be Lua source. Precompiled Lua bytecode (``luac`` output) is now rejected.
+- A dataset with no memcap set now uses a memcap of 32 MiB, or the memory
+  in use after loading its file if that is larger, instead of no limit.
+  Once the memcap is reached, existing entries are removed to make room for
+  new values. See :ref:`the dataset memcap note <datasets_default_memcap>`.
 
 - ``dnp3`` now recovers from TCP gaps. A gap no longer ends DNP3 parsing
   for the rest of the flow: the partial frame is dropped, open transactions

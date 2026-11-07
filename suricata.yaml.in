@@ -1308,9 +1308,12 @@ asn1-max-frames: 256
 # Datasets default settings
 datasets:
   # Default fallback memcap and hashsize values for datasets in case these
-  # were not explicitly defined.
+  # were not explicitly defined. If no memcap is set here, in the dataset's
+  # yaml entry or in the rule, a dataset uses a memcap of 32 MiB, or the
+  # memory in use after loading a file if that is larger. A memcap that is
+  # set also applies while loading, so a file that needs more fails to load.
   defaults:
-    #memcap: 100 MiB
+    #memcap: 32 MiB
     #hashsize: 2048
 
   # Limits for per rule dataset instances to avoid rules using too many
