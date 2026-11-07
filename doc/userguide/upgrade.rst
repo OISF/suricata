@@ -208,6 +208,10 @@ Default Changes
   by default, set with ``max-preliminary-responses``. Past the limit, the
   ``ftp.too_many_preliminary_responses`` event is raised. See
   :ref:`suricata-yaml-configure-ftp`.
+- A dataset with no memcap set now uses a memcap of 32 MiB, or the memory
+  in use after loading its file if that is larger, instead of no limit.
+  Once the memcap is reached, existing entries are removed to make room for
+  new values. See :ref:`the dataset memcap note <datasets_default_memcap>`.
 
 Other Changes
 ~~~~~~~~~~~~~

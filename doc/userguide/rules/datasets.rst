@@ -66,6 +66,17 @@ Example::
 
 .. note:: The `hashsize` should be close to the amount of entries in the dataset to avoid collisions. If it's set too low, this could result in rather long startup time.
 
+.. _datasets_default_memcap:
+
+.. note:: A dataset with no memcap in the rule, its yaml entry or
+   ``datasets.defaults.memcap`` uses a memcap of 32 MiB. A dataset with no
+   memcap that loads a file with ``load`` or ``state`` loads the whole file,
+   and its memcap is then 32 MiB or the memory in use after the load,
+   whichever is larger. Once the memcap is reached, existing entries,
+   including loaded ones, are removed to make room for new values. The
+   hash table counts toward the memcap, so a large ``hashsize`` needs a
+   ``memcap``.
+
 Rule keywords
 -------------
 
@@ -93,7 +104,9 @@ save <file name>
   advanced option to set the file name for saving the in-memory data
   when Suricata exits.
 memcap <size>
-  maximum memory limit for the respective dataset
+  maximum memory limit for the respective dataset. See the note above
+  for the limit used when no memcap is set. A memcap of 0, or a value
+  that cannot be parsed, counts as no memcap.
 hashsize <size>
   allowed size of the hash for the respective dataset
 format <type>
