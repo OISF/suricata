@@ -1,4 +1,4 @@
-/* Copyright (C) 2018-2025 Open Information Security Foundation
+/* Copyright (C) 2018-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -53,6 +53,9 @@
 
 static int DetectDatasetSetup (DetectEngineCtx *, Signature *, const char *);
 void DetectDatasetFree (DetectEngineCtx *, void *);
+#ifdef UNITTESTS
+static void DetectDatasetRegisterTests(void);
+#endif
 
 void DetectDatasetRegister (void)
 {
@@ -61,6 +64,9 @@ void DetectDatasetRegister (void)
     sigmatch_table[DETECT_DATASET].url = "/rules/dataset-keywords.html#dataset";
     sigmatch_table[DETECT_DATASET].Setup = DetectDatasetSetup;
     sigmatch_table[DETECT_DATASET].Free  = DetectDatasetFree;
+#ifdef UNITTESTS
+    sigmatch_table[DETECT_DATASET].RegisterTests = DetectDatasetRegisterTests;
+#endif
 }
 
 /** \brief walk up the domain hierarchy looking for a match in a JSON dataset */
@@ -679,3 +685,329 @@ void DetectDatasetFree (DetectEngineCtx *de_ctx, void *ptr)
 
     SCFree(fd);
 }
+
+#ifdef UNITTESTS
+#include "util-unittest.h"
+#include "conf-yaml-loader.h"
+
+typedef struct DetectDatasetTestResult_ {
+    uint64_t memcap;
+    uint64_t memuse;
+    bool loaded;
+} DetectDatasetTestResult;
+
+/* Create a temporary file in the current directory and write 'data' to
+ * it. 'path' receives the absolute path of the file. Returns false on
+ * error. */
+static bool DetectDatasetTestWriteFile(char *path, size_t size, const char *data)
+{
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == NULL)
+        return false;
+    if ((size_t)snprintf(path, size, "%s/suricata-ut-dataset-XXXXXX", cwd) >= size)
+        return false;
+    int fd = mkstemp(path);
+    if (fd < 0)
+        return false;
+    size_t len = strlen(data);
+    bool written = write(fd, data, len) == (ssize_t)len;
+    close(fd);
+    if (!written)
+        unlink(path);
+    return written;
+}
+
+/* Set up the dataset 'name' and return its memcap and memory use.
+ *
+ * If 'yaml' is not NULL, it is loaded as the configuration first. If
+ * 'file_data' is not NULL, it is written to a temporary file, and 'rule'
+ * takes the path of that file as its only format argument. If 'rule' is
+ * NULL, the dataset is set up from the yaml by DatasetsInit. Otherwise
+ * 'rule' is loaded, then 'extra_rule' if it is not NULL. 'loaded' is set
+ * if the dataset holds "foo" and "bar". */
+static DetectDatasetTestResult DetectDatasetTestSetup(const char *yaml, const char *file_data,
+        const char *rule, const char *extra_rule, const char *name)
+{
+    DetectDatasetTestResult res = { 0, 0, false };
+    DetectEngineCtx *de_ctx = NULL;
+    char path[PATH_MAX] = "";
+    bool have_file = false;
+    bool ok = false;
+
+    if (yaml != NULL) {
+        SCConfCreateContextBackup();
+        SCConfInit();
+        SCConfYamlLoadString(yaml, strlen(yaml));
+    }
+    if (file_data != NULL) {
+        if (!DetectDatasetTestWriteFile(path, sizeof(path), file_data))
+            goto out;
+        have_file = true;
+    }
+
+    if (rule == NULL) {
+        ok = DatasetsInit() == 0;
+    } else {
+        de_ctx = DetectEngineCtxInit();
+        if (de_ctx != NULL) {
+            char sig[PATH_MAX + 256];
+            snprintf(sig, sizeof(sig), rule, path);
+            ok = DetectEngineAppendSig(de_ctx, sig) != NULL &&
+                 (extra_rule == NULL || DetectEngineAppendSig(de_ctx, extra_rule) != NULL);
+        }
+    }
+    if (ok) {
+        DatasetLock();
+        Dataset *set = DatasetSearchByName(name);
+        DatasetUnlock();
+        if (set != NULL && set->hash != NULL) {
+            res.memcap = SC_ATOMIC_GET(set->hash->config.memcap);
+            res.memuse = SC_ATOMIC_GET(set->hash->memuse);
+            res.loaded = DatasetLookup(set, (const uint8_t *)"foo", 3) == 1 &&
+                         DatasetLookup(set, (const uint8_t *)"bar", 3) == 1;
+        }
+    }
+    if (de_ctx != NULL)
+        DetectEngineCtxFree(de_ctx);
+    DatasetsDestroy();
+out:
+    if (have_file)
+        unlink(path);
+    if (yaml != NULL) {
+        SCConfDeInit();
+        SCConfRestoreContextBackup();
+    }
+    return res;
+}
+
+/* A 'set' rule with no memcap and no load file keeps the default memcap,
+ * so that old entries are recycled once it is reached. */
+static int DetectDatasetTestSetNoMemcap(void)
+{
+    DetectDatasetTestResult res = DetectDatasetTestSetup(NULL, NULL,
+            "alert http any any -> any any (http.user_agent; dataset:set,ut-set-no-memcap,type "
+            "string; sid:1;)",
+            NULL, "ut-set-no-memcap");
+    FAIL_IF_NOT(res.memcap == THASH_DEFAULT_MEMCAP);
+    PASS;
+}
+
+/* A set with only 'save' has no file to load and keeps the default memcap. */
+static int DetectDatasetTestSaveNoMemcap(void)
+{
+    DetectDatasetTestResult res = DetectDatasetTestSetup(NULL, NULL,
+            "alert http any any -> any any (http.user_agent; dataset:set,ut-save-no-memcap,type "
+            "string,save ut-save-no-memcap.lst; "
+            "sid:1;)",
+            NULL, "ut-save-no-memcap");
+    FAIL_IF_NOT(res.memcap == THASH_DEFAULT_MEMCAP);
+    PASS;
+}
+
+/* A datarep rule with no load file keeps the default memcap. */
+static int DetectDatasetTestDatarepNoMemcap(void)
+{
+    DetectDatasetTestResult res = DetectDatasetTestSetup(NULL, NULL,
+            "alert http any any -> any any (http.user_agent; datarep:ut-datarep-no-memcap,>,1,type "
+            "string; sid:1;)",
+            NULL, "ut-datarep-no-memcap");
+    FAIL_IF_NOT(res.memcap == THASH_DEFAULT_MEMCAP);
+    PASS;
+}
+
+/* A memcap given in the rule is used as is. */
+static int DetectDatasetTestRuleSetsMemcap(void)
+{
+    DetectDatasetTestResult res = DetectDatasetTestSetup(NULL, NULL,
+            "alert http any any -> any any (http.user_agent; dataset:set,ut-rule-memcap,type "
+            "string,memcap 4mb; sid:1;)",
+            NULL, "ut-rule-memcap");
+    FAIL_IF_NOT(res.memcap == 4 * 1024 * 1024);
+    PASS;
+}
+
+/* datasets.defaults.memcap is used when the rule has no memcap. */
+static int DetectDatasetTestDefaultsMemcap(void)
+{
+    DetectDatasetTestResult res = DetectDatasetTestSetup("%YAML 1.1\n"
+                                                         "---\n"
+                                                         "datasets:\n"
+                                                         "  defaults:\n"
+                                                         "    memcap: 4mb\n",
+            NULL,
+            "alert http any any -> any any (http.user_agent; dataset:set,ut-defaults-memcap,type "
+            "string; sid:1;)",
+            NULL, "ut-defaults-memcap");
+    FAIL_IF_NOT(res.memcap == 4 * 1024 * 1024);
+    PASS;
+}
+
+/* A set defined in the yaml with no memcap and no load file keeps the
+ * default memcap. */
+static int DetectDatasetTestYamlNoMemcap(void)
+{
+    DetectDatasetTestResult res = DetectDatasetTestSetup("%YAML 1.1\n"
+                                                         "---\n"
+                                                         "datasets:\n"
+                                                         "  ut-yaml-no-memcap:\n"
+                                                         "    type: string\n",
+            NULL, NULL, NULL, "ut-yaml-no-memcap");
+    FAIL_IF_NOT(res.memcap == THASH_DEFAULT_MEMCAP);
+    PASS;
+}
+
+/* Datasets of every type with no memcap and no load file keep the
+ * default memcap. */
+static int DetectDatasetTestTypesNoMemcap(void)
+{
+    static const char *rules[] = {
+        "alert http any any -> any any (http.user_agent; dataset:set,ut-md5-no-memcap,type md5; "
+        "sid:1;)",
+        "alert http any any -> any any (http.user_agent; dataset:set,ut-sha256-no-memcap,type "
+        "sha256; sid:1;)",
+        "alert http any any -> any any (http.user_agent; dataset:set,ut-ipv4-no-memcap,type ipv4; "
+        "sid:1;)",
+        "alert http any any -> any any (http.user_agent; dataset:set,ut-ip-no-memcap,type ip; "
+        "sid:1;)",
+    };
+    static const char *names[] = { "ut-md5-no-memcap", "ut-sha256-no-memcap", "ut-ipv4-no-memcap",
+        "ut-ip-no-memcap" };
+    for (size_t i = 0; i < ARRAY_SIZE(rules); i++) {
+        DetectDatasetTestResult res = DetectDatasetTestSetup(NULL, NULL, rules[i], NULL, names[i]);
+        FAIL_IF_NOT(res.memcap == THASH_DEFAULT_MEMCAP);
+    }
+    PASS;
+}
+
+/* 'memcap 0' in a rule means no memcap was set, so the default is used. */
+static int DetectDatasetTestRuleMemcapZero(void)
+{
+    DetectDatasetTestResult res = DetectDatasetTestSetup(NULL, NULL,
+            "alert http any any -> any any (http.user_agent; dataset:set,ut-memcap-zero,type "
+            "string,memcap 0; sid:1;)",
+            NULL, "ut-memcap-zero");
+    FAIL_IF_NOT(res.memcap == THASH_DEFAULT_MEMCAP);
+    PASS;
+}
+
+/* An invalid memcap in a rule is ignored with a warning, so the default
+ * is used. */
+static int DetectDatasetTestRuleMemcapInvalid(void)
+{
+    DetectDatasetTestResult res = DetectDatasetTestSetup(NULL, NULL,
+            "alert http any any -> any any (http.user_agent; dataset:set,ut-memcap-invalid,type "
+            "string,memcap bogus; sid:1;)",
+            NULL, "ut-memcap-invalid");
+    FAIL_IF_NOT(res.memcap == THASH_DEFAULT_MEMCAP);
+    PASS;
+}
+
+/* An invalid datasets.defaults.memcap is ignored with a warning, so the
+ * default is used. */
+static int DetectDatasetTestDefaultsMemcapInvalid(void)
+{
+    DetectDatasetTestResult res = DetectDatasetTestSetup("%YAML 1.1\n"
+                                                         "---\n"
+                                                         "datasets:\n"
+                                                         "  defaults:\n"
+                                                         "    memcap: bogus\n",
+            NULL,
+            "alert http any any -> any any (http.user_agent; dataset:set,ut-defaults-invalid,type "
+            "string; sid:1;)",
+            NULL, "ut-defaults-invalid");
+    FAIL_IF_NOT(res.memcap == THASH_DEFAULT_MEMCAP);
+    PASS;
+}
+
+#define UT_VALUE_LEN 16384
+#define UT_VALUES    1100
+
+/* Once a set with no memcap reaches the default memcap, adding more
+ * values recycles existing ones: some of the values added are gone. */
+static int DetectDatasetTestSetRecycles(void)
+{
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    FAIL_IF_NULL(DetectEngineAppendSig(de_ctx, "alert http any any -> any any (http.user_agent; "
+                                               "dataset:set,ut-recycle,type string; sid:1;)"));
+    Dataset *set = DatasetFind("ut-recycle", DATASET_TYPE_STRING);
+    FAIL_IF_NULL(set);
+
+    uint8_t *value = SCMalloc(UT_VALUE_LEN);
+    FAIL_IF_NULL(value);
+    memset(value, 'A', UT_VALUE_LEN);
+    for (int i = 0; i < UT_VALUES; i++) {
+        snprintf((char *)value, 16, "v%06d", i);
+        DatasetAdd(set, value, UT_VALUE_LEN);
+    }
+    int found = 0;
+    for (int i = 0; i < UT_VALUES; i++) {
+        snprintf((char *)value, 16, "v%06d", i);
+        if (DatasetLookup(set, value, UT_VALUE_LEN) == 1)
+            found++;
+    }
+    bool reached = SC_ATOMIC_GET(set->hash->memcap_reached);
+    uint64_t memcap = SC_ATOMIC_GET(set->hash->config.memcap);
+    SCFree(value);
+    DetectEngineCtxFree(de_ctx);
+    DatasetsDestroy();
+
+    FAIL_IF_NOT(memcap == THASH_DEFAULT_MEMCAP);
+    FAIL_IF_NOT(reached);
+    FAIL_IF_NOT(found > 0 && found < UT_VALUES);
+    PASS;
+}
+
+/* A json dataset with no load file, shared with a 'set' rule, keeps the
+ * default memcap. */
+static int DetectDatasetTestJsonNoLoadSharedWithSet(void)
+{
+    DetectDatasetTestResult res = DetectDatasetTestSetup(NULL, NULL,
+            "alert http any any -> any any (http.user_agent; dataset:isset,ut-json-no-load,type "
+            "string,format ndjson,"
+            "context_key ctx,value_key ua; sid:1;)",
+            "alert http any any -> any any (http.user_agent; dataset:set,ut-json-no-load,type "
+            "string; sid:2;)",
+            "ut-json-no-load");
+    FAIL_IF_NOT(res.memcap == THASH_DEFAULT_MEMCAP);
+    PASS;
+}
+
+/* json datasets of every type with no load file keep the default memcap. */
+static int DetectDatasetTestJsonTypesNoLoad(void)
+{
+    static const char *types[] = { "string", "md5", "sha256", "ipv4", "ip" };
+    for (size_t i = 0; i < ARRAY_SIZE(types); i++) {
+        char rule[256];
+        char name[32];
+        snprintf(name, sizeof(name), "ut-json-%s", types[i]);
+        snprintf(rule, sizeof(rule),
+                "alert http any any -> any any (http.user_agent; dataset:isset,%s,type %s,format "
+                "ndjson,context_key ctx,"
+                "value_key ua; sid:1;)",
+                name, types[i]);
+        DetectDatasetTestResult res = DetectDatasetTestSetup(NULL, NULL, rule, NULL, name);
+        FAIL_IF_NOT(res.memcap == THASH_DEFAULT_MEMCAP);
+    }
+    PASS;
+}
+
+static void DetectDatasetRegisterTests(void)
+{
+    UtRegisterTest("DetectDatasetTestSetNoMemcap", DetectDatasetTestSetNoMemcap);
+    UtRegisterTest("DetectDatasetTestSaveNoMemcap", DetectDatasetTestSaveNoMemcap);
+    UtRegisterTest("DetectDatasetTestDatarepNoMemcap", DetectDatasetTestDatarepNoMemcap);
+    UtRegisterTest("DetectDatasetTestRuleSetsMemcap", DetectDatasetTestRuleSetsMemcap);
+    UtRegisterTest("DetectDatasetTestDefaultsMemcap", DetectDatasetTestDefaultsMemcap);
+    UtRegisterTest("DetectDatasetTestYamlNoMemcap", DetectDatasetTestYamlNoMemcap);
+    UtRegisterTest("DetectDatasetTestTypesNoMemcap", DetectDatasetTestTypesNoMemcap);
+    UtRegisterTest("DetectDatasetTestRuleMemcapZero", DetectDatasetTestRuleMemcapZero);
+    UtRegisterTest("DetectDatasetTestRuleMemcapInvalid", DetectDatasetTestRuleMemcapInvalid);
+    UtRegisterTest(
+            "DetectDatasetTestDefaultsMemcapInvalid", DetectDatasetTestDefaultsMemcapInvalid);
+    UtRegisterTest("DetectDatasetTestSetRecycles", DetectDatasetTestSetRecycles);
+    UtRegisterTest(
+            "DetectDatasetTestJsonNoLoadSharedWithSet", DetectDatasetTestJsonNoLoadSharedWithSet);
+    UtRegisterTest("DetectDatasetTestJsonTypesNoLoad", DetectDatasetTestJsonTypesNoLoad);
+}
+#endif /* UNITTESTS */
