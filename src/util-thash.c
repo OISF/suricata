@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2024 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -206,7 +206,6 @@ static void THashDataFree(THashTableContext *ctx, THashData *h)
 }
 
 #define THASH_DEFAULT_HASHSIZE 4096
-#define THASH_DEFAULT_MEMCAP 16777216
 #define THASH_DEFAULT_PREALLOC 1000
 
 #define GET_VAR(prefix,name) \
