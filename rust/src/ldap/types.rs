@@ -18,9 +18,10 @@
 // Author: Giuseppe Longo <giuseppe@glongo.it>
 // Author: Pierre Chifflier <chifflier@wzdftpd.net>
 
-use ldap_parser::asn1_rs::{FromBer, ParseResult};
+use ldap_parser::asn1_rs::{FromBer, Header, Length, ParseResult};
 use ldap_parser::error::LdapError;
 use ldap_parser::ldap::{LdapMessage, Operation, ProtocolOp};
+use nom7 as nom;
 
 #[derive(Clone, Debug, EnumStringU32)]
 #[repr(u32)]
@@ -189,5 +190,125 @@ pub fn ldap_is_response(message: &LdapMessage) -> bool {
 }
 
 pub fn ldap_parse_msg(input: &[u8]) -> ParseResult<'_, LdapMessage<'_>, LdapError> {
+    // A header failure is a message failure (strict prefix); convert it
+    // directly with the decoder's own conversion.
+    let (_, hdr) = match Header::from_ber(input) {
+        Ok(h) => h,
+        Err(e) => return Err(e.map(Into::into)),
+    };
+    // RFC 4511 5.1: only the definite form is valid. The header parser
+    // accepts an indefinite outer for any tag and class (the sequence
+    // tag check compares tag number only), so such a message either
+    // decodes when complete or re-walks the nested elements looking
+    // for the end-of-contents on every appended byte - quadratic CPU
+    // on attacker input.
+    if hdr.length() == Length::Indefinite {
+        return Err(nom::Err::Error(LdapError::InvalidMessageType));
+    }
     LdapMessage::from_ber(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nom::Err;
+
+    fn bytes(s: &str) -> Vec<u8> {
+        hex::decode(s).unwrap()
+    }
+
+    fn is_invalid_msg_type(r: &ParseResult<LdapMessage, LdapError>) -> bool {
+        matches!(r, Err(Err::Error(LdapError::InvalidMessageType)))
+    }
+
+    fn is_incomplete(r: &ParseResult<LdapMessage, LdapError>) -> bool {
+        matches!(r, Err(Err::Incomplete(_)))
+    }
+
+    // valid: LDAPMessage { messageID 1, bindRequest { version 3, "", simple "" } }
+    const BIND: &str = "300c020101600702010304008000";
+    // same bind with an indefinite-length outer SEQUENCE and end-of-contents
+    const BIND_INDEFINITE: &str = "30800201016007020103040080000000";
+    // definite outer, SearchRequest whose AND filter (A0) is indefinite length
+    // and never gets its end-of-contents marker
+    const NESTED_INDEFINITE: &str = concat!(
+        "3034020101632f04022e2e0a01000a010002020000020200000101ffa080",
+        "a306040141040142a306040141040142a306040141040142",
+    );
+    // same content under a zero-padded 5-octet long-form outer length
+    const ZERO_PADDED_OUTER: &str = concat!(
+        "30850000000034",
+        "020101632f04022e2e0a01000a010002020000020200000101ffa080",
+        "a306040141040142a306040141040142a306040141040142",
+    );
+
+    #[test]
+    fn parse_valid_bind() {
+        let b = bytes(BIND);
+        let r = ldap_parse_msg(&b);
+        assert!(matches!(r, Ok((_, _))));
+    }
+
+    #[test]
+    fn parse_valid_bind_zero_padded_outer() {
+        // long form with leading zero octets: BER-legal, and the guard
+        // must not reject it - the rules key on the length form's kind
+        // and on completeness, not on the encoding
+        let b = bytes("3085000000000c020101600702010304008000");
+        assert!(matches!(ldap_parse_msg(&b), Ok((_, _))));
+    }
+
+    #[test]
+    fn parse_bind_truncated() {
+        // definite outer, content not fully present: incomplete, not rejected
+        let b = bytes(BIND);
+        assert!(is_incomplete(&ldap_parse_msg(&b[..8])));
+    }
+
+    #[test]
+    fn malformed_header_is_hard_error() {
+        // 30 ff: reserved leading octet in long-form length; 1f 80:
+        // universal tag 31 is invalid. Neither can be fixed by data.
+        for h in ["30ff", "1f80"] {
+            let e = ldap_parse_msg(&bytes(h)).unwrap_err();
+            assert!(matches!(e, Err::Error(LdapError::Ber(_))), "{h}");
+        }
+    }
+
+    #[test]
+    fn reject_indefinite_top_level() {
+        // protocol-invalid (RFC 4511 5.1) whether or not complete: the
+        // header parser accepts the indefinite form for any tag and class
+        // and the sequence tag check compares tag number only, so 30 80,
+        // 70 80 and 3f 10 80 decode when complete and re-walk when not,
+        // while 31 80 / a0 80 fail the tag check only when complete. The
+        // exact variant pins that the rule, not the decoder, decides
+        for (prefix, content) in [
+            ("3080", "0201016007020103040080000000"),   // SEQUENCE
+            ("3180", "0201016007020103040080000000"),   // SET
+            ("7080", "0201016007020103040080000000"),   // application class
+            ("a080", "0201016007020103040080000000"),   // context class
+            ("3f1080", "0201016007020103040080000000"), // high-tag form
+        ] {
+            let full = bytes(&format!("{prefix}{content}"));
+            assert!(
+                is_invalid_msg_type(&ldap_parse_msg(&full)),
+                "full: {prefix}"
+            );
+            // complete header only: already decidable as indefinite
+            assert!(
+                is_invalid_msg_type(&ldap_parse_msg(&bytes(prefix))),
+                "header only: {prefix}"
+            );
+        }
+        // not enough to see the length octet yet: incomplete
+        assert!(is_incomplete(&ldap_parse_msg(&bytes(BIND_INDEFINITE)[..1])));
+        // high-tag form, length octet still missing
+        assert!(is_incomplete(&ldap_parse_msg(&bytes("3f10"))));
+        // content-independent decision: the reject is the same with or
+        // without 50 KB of trailing bytes - it does not walk the content,
+        // which is what bounds the cost of an incomplete message
+        let big: Vec<u8> = [bytes("3080"), vec![0u8; 51200]].concat();
+        assert!(is_invalid_msg_type(&ldap_parse_msg(&big)));
+    }
 }
