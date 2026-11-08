@@ -110,6 +110,7 @@ Stream Engine related settings:
       #segment-prealloc: 2048
       #check-overlap-different-data: true
       #max-regions: 8
+      #max-region-size: 4 MiB
 
 Prefilter/MPM related settings:
 

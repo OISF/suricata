@@ -1741,7 +1741,9 @@ flow-timeouts:
 #                               # is used in a rule.
 #
 #     max-regions: 8            # maximum number of concurrent regions per streaming buffer
-#                               # defaults to 8, if no configuration was provided. 0 means no limit.
+#                               # defaults to 8, if no configuration was provided.
+#                               # Capped at 256: 0 and larger values are
+#                               # clamped to it, with a warning at startup.
 
 stream:
   memcap: 64 MiB
@@ -1758,6 +1760,8 @@ stream:
     memcap: 256 MiB
     #memcap-policy: ignore
     depth: 1 MiB                # reassemble 1 MiB into a stream
+    #max-region-size: 4 MiB      # max span of a region past a hole; in-order
+                                 # data does not count; 0 means no limit
     toserver-chunk-size: 2560
     toclient-chunk-size: 2560
     randomize-chunk-size: yes

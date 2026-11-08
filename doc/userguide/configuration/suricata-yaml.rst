@@ -1404,10 +1404,29 @@ adding in a random factor.
       memcap: 256mb             # Memory reserved for stream data reconstruction (in bytes)
       memcap-policy: ignore     # What to do when memcap for reassembly is hit
       depth: 1mb                # The depth of the reassembling.
+      max-region-size: 4mb      # Max size of a reassembly buffer region past a
+                                # hole; must exceed the most data in flight
+                                # behind a lost segment; 0 means no limit
       toserver-chunk-size: 2560 # inspect raw stream in chunks of at least this size
       toclient-chunk-size: 2560 # inspect raw stream in chunks of at least
       randomize-chunk-size: yes
       #randomize-chunk-range: 10
+
+.. _stream-reassembly-region-limit:
+
+``max-region-size`` bounds one region of a stream's reassembly buffer and
+``max-regions`` the number of regions. Each applies on its own; together they
+bound what a stream with holes can store. A region spans the stored data and the
+holes in it, but in-order data in front of the stream's first hole does not
+count: only a stream that stores more than ``max-region-size`` behind a hole,
+such as one that loses a segment with more data in flight, reaches the limit, and
+only when it is reassembled that far: a ``depth`` above the limit, or a protocol
+that raises the depth, such as POP3 and SMB by default.
+A segment that does not fit raises ``stream.reassembly_region_limit`` and the
+reassembly ``memcap-policy`` applies: by default the segment becomes a gap in
+IDS, and the flow is dropped in IPS. ``max-region-size`` defaults to 4 MiB;
+``0`` disables it. ``max-regions`` defaults to 8 and is capped at 256: ``0`` and
+larger values are clamped to 256 with a startup warning.
 
 'Raw' reassembly is done for inspection by simple ``content``, ``pcre``
 keywords use and other payload inspection not done on specific protocol

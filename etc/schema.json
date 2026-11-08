@@ -8259,6 +8259,10 @@
                         "reassembly_overlap_different_data": {
                             "type": "integer"
                         },
+                        "reassembly_region_limit": {
+                            "description": "Insert refused because the streaming buffer region size limit was reached",
+                            "type": "integer"
+                        },
                         "reassembly_segment_before_base_seq": {
                             "type": "integer"
                         },
@@ -8352,6 +8356,10 @@
                         "reassembly_memuse": {
                             "type": "integer"
                         },
+                        "reassembly_region_cap": {
+                            "description": "Number of inserts refused because the streaming buffer region size limit was reached",
+                            "type": "integer"
+                        },
                         "rst": {
                             "type": "integer"
                         },
@@ -8439,7 +8447,62 @@
         },
         "stream_tcp": {
             "type": "object",
-            "additionalProperties": true
+            "additionalProperties": true,
+            "properties": {
+                "session": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "TCP session state",
+                    "properties": {
+                        "client": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "description": "State of the stream from client to server",
+                            "properties": {
+                                "sb_region_data": {
+                                    "type": "integer",
+                                    "description": "Contiguous data in the main region of the streaming buffer, relative to its start"
+                                },
+                                "sb_region_defer": {
+                                    "type": "integer",
+                                    "description": "Consumed bytes a deferred slide has not compacted out of the main region yet"
+                                },
+                                "sb_region_size": {
+                                    "type": "integer",
+                                    "description": "Allocated size of the main region of the streaming buffer"
+                                },
+                                "sb_tracked": {
+                                    "type": "integer",
+                                    "description": "Bytes tracked in all regions of the streaming buffer"
+                                }
+                            }
+                        },
+                        "server": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "description": "State of the stream from server to client",
+                            "properties": {
+                                "sb_region_data": {
+                                    "type": "integer",
+                                    "description": "Contiguous data in the main region of the streaming buffer, relative to its start"
+                                },
+                                "sb_region_defer": {
+                                    "type": "integer",
+                                    "description": "Consumed bytes a deferred slide has not compacted out of the main region yet"
+                                },
+                                "sb_region_size": {
+                                    "type": "integer",
+                                    "description": "Allocated size of the main region of the streaming buffer"
+                                },
+                                "sb_tracked": {
+                                    "type": "integer",
+                                    "description": "Bytes tracked in all regions of the streaming buffer"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         },
         "suricata_version": {
             "type": "string"

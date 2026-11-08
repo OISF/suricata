@@ -36,6 +36,17 @@ dedicated new configuration.
 Upgrading to 8.0.9
 ------------------
 
+Major Changes
+~~~~~~~~~~~~~
+
+- New ``stream.reassembly.max-region-size`` (default 4 MiB, ``0`` disables): data stored more
+  than 4 MiB past a missing segment is not reassembled, and IPS drops the flow by default.
+  It affects only streams reassembled that deep: a ``depth`` above 4 MiB, or protocols with
+  an unlimited depth such as SMB and POP3. See :ref:`max-region-size <stream-reassembly-region-limit>`.
+
+- ``stream.reassembly.max-regions`` is capped at 256: ``0`` (unlimited) and larger values
+  are clamped to 256 with a startup warning.
+
 Keyword Changes
 ~~~~~~~~~~~~~~~
 

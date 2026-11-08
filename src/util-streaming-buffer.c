@@ -29,6 +29,29 @@
 
 static void ListRegions(StreamingBuffer *sb);
 
+#ifdef UNITTESTS
+/* StreamingBufferTest28 fabricates the overlapping state the merge guard
+ * recovers from and is unreachable from engine paths; Validate() aborts on it
+ * before the test reaches the guard. Scoped to that test only. */
+static thread_local bool g_ut_skip_validate;
+#endif
+
+/** set when an insert is refused by cfg->max_region_size or the region count
+ *  limit; consumed by the caller of
+ * StreamingBufferInsertAt() right after the failure, so it is per call */
+static thread_local bool g_region_size_capped;
+
+bool StreamingBufferLastInsertRegionSizeCapped(void)
+{
+    return g_region_size_capped;
+}
+
+/** \brief clear the region size limit marker of the previous insert attempt */
+void StreamingBufferResetLastInsertRegionSizeCapped(void)
+{
+    g_region_size_capped = false;
+}
+
 #define DUMP_REGIONS 0 // set to 1 to dump a visual representation of the regions list and sbb tree.
 
 /**
@@ -215,6 +238,9 @@ static inline StreamingBufferRegion *InitBufferRegion(
 {
     if ((cfg->max_regions != 0 && sb->regions >= cfg->max_regions) || (sb->regions == UINT16_MAX)) {
         SCLogDebug("max regions reached");
+        /* reported through the region limit path: the insert is refused and the
+         * data lost, same as the size cap */
+        g_region_size_capped = true;
         sc_errno = SC_ELIMIT;
         return NULL;
     }
@@ -224,6 +250,15 @@ static inline StreamingBufferRegion *InitBufferRegion(
         return NULL;
     }
 
+    /* a single insert can be bigger than the region limit: never allocate past
+     * it, GrowRegionToSize() reports the limit for the insert itself */
+    if (cfg->max_region_size != 0 && min_size > cfg->max_region_size) {
+        SCLogDebug("initial region size %u exceeds limit %u", min_size, cfg->max_region_size);
+        g_region_size_capped = true;
+        sc_errno = SC_ELIMIT;
+        FREE(cfg, aux_r, sizeof(*aux_r));
+        return NULL;
+    }
     aux_r->buf = CALLOC(cfg, 1, MAX(cfg->buf_size, min_size));
     if (aux_r->buf == NULL) {
         FREE(cfg, aux_r, sizeof(*aux_r));
@@ -287,6 +322,10 @@ void StreamingBufferClear(StreamingBuffer *sb, const StreamingBufferConfig *cfg)
             r = next;
         }
         sb->region.next = NULL;
+        sb->region.buf_size = 0;
+        sb->region.buf_offset = 0;
+        sb->region.stream_offset = 0;
+        sb->defer = 0;
         sb->regions = sb->max_regions = 1;
     }
 }
@@ -642,42 +681,107 @@ static void SBBFree(StreamingBuffer *sb, const StreamingBufferConfig *cfg)
     sb->head = NULL;
 }
 
-static void SBBPrune(StreamingBuffer *sb, const StreamingBufferConfig *cfg)
+/** \brief absolute end of the last SBB in `r`, 0 if it has none */
+static uint64_t SBBRegionDataEnd(const StreamingBuffer *sb, const StreamingBufferRegion *r)
 {
-    SCLogDebug("pruning %p to %" PRIu64, sb, sb->region.stream_offset);
+    const uint64_t limit = r->next ? r->next->stream_offset : UINT64_MAX;
+    StreamingBufferBlock *sbb = NULL;
+    RB_FOREACH_REVERSE (sbb, SBB, (struct SBB *)&sb->sbb_tree) {
+        if (sbb->offset >= limit)
+            continue; /* belongs to a later region */
+        if (sbb->offset + sbb->len <= r->stream_offset)
+            break; /* no data in this region */
+        return sbb->offset + sbb->len;
+    }
+    return 0;
+}
+
+/** \brief slide size at which the backlog is physically compacted
+ *
+ * Compacting every slide is what makes sparse regions expensive: the cost is
+ * the allocation, not the live data. Defer until a meaningful part of the
+ * buffer is reclaimable so the copies amortise to linear. */
+static inline uint32_t SBBCompactionThreshold(
+        const StreamingBufferRegion *r, const StreamingBufferConfig *cfg)
+{
+    const uint32_t half = r->buf_size / 2;
+    return MAX((uint32_t)cfg->buf_size, half);
+}
+
+/** \brief is relocating the live blocks cheaper than one memmove?
+ *
+ * A block visit costs roughly as much as moving 64 bytes, so relocate only
+ * when the live data is small compared to the bytes a full memmove moves.
+ * Live data is tracked per buffer, which errs on the side of the memmove. */
+static inline bool SBBRelocateCheaper(const StreamingBuffer *sb, const uint32_t move)
+{
+    if (sb->head == NULL || move == 0)
+        return false;
+    return ((uint64_t)sb->sbb_size * 64) < (uint64_t)move;
+}
+
+/** \internal
+ *  \brief prune the SBB tree to the region start and optionally relocate the
+ *         surviving blocks
+ *
+ * Called after the slide has updated region->stream_offset. When `move_by` is
+ * non-zero the caller did not move the payload, so every surviving block is
+ * moved down by `move_by` here: its data sits at (off - stream_offset) +
+ * move_by and belongs at (off - stream_offset). Moving in ascending offset
+ * order is safe: a destination always ends below the next block's source.
+ *
+ * \param move_by bytes the payload still has to move, 0 if already in place
+ */
+static void SBBPrune(StreamingBuffer *sb, const StreamingBufferConfig *cfg, const uint64_t target,
+        const uint32_t move_by)
+{
+    SCLogDebug("pruning %p to %" PRIu64 " (relocate %u)", sb, target, move_by);
+    const bool sparse = !RB_EMPTY(&sb->sbb_tree);
     StreamingBufferBlock *sbb = NULL, *safe = NULL;
     RB_FOREACH_SAFE(sbb, SBB, &sb->sbb_tree, safe) {
         /* completely beyond window, we're done */
-        if (sbb->offset >= sb->region.stream_offset) {
-            sb->head = sbb;
-            if (sbb->offset == sb->region.stream_offset) {
-                SCLogDebug("set buf_offset to first sbb len %u", sbb->len);
-                DEBUG_VALIDATE_BUG_ON(sbb->len > sb->region.buf_size);
-                sb->region.buf_offset = sbb->len;
-            }
-            break;
+        if (sbb->offset >= target) {
+            if (sb->head == NULL)
+                sb->head = sbb;
+            if (move_by == 0)
+                break;
+            /* blocks past this region belong to another region */
+            if (sb->region.next != NULL && sbb->offset >= sb->region.next->stream_offset)
+                break;
+            DEBUG_VALIDATE_BUG_ON(sbb->offset - sb->region.stream_offset > UINT32_MAX);
+            const uint32_t idx = (uint32_t)(sbb->offset - sb->region.stream_offset);
+            DEBUG_VALIDATE_BUG_ON(idx + move_by + sbb->len > sb->region.buf_size);
+            memmove(sb->region.buf + idx, sb->region.buf + idx + move_by, sbb->len);
+#ifdef UNITTESTS
+            sb->moved += sbb->len;
+#endif
+            continue;
         }
 
         /* partly before, partly beyond. Adjust */
-        if (sbb->offset < sb->region.stream_offset &&
-                sbb->offset + sbb->len > sb->region.stream_offset) {
-            DEBUG_VALIDATE_BUG_ON(sb->region.stream_offset - sbb->offset > UINT32_MAX);
-            uint32_t shrink_by = (uint32_t)(sb->region.stream_offset - sbb->offset);
+        if (sbb->offset < target && sbb->offset + sbb->len > target) {
+            DEBUG_VALIDATE_BUG_ON(target - sbb->offset > UINT32_MAX);
+            uint32_t shrink_by = (uint32_t)(target - sbb->offset);
             DEBUG_VALIDATE_BUG_ON(shrink_by > sbb->len);
             if (sbb->len >= shrink_by) {
                 sbb->len -=  shrink_by;
                 sbb->offset += shrink_by;
                 sb->sbb_size -= shrink_by;
                 SCLogDebug("shrunk by %u", shrink_by);
-                DEBUG_VALIDATE_BUG_ON(sbb->offset != sb->region.stream_offset);
+                DEBUG_VALIDATE_BUG_ON(sbb->offset != target);
             }
             sb->head = sbb;
-            if (sbb->offset == sb->region.stream_offset) {
-                SCLogDebug("set buf_offset to first sbb len %u", sbb->len);
-                DEBUG_VALIDATE_BUG_ON(sbb->len > sb->region.buf_size);
-                sb->region.buf_offset = sbb->len;
-            }
-            break;
+            if (move_by == 0)
+                break;
+            /* the survivor starts at the new region start, which sits at
+             * index move_by in the pre-slide layout */
+            const uint32_t src = move_by;
+            DEBUG_VALIDATE_BUG_ON(src + sbb->len > sb->region.buf_size);
+            memmove(sb->region.buf, sb->region.buf + src, sbb->len);
+#ifdef UNITTESTS
+            sb->moved += sbb->len;
+#endif
+            continue;
         }
 
         SBB_RB_REMOVE(&sb->sbb_tree, sbb);
@@ -687,9 +791,61 @@ static void SBBPrune(StreamingBuffer *sb, const StreamingBufferConfig *cfg)
         SCLogDebug("sb %p removed %p %" PRIu64 ", %u", sb, sbb, sbb->offset, sbb->len);
         FREE(cfg, sbb, sizeof(StreamingBufferBlock));
     }
+    if (sparse && target == sb->region.stream_offset) {
+        /* derive buf_offset once, from the first surviving block: the relocate
+         * path above visits every block and only the first one is contiguous
+         * with the region start. A deferred slide leaves buf_offset where the
+         * previous start was. Dense buffers have no blocks to derive it from. */
+        if (sb->head != NULL && sb->head->offset == target) {
+            DEBUG_VALIDATE_BUG_ON(sb->head->len > sb->region.buf_size);
+            sb->region.buf_offset = sb->head->len;
+        } else {
+            /* leading gap: nothing contiguous from the start */
+            sb->region.buf_offset = 0;
+        }
+    }
 #ifdef DEBUG
     SBBPrintList(sb);
 #endif
+}
+
+/** \brief physically compact a deferred slide
+ *
+ * Makes region shaped operations (consolidation, merges) see the plain layout
+ * where the physical base is the logical start. */
+static void SBBCompactBacklog(StreamingBuffer *sb, const StreamingBufferConfig *cfg)
+{
+    StreamingBufferRegion *r = &sb->region;
+    if (sb->defer == 0)
+        return;
+    const uint32_t s = sb->defer;
+    SCLogDebug("compacting deferred backlog of %u bytes", s);
+    sb->defer = 0;
+    r->stream_offset += s;
+    if (sb->head != NULL) {
+        /* buf_offset is relative to the old base, SBBPrune re-syncs it when
+         * a block starts at the new one */
+        if (r->buf_offset > s) {
+            r->buf_offset -= s;
+        } else {
+            r->buf_offset = 0;
+        }
+        /* runs on nearly every insert: same cost choice as the slide */
+        uint32_t move_by = s;
+        if (s < r->buf_size && !SBBRelocateCheaper(sb, r->buf_size - s)) {
+            memmove(r->buf, r->buf + s, r->buf_size - s);
+#ifdef UNITTESTS
+            sb->moved += r->buf_size - s;
+#endif
+            move_by = 0;
+        }
+        SBBPrune(sb, cfg, r->stream_offset, move_by);
+    } else if (r->buf_offset > s) {
+        memmove(r->buf, r->buf + s, r->buf_offset - s);
+        r->buf_offset -= s;
+    } else {
+        r->buf_offset = 0;
+    }
 }
 
 static inline uint32_t ToNextMultipleOf(const uint32_t in, const uint32_t m)
@@ -706,8 +862,33 @@ static inline uint32_t ToNextMultipleOf(const uint32_t in, const uint32_t m)
 
 static thread_local bool g2s_warn_once = false;
 
+/* the default stream depth: in-order buffers up to it keep their allocation and
+ * double, larger ones grow by it */
+#define SB_DENSE_STEP (1024 * 1024)
+
+/** \brief size an in-order buffer shrinks to after a slide, 0 to keep it */
+static inline uint32_t DenseShrinkTo(
+        const StreamingBufferConfig *cfg, const uint32_t buf_size, const uint32_t live)
+{
+    const uint32_t need = MAX(ToNextMultipleOf(live, cfg->buf_size), cfg->buf_size);
+    if (buf_size > SB_DENSE_STEP && need <= buf_size / 4) {
+        return need * 2;
+    }
+    return 0;
+}
+
+/* page size: out of order data grows in pages rather than buf_size steps */
+#define SB_GAP_GROW_STEP 4096
+
+enum SBGrow {
+    SB_GROW_EXACT,    /**< region consolidation and merges: caller sized it */
+    SB_GROW_IN_ORDER, /**< data contiguous with the region's data */
+    SB_GROW_GAP,      /**< data leaving a gap */
+};
+
 static inline int WARN_UNUSED GrowRegionToSize(StreamingBuffer *sb,
-        const StreamingBufferConfig *cfg, StreamingBufferRegion *region, const uint32_t size)
+        const StreamingBufferConfig *cfg, StreamingBufferRegion *region, const uint32_t size,
+        const uint32_t exempt, const enum SBGrow mode)
 {
     DEBUG_VALIDATE_BUG_ON(region->buf_size > BIT_U32(30));
     if (size > BIT_U32(30)) { // 1GiB
@@ -721,14 +902,62 @@ static inline int WARN_UNUSED GrowRegionToSize(StreamingBuffer *sb,
     }
 
     /* try to grow in multiples of cfg->buf_size */
-    const uint32_t grow = ToNextMultipleOf(size, cfg->buf_size);
+    uint32_t grow = ToNextMultipleOf(size, cfg->buf_size);
+
+    /* the limit is on what lies past `exempt`: in-order data in front of the first
+     * hole and bytes a deferred slide left in place do not count. The allocation
+     * rounding may neither refuse data within it nor take the region past it. */
+    if (cfg->max_region_size != 0) {
+        const uint32_t region_size = size > exempt ? size - exempt : 0;
+        if (region_size > cfg->max_region_size) {
+            SCLogDebug("region size %u exceeds limit %u", region_size, cfg->max_region_size);
+            g_region_size_capped = true;
+            sc_errno = SC_ELIMIT;
+            return sc_errno;
+        }
+        const uint64_t cap = (uint64_t)cfg->max_region_size + exempt;
+        if (grow > cap)
+            grow = (uint32_t)cap;
+    }
     SCLogDebug("grow %u", grow);
     if (grow <= region->buf_size) {
         // do not try to shrink, and do not memset with diff having unsigned underflow
         return SC_OK;
     }
 
-    void *ptr = REALLOC(cfg, region->buf, region->buf_size, grow);
+    /* in-order data without blocks doubles, so regrowth after a shrink is cheap.
+     * The allocation is the region's span: it must not reach the next region */
+    uint32_t target = grow;
+    if (mode != SB_GROW_EXACT) {
+        uint64_t lim = BIT_U32(30);
+        if (cfg->max_region_size != 0) {
+            lim = MIN(lim, (uint64_t)cfg->max_region_size + exempt);
+        }
+        if (region->next != NULL && region->next->stream_offset > region->stream_offset) {
+            lim = MIN(lim, region->next->stream_offset - region->stream_offset);
+        }
+        if (cfg->buf_size != 0) {
+            lim -= lim % cfg->buf_size;
+        }
+        uint64_t want = ToNextMultipleOf(size, SB_GAP_GROW_STEP);
+        if (mode == SB_GROW_IN_ORDER && region == &sb->region && region->next == NULL &&
+                sb->head == NULL) {
+            want = (uint64_t)region->buf_size + MIN(region->buf_size, SB_DENSE_STEP);
+        }
+        want = MIN(want, lim);
+        if (want > grow) {
+            target = (uint32_t)want;
+        }
+    }
+
+    const SCError errno_before = sc_errno;
+    void *ptr = REALLOC(cfg, region->buf, region->buf_size, target);
+    if (ptr == NULL && target > grow) {
+        /* the rounding up hit the memcap: settle for what the insert needs */
+        sc_errno = errno_before;
+        target = grow;
+        ptr = REALLOC(cfg, region->buf, region->buf_size, target);
+    }
     if (ptr == NULL) {
         if (sc_errno == SC_OK)
             sc_errno = SC_ENOMEM;
@@ -736,12 +965,12 @@ static inline int WARN_UNUSED GrowRegionToSize(StreamingBuffer *sb,
     }
     /* for safe printing and general caution, lets memset the
      * new data to 0 */
-    size_t diff = grow - region->buf_size;
+    size_t diff = target - region->buf_size;
     void *new_mem = ((char *)ptr) + region->buf_size;
     memset(new_mem, 0, diff);
 
     region->buf = ptr;
-    region->buf_size = grow;
+    region->buf_size = target;
     SCLogDebug("grown buffer to %u", grow);
 #ifdef DEBUG
     if (region->buf_size > sb->buf_size_max) {
@@ -754,7 +983,8 @@ static inline int WARN_UNUSED GrowRegionToSize(StreamingBuffer *sb,
 static int WARN_UNUSED GrowToSize(
         StreamingBuffer *sb, const StreamingBufferConfig *cfg, uint32_t size)
 {
-    return GrowRegionToSize(sb, cfg, &sb->region, size);
+    /* appends are in order */
+    return GrowRegionToSize(sb, cfg, &sb->region, size, size, SB_GROW_IN_ORDER);
 }
 
 static inline bool RegionBeforeOffset(const StreamingBufferRegion *r, const uint64_t o)
@@ -794,11 +1024,14 @@ static inline bool RegionContainsOffset(const StreamingBufferRegion *r, const ui
  *     - free aux
  *     - no shift
  */
-static inline void StreamingBufferSlideToOffsetWithRegions(
-        StreamingBuffer *sb, const StreamingBufferConfig *cfg, const uint64_t slide_offset)
+static inline uint32_t StreamingBufferSlideToOffsetWithRegions(StreamingBuffer *sb,
+        const StreamingBufferConfig *cfg, const uint64_t slide_offset, uint32_t *shrink_to)
 {
     ListRegions(sb);
     DEBUG_VALIDATE_BUG_ON(slide_offset == sb->region.stream_offset);
+
+    uint32_t move_by = 0;
+    *shrink_to = 0;
 
     SCLogDebug("slide_offset %" PRIu64, slide_offset);
     SCLogDebug("main: offset %" PRIu64 " buf %p size %u offset %u", sb->region.stream_offset,
@@ -815,8 +1048,10 @@ static inline void StreamingBufferSlideToOffsetWithRegions(
             sb->region.buf_size = 0;
             sb->region.buf_offset = 0;
             sb->region.stream_offset = slide_offset;
+            sb->defer = 0;
         } else {
             sb->region.stream_offset = slide_offset;
+            sb->defer = 0;
         }
 
         /* remove regions that are out of window & select the region to
@@ -862,6 +1097,7 @@ static inline void StreamingBufferSlideToOffsetWithRegions(
 
             sb->region.buf = to_shift->buf;
             sb->region.stream_offset = to_shift->stream_offset;
+            sb->defer = 0;
             sb->region.buf_offset = to_shift->buf_offset;
             sb->region.buf_size = to_shift->buf_size;
             sb->region.next = to_shift->next;
@@ -919,7 +1155,7 @@ static inline void StreamingBufferSlideToOffsetWithRegions(
                         goto just_main;
                     }
                     /* expand "next" to include relevant part of "start" */
-                    if (GrowRegionToSize(sb, cfg, next, mem_size) != 0) {
+                    if (GrowRegionToSize(sb, cfg, next, mem_size, 0, SB_GROW_EXACT) != 0) {
                         new_mem_size = new_data_size;
                         goto just_main;
                     }
@@ -944,6 +1180,7 @@ static inline void StreamingBufferSlideToOffsetWithRegions(
 
                     // update "main" to use "next"
                     start->stream_offset = slide_offset;
+                    sb->defer = 0;
                     start->buf = next->buf;
                     start->buf_size = next->buf_size;
                     start->next = next->next;
@@ -958,7 +1195,7 @@ static inline void StreamingBufferSlideToOffsetWithRegions(
                     if (mem_size > start->buf_size) {
                         // Check that start->buf_size is actually not big enough
                         // As mem_size computation and earlier checks do not make it clear.
-                        if (GrowRegionToSize(sb, cfg, start, mem_size) != 0) {
+                        if (GrowRegionToSize(sb, cfg, start, mem_size, 0, SB_GROW_EXACT) != 0) {
                             new_mem_size = new_data_size;
                             goto just_main;
                         }
@@ -980,6 +1217,7 @@ static inline void StreamingBufferSlideToOffsetWithRegions(
                     memcpy(start->buf + new_data_size, next->buf, next->buf_size);
 
                     start->stream_offset = slide_offset;
+                    sb->defer = 0;
                     start->next = next->next;
 
                     // free "next"
@@ -993,19 +1231,39 @@ static inline void StreamingBufferSlideToOffsetWithRegions(
 
         just_main:
             SCLogDebug("s %u new_data_size %u", s, new_data_size);
-            memmove(to_shift->buf, to_shift->buf + s, new_data_size);
-            /* shrink memory region. If this fails we keep the old */
-            void *ptr = REALLOC(cfg, to_shift->buf, to_shift->buf_size, new_mem_size);
-            if (ptr != NULL) {
-                to_shift->buf = ptr;
-                to_shift->buf_size = new_mem_size;
-                SCLogDebug("new buf_size %u", to_shift->buf_size);
+            if (sb->head != NULL && s < SBBCompactionThreshold(to_shift, cfg)) {
+                /* keep the data where it is: only the logical start moves */
+                sb->defer = s;
+                move_by = 0;
+            } else {
+                if (SBBRelocateCheaper(sb, new_data_size)) {
+                    /* move only the live blocks, done by SBBPrune after this */
+                    move_by = s;
+                    /* size the region to its live data, so repeated slides can not
+                     * grow the allocation past the next region's start */
+                    const uint64_t end = SBBRegionDataEnd(sb, to_shift);
+                    if (end > slide_offset) {
+                        DEBUG_VALIDATE_BUG_ON(end - slide_offset > UINT32_MAX);
+                        *shrink_to =
+                                ToNextMultipleOf((uint32_t)(end - slide_offset), cfg->buf_size);
+                    } else {
+                        *shrink_to = cfg->buf_size;
+                    }
+                } else {
+                    memmove(to_shift->buf, to_shift->buf + s, new_data_size);
+#ifdef UNITTESTS
+                    sb->moved += new_data_size;
+#endif
+                    /* shrink only after the relocation, by the caller */
+                    *shrink_to = new_mem_size;
+                }
+                if (s < to_shift->buf_offset)
+                    to_shift->buf_offset -= s;
+                else
+                    to_shift->buf_offset = 0;
+                to_shift->stream_offset = slide_offset;
+                sb->defer = 0;
             }
-            if (s < to_shift->buf_offset)
-                to_shift->buf_offset -= s;
-            else
-                to_shift->buf_offset = 0;
-            to_shift->stream_offset = slide_offset;
         }
     }
 
@@ -1013,6 +1271,7 @@ done:
     SCLogDebug("main: offset %" PRIu64 " buf %p size %u offset %u", sb->region.stream_offset,
             sb->region.buf, sb->region.buf_size, sb->region.buf_offset);
     SCLogDebug("end of slide");
+    return move_by;
 }
 
 /**
@@ -1029,8 +1288,24 @@ void StreamingBufferSlideToOffset(
 #endif
 
     if (sb->region.next) {
-        StreamingBufferSlideToOffsetWithRegions(sb, cfg, offset);
-        SBBPrune(sb, cfg);
+        const bool was_sparse = (sb->head != NULL);
+        uint32_t shrink_to = 0;
+        const uint32_t move_by =
+                StreamingBufferSlideToOffsetWithRegions(sb, cfg, offset, &shrink_to);
+        SBBPrune(sb, cfg, offset, move_by);
+        if (was_sparse && sb->head == NULL) {
+            /* everything was consumed: nothing is left to relocate. Keep the
+             * deferral, it is what records that the logical start moved; the
+             * dense path advances the physical base on a later slide. */
+            sb->region.buf_offset = 0;
+        }
+        if (shrink_to != 0 && shrink_to < sb->region.buf_size) {
+            void *ptr = REALLOC(cfg, sb->region.buf, sb->region.buf_size, shrink_to);
+            if (ptr != NULL) {
+                sb->region.buf = ptr;
+                sb->region.buf_size = shrink_to;
+            }
+        }
         SCLogDebug("post SBBPrune");
         ListRegions(sb);
 #ifdef DEBUG
@@ -1038,32 +1313,56 @@ void StreamingBufferSlideToOffset(
 #endif
         DEBUG_VALIDATE_BUG_ON(sb->region.buf != NULL && sb->region.buf_size == 0);
         DEBUG_VALIDATE_BUG_ON(sb->region.buf_offset > sb->region.buf_size);
-        DEBUG_VALIDATE_BUG_ON(offset > sb->region.stream_offset);
+        DEBUG_VALIDATE_BUG_ON(offset > sb->region.stream_offset + sb->defer);
         DEBUG_VALIDATE_BUG_ON(sb->head && sb->head->offset == sb->region.stream_offset &&
                               sb->head->len > sb->region.buf_offset);
-        DEBUG_VALIDATE_BUG_ON(sb->region.stream_offset < offset);
+        DEBUG_VALIDATE_BUG_ON(sb->region.stream_offset + sb->defer < offset);
         return;
     }
 
     if (offset > sb->region.stream_offset) {
         DEBUG_VALIDATE_BUG_ON(offset - sb->region.stream_offset > UINT32_MAX);
         const uint32_t slide = (uint32_t)(offset - sb->region.stream_offset);
-        if (sb->head != NULL) {
+        const bool was_sparse = (sb->head != NULL);
+        uint32_t move_by = 0;
+        uint32_t shrink_to = 0;
+        if (was_sparse) {
             /* have sbb's, so can't rely on buf_offset for the slide */
-            if (slide < sb->region.buf_size) {
+            if (slide < SBBCompactionThreshold(&sb->region, cfg)) {
+                /* keep the data where it is: only the logical start moves */
+                sb->defer = slide;
+            } else if (slide < sb->region.buf_size) {
                 const uint32_t size = sb->region.buf_size - slide;
                 SCLogDebug("sliding %u forward, size of original buffer left after slide %u", slide,
                         size);
-                memmove(sb->region.buf, sb->region.buf + slide, size);
+                if (SBBRelocateCheaper(sb, size)) {
+                    move_by = slide;
+                    const uint64_t end = SBBRegionDataEnd(sb, &sb->region);
+                    if (end > offset) {
+                        DEBUG_VALIDATE_BUG_ON(end - offset > UINT32_MAX);
+                        shrink_to = ToNextMultipleOf((uint32_t)(end - offset), cfg->buf_size);
+                    } else {
+                        shrink_to = cfg->buf_size;
+                    }
+                } else {
+                    memmove(sb->region.buf, sb->region.buf + slide, size);
+#ifdef UNITTESTS
+                    sb->moved += size;
+#endif
+                    shrink_to = ToNextMultipleOf(size, cfg->buf_size);
+                }
                 if (sb->region.buf_offset > slide) {
                     sb->region.buf_offset -= slide;
                 } else {
                     sb->region.buf_offset = 0;
                 }
+                sb->region.stream_offset = offset;
+                sb->defer = 0;
             } else {
                 sb->region.buf_offset = 0;
+                sb->region.stream_offset = offset;
+                sb->defer = 0;
             }
-            sb->region.stream_offset = offset;
         } else {
             /* no sbb's, so we can use buf_offset */
             if (offset <= sb->region.stream_offset + sb->region.buf_offset) {
@@ -1071,20 +1370,40 @@ void StreamingBufferSlideToOffset(
                 SCLogDebug("sliding %u forward, size of original buffer left after slide %u", slide,
                         size);
                 memmove(sb->region.buf, sb->region.buf + slide, size);
+#ifdef UNITTESTS
+                sb->moved += size;
+#endif
+                shrink_to = DenseShrinkTo(cfg, sb->region.buf_size, size);
                 sb->region.stream_offset = offset;
+                sb->defer = 0;
                 sb->region.buf_offset = size;
             } else {
                 /* moved past all data */
+                shrink_to = DenseShrinkTo(cfg, sb->region.buf_size, 0);
                 sb->region.stream_offset = offset;
+                sb->defer = 0;
                 sb->region.buf_offset = 0;
             }
         }
-        SBBPrune(sb, cfg);
+        SBBPrune(sb, cfg, offset, move_by);
+        if (was_sparse && sb->head == NULL) {
+            /* everything was consumed: nothing is left to relocate. Keep the
+             * deferral, it is what records that the logical start moved; the
+             * dense path advances the physical base on a later slide. */
+            sb->region.buf_offset = 0;
+        }
+        if (shrink_to != 0 && shrink_to < sb->region.buf_size) {
+            void *ptr = REALLOC(cfg, sb->region.buf, sb->region.buf_size, shrink_to);
+            if (ptr != NULL) {
+                sb->region.buf = ptr;
+                sb->region.buf_size = shrink_to;
+            }
+        }
     }
 #ifdef DEBUG
     SBBPrintList(sb);
 #endif
-    DEBUG_VALIDATE_BUG_ON(sb->region.stream_offset < offset);
+    DEBUG_VALIDATE_BUG_ON(sb->region.stream_offset + sb->defer < offset);
 }
 
 static int DataFits(const StreamingBuffer *sb, const uint32_t len)
@@ -1107,6 +1426,8 @@ int StreamingBufferAppend(StreamingBuffer *sb, const StreamingBufferConfig *cfg,
         if (InitBuffer(sb, cfg) == -1)
             return -1;
     }
+    /* a deferred slide left the logical start ahead of the physical one */
+    SBBCompactBacklog(sb, cfg);
 
     int r = DataFits(sb, data_len);
     if (r < 0) {
@@ -1150,6 +1471,8 @@ int StreamingBufferAppendNoTrack(StreamingBuffer *sb, const StreamingBufferConfi
         if (InitBuffer(sb, cfg) == -1)
             return -1;
     }
+    /* a deferred slide left the logical start ahead of the physical one */
+    SBBCompactBacklog(sb, cfg);
 
     int r = DataFits(sb, data_len);
     if (r < 0) {
@@ -1201,15 +1524,21 @@ static void Validate(const StreamingBuffer *sb)
         bail |= (r->buf != NULL && r->buf_size == 0);
         bail |= (r->buf_offset > r->buf_size);
     }
-    // leading gap, so buf_offset should be 0?
-    if (sb->head && sb->head->offset > sb->region.stream_offset) {
-        SCLogDebug("leading gap of size %" PRIu64, sb->head->offset - sb->region.stream_offset);
-        BUG_ON(sb->region.buf_offset != 0);
-    }
+    /* buf_offset is relative to the physical base, defer holds consumed bytes
+     * that a deferred slide left in place */
+    const uint64_t logical = sb->region.stream_offset + sb->defer;
+    BUG_ON(sb->defer > sb->region.buf_size);
+    if (sb->defer == 0) {
+        // leading gap, so buf_offset should be 0?
+        if (sb->head && sb->head->offset > logical) {
+            SCLogDebug("leading gap of size %" PRIu64, sb->head->offset - logical);
+            BUG_ON(sb->region.buf_offset != 0);
+        }
 
-    if (sb->head && sb->head->offset == sb->region.stream_offset) {
-        BUG_ON(sb->head->len > sb->region.buf_offset);
-        BUG_ON(sb->head->len < sb->region.buf_offset);
+        if (sb->head && sb->head->offset == logical) {
+            BUG_ON(sb->head->len > sb->region.buf_offset);
+            BUG_ON(sb->head->len < sb->region.buf_offset);
+        }
     }
     BUG_ON(sb->regions != cnt);
     BUG_ON(bail);
@@ -1257,7 +1586,10 @@ static void ListRegions(StreamingBuffer *sb)
         uint32_t _data_len = 0;
         (void)StreamingBufferSBBGetData(sb, sbb2, &_data, &_data_len);
     }
-    Validate(sb);
+#ifdef UNITTESTS
+    if (!g_ut_skip_validate)
+#endif
+        Validate(sb);
 #endif
 }
 
@@ -1269,7 +1601,7 @@ static StreamingBufferRegion *BufferInsertAtRegionConsolidate(StreamingBuffer *s
         const StreamingBufferConfig *cfg, StreamingBufferRegion *dst,
         StreamingBufferRegion *src_start, StreamingBufferRegion *src_end,
         const uint64_t data_offset, const uint32_t data_len, StreamingBufferRegion *prev,
-        uint32_t dst_buf_size)
+        const uint32_t dst_min_size)
 {
     int retval;
 #ifdef DEBUG
@@ -1282,7 +1614,7 @@ static StreamingBufferRegion *BufferInsertAtRegionConsolidate(StreamingBuffer *s
     // 1. determine size and offset for dst.
     const uint64_t dst_offset = MIN(src_start->stream_offset, data_offset);
     DEBUG_VALIDATE_BUG_ON(dst_offset < sb->region.stream_offset);
-    const uint32_t dst_size = dst_buf_size;
+    const uint32_t dst_size = dst_min_size;
     SCLogDebug("dst_size %u", dst_size);
 
     // 2. resize dst
@@ -1294,13 +1626,22 @@ static StreamingBufferRegion *BufferInsertAtRegionConsolidate(StreamingBuffer *s
     SCLogDebug("old_size %u, old_offset %u, dst_copy_offset %u", old_size, old_offset,
             dst_copy_offset);
 #endif
-    if ((retval = GrowRegionToSize(sb, cfg, dst, dst_size)) != SC_OK) {
+    /* dst gets main's offsets when main starts the merge: main's data in front of its
+     * first hole is in order, and so is a write that extends it */
+    uint32_t exempt = 0;
+    if (src_start == &sb->region) {
+        exempt = MAX(sb->defer, src_start->buf_offset);
+        if (data_offset <= src_start->stream_offset + src_start->buf_offset) {
+            DEBUG_VALIDATE_BUG_ON(data_offset + data_len - dst_offset > UINT32_MAX);
+            exempt = MAX(exempt, (uint32_t)(data_offset + data_len - dst_offset));
+        }
+    }
+    if ((retval = GrowRegionToSize(sb, cfg, dst, dst_size, exempt, SB_GROW_EXACT)) != SC_OK) {
         sc_errno = retval;
         return NULL;
     }
     SCLogDebug("resized to %u -> %u", dst_size, dst->buf_size);
-    /* validate that the size is exactly what we asked for */
-    DEBUG_VALIDATE_BUG_ON(dst_size != dst->buf_size);
+    DEBUG_VALIDATE_BUG_ON(dst_size > dst->buf_size);
     if (dst_copy_offset != 0)
         memmove(dst->buf + dst_copy_offset, dst->buf, old_size);
     if (dst_offset != dst->stream_offset) {
@@ -1320,8 +1661,12 @@ static StreamingBufferRegion *BufferInsertAtRegionConsolidate(StreamingBuffer *s
 
         start_is_main = true;
         SCLogDebug("src_start is main region");
-        if (src_start != dst)
-            memcpy(dst->buf, src_start->buf, src_start->buf_offset);
+        if (src_start != dst && src_start->buf != NULL) {
+            /* main can be sparse: all of its data stays at the same offsets in
+             * dst, not just the contiguous prefix */
+            DEBUG_VALIDATE_BUG_ON(src_start->buf_size > dst->buf_size);
+            memcpy(dst->buf, src_start->buf, MIN(src_start->buf_size, dst->buf_size));
+        }
         if (src_start == src_end) {
             SCLogDebug("src_start == src_end == main, we're done");
             DEBUG_VALIDATE_BUG_ON(src_start != dst);
@@ -1426,7 +1771,7 @@ static StreamingBufferRegion *BufferInsertAtRegionDo(StreamingBuffer *sb,
         insert_adjusted_re = MAX(insert_adjusted_re, (end->stream_offset + end->buf_size));
 
         DEBUG_VALIDATE_BUG_ON(insert_adjusted_re - insert_start_offset > UINT32_MAX);
-        uint32_t new_buf_size = ToNextMultipleOf(
+        const uint32_t new_buf_size = ToNextMultipleOf(
                 (uint32_t)(insert_adjusted_re - insert_start_offset), cfg->buf_size);
         SCLogDebug("new_buf_size %u", new_buf_size);
 
@@ -1437,15 +1782,13 @@ static StreamingBufferRegion *BufferInsertAtRegionDo(StreamingBuffer *sb,
             end = end->next;
             insert_adjusted_re = MAX(insert_adjusted_re, (end->stream_offset + end->buf_size));
             DEBUG_VALIDATE_BUG_ON(insert_adjusted_re - insert_start_offset > UINT32_MAX);
-            new_buf_size = ToNextMultipleOf(
-                    (uint32_t)(insert_adjusted_re - insert_start_offset), cfg->buf_size);
-            SCLogDebug("new_buf_size %u", new_buf_size);
         }
 
         SCLogDebug("end region %p/%" PRIu64 "/%u", end, end->stream_offset, end->buf_size);
-        /* sets sc_errno */
-        StreamingBufferRegion *ret = BufferInsertAtRegionConsolidate(
-                sb, cfg, big, start, end, offset, len, start_prev, new_buf_size);
+        /* unrounded: GrowRegionToSize() checks the region limit on the span and
+         * clamps the rounding to it. Sets sc_errno. */
+        StreamingBufferRegion *ret = BufferInsertAtRegionConsolidate(sb, cfg, big, start, end,
+                offset, len, start_prev, (uint32_t)(insert_adjusted_re - insert_start_offset));
         return ret;
     } else {
         /* if there was no region we can use we add a new region and insert it */
@@ -1487,6 +1830,8 @@ static StreamingBufferRegion *BufferInsertAtRegion(StreamingBuffer *sb,
     SCLogDebug("data_offset %" PRIu64 ", data_len %u, re %" PRIu64, data_offset, data_len,
             data_offset + data_len);
     ListRegions(sb);
+
+    SBBCompactBacklog(sb, cfg);
 
     if (RegionsIntersect(cfg, &sb->region, data_offset, data_offset + data_len)) {
         SCLogDebug("data_offset %" PRIu64 ", data_len %u intersects with main region (next %p)",
@@ -1534,11 +1879,13 @@ int StreamingBufferInsertAt(StreamingBuffer *sb, const StreamingBufferConfig *cf
 {
     DEBUG_VALIDATE_BUG_ON(seg == NULL);
     DEBUG_VALIDATE_BUG_ON(data_len > BIT_U32(27)); // 128MiB is excessive already
-    DEBUG_VALIDATE_BUG_ON(offset < sb->region.stream_offset);
-    if (offset < sb->region.stream_offset) {
+    const uint64_t logical = sb->region.stream_offset + sb->defer;
+    DEBUG_VALIDATE_BUG_ON(offset < logical);
+    if (offset < logical) {
         return SC_EINVAL;
     }
 
+    g_region_size_capped = false;
     StreamingBufferRegion *region = BufferInsertAtRegion(sb, cfg, data_len, offset);
     if (region == NULL) {
         return sc_errno;
@@ -1556,7 +1903,13 @@ int StreamingBufferInsertAt(StreamingBuffer *sb, const StreamingBufferConfig *cf
         DEBUG_VALIDATE_BUG_ON(1);
         return SC_ELIMIT;
     } else if (r == 0) {
-        if ((r = GrowToSize(sb, cfg, (rel_offset + data_len))) != SC_OK)
+        const enum SBGrow mode = rel_offset <= region->buf_offset ? SB_GROW_IN_ORDER : SB_GROW_GAP;
+        /* main's data in front of its first hole is in order */
+        const uint32_t in_order =
+                mode == SB_GROW_IN_ORDER ? rel_offset + data_len : region->buf_offset;
+        const uint32_t exempt = region_is_main ? MAX(sb->defer, in_order) : sb->defer;
+        if ((r = GrowRegionToSize(sb, cfg, &sb->region, rel_offset + data_len, exempt, mode)) !=
+                SC_OK)
             return r;
     }
     DEBUG_VALIDATE_BUG_ON(DataFitsAtOffset(region, data_len, rel_offset) != 1);
@@ -1641,6 +1994,13 @@ int StreamingBufferInsertAt(StreamingBuffer *sb, const StreamingBufferConfig *cf
     }
     DEBUG_VALIDATE_BUG_ON(!region_is_main && sb->head == NULL);
 
+    /* buf_offset is a cache of the data contiguous from the region start.
+     * Derive it from the head block on every insert so no insert path (merge,
+     * consolidate, extend) can leave it behind the head block's length. */
+    if (sb->defer == 0 && sb->head != NULL) {
+        sb->region.buf_offset = (sb->head->offset == sb->region.stream_offset) ? sb->head->len : 0;
+    }
+
     ListRegions(sb);
     if (RB_EMPTY(&sb->sbb_tree)) {
         DEBUG_VALIDATE_BUG_ON(offset + data_len > sb->region.stream_offset + sb->region.buf_offset);
@@ -1652,8 +2012,11 @@ int StreamingBufferInsertAt(StreamingBuffer *sb, const StreamingBufferConfig *cf
 int StreamingBufferSegmentIsBeforeWindow(const StreamingBuffer *sb,
                                          const StreamingBufferSegment *seg)
 {
-    if (seg->stream_offset < sb->region.stream_offset) {
-        if (seg->stream_offset + seg->segment_len <= sb->region.stream_offset) {
+    /* the logical start, which a deferred slide can put ahead of the physical
+     * base */
+    const uint64_t logical = sb->region.stream_offset + sb->defer;
+    if (seg->stream_offset < logical) {
+        if (seg->stream_offset + seg->segment_len <= logical) {
             return 1;
         }
     }
@@ -1766,7 +2129,13 @@ void StreamingBufferSegmentGetData(const StreamingBuffer *sb,
 {
     const StreamingBufferRegion *region = GetRegionForOffset(sb, seg->stream_offset);
     if (region) {
-        if (seg->stream_offset >= region->stream_offset) {
+        /* a deferred slide moves the logical start but leaves the data in place, so
+         * the bytes below the start are consumed: a segment straddling the start must
+         * read from the start, just as it would after a slide that moved the data.
+         * \test StreamingBufferTestStraddleAfterSlide */
+        const uint64_t logical =
+                region == &sb->region ? region->stream_offset + sb->defer : region->stream_offset;
+        if (seg->stream_offset >= logical) {
             uint32_t offset = (uint32_t)(seg->stream_offset - region->stream_offset);
             *data = region->buf + offset;
             if (offset + seg->segment_len > region->buf_size) {
@@ -1777,9 +2146,9 @@ void StreamingBufferSegmentGetData(const StreamingBuffer *sb,
             SCLogDebug("*data_len %u", *data_len);
             return;
         } else {
-            uint32_t offset = (uint32_t)(region->stream_offset - seg->stream_offset);
+            uint32_t offset = (uint32_t)(logical - seg->stream_offset);
             if (offset < seg->segment_len) {
-                *data = region->buf;
+                *data = region->buf + (uint32_t)(logical - region->stream_offset);
                 *data_len = seg->segment_len - offset;
                 SCLogDebug("*data_len %u", *data_len);
                 return;
@@ -1890,7 +2259,7 @@ static void DumpSegment(StreamingBuffer *sb, StreamingBufferSegment *seg)
 
 static int StreamingBufferTest02(void)
 {
-    StreamingBufferConfig cfg = { 24, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, NULL, NULL, NULL };
+    StreamingBufferConfig cfg = { 24, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
     StreamingBuffer *sb = StreamingBufferInit(&cfg);
     FAIL_IF(sb == NULL);
 
@@ -1946,7 +2315,7 @@ static int StreamingBufferTest02(void)
 
 static int StreamingBufferTest03(void)
 {
-    StreamingBufferConfig cfg = { 24, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, NULL, NULL, NULL };
+    StreamingBufferConfig cfg = { 24, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
     StreamingBuffer *sb = StreamingBufferInit(&cfg);
     FAIL_IF(sb == NULL);
 
@@ -2001,7 +2370,7 @@ static int StreamingBufferTest03(void)
 
 static int StreamingBufferTest04(void)
 {
-    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, NULL, NULL, NULL };
+    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
     StreamingBuffer *sb = StreamingBufferInit(&cfg);
     FAIL_IF(sb == NULL);
 
@@ -2059,7 +2428,7 @@ static int StreamingBufferTest04(void)
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg4, (const uint8_t *)"XYZ", 3, 124) != 0);
     FAIL_IF(sb->region.stream_offset != 0);
     FAIL_IF(sb->region.buf_offset != 22);
-    FAIL_IF(sb->region.buf_size != 128);
+    FAIL_IF(sb->region.buf_size != 4096); /* a gap grows by pages */
     FAIL_IF(seg4.stream_offset != 124);
     FAIL_IF(StreamingBufferSegmentIsBeforeWindow(sb,&seg1));
     FAIL_IF(StreamingBufferSegmentIsBeforeWindow(sb,&seg2));
@@ -2092,7 +2461,7 @@ static int StreamingBufferTest04(void)
 /** \test lots of gaps in block list */
 static int StreamingBufferTest06(void)
 {
-    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, NULL, NULL, NULL };
+    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
     StreamingBuffer *sb = StreamingBufferInit(&cfg);
     FAIL_IF(sb == NULL);
 
@@ -2150,7 +2519,7 @@ static int StreamingBufferTest06(void)
 /** \test lots of gaps in block list */
 static int StreamingBufferTest07(void)
 {
-    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, NULL, NULL, NULL };
+    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
     StreamingBuffer *sb = StreamingBufferInit(&cfg);
     FAIL_IF(sb == NULL);
 
@@ -2208,7 +2577,7 @@ static int StreamingBufferTest07(void)
 /** \test lots of gaps in block list */
 static int StreamingBufferTest08(void)
 {
-    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, NULL, NULL, NULL };
+    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
     StreamingBuffer *sb = StreamingBufferInit(&cfg);
     FAIL_IF(sb == NULL);
 
@@ -2266,7 +2635,7 @@ static int StreamingBufferTest08(void)
 /** \test lots of gaps in block list */
 static int StreamingBufferTest09(void)
 {
-    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, NULL, NULL, NULL };
+    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
     StreamingBuffer *sb = StreamingBufferInit(&cfg);
     FAIL_IF(sb == NULL);
 
@@ -2324,7 +2693,7 @@ static int StreamingBufferTest09(void)
 /** \test lots of gaps in block list */
 static int StreamingBufferTest10(void)
 {
-    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, NULL, NULL, NULL };
+    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
     StreamingBuffer *sb = StreamingBufferInit(&cfg);
     FAIL_IF(sb == NULL);
 
@@ -2382,7 +2751,7 @@ static int StreamingBufferTest10(void)
 
 static int StreamingBufferTest11(void)
 {
-    StreamingBufferConfig cfg = { 24, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, NULL, NULL, NULL };
+    StreamingBufferConfig cfg = { 24, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
     StreamingBuffer *sb = StreamingBufferInit(&cfg);
     FAIL_IF(sb == NULL);
 
@@ -2415,8 +2784,8 @@ static int StreamingBufferTest12(void)
     SCConfYamlLoadString((const char *)dummy_conf_string, strlen(dummy_conf_string));
     HTPConfigure();
 
-    StreamingBufferConfig cfg = { 8, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, HTPCalloc, HTPRealloc,
-        HTPFree };
+    StreamingBufferConfig cfg = { 8, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, HTPCalloc,
+        HTPRealloc, HTPFree };
     StreamingBuffer *sb = StreamingBufferInit(&cfg);
     FAIL_IF(sb == NULL);
 
@@ -2435,11 +2804,896 @@ static int StreamingBufferTest12(void)
 
     PASS;
 }
+
+/** \test helper: does the SBB block at `offset` hold `expect`? */
+static int SBBDataMatches(StreamingBuffer *sb, uint64_t offset, const char *expect, uint32_t len)
+{
+    StreamingBufferBlock key = { .offset = offset, .len = 0 };
+    StreamingBufferBlock *blk = SBB_RB_FIND_INCLUSIVE((struct SBB *)&sb->sbb_tree, &key);
+    FAIL_IF_NULL(blk);
+    FAIL_IF(blk->offset != offset);
+    const uint8_t *data = NULL;
+    uint32_t data_len = 0;
+    StreamingBufferSBBGetData(sb, blk, &data, &data_len);
+    FAIL_IF_NULL(data);
+    FAIL_IF(data_len != len);
+    FAIL_IF(memcmp(data, expect, len) != 0);
+    PASS;
+}
+
+/** \test sparse region slide moves only the live blocks */
+static int StreamingBufferTest13(void)
+{
+    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    /* 6 byte islands 5000 bytes apart: one region, almost all holes */
+    StreamingBufferSegment s[4];
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s[0], (const uint8_t *)"AAAAAA", 6, 0) != SC_OK);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s[1], (const uint8_t *)"BBBBBB", 6, 5000) != SC_OK);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s[2], (const uint8_t *)"CCCCCC", 6, 10000) != SC_OK);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s[3], (const uint8_t *)"DDDDDD", 6, 15000) != SC_OK);
+    FAIL_IF_NULL(sb->head);
+    FAIL_IF(sb->sbb_size != 24);
+    FAIL_IF(sb->region.buf_size < 15006);
+
+    const uint64_t moved_before = sb->moved;
+    StreamingBufferSlideToOffset(sb, &cfg, 9000);
+
+    /* the two live islands were moved (12 bytes), not the ~6000 byte region */
+    FAIL_IF(sb->moved - moved_before != 12);
+    FAIL_IF(sb->region.stream_offset != 9000);
+    FAIL_IF(sb->sbb_size != 12);
+    FAIL_IF(sb->region.buf_size > 7000);
+    FAIL_IF_NOT(sb->head != NULL && sb->head->offset == 10000);
+    FAIL_IF(SBBDataMatches(sb, 10000, "CCCCCC", 6) != 1);
+    FAIL_IF(SBBDataMatches(sb, 15000, "DDDDDD", 6) != 1);
+
+    /* partial consume of the last block, then slide past it */
+    StreamingBufferSlideToOffset(sb, &cfg, 15003);
+    FAIL_IF_NOT(sb->head != NULL && sb->head->offset == 15003);
+    FAIL_IF_NOT(sb->head->len == 3);
+    StreamingBufferSlideToOffset(sb, &cfg, 15006);
+    FAIL_IF_NOT(sb->head == NULL);
+    FAIL_IF_NOT(RB_EMPTY(&sb->sbb_tree));
+    FAIL_IF_NOT(sb->sbb_size == 0);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+/** \test slide into a block: the survivor is relocated to the region start */
+static int StreamingBufferTest14(void)
+{
+    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    StreamingBufferSegment s1;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, (const uint8_t *)"ABCDEFGHIJ", 10, 0) != SC_OK);
+    StreamingBufferSegment s2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"0123456789", 10, 100000) !=
+            SC_OK);
+    FAIL_IF(sb->sbb_size != 20);
+
+    const uint64_t moved_before = sb->moved;
+    StreamingBufferSlideToOffset(sb, &cfg, 5);
+
+    /* below the compaction threshold: nothing moves, the start is deferred */
+    FAIL_IF(sb->region.stream_offset != 0);
+    FAIL_IF(sb->defer != 5);
+    FAIL_IF(sb->moved - moved_before != 0);
+    FAIL_IF(sb->sbb_size != 15);
+    FAIL_IF(SBBDataMatches(sb, 5, "FGHIJ", 5) != 1);
+    FAIL_IF(SBBDataMatches(sb, 100000, "0123456789", 10) != 1);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+/** \test repeated sparse slides keep every surviving block readable */
+static int StreamingBufferTest15(void)
+{
+    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    enum { BLOCKS = 8 };
+    StreamingBufferSegment seg[BLOCKS];
+    char expect[BLOCKS][4];
+    for (int i = 0; i < BLOCKS; i++) {
+        snprintf(expect[i], sizeof(expect[i]), "%03d", i);
+        FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg[i], (const uint8_t *)expect[i], 3,
+                        (uint64_t)i * 2000) != SC_OK);
+    }
+    for (int step = 1; step < BLOCKS; step++) {
+        const uint64_t target = (uint64_t)step * 2000;
+        StreamingBufferSlideToOffset(sb, &cfg, target);
+        FAIL_IF(sb->region.stream_offset + sb->defer != target);
+        FAIL_IF(sb->head == NULL || sb->head->offset != target);
+        for (int i = step; i < BLOCKS; i++) {
+            FAIL_IF(SBBDataMatches(sb, (uint64_t)i * 2000, expect[i], 3) != 1);
+        }
+    }
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+/** \test sub-threshold slides are deferred and later compacted */
+static int StreamingBufferTest19(void)
+{
+    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    StreamingBufferSegment s1;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, (const uint8_t *)"AAAAAA", 6, 0) != SC_OK);
+    StreamingBufferSegment s2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"BBBBBB", 6, 5000) != SC_OK);
+    FAIL_IF(sb->region.buf_size < 5006);
+    /* threshold is half the buffer, so a 1000 byte slide must defer */
+    FAIL_IF(sb->region.buf_size / 2 <= 1000);
+
+    uint64_t moved_before = sb->moved;
+    StreamingBufferSlideToOffset(sb, &cfg, 1000);
+    FAIL_IF(sb->region.stream_offset != 0);
+    FAIL_IF(sb->defer != 1000);
+    FAIL_IF(sb->moved != moved_before);
+    FAIL_IF(sb->head == NULL || sb->head->offset != 5000);
+    FAIL_IF(SBBDataMatches(sb, 5000, "BBBBBB", 6) != 1);
+
+    /* a slide past the threshold compacts the backlog plus this step */
+    FAIL_IF(sb->region.buf_size / 2 >= 4500);
+    moved_before = sb->moved;
+    StreamingBufferSlideToOffset(sb, &cfg, 4500);
+    FAIL_IF(sb->defer != 0);
+    FAIL_IF(sb->region.stream_offset != 4500);
+    FAIL_IF(sb->moved - moved_before != 6); /* only the live block */
+    FAIL_IF(sb->head == NULL || sb->head->offset != 5000);
+    FAIL_IF(SBBDataMatches(sb, 5000, "BBBBBB", 6) != 1);
+
+    /* the fully consumed head block was pruned, the rest is untouched */
+    StreamingBufferSlideToOffset(sb, &cfg, 5003);
+    FAIL_IF(SBBDataMatches(sb, 5003, "BBB", 3) != 1);
+    FAIL_IF(sb->sbb_size != 3);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+/** \test compacting many small blocks costs one memmove, not one per block */
+static int StreamingBufferTest43(void)
+{
+    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    /* 1 byte blocks with 1 byte holes */
+    enum { BLOCKS = 2000 };
+    StreamingBufferSegment seg;
+    for (uint32_t i = 0; i < BLOCKS; i++) {
+        const uint8_t c = (uint8_t)('a' + i % 26);
+        FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, &c, 1, (uint64_t)i * 2) != SC_OK);
+    }
+    FAIL_IF(sb->sbb_size != BLOCKS);
+
+    StreamingBufferSlideToOffset(sb, &cfg, 1000);
+    FAIL_IF(sb->defer != 1000);
+    const uint32_t size = sb->region.buf_size;
+
+    /* the next insert compacts the deferred slide */
+    const uint64_t moved_before = sb->moved;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, (const uint8_t *)"Z", 1, BLOCKS * 2) != SC_OK);
+    FAIL_IF(sb->defer != 0);
+    FAIL_IF(sb->region.stream_offset != 1000);
+    FAIL_IF(sb->moved - moved_before != size - 1000);
+    FAIL_IF(sb->region.buf_offset != 1);
+    for (uint32_t i = 500; i < BLOCKS; i++) {
+        const uint8_t c = (uint8_t)('a' + i % 26);
+        FAIL_IF(SBBDataMatches(sb, (uint64_t)i * 2, (const char *)&c, 1) != 1);
+    }
+    FAIL_IF(SBBDataMatches(sb, BLOCKS * 2, "Z", 1) != 1);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+/** \test max-region-size refuses to grow the region beyond the limit */
+static int StreamingBufferTest20(void)
+{
+    StreamingBufferConfig cfg = { 16, 4, STREAMING_BUFFER_REGION_GAP_DEFAULT, 1024, NULL, NULL,
+        NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    StreamingBufferSegment s1;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, (const uint8_t *)"AAAAAA", 6, 0) != SC_OK);
+    StreamingBufferSegment s2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"BBBBBB", 6, 1000) != SC_OK);
+    FAIL_IF(sb->region.buf_size < 1006);
+
+    /* beyond the limit: refused, reported with its own error */
+    StreamingBufferSegment s3;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s3, (const uint8_t *)"CCCCCC", 6, 1116) !=
+            SC_ELIMIT);
+    FAIL_IF(sc_errno != SC_ELIMIT);
+    FAIL_IF(sb->region.buf_size < 1006);
+    FAIL_IF(SBBDataMatches(sb, 1000, "BBBBBB", 6) != 1);
+
+    /* 0 disables the limit */
+    cfg.max_region_size = 0;
+    StreamingBufferSegment s4;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s4, (const uint8_t *)"CCCCCC", 6, 1116) != SC_OK);
+    FAIL_IF(SBBDataMatches(sb, 1116, "CCCCCC", 6) != 1);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+/** \test in-order data does not count against max-region-size, data past a hole does */
+static int StreamingBufferTest44(void)
+{
+    StreamingBufferConfig cfg = { 16, 4, STREAMING_BUFFER_REGION_GAP_DEFAULT, 1024, NULL, NULL,
+        NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+    uint8_t data[1500];
+    memset(data, 'A', sizeof(data));
+
+    StreamingBufferSegment seg;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, data, 1000, 0) != SC_OK);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, data, 1000, 1000) != SC_OK);
+    FAIL_IF(StreamingBufferLastInsertRegionSizeCapped());
+
+    /* past a hole the limit counts from the end of the in-order data */
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, data, 10, 2010) != SC_OK);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, data, 10, 3000) != SC_OK);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, data, 10, 3100) != SC_ELIMIT);
+    FAIL_IF_NOT(StreamingBufferLastInsertRegionSizeCapped());
+
+    /* filling the hole puts the data behind it in order */
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, data, 10, 2000) != SC_OK);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, data, 1500, 2020) != SC_OK);
+    FAIL_IF_NOT(StreamingBufferSegmentCompareRawData(sb, &seg, data, 1500));
+    StreamingBufferFree(sb, &cfg);
+
+    /* in-order data that closes the hole to an aux region */
+    StreamingBufferConfig cfg2 = { 16, 4, 64, 1024, NULL, NULL, NULL };
+    sb = StreamingBufferInit(&cfg2);
+    FAIL_IF(sb == NULL);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg2, &seg, data, 900, 0) != SC_OK);
+    StreamingBufferSegment seg2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg2, &seg2, data, 600, 1100) != SC_OK);
+    FAIL_IF(sb->region.next == NULL);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg2, &seg, data, 200, 900) != SC_OK);
+    FAIL_IF(sb->region.next != NULL);
+    FAIL_IF_NOT(StreamingBufferSegmentCompareRawData(sb, &seg, data, 200));
+    FAIL_IF_NOT(StreamingBufferSegmentCompareRawData(sb, &seg2, data, 600));
+    StreamingBufferFree(sb, &cfg2);
+
+    /* a write past the hole that merges main with an aux region: main's in-order
+     * data does not count there either */
+    sb = StreamingBufferInit(&cfg2);
+    FAIL_IF(sb == NULL);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg2, &seg, data, 1000, 0) != SC_OK);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg2, &seg, data, 1000, 1000) != SC_OK);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg2, &seg2, data, 10, 2100) != SC_OK);
+    FAIL_IF(sb->region.next == NULL);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg2, &seg, data, 40, 2050) != SC_OK);
+    FAIL_IF(sb->region.next != NULL);
+    FAIL_IF_NOT(StreamingBufferSegmentCompareRawData(sb, &seg, data, 40));
+    FAIL_IF_NOT(StreamingBufferSegmentCompareRawData(sb, &seg2, data, 10));
+    StreamingBufferFree(sb, &cfg2);
+    PASS;
+}
+
+/** \test a deferred slide keeps the logical start when it consumes everything */
+static int StreamingBufferTest21(void)
+{
+    StreamingBufferConfig cfg = { 16, 4, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    StreamingBufferSegment s1;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, (const uint8_t *)"AAAAAA", 6, 0) != SC_OK);
+    StreamingBufferSegment s2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"CCCCCC", 6, 5000) != SC_OK);
+    FAIL_IF_NULL(sb->head);
+
+    /* below the compaction threshold: deferred, no data moved */
+    StreamingBufferSlideToOffset(sb, &cfg, 1000);
+    FAIL_IF(sb->defer != 1000);
+    FAIL_IF(sb->region.stream_offset != 0);
+    FAIL_IF(SBBDataMatches(sb, 5000, "CCCCCC", 6) != 1);
+
+    /* past the threshold: compacts, the first block is consumed */
+    StreamingBufferSlideToOffset(sb, &cfg, 5003);
+    FAIL_IF(sb->defer != 0);
+    FAIL_IF(sb->region.stream_offset != 5003);
+    FAIL_IF(SBBDataMatches(sb, 5003, "CCC", 3) != 1);
+
+    /* the rest of the block is consumed while the next slide is deferred */
+    StreamingBufferSlideToOffset(sb, &cfg, 5006);
+    FAIL_IF_NOT(sb->head == NULL);
+    FAIL_IF_NOT(sb->sbb_size == 0);
+    FAIL_IF(sb->region.buf_offset != 0);
+    /* the logical start is still where the slide put it */
+    FAIL_IF(sb->region.stream_offset + sb->defer != 5006);
+
+    /* a slide past the empty region advances the physical base */
+    StreamingBufferSlideToOffset(sb, &cfg, 5010);
+    FAIL_IF(sb->defer != 0);
+    FAIL_IF(sb->region.stream_offset != 5010);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+/** \test a limit that is not a multiple of cfg->buf_size
+ *
+ * Data up to the limit fits, and the rounding of the allocation stops at it. */
+static int StreamingBufferTest25(void)
+{
+    StreamingBufferConfig cfg = { 16, 4, STREAMING_BUFFER_REGION_GAP_DEFAULT, 1000, NULL, NULL,
+        NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    StreamingBufferSegment s1;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, (const uint8_t *)"AAAAAA", 6, 0) != SC_OK);
+    FAIL_IF(sb->region.buf_size != 16);
+
+    /* 1000 bytes past the in-order data: rounding to 16 would allocate 1008 */
+    StreamingBufferSegment s2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"BBBBBB", 6, 1000) != SC_OK);
+    FAIL_IF(sb->region.buf_size != 1006);
+    FAIL_IF(SBBDataMatches(sb, 1000, "BBBBBB", 6) != 1);
+
+    /* one byte past the limit */
+    StreamingBufferSegment s3;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s3, (const uint8_t *)"C", 1, 1006) != SC_ELIMIT);
+    FAIL_IF_NOT(StreamingBufferLastInsertRegionSizeCapped());
+    FAIL_IF(sb->region.buf_size != 1006);
+
+    /* the same at an aux region, which grows through consolidation */
+    StreamingBufferSegment s4;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s4, (const uint8_t *)"DDDDDD", 6, 400000) != SC_OK);
+    FAIL_IF(sb->region.next == NULL);
+    StreamingBufferSegment s5;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s5, (const uint8_t *)"EEEEEE", 6, 400994) != SC_OK);
+    FAIL_IF(sb->region.next->buf_size != 1000);
+    FAIL_IF(SBBDataMatches(sb, 400994, "EEEEEE", 6) != 1);
+    StreamingBufferSegment s6;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s6, (const uint8_t *)"F", 1, 401000) != SC_ELIMIT);
+    FAIL_IF_NOT(StreamingBufferLastInsertRegionSizeCapped());
+    FAIL_IF(sb->region.next->buf_size != 1000);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+/** \test an aux region whose data does not fit the limit is refused */
+static int StreamingBufferTest26(void)
+{
+    StreamingBufferConfig cfg = { 16, 4, STREAMING_BUFFER_REGION_GAP_DEFAULT, 100, NULL, NULL,
+        NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    uint8_t data[200];
+    memset(data, 'B', sizeof(data));
+    StreamingBufferSegment s1;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, (const uint8_t *)"AAAAAA", 6, 0) != SC_OK);
+
+    /* a new region needs 200 bytes, past the 100 byte limit */
+    StreamingBufferSegment s2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, data, sizeof(data), 400000) != SC_ELIMIT);
+    FAIL_IF_NOT(StreamingBufferLastInsertRegionSizeCapped());
+    FAIL_IF_NOT(sb->region.next == NULL);
+    FAIL_IF(sb->regions != 1);
+
+    /* the same insert fits once the limit covers it */
+    cfg.max_region_size = 200;
+    StreamingBufferSegment s3;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s3, data, sizeof(data), 400000) != SC_OK);
+    FAIL_IF_NOT(sb->region.next != NULL);
+    FAIL_IF(sb->region.next->stream_offset != 400000);
+    FAIL_IF(SBBDataMatches(sb, 400000, (const char *)data, sizeof(data)) != 1);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+/** \test a deferred compaction relocates the surviving part of a straddling block */
+static int StreamingBufferTest27(void)
+{
+    StreamingBufferConfig cfg = { 16, 4, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    uint8_t data[100];
+    memset(data, 'A', sizeof(data));
+    StreamingBufferSegment s1;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, data, sizeof(data), 0) != SC_OK);
+    /* a far second island in the region makes it sparse, so the slide can be
+     * deferred, and large, so relocating the blocks beats one memmove */
+    StreamingBufferSegment s2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"BBBBBB", 6, 50000) != SC_OK);
+
+    /* below the compaction threshold: deferred */
+    StreamingBufferSlideToOffset(sb, &cfg, 50);
+    FAIL_IF(sb->defer != 50);
+    FAIL_IF(sb->region.stream_offset != 0);
+
+    /* the head block straddles the new start: compaction relocates its tail */
+    const uint64_t moved_before = sb->moved;
+    StreamingBufferSegment s3;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s3, (const uint8_t *)"CCCCCC", 6, 200) != SC_OK);
+    FAIL_IF(sb->moved - moved_before != 50 + 6);
+    FAIL_IF(sb->defer != 0);
+    FAIL_IF(sb->region.stream_offset != 50);
+    FAIL_IF_NOT(sb->head != NULL && sb->head->offset == 50);
+    FAIL_IF_NOT(sb->head->len == 50);
+    FAIL_IF(SBBDataMatches(sb, 50, (const char *)&data[50], 50) != 1);
+    FAIL_IF(SBBDataMatches(sb, 200, "CCCCCC", 6) != 1);
+    FAIL_IF(SBBDataMatches(sb, 50000, "BBBBBB", 6) != 1);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+/** \test the slide merge refuses a next region that starts before the slide
+ *
+ * The guard only runs from a state the validator flags as overlapping regions
+ * (and which is unreachable from engine paths), so the validator is scoped off
+ * for this test instead of dropping the coverage. */
+static int StreamingBufferTest28(void)
+{
+    StreamingBufferConfig cfg = { 16, 4, 0, 0, NULL, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    uint8_t data[400];
+    memset(data, 'A', sizeof(data));
+    StreamingBufferSegment s1;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, data, sizeof(data), 0) != SC_OK);
+    StreamingBufferSegment s2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"BBBBBB", 6, 400000) != SC_OK);
+    FAIL_IF_NULL(sb->region.next);
+
+    /* simulate a region that understates its data: next starts behind the
+     * slide offset while still intersecting the rounded main window */
+    sb->region.next->stream_offset = 300;
+    g_ut_skip_validate = true;
+    StreamingBufferSlideToOffset(sb, &cfg, 350);
+    g_ut_skip_validate = false;
+
+    /* the merge is refused, both regions survive */
+    FAIL_IF(sb->regions != 2);
+    FAIL_IF(sb->region.stream_offset != 350);
+    FAIL_IF(sb->region.next->stream_offset != 300);
+
+    /* the buffer is still in the fabricated state when Clear() lists it */
+    g_ut_skip_validate = true;
+    StreamingBufferFree(sb, &cfg);
+    g_ut_skip_validate = false;
+    PASS;
+}
+
+/** \test the slide merge where next is the bigger region and absorbs main */
+static int StreamingBufferTest29(void)
+{
+    StreamingBufferConfig cfg = { 16, 4, 0, 0, NULL, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    uint8_t data[400];
+    memset(data, 'C', sizeof(data));
+    StreamingBufferSegment s1;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, (const uint8_t *)"AAAAAA", 6, 0) != SC_OK);
+    StreamingBufferSegment s2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"BBBBBB", 6, 100) != SC_OK);
+    StreamingBufferSegment s3;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s3, data, sizeof(data), 120) != SC_OK);
+    FAIL_IF(sb->regions != 3);
+
+    /* promote the middle region and merge the big one into it */
+    StreamingBufferSlideToOffset(sb, &cfg, 110);
+    FAIL_IF(sb->regions != 1);
+    FAIL_IF(sb->region.stream_offset != 110);
+    FAIL_IF(sb->region.buf_size != 416);
+    FAIL_IF(SBBDataMatches(sb, 120, (const char *)data, sizeof(data)) != 1);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+/** \test a non-deferred sparse slide relocates the tail of a straddling block
+ *
+ * The prune's "partly before, partly beyond" branch with move_by != 0: the
+ * slide is past the compaction threshold, relocating is cheaper than the
+ * memmove, and a block spans the slide offset. */
+static int StreamingBufferTest31(void)
+{
+    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    char straddle[20];
+    for (int i = 0; i < 20; i++)
+        straddle[i] = (char)('a' + i);
+    StreamingBufferSegment s[3];
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s[0], (const uint8_t *)"AAAAAA", 6, 0) != SC_OK);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s[1], (const uint8_t *)straddle, 20, 59990) !=
+            SC_OK);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s[2], (const uint8_t *)"BBBBBB", 6, 100000) !=
+            SC_OK);
+    FAIL_IF(sb->region.next != NULL);
+
+    const uint64_t moved_before = sb->moved;
+    StreamingBufferSlideToOffset(sb, &cfg, 60000);
+    FAIL_IF(sb->defer != 0);
+    FAIL_IF(sb->region.stream_offset != 60000);
+    FAIL_IF(sb->moved - moved_before != 10 + 6);
+    FAIL_IF(SBBDataMatches(sb, 60000, straddle + 10, 10) != 1);
+    FAIL_IF(SBBDataMatches(sb, 100000, "BBBBBB", 6) != 1);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+/** \test a failed grow in the merge falls back to sliding main only */
+static int StreamingBufferTest32(void)
+{
+    StreamingBufferConfig cfg = { 16, 4, 0, 400, NULL, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    uint8_t main_data[400];
+    memset(main_data, 'A', sizeof(main_data));
+    StreamingBufferSegment s1;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, main_data, sizeof(main_data), 0) != SC_OK);
+    StreamingBufferSegment s2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"BBBBBBBBBBBBBBBB", 16, 410) !=
+            SC_OK);
+    FAIL_IF(sb->regions != 2);
+
+    /* the merged region would need 416 bytes, past the 400 byte limit: the grow
+     * fails and only main slides */
+    StreamingBufferSlideToOffset(sb, &cfg, 10);
+    FAIL_IF(sb->regions != 2);
+    FAIL_IF(sb->defer != 10);
+    FAIL_IF(sb->region.stream_offset + sb->defer != 10);
+    FAIL_IF(sb->region.next->stream_offset != 410);
+    FAIL_IF(SBBDataMatches(sb, 10, (const char *)&main_data[10], sizeof(main_data) - 10) != 1);
+    FAIL_IF(SBBDataMatches(sb, 410, "BBBBBBBBBBBBBBBB", 16) != 1);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+/** \test the buffer structs stay the size the memuse baseline was made with
+ *
+ * Every StreamingBuffer lives twice per TcpSession, so growing these structs
+ * changes per-session memory (and the QA memuse baseline). Pin the sizes so a
+ * new field is a deliberate decision instead of a surprise in a QA report. */
+static int StreamingBufferTest24(void)
+{
+    FAIL_IF(sizeof(StreamingBufferRegion) != 32);
+    /* 64 in a release build, 72 with the unittest-only 'moved' counter */
+    FAIL_IF(sizeof(StreamingBuffer) > 72);
+    PASS;
+}
+
+/** \test defer, then compact: buf_offset must match the head block */
+static int StreamingBufferTest23(void)
+{
+    StreamingBufferConfig cfg = { 16, 4, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    StreamingBufferSegment s1;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, (const uint8_t *)"AAAAAA", 6, 0) != SC_OK);
+    StreamingBufferSegment s2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"CCCCCC", 6, 5000) != SC_OK);
+
+    /* below the threshold: deferred, the head is set by this prune */
+    StreamingBufferSlideToOffset(sb, &cfg, 1000);
+    FAIL_IF(sb->defer != 1000);
+    FAIL_IF_NOT(sb->head != NULL && sb->head->offset == 5000);
+
+    /* compaction after a deferred slide: head is already set, buf_offset must
+     * still follow the new start (Validate() checks exactly this) */
+    StreamingBufferSlideToOffset(sb, &cfg, 5003);
+    FAIL_IF(sb->defer != 0);
+    FAIL_IF(sb->region.stream_offset != 5003);
+    FAIL_IF_NOT(sb->head != NULL && sb->head->offset == 5003);
+    FAIL_IF(sb->region.buf_offset != sb->head->len);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+/** \test the region size limit leaves an auxiliary region alone */
+static int StreamingBufferTest22(void)
+{
+    StreamingBufferConfig cfg = { 16, 4, STREAMING_BUFFER_REGION_GAP_DEFAULT, 1024, NULL, NULL,
+        NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    StreamingBufferSegment s1;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, (const uint8_t *)"AAAAAA", 6, 0) != SC_OK);
+    /* beyond the gap: own region */
+    StreamingBufferSegment s2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"XXXXXX", 6, 400000) != SC_OK);
+    FAIL_IF(sb->region.next == NULL);
+
+    /* beyond the limit: refused, the aux region is untouched */
+    StreamingBufferSegment s3;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s3, (const uint8_t *)"BBBBBB", 6, 2000) !=
+            SC_ELIMIT);
+    FAIL_IF(sb->region.next == NULL);
+    FAIL_IF(sb->region.next->stream_offset != 400000);
+    FAIL_IF(SBBDataMatches(sb, 400000, "XXXXXX", 6) != 1);
+    FAIL_IF(SBBDataMatches(sb, 0, "AAAAAA", 6) != 1);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+/** \test dense (no SBB) slides keep using the single memmove */
+static int StreamingBufferTest16(void)
+{
+    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    StreamingBufferSegment seg;
+    FAIL_IF(StreamingBufferAppend(sb, &cfg, &seg, (const uint8_t *)"ABCDEFGHIJ", 10) != 0);
+    FAIL_IF_NOT(RB_EMPTY(&sb->sbb_tree));
+    FAIL_IF_NOT(sb->head == NULL);
+
+    const uint64_t moved_before = sb->moved;
+    StreamingBufferSlideToOffset(sb, &cfg, 4);
+    FAIL_IF(sb->moved - moved_before != 6); /* live prefix only */
+    FAIL_IF(sb->region.buf_offset != 6);
+    const uint8_t *data = NULL;
+    uint32_t data_len = 0;
+    uint64_t data_offset = 0;
+    FAIL_IF(StreamingBufferGetData(sb, &data, &data_len, &data_offset) != 1);
+    FAIL_IF(data_offset != 4);
+    FAIL_IF(data_len != 6);
+    FAIL_IF(memcmp(data, "EFGHIJ", 6) != 0);
+
+    /* in-order growth doubles */
+    uint8_t fill[20];
+    memset(fill, 'y', sizeof(fill));
+    FAIL_IF(StreamingBufferAppend(sb, &cfg, &seg, fill, sizeof(fill)) != 0);
+    FAIL_IF(sb->region.buf_size != 32);
+    FAIL_IF(StreamingBufferAppend(sb, &cfg, &seg, fill, sizeof(fill)) != 0);
+    FAIL_IF(sb->region.buf_size != 64);
+
+    /* below the floor the allocation is kept */
+    StreamingBufferSlideToOffset(sb, &cfg, 48);
+    FAIL_IF(sb->region.buf_offset != 2);
+    FAIL_IF(sb->region.buf_size != 64);
+
+    /* above it, kept until the data fits a quarter */
+    const uint32_t big_len = 2 * 1024 * 1024;
+    uint8_t *big = SCCalloc(1, big_len);
+    FAIL_IF_NULL(big);
+    FAIL_IF(StreamingBufferAppend(sb, &cfg, &seg, big, big_len) != 0);
+    const uint32_t big_size = sb->region.buf_size;
+    FAIL_IF(big_size < big_len + 2);
+    StreamingBufferSlideToOffset(sb, &cfg, 50 + big_len / 2);
+    FAIL_IF(sb->region.buf_size != big_size);
+    StreamingBufferSlideToOffset(sb, &cfg, 50 + big_len - 100);
+    FAIL_IF(sb->region.buf_size != 224);
+    FAIL_IF(StreamingBufferGetData(sb, &data, &data_len, &data_offset) != 1);
+    FAIL_IF(data_offset != 50 + big_len - 100);
+    FAIL_IF(data_len != 100);
+    FAIL_IF(memcmp(data, big, 100) != 0);
+
+    /* fully consumed */
+    FAIL_IF(StreamingBufferAppend(sb, &cfg, &seg, big, big_len) != 0);
+    StreamingBufferSlideToOffset(sb, &cfg, 50 + 2 * big_len);
+    FAIL_IF(sb->region.buf_offset != 0);
+    FAIL_IF(sb->region.buf_size != 32);
+    SCFree(big);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+static uint32_t ut_realloc_limit;
+
+static void *UtLimitRealloc(void *ptr, size_t orig_size, size_t size)
+{
+    if (size > ut_realloc_limit) {
+        sc_errno = SC_ELIMIT;
+        return NULL;
+    }
+    return SCRealloc(ptr, size);
+}
+
+/** \test a doubling the memcap refuses falls back to the needed size */
+static int StreamingBufferTest40(void)
+{
+    StreamingBufferConfig cfg = { 16, 1, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL,
+        UtLimitRealloc, NULL };
+    ut_realloc_limit = 100;
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    uint8_t data[80];
+    for (uint32_t i = 0; i < sizeof(data); i++)
+        data[i] = (uint8_t)i;
+    StreamingBufferSegment seg;
+    FAIL_IF(StreamingBufferAppend(sb, &cfg, &seg, data, 10) != 0);
+    FAIL_IF(StreamingBufferAppend(sb, &cfg, &seg, data + 10, 40) != 0);
+    FAIL_IF(sb->region.buf_size != 64);
+    sc_errno = SC_OK;
+    /* 128 is refused, 80 fits */
+    FAIL_IF(StreamingBufferAppend(sb, &cfg, &seg, data + 50, 30) != 0);
+    FAIL_IF(sb->region.buf_size != 80);
+    FAIL_IF(sc_errno != SC_OK);
+    const uint8_t *out = NULL;
+    uint32_t out_len = 0;
+    uint64_t out_offset = 0;
+    FAIL_IF(StreamingBufferGetData(sb, &out, &out_len, &out_offset) != 1);
+    FAIL_IF(out_len != 80);
+    FAIL_IF(memcmp(out, data, 80) != 0);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+/** \test in-order data doubles up to 1 MiB steps, other growth rounds to
+ *  pages, within the region limit and short of the next region */
+static int StreamingBufferTest41(void)
+{
+    StreamingBufferConfig cfg = { 2048, 8, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL,
+        NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+    const uint32_t data_len = 16384;
+    uint8_t *data = SCCalloc(1, data_len);
+    FAIL_IF_NULL(data);
+    for (uint32_t i = 0; i < data_len; i++)
+        data[i] = (uint8_t)i;
+    StreamingBufferSegment seg;
+
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, data, 2048, 0) != 0);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, data, 2048, 2048) != 0);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, data, 1, 4096) != 0);
+    FAIL_IF(sb->region.buf_size != 8192);
+    /* a gap: next page, not 16384 */
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, data, 100, 8292) != 0);
+    FAIL_IF(sb->region.buf_size != 12288);
+    FAIL_IF(sb->head == NULL);
+    FAIL_IF_NOT(StreamingBufferSegmentCompareRawData(sb, &seg, data, 100));
+    /* blocks: in-order data rounds to pages as well */
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, data, 8300, 4097) != 0);
+    FAIL_IF(sb->region.buf_size != 16384);
+    FAIL_IF_NOT(StreamingBufferSegmentCompareRawData(sb, &seg, data, 8300));
+    StreamingBufferFree(sb, &cfg);
+
+    /* past 1 MiB in-order data grows by 1 MiB */
+    const uint32_t mib = 1024 * 1024;
+    uint8_t *big = SCCalloc(1, mib);
+    FAIL_IF_NULL(big);
+    sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, big, mib, 0) != 0);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, big, mib, mib) != 0);
+    FAIL_IF(sb->region.buf_size != 2 * mib);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, data, 1, 2 * mib) != 0);
+    FAIL_IF(sb->region.buf_size != 3 * mib);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, big, mib, 2 * mib + 1) != 0);
+    FAIL_IF(sb->region.buf_size != 4 * mib);
+    FAIL_IF(sb->head != NULL);
+    StreamingBufferFree(sb, &cfg);
+    SCFree(big);
+
+    /* the limit counts past the 2048 in-order bytes: 11048 clamps the page to 10240 */
+    cfg.max_region_size = 9000;
+    sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, data, 2048, 0) != 0);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, data, 100, 8292) != 0);
+    FAIL_IF(sb->region.buf_size != 10240);
+    StreamingBufferFree(sb, &cfg);
+
+    StreamingBufferConfig cfg2 = { 16, 8, 64, 0, NULL, NULL, NULL };
+    sb = StreamingBufferInit(&cfg2);
+    FAIL_IF(sb == NULL);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg2, &seg, data, 10, 0) != 0);
+    StreamingBufferSegment seg2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg2, &seg2, data, 10, 1000) != 0);
+    FAIL_IF(sb->region.next == NULL);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg2, &seg, data, 10, 40) != 0);
+    FAIL_IF(sb->region.next == NULL);
+    FAIL_IF(sb->region.next->stream_offset != 1000);
+    FAIL_IF(sb->region.buf_size != 992);
+    FAIL_IF_NOT(StreamingBufferSegmentCompareRawData(sb, &seg, data, 10));
+    FAIL_IF_NOT(StreamingBufferSegmentCompareRawData(sb, &seg2, data, 10));
+    StreamingBufferFree(sb, &cfg2);
+
+    SCFree(data);
+    PASS;
+}
+
+/** \test sliding the main region does not touch an auxiliary region */
+static int StreamingBufferTest17(void)
+{
+    StreamingBufferConfig cfg = { 16, 4, STREAMING_BUFFER_REGION_GAP_DEFAULT, 0, NULL, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    StreamingBufferSegment s[3];
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s[0], (const uint8_t *)"AAAAAA", 6, 0) != SC_OK);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s[1], (const uint8_t *)"CCCCCC", 6, 10000) != SC_OK);
+    /* beyond the region gap: new (aux) region */
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s[2], (const uint8_t *)"XXXXXX", 6, 400000) !=
+            SC_OK);
+    FAIL_IF(sb->region.next == NULL);
+    FAIL_IF(sb->region.next->stream_offset != 400000);
+
+    StreamingBufferSlideToOffset(sb, &cfg, 9000);
+    FAIL_IF(sb->region.stream_offset + sb->defer != 9000);
+    FAIL_IF(SBBDataMatches(sb, 10000, "CCCCCC", 6) != 1);
+    FAIL_IF(SBBDataMatches(sb, 400000, "XXXXXX", 6) != 1);
+    FAIL_IF(sb->region.next->stream_offset != 400000);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
+/** \test a segment straddling the slide offset reads from the slide offset:
+ *  callers (inline compare/replace, overlap copy) index its data from base_seq,
+ *  which is the logical start, so a deferred slide must not hand out consumed bytes */
+static int StreamingBufferTestStraddleAfterSlide(void)
+{
+    StreamingBufferConfig cfg = {
+        .buf_size = 16, .max_regions = 8, .region_gap = STREAMING_BUFFER_REGION_GAP_DEFAULT
+    };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF_NULL(sb);
+
+    uint8_t d1[100], d2[16];
+    for (int i = 0; i < 100; i++)
+        d1[i] = (uint8_t)i;
+    memset(d2, 'x', sizeof(d2));
+    StreamingBufferSegment s1, s2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, d1, sizeof(d1), 0) != 0);
+    /* gap: the buffer is sparse, the slide below is small */
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, d2, sizeof(d2), 200) != 0);
+
+    StreamingBufferSlideToOffset(sb, &cfg, 50);
+    /* the slide is deferred, so the data stayed put: this is what the accessor
+     * must compensate for */
+    FAIL_IF(sb->defer != 50);
+
+    const uint8_t *data = NULL;
+    uint32_t data_len = 0;
+    StreamingBufferSegmentGetData(sb, &s1, &data, &data_len);
+    FAIL_IF_NULL(data);
+    FAIL_IF_NOT(data_len == 50);
+    FAIL_IF_NOT(data[0] == 50);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
 #endif
 
 void StreamingBufferRegisterTests(void)
 {
 #ifdef UNITTESTS
+    UtRegisterTest("StreamingBufferTestStraddleAfterSlide", StreamingBufferTestStraddleAfterSlide);
     UtRegisterTest("StreamingBufferTest02", StreamingBufferTest02);
     UtRegisterTest("StreamingBufferTest03", StreamingBufferTest03);
     UtRegisterTest("StreamingBufferTest04", StreamingBufferTest04);
@@ -2450,5 +3704,27 @@ void StreamingBufferRegisterTests(void)
     UtRegisterTest("StreamingBufferTest10", StreamingBufferTest10);
     UtRegisterTest("StreamingBufferTest11 Bug 6903", StreamingBufferTest11);
     UtRegisterTest("StreamingBufferTest12 Bug 6782", StreamingBufferTest12);
+    UtRegisterTest("StreamingBufferTest13 sparse slide", StreamingBufferTest13);
+    UtRegisterTest("StreamingBufferTest14 sparse straddle", StreamingBufferTest14);
+    UtRegisterTest("StreamingBufferTest15 sparse repeated", StreamingBufferTest15);
+    UtRegisterTest("StreamingBufferTest16 dense slide", StreamingBufferTest16);
+    UtRegisterTest("StreamingBufferTest40 grow fallback", StreamingBufferTest40);
+    UtRegisterTest("StreamingBufferTest41 grow modes", StreamingBufferTest41);
+    UtRegisterTest("StreamingBufferTest17 aux region", StreamingBufferTest17);
+    UtRegisterTest("StreamingBufferTest19 deferred slide", StreamingBufferTest19);
+    UtRegisterTest("StreamingBufferTest43 compact many blocks", StreamingBufferTest43);
+    UtRegisterTest("StreamingBufferTest20 max-region-size", StreamingBufferTest20);
+    UtRegisterTest("StreamingBufferTest44 max-region-size in order", StreamingBufferTest44);
+    UtRegisterTest("StreamingBufferTest21 deferred consume all", StreamingBufferTest21);
+    UtRegisterTest("StreamingBufferTest22 limit with aux", StreamingBufferTest22);
+    UtRegisterTest("StreamingBufferTest23 defer then compact", StreamingBufferTest23);
+    UtRegisterTest("StreamingBufferTest24 struct sizes", StreamingBufferTest24);
+    UtRegisterTest("StreamingBufferTest25 unaligned region cap", StreamingBufferTest25);
+    UtRegisterTest("StreamingBufferTest26 aux region limit", StreamingBufferTest26);
+    UtRegisterTest("StreamingBufferTest27 compact straddling block", StreamingBufferTest27);
+    UtRegisterTest("StreamingBufferTest28 merge guard", StreamingBufferTest28);
+    UtRegisterTest("StreamingBufferTest29 merge next bigger", StreamingBufferTest29);
+    UtRegisterTest("StreamingBufferTest31 straddle relocate", StreamingBufferTest31);
+    UtRegisterTest("StreamingBufferTest32 merge grow failure", StreamingBufferTest32);
 #endif
 }

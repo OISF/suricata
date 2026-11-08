@@ -190,7 +190,8 @@ typedef struct TcpStream_ {
     struct TCPSACK sack_tree;       /**< red back tree of TCP SACK records. */
 } TcpStream;
 
-#define STREAM_BASE_OFFSET(stream)  ((stream)->sb.region.stream_offset)
+/* logical start: the physical base plus what a deferred slide has consumed */
+#define STREAM_BASE_OFFSET(stream)  ((stream)->sb.region.stream_offset + (stream)->sb.defer)
 #define STREAM_APP_PROGRESS(stream) (STREAM_BASE_OFFSET((stream)) + (stream)->app_progress_rel)
 #define STREAM_RAW_PROGRESS(stream) (STREAM_BASE_OFFSET((stream)) + (stream)->raw_progress_rel)
 #define STREAM_LOG_PROGRESS(stream) (STREAM_BASE_OFFSET((stream)) + (stream)->log_progress_rel)
@@ -259,6 +260,8 @@ enum TcpState {
 #define STREAMTCP_FLAG_ZWP_TC BIT_U32(18)
 /* asymmetric TCP traffic seen */
 #define STREAMTCP_FLAG_ASYMMETRIC BIT_U32(19)
+/** Flag set when the region size limit was hit and the policy was applied */
+#define STREAMTCP_FLAG_REGION_SIZE BIT_U32(20)
 
 /*
  * Per STREAM flags
