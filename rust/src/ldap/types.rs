@@ -190,22 +190,40 @@ pub fn ldap_is_response(message: &LdapMessage) -> bool {
 }
 
 pub fn ldap_parse_msg(input: &[u8]) -> ParseResult<'_, LdapMessage<'_>, LdapError> {
-    // A header failure is a message failure (strict prefix); convert it
-    // directly with the decoder's own conversion.
-    let (_, hdr) = match Header::from_ber(input) {
+    // Parse the outer header with the decoder's own header parser: short
+    // form, long form with any number of length octets (zero padding
+    // allowed), high-tag form, any class. A header failure is a message
+    // failure (strict prefix); convert it directly with the same
+    // conversion the decoder applies.
+    let (after, hdr) = match Header::from_ber(input) {
         Ok(h) => h,
         Err(e) => return Err(e.map(Into::into)),
     };
-    // RFC 4511 5.1: only the definite form is valid. The header parser
-    // accepts an indefinite outer for any tag and class (the sequence
-    // tag check compares tag number only), so such a message either
-    // decodes when complete or re-walks the nested elements looking
-    // for the end-of-contents on every appended byte - quadratic CPU
-    // on attacker input.
-    if hdr.length() == Length::Indefinite {
-        return Err(nom::Err::Error(LdapError::InvalidMessageType));
+    match hdr.length() {
+        // RFC 4511 5.1: only the definite form is valid. The header parser
+        // accepts an indefinite outer for any tag and class (the sequence
+        // tag check compares tag number only), so such a message either
+        // decodes when complete or re-walks the nested elements looking
+        // for the end-of-contents on every appended byte - quadratic CPU
+        // on attacker input.
+        Length::Indefinite => Err(nom::Err::Error(LdapError::InvalidMessageType)),
+        Length::Definite(len) => {
+            // All declared bytes present: the content is fixed, so an
+            // Incomplete persisting at that boundary (a nested indefinite
+            // element without its end-of-contents, or a structurally short
+            // message) cannot be resolved by more bytes - and each would
+            // restart the walk over the whole message.
+            if after.len() >= len {
+                return match LdapMessage::from_ber(input) {
+                    Err(nom::Err::Incomplete(_)) => {
+                        Err(nom::Err::Error(LdapError::InvalidMessageType))
+                    }
+                    res => res,
+                };
+            }
+            LdapMessage::from_ber(input)
+        }
     }
-    LdapMessage::from_ber(input)
 }
 
 #[cfg(test)]
@@ -223,6 +241,14 @@ mod tests {
 
     fn is_incomplete(r: &ParseResult<LdapMessage, LdapError>) -> bool {
         matches!(r, Err(Err::Incomplete(_)))
+    }
+
+    // hard error, whatever its variant: pins that the message is not
+    // awaited. The exact variant is rule-dependent today (InvalidMessageType
+    // via the rule) but would become the crate's own Ber error once
+    // ldap-parser rejects the nested shape itself.
+    fn is_hard_error(r: &ParseResult<LdapMessage, LdapError>) -> bool {
+        matches!(r, Err(Err::Error(_)))
     }
 
     // valid: LDAPMessage { messageID 1, bindRequest { version 3, "", simple "" } }
@@ -310,5 +336,38 @@ mod tests {
         // which is what bounds the cost of an incomplete message
         let big: Vec<u8> = [bytes("3080"), vec![0u8; 51200]].concat();
         assert!(is_invalid_msg_type(&ldap_parse_msg(&big)));
+    }
+
+    #[test]
+    fn reject_nested_indefinite() {
+        // full definite-length message present: the missing end-of-contents
+        // can never arrive - pin the property (hard error, not awaited),
+        // not the variant: after the crate fix the error is the crate's
+        // own, passed through by the rule
+        let b = bytes(NESTED_INDEFINITE);
+        assert!(is_hard_error(&ldap_parse_msg(&b)));
+        // outer content not fully present yet: incomplete, not rejected
+        assert!(is_incomplete(&ldap_parse_msg(&b[..30])));
+    }
+
+    #[test]
+    fn reject_zero_padded_nested_indefinite() {
+        // same shape as NESTED_INDEFINITE under a zero-padded 5-octet
+        // outer length: content present - hard error although the long
+        // form exceeds 4 octets
+        let b = bytes(ZERO_PADDED_OUTER);
+        assert!(is_hard_error(&ldap_parse_msg(&b)));
+        // outer content not fully present: incomplete, not rejected
+        assert!(is_incomplete(&ldap_parse_msg(&b[..20])));
+    }
+
+    #[test]
+    fn huge_definite_outer_stays_incomplete() {
+        // 2 GiB declared outer: cannot be assembled within the stream depth.
+        // The decoder short-circuits at the outer boundary without descending
+        // (O(1) per call), so the rule must not fire: the message is awaited.
+        let b = bytes("30847fffffff0201016380a080040004000400");
+        assert!(is_incomplete(&ldap_parse_msg(&b)));
+        assert!(is_incomplete(&ldap_parse_msg(&b[..8])));
     }
 }
