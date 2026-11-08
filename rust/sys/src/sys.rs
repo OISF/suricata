@@ -1156,6 +1156,8 @@ pub struct StreamingBufferConfig_ {
     pub max_regions: u16,
     #[doc = "< max gap size before a new region will be created."]
     pub region_gap: u32,
+    #[doc = "< max bytes past a region's first hole, 0 means no limit."]
+    pub max_region_size: u32,
     pub Calloc: ::std::option::Option<
         unsafe extern "C" fn(n: usize, size: usize) -> *mut ::std::os::raw::c_void,
     >,

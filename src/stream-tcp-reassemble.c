@@ -44,6 +44,7 @@
 #include "util-print.h"
 #include "util-host-os-info.h"
 #include "util-unittest-helper.h"
+#include "util-misc.h"
 #include "util-byte.h"
 #include "util-device-private.h"
 
@@ -69,6 +70,10 @@
 #include "util-profiling.h"
 #include "util-validate.h"
 #include "util-exception-policy.h"
+
+/* Upper bound for stream.reassembly.max-regions: the region list is walked on
+ * region creation, so the count bounds an insert's cost. */
+#define STREAM_TCP_REASSEMBLY_MAX_REGIONS_CAP 256
 
 #ifdef DEBUG
 static SCMutex segment_pool_memuse_mutex;
@@ -221,6 +226,59 @@ static void *ReassembleCalloc(size_t n, size_t size)
     }
     StreamTcpReassembleIncrMemuse(n * size);
     return ptr;
+}
+
+static void StreamTcpReassembleExceptionPolicyStatsIncr(
+        ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx, enum ExceptionPolicy policy);
+
+/** \brief report and act on a stream that hit the region size limit
+ *
+ * The stream's window is bigger than the region we are willing to hold, so
+ * every further insert for this window fails. Make it loud once per flow so a
+ * limit that is too low for the deployment is visible, and let the stop policy
+ * release the buffer instead of leaving it around until the flow ends. The
+ * region limit is a reassembly memory limit, so it uses the reassembly memcap
+ * policy: drop-flow in IPS, ignore in IDS unless an exception-policy is set. */
+void StreamTcpRegionSizePolicy(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx, Packet *p)
+{
+    if (p->flow == NULL || p->flow->protoctx == NULL)
+        return;
+    TcpSession *ssn = (TcpSession *)p->flow->protoctx;
+    const enum ExceptionPolicy policy = stream_config.reassembly_memcap_policy;
+    /* per packet actions (drop-packet, pass-packet) have to apply to every
+     * refused insert, not only the first one for the flow. Applying a no-op
+     * policy would still tag the flow with the reassembly memcap exception
+     * target, so only call it for an actual action. */
+    if (policy != EXCEPTION_POLICY_NOT_SET) {
+        ExceptionPolicyApply(p, policy, PKT_DROP_REASON_STREAM_REASSEMBLY);
+        StreamTcpReassembleExceptionPolicyStatsIncr(tv, ra_ctx, policy);
+    }
+
+    if (ssn->flags & STREAMTCP_FLAG_REGION_SIZE)
+        return;
+    ssn->flags |= STREAMTCP_FLAG_REGION_SIZE;
+
+    /* the limit is on by default: keep it visible without letting a few
+     * streams flood the log */
+    static thread_local time_t last_warn;
+    const time_t now = time(NULL);
+    if (last_warn == 0 || now - last_warn >= 10) {
+        last_warn = now;
+        SCLogWarning("reassembly region limit (max-region-size %" PRIu32
+                     ", max-regions %u) reached, applying the reassembly memcap-policy %s",
+                stream_config.sbcnf.max_region_size, stream_config.sbcnf.max_regions,
+                ExceptionPolicyEnumToString(policy, false));
+    } else {
+        SCLogDebug("stream %p: reassembly region size limit reached", ssn);
+    }
+    if (policy == EXCEPTION_POLICY_DROP_FLOW || policy == EXCEPTION_POLICY_REJECT ||
+            policy == EXCEPTION_POLICY_REJECT_BOTH || policy == EXCEPTION_POLICY_BYPASS_FLOW ||
+            policy == EXCEPTION_POLICY_PASS_FLOW) {
+        /* ask for reassembly to stop: the next prune releases the buffer once
+         * the raw path caught up, instead of holding it until the flow ends */
+        StreamTcpSetSessionNoReassemblyFlag(ssn, 0);
+        StreamTcpSetSessionNoReassemblyFlag(ssn, 1);
+    }
 }
 
 /*
@@ -481,6 +539,24 @@ int StreamTcpAppLayerIsDisabled(Flow *f)
     return (ssn->flags & STREAMTCP_FLAG_APP_LAYER_DISABLED);
 }
 
+/* Bound a configured stream.reassembly.max-regions; 0 and values above the cap
+ * are refused with a warning. Separate from the config reader so the boundary is
+ * unit-testable. */
+static uint16_t StreamTcpReassembleMaxRegionsCap(uint16_t want)
+{
+    if (want == 0 || want > STREAM_TCP_REASSEMBLY_MAX_REGIONS_CAP) {
+        if (want == 0) {
+            SCLogWarning("max-regions 0 is no longer unlimited: using %u",
+                    STREAM_TCP_REASSEMBLY_MAX_REGIONS_CAP);
+        } else {
+            SCLogWarning("max-regions %" PRIu16 " is out of range: using %u", want,
+                    STREAM_TCP_REASSEMBLY_MAX_REGIONS_CAP);
+        }
+        return STREAM_TCP_REASSEMBLY_MAX_REGIONS_CAP;
+    }
+    return want;
+}
+
 static int StreamTcpReassemblyConfig(bool quiet)
 {
     uint32_t segment_prealloc = 2048;
@@ -516,15 +592,59 @@ static int StreamTcpReassemblyConfig(bool quiet)
             SCLogError("max-regions %s is invalid", mr->val);
             return -1;
         }
-        max_regions = max_r;
+        max_regions = StreamTcpReassembleMaxRegionsCap(max_r);
     }
     if (!quiet)
         SCLogConfig("stream.reassembly \"max-regions\": %u", max_regions);
+
+    /* on by default: bounds a region to what still fits a typical
+     * bandwidth-delay product, 0 in the config disables it */
+    uint32_t max_region_size = 4 * 1024 * 1024;
+    SCConfNode *mrs = SCConfGetNode("stream.reassembly.max-region-size");
+    if (mrs) {
+        if (ParseSizeStringU32(mrs->val, &max_region_size) < 0) {
+            SCLogError("stream.reassembly.max-region-size \"%s\" is invalid", mrs->val);
+            return -1;
+        }
+        /* below the allocation quantum no insert can ever succeed, above the
+         * hard limit of GrowRegionToSize() it is pointless */
+        if (max_region_size > BIT_U32(30)) {
+            SCLogError("stream.reassembly.max-region-size \"%s\" is too large, "
+                       "use 0 to disable or at most 1 GiB",
+                    mrs->val);
+            return -1;
+        }
+        if (max_region_size != 0 && max_region_size < 2048) {
+            SCLogError("stream.reassembly.max-region-size \"%s\" is too small, "
+                       "use 0 to disable or at least 2048",
+                    mrs->val);
+            return -1;
+        }
+    }
+    if (max_region_size != 0) {
+        if (max_region_size < 64 * 1024) {
+            SCLogWarning("stream.reassembly.max-region-size %" PRIu32
+                         " is small: inserts that do not fit are dropped, which can"
+                         " effectively disable reassembly",
+                    max_region_size);
+        }
+        const uint64_t flow_bound = (uint64_t)max_region_size * max_regions;
+        const uint64_t memcap = SC_ATOMIC_GET(stream_config.reassembly_memcap);
+        if (memcap != 0 && flow_bound > memcap / 8) {
+            SCLogWarning("stream.reassembly.max-region-size x max-regions lets one"
+                         " stream store %" PRIu64 " MiB behind holes, more than 1/8 of the"
+                         " %" PRIu64 " MiB reassembly memcap",
+                    flow_bound / (1024 * 1024), memcap / (1024 * 1024));
+        }
+    }
+    if (!quiet)
+        SCLogConfig("stream.reassembly \"max-region-size\": %" PRIu32, max_region_size);
 
     stream_config.prealloc_segments = segment_prealloc;
     stream_config.sbcnf.buf_size = 2048;
     stream_config.sbcnf.max_regions = max_regions;
     stream_config.sbcnf.region_gap = STREAMING_BUFFER_REGION_GAP_DEFAULT;
+    stream_config.sbcnf.max_region_size = max_region_size;
     stream_config.sbcnf.Calloc = ReassembleCalloc;
     stream_config.sbcnf.Realloc = StreamTcpReassembleRealloc;
     stream_config.sbcnf.Free = ReassembleFree;
@@ -1123,6 +1243,10 @@ int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThre
 {
     SCEnter();
 
+    /* every attempt starts here, including the ones that fail in the segment
+     * pool before reaching the buffer */
+    StreamingBufferResetLastInsertRegionSizeCapped();
+
     if (ssn->data_first_seen_dir == 0) {
         if (PKT_IS_TOSERVER(p)) {
             ssn->data_first_seen_dir = STREAM_TOSERVER;
@@ -1337,8 +1461,8 @@ int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThre
         if (r == -SC_ENOMEM) {
             ssn->flags |= STREAMTCP_FLAG_LOSSY_BE_LIBERAL;
         }
-        SCLogDebug("StreamTcpReassembleInsertSegment failed");
-        SCReturnInt(-1);
+        SCLogDebug("StreamTcpReassembleInsertSegment failed: %d", r);
+        SCReturnInt(r);
     }
     SCReturnInt(0);
 }
@@ -2550,13 +2674,19 @@ int StreamTcpReassembleHandleSegment(ThreadVars *tv, TcpReassemblyThreadCtx *ra_
             (tcph->th_flags & TH_RST) == 0) {
         SCLogDebug("calling StreamTcpReassembleHandleSegmentHandleData");
 
-        if (StreamTcpReassembleHandleSegmentHandleData(tv, ra_ctx, ssn, stream, p) != 0) {
+        const int insert_res =
+                StreamTcpReassembleHandleSegmentHandleData(tv, ra_ctx, ssn, stream, p);
+        if (insert_res != 0) {
             SCLogDebug("StreamTcpReassembleHandleSegmentHandleData error");
-            /* failure can only be because of memcap hit, so see if this should lead to a drop */
-            ExceptionPolicyApply(
-                    p, stream_config.reassembly_memcap_policy, PKT_DROP_REASON_STREAM_REASSEMBLY);
-            StreamTcpReassembleExceptionPolicyStatsIncr(
-                    tv, ra_ctx, stream_config.reassembly_memcap_policy);
+            /* the region limit applies the reassembly memcap policy in
+             * StreamTcpRegionSizePolicy(); everything else here is a memcap hit
+             * (the segment pool and the buffer realloc report SC_ELIMIT) */
+            if (!StreamingBufferLastInsertRegionSizeCapped()) {
+                ExceptionPolicyApply(p, stream_config.reassembly_memcap_policy,
+                        PKT_DROP_REASON_STREAM_REASSEMBLY);
+                StreamTcpReassembleExceptionPolicyStatsIncr(
+                        tv, ra_ctx, stream_config.reassembly_memcap_policy);
+            }
             SCReturnInt(-1);
         }
 
@@ -3896,6 +4026,94 @@ static int StreamTcpReassembleTest47 (void)
 }
 
 /** \test 3 in order segments in inline reassembly */
+static void *StreamTcpReassembleUTFailCalloc(size_t n, size_t size)
+{
+    (void)n;
+    (void)size;
+    sc_errno = SC_ENOMEM;
+    return NULL;
+}
+
+static void *StreamTcpReassembleUTFailRealloc(void *ptr, size_t orig_size, size_t size)
+{
+    (void)ptr;
+    (void)orig_size;
+    (void)size;
+    sc_errno = SC_ENOMEM;
+    return NULL;
+}
+
+/** \test a buffer allocation failure is reported as ENOMEM and makes the stream lossy */
+static int StreamTcpReassembleTest48(void)
+{
+    TcpSession ssn;
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF(unlikely(p == NULL));
+    Flow f;
+    TCPHdr tcph;
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    ssn.client.os_policy = OS_POLICY_BSD;
+    uint8_t packet[1460] = "";
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+
+    memset(&f, 0, sizeof(Flow));
+    memset(&tcph, 0, sizeof(TCPHdr));
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(ThreadVars));
+    FLOW_INITIALIZE(&f);
+    f.protoctx = &ssn;
+    f.proto = IPPROTO_TCP;
+    p->src.family = AF_INET;
+    p->dst.family = AF_INET;
+    p->proto = IPPROTO_TCP;
+    p->flow = &f;
+    tcph.th_win = 5480;
+    tcph.th_flags = TH_PUSH | TH_ACK;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = packet;
+    tcph.th_seq = htonl(10);
+    tcph.th_ack = htonl(31);
+    p->payload_len = 10;
+
+    /* a real allocation failure: the insert reports ENOMEM through
+     * StreamTcpReassembleHandleSegmentHandleData() and the stream is marked
+     * lossy */
+    void *(*saved_calloc)(size_t, size_t) = stream_config.sbcnf.Calloc;
+    void *(*saved_realloc)(void *, size_t, size_t) = stream_config.sbcnf.Realloc;
+    stream_config.sbcnf.Calloc = StreamTcpReassembleUTFailCalloc;
+    stream_config.sbcnf.Realloc = StreamTcpReassembleUTFailRealloc;
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, &ssn.client, p) != -1);
+    FAIL_IF_NOT(ssn.flags & STREAMTCP_FLAG_LOSSY_BE_LIBERAL);
+    /* the outer path applies the reassembly memcap policy for the same
+     * non-region failure */
+    FAIL_IF(StreamTcpReassembleHandleSegment(&tv, ra_ctx, &ssn, &ssn.client, p) != -1);
+    stream_config.sbcnf.Calloc = saved_calloc;
+    stream_config.sbcnf.Realloc = saved_realloc;
+
+    FLOW_DESTROY(&f);
+    PacketFree(p);
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/* Both sides of the cap: 0 is refused, and so is anything above it. */
+static int StreamTcpReassembleTest49(void)
+{
+    const uint16_t cap = STREAM_TCP_REASSEMBLY_MAX_REGIONS_CAP;
+
+    FAIL_IF(StreamTcpReassembleMaxRegionsCap(0) != cap);
+    FAIL_IF(StreamTcpReassembleMaxRegionsCap(1) != 1);
+    FAIL_IF(StreamTcpReassembleMaxRegionsCap(8) != 8);
+    FAIL_IF(StreamTcpReassembleMaxRegionsCap(cap) != cap);
+    FAIL_IF(StreamTcpReassembleMaxRegionsCap((uint16_t)(cap + 1)) != cap);
+    FAIL_IF(StreamTcpReassembleMaxRegionsCap(UINT16_MAX) != cap);
+    PASS;
+}
+
 static int StreamTcpReassembleInlineTest01(void)
 {
     TcpReassemblyThreadCtx *ra_ctx = NULL;
@@ -4357,6 +4575,9 @@ void StreamTcpReassembleRegisterTests(void)
                    StreamTcpReassembleTest46);
     UtRegisterTest("StreamTcpReassembleTest47 -- TCP Sequence Wraparound Test",
                    StreamTcpReassembleTest47);
+    UtRegisterTest(
+            "StreamTcpReassembleTest48 -- insert ENOMEM marks lossy", StreamTcpReassembleTest48);
+    UtRegisterTest("StreamTcpReassembleTest49 -- cap clamps 0 and >cap", StreamTcpReassembleTest49);
 
     UtRegisterTest("StreamTcpReassembleInlineTest01 -- inline RAW ra",
                    StreamTcpReassembleInlineTest01);

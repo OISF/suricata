@@ -6420,6 +6420,8 @@ TmEcode StreamTcpThreadInit(ThreadVars *tv, void *initdata, void **data)
     stt->ra_ctx->counter_tcp_stream_depth =
             StatsRegisterCounter("tcp.stream_depth_reached", &tv->stats);
     stt->ra_ctx->counter_tcp_reass_gap = StatsRegisterCounter("tcp.reassembly_gap", &tv->stats);
+    stt->ra_ctx->counter_tcp_reass_region_cap =
+            StatsRegisterCounter("tcp.reassembly_region_cap", &tv->stats);
     stt->ra_ctx->counter_tcp_reass_overlap = StatsRegisterCounter("tcp.overlap", &tv->stats);
     stt->ra_ctx->counter_tcp_reass_overlap_diff_data =
             StatsRegisterCounter("tcp.overlap_diff_data", &tv->stats);

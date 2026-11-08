@@ -954,6 +954,10 @@ const struct DecodeEvents_ DEvents[] = {
             STREAM_REASSEMBLY_INSERT_LIMIT,
     },
     {
+            "stream.reassembly_region_limit",
+            STREAM_REASSEMBLY_REGION_LIMIT,
+    },
+    {
             "stream.reassembly_insert_invalid",
             STREAM_REASSEMBLY_INSERT_INVALID,
     },

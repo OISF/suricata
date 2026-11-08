@@ -3884,6 +3884,7 @@ mod tests {
             buf_size: 2048,
             max_regions: 8,
             region_gap: 0,
+            max_region_size: 0,
             Calloc: None,
             Realloc: None,
             Free: None,

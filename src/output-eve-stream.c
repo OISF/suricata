@@ -258,7 +258,17 @@ void EveAddFlowTcpFlags(const TcpSession *ssn, const char *name, SCJsonBuilder *
 
 static void LogStreamSB(const StreamingBuffer *sb, SCJsonBuilder *js)
 {
+    /* main region allocation. A region is a dense map of the stream, so the
+     * allocation covers the holes between captured data: comparing it with
+     * `sb_region_data` shows how sparsely it is used. */
     SCJbSetUint(js, "sb_region_size", sb->region.buf_size);
+    /* contiguous data of the main region, relative to its start */
+    SCJbSetUint(js, "sb_region_data", sb->region.buf_offset);
+    /* consumed bytes a deferred slide has not physically compacted yet */
+    SCJbSetUint(js, "sb_region_defer", sb->defer);
+    /* tracked bytes of all regions, so >= sb_region_data when there are aux
+     * regions */
+    SCJbSetUint(js, "sb_tracked", sb->sbb_size);
 }
 
 static void LogStream(const TcpStream *stream, SCJsonBuilder *js)

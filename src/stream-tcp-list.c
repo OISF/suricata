@@ -565,13 +565,19 @@ static int DoHandleData(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx, TcpStrea
             StatsCounterIncr(&tv->stats, ra_ctx->counter_tcp_segment_memcap);
             StreamTcpSetEvent(p, STREAM_REASSEMBLY_INSERT_MEMCAP);
         } else if (res == SC_ELIMIT) {
-            StreamTcpSetEvent(p, STREAM_REASSEMBLY_INSERT_LIMIT);
+            if (StreamingBufferLastInsertRegionSizeCapped()) {
+                StreamTcpSetEvent(p, STREAM_REASSEMBLY_REGION_LIMIT);
+                StatsCounterIncr(&tv->stats, ra_ctx->counter_tcp_reass_region_cap);
+                StreamTcpRegionSizePolicy(tv, ra_ctx, p);
+            } else {
+                StreamTcpSetEvent(p, STREAM_REASSEMBLY_INSERT_LIMIT);
+            }
         } else if (res == SC_EINVAL) {
             StreamTcpSetEvent(p, STREAM_REASSEMBLY_INSERT_INVALID);
         } else {
             DEBUG_VALIDATE_BUG_ON(1);
         }
-        return -1;
+        return -res;
     }
     if (to_remove) {
         TCPSEG_RB_REMOVE(&stream->seg_tree, seg);
@@ -670,13 +676,17 @@ int StreamTcpReassembleInsertSegment(ThreadVars *tv, TcpReassemblyThreadCtx *ra_
         int res = InsertSegmentDataCustom(stream, seg, map->data, map->len);
         if (res != SC_OK) {
             StatsCounterIncr(&tv->stats, ra_ctx->counter_tcp_reass_data_normal_fail);
+            if (StreamingBufferLastInsertRegionSizeCapped()) {
+                StreamTcpSetEvent(p, STREAM_REASSEMBLY_REGION_LIMIT);
+                StatsCounterIncr(&tv->stats, ra_ctx->counter_tcp_reass_region_cap);
+                StreamTcpRegionSizePolicy(tv, ra_ctx, p);
+            }
             StreamTcpRemoveSegmentFromStream(stream, seg);
             StreamTcpSegmentReturntoPool(seg);
             if (res == SC_ENOMEM) {
                 StatsCounterIncr(&tv->stats, ra_ctx->counter_tcp_segment_memcap);
-                SCReturnInt(-SC_ENOMEM);
             }
-            SCReturnInt(-1);
+            SCReturnInt(-res);
         }
 
     } else if (r == 1 || r == 2) {
@@ -698,7 +708,7 @@ int StreamTcpReassembleInsertSegment(ThreadVars *tv, TcpReassemblyThreadCtx *ra_
                 StreamTcpRemoveSegmentFromStream(stream, seg);
 
             StreamTcpSegmentReturntoPool(seg);
-            SCReturnInt(-1);
+            SCReturnInt(res);
         }
         if (r == 2) {
             SCLogDebug("duplicate segment %u/%u, discard it",

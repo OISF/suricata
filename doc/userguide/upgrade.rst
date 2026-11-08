@@ -223,6 +223,11 @@ Default Changes
   Once the memcap is reached, existing entries are removed to make room for
   new values. See :ref:`the dataset memcap note <datasets_default_memcap>`.
 - ``http2`` now limits headers per transaction for each direction (1024 by default).
+- ``stream.reassembly.max-region-size`` (default 4 MiB) bounds the data stored behind a hole
+  in a stream, with any number of regions in use; in-order data does not count. IPS drops a
+  flow that reaches it by default. See :ref:`max-region-size <stream-reassembly-region-limit>`.
+- ``stream.reassembly.max-regions`` is capped at 256. ``0`` no longer means
+  unlimited; it and any larger value are clamped to 256 with a startup warning.
 
 Other Changes
 ~~~~~~~~~~~~~

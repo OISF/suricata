@@ -75,6 +75,8 @@ typedef struct TcpReassemblyThreadCtx_ {
     StatsCounterId counter_tcp_stream_depth;
     /** count number of streams with a unrecoverable stream gap (missing pkts) */
     StatsCounterId counter_tcp_reass_gap;
+    /** inserts refused because the per stream region limit was reached */
+    StatsCounterId counter_tcp_reass_region_cap;
 
     /** count packet data overlaps */
     StatsCounterId counter_tcp_reass_overlap;
@@ -106,6 +108,7 @@ int StreamTcpReassembleAppLayer (ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx,
 void StreamTcpCreateTestPacket(uint8_t *, uint8_t, uint8_t, uint8_t);
 
 void StreamTcpSetSessionNoReassemblyFlag(TcpSession *, char);
+void StreamTcpRegionSizePolicy(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx, Packet *p);
 void StreamTcpSetSessionBypassFlag(TcpSession *);
 void StreamTcpSetDisableRawReassemblyFlag(TcpSession *, char);
 
