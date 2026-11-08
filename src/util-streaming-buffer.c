@@ -692,6 +692,22 @@ static uint64_t SBBRegionDataEnd(const StreamingBuffer *sb, const StreamingBuffe
     return 0;
 }
 
+/** \brief buf_offset of a region starting at `start`: the contiguous data
+ * prefix, 0 when the first SBB starts later (a leading gap) */
+static uint32_t SBBRegionStartExtent(
+        const StreamingBuffer *sb, const uint64_t start, const uint64_t data_end)
+{
+    if (RB_EMPTY(&sb->sbb_tree)) {
+        const uint64_t len = (data_end > start) ? data_end - start : 0;
+        return (uint32_t)MIN(len, (uint64_t)UINT32_MAX);
+    }
+    StreamingBufferBlock key = { .offset = start, .len = 0 };
+    const StreamingBufferBlock *sbb = SBB_RB_FIND_INCLUSIVE((struct SBB *)&sb->sbb_tree, &key);
+    if (sbb == NULL || sbb->offset > start)
+        return 0;
+    return (uint32_t)(sbb->offset + sbb->len - start);
+}
+
 /** \brief slide size at which the backlog is physically compacted
  *
  * Compacting every slide is what makes sparse regions expensive: the cost is
@@ -984,6 +1000,22 @@ static int WARN_UNUSED GrowToSize(
     return GrowRegionToSize(sb, cfg, &sb->region, size, size, SB_GROW_IN_ORDER);
 }
 
+/** \brief shrink a merged region to the size its data needs
+ *
+ * A merge can keep the larger allocation of one of its inputs; everything past
+ * its data would reach into the region after it. */
+static void TrimRegionToSize(
+        const StreamingBufferConfig *cfg, StreamingBufferRegion *region, const uint32_t size)
+{
+    if (size == 0 || size >= region->buf_size)
+        return;
+    void *ptr = REALLOC(cfg, region->buf, region->buf_size, size);
+    if (ptr != NULL) {
+        region->buf = ptr;
+        region->buf_size = size;
+    }
+}
+
 static inline bool RegionBeforeOffset(const StreamingBufferRegion *r, const uint64_t o)
 {
     return (r->stream_offset + r->buf_size <= o);
@@ -1130,6 +1162,11 @@ static inline uint32_t StreamingBufferSlideToOffsetWithRegions(StreamingBuffer *
             if (to_shift->next && slide_offset + new_mem_size >= to_shift->next->stream_offset) {
                 StreamingBufferRegion *start = to_shift;
                 StreamingBufferRegion *next = start->next;
+                /* the merged region's data ends at the later of the inputs'
+                 * data ends; buf_offset must follow, it is not the allocation */
+                const uint64_t start_data_end = start->stream_offset + start->buf_offset;
+                const uint64_t next_data_end = next->stream_offset + next->buf_offset;
+                const uint64_t data_end = MAX(start_data_end, next_data_end);
                 const uint64_t next_re = next->stream_offset + next->buf_size;
                 DEBUG_VALIDATE_BUG_ON(next_re - slide_offset > UINT32_MAX);
                 const uint32_t mem_size =
@@ -1151,12 +1188,18 @@ static inline uint32_t StreamingBufferSlideToOffsetWithRegions(StreamingBuffer *
                         new_mem_size = new_data_size;
                         goto just_main;
                     }
+                    /* next becomes the new main: it must hold its own data
+                     * moved up by next_data_offset and, in front of it, the
+                     * surviving part of start (which is smaller here) */
+                    const uint32_t next_need = next_data_offset + prev_buf_size;
+                    const uint32_t next_size =
+                            MAX(mem_size, ToNextMultipleOf(next_need, cfg->buf_size));
                     /* expand "next" to include relevant part of "start" */
-                    if (GrowRegionToSize(sb, cfg, next, mem_size, 0, SB_GROW_EXACT) != 0) {
+                    if (GrowRegionToSize(sb, cfg, next, next_size, 0, SB_GROW_EXACT) != 0) {
                         new_mem_size = new_data_size;
                         goto just_main;
                     }
-                    SCLogDebug("region now sized %u", mem_size);
+                    SCLogDebug("region now sized %u", next_size);
 
                     // slide "next":
                     // pre-grow: [nextnextnext]
@@ -1182,6 +1225,10 @@ static inline uint32_t StreamingBufferSlideToOffsetWithRegions(StreamingBuffer *
                     start->buf = next->buf;
                     start->buf_size = next->buf_size;
                     start->next = next->next;
+                    start->buf_offset = SBBRegionStartExtent(sb, slide_offset, data_end);
+                    /* a buffer larger than the merged data would reach into
+                     * the region after next */
+                    TrimRegionToSize(cfg, start, next_size);
 
                     // free "next"
                     FREE(cfg, next, sizeof(*next));
@@ -1189,16 +1236,26 @@ static inline uint32_t StreamingBufferSlideToOffsetWithRegions(StreamingBuffer *
                     DEBUG_VALIDATE_BUG_ON(sb->regions == 0);
                     goto done;
                 } else {
-                    /* using "main", expand to include "next" */
-                    if (mem_size > start->buf_size) {
+                    /* using "main", expand to include "next": it has to hold
+                     * start's surviving data and next's data after it, which can
+                     * be more than the region size computed above when next starts
+                     * before the end of start's data. next keeps its distance from
+                     * the new start: the regions need not be adjacent. */
+                    DEBUG_VALIDATE_BUG_ON(next->stream_offset - slide_offset > UINT32_MAX);
+                    const uint32_t next_data_offset =
+                            (uint32_t)(next->stream_offset - slide_offset);
+                    const uint32_t start_need = next_data_offset + next->buf_size;
+                    const uint32_t start_size =
+                            MAX(mem_size, ToNextMultipleOf(start_need, cfg->buf_size));
+                    if (start_size > start->buf_size) {
                         // Check that start->buf_size is actually not big enough
                         // As mem_size computation and earlier checks do not make it clear.
-                        if (GrowRegionToSize(sb, cfg, start, mem_size, 0, SB_GROW_EXACT) != 0) {
+                        if (GrowRegionToSize(sb, cfg, start, start_size, 0, SB_GROW_EXACT) != 0) {
                             new_mem_size = new_data_size;
                             goto just_main;
                         }
                     }
-                    SCLogDebug("start->buf now size %u", mem_size);
+                    SCLogDebug("start->buf now size %u", start_size);
 
                     // slide "start"
                     // pre:     [xxxxxxxAAA]
@@ -1211,12 +1268,16 @@ static inline uint32_t StreamingBufferSlideToOffsetWithRegions(StreamingBuffer *
                     //             [BBBBBBB]
                     // post:    [AAABBBBBBB]
                     SCLogDebug("copy next->buf %p/%u to start->buf offset %u", next->buf,
-                            next->buf_size, new_data_size);
-                    memcpy(start->buf + new_data_size, next->buf, next->buf_size);
+                            next->buf_size, next_data_offset);
+                    memcpy(start->buf + next_data_offset, next->buf, next->buf_size);
 
                     start->stream_offset = slide_offset;
                     sb->defer = 0;
                     start->next = next->next;
+                    start->buf_offset = SBBRegionStartExtent(sb, slide_offset, data_end);
+                    /* a buffer larger than the merged data would reach into
+                     * the region after next */
+                    TrimRegionToSize(cfg, start, start_size);
 
                     // free "next"
                     FREE(cfg, next->buf, next->buf_size);
@@ -3310,6 +3371,34 @@ static int StreamingBufferTest29(void)
     PASS;
 }
 
+/** \test the slide merge where main absorbs the bigger next region */
+static int StreamingBufferTest30(void)
+{
+    StreamingBufferConfig cfg = { 16, 4, 0, 0, NULL, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    uint8_t main_data[400];
+    memset(main_data, 'A', sizeof(main_data));
+    StreamingBufferSegment s1;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, main_data, sizeof(main_data), 0) != SC_OK);
+    StreamingBufferSegment s2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"BBBBBBBBBBBBBBBB", 16, 410) !=
+            SC_OK);
+    FAIL_IF(sb->regions != 2);
+
+    /* the rounded main window reaches next: main absorbs it */
+    StreamingBufferSlideToOffset(sb, &cfg, 10);
+    FAIL_IF(sb->regions != 1);
+    FAIL_IF(sb->region.stream_offset != 10);
+    FAIL_IF(sb->region.buf_size != 416);
+    FAIL_IF(SBBDataMatches(sb, 10, (const char *)&main_data[10], sizeof(main_data) - 10) != 1);
+    FAIL_IF(SBBDataMatches(sb, 410, "BBBBBBBBBBBBBBBB", 16) != 1);
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
 /** \test a non-deferred sparse slide relocates the tail of a straddling block
  *
  * The prune's "partly before, partly beyond" branch with move_by != 0: the
@@ -3345,6 +3434,7 @@ static int StreamingBufferTest31(void)
 }
 
 /** \test a failed grow in the merge falls back to sliding main only */
+
 static int StreamingBufferTest32(void)
 {
     StreamingBufferConfig cfg = { 16, 4, 0, 400, NULL, NULL, NULL };
@@ -3370,6 +3460,41 @@ static int StreamingBufferTest32(void)
     FAIL_IF(SBBDataMatches(sb, 10, (const char *)&main_data[10], sizeof(main_data) - 10) != 1);
     FAIL_IF(SBBDataMatches(sb, 410, "BBBBBBBBBBBBBBBB", 16) != 1);
 
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+/** \test slide merge: buf_offset follows the merged data, not the old region */
+static int StreamingBufferTest38(void)
+{
+    StreamingBufferConfig cfg = { 2048, 4, 64, 0, NULL, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+
+    /* straddling SBB: data [0,1500) and [3000,3004), slide to 1000 merges */
+    uint8_t filler[1500];
+    memset(filler, 'A', sizeof(filler));
+    StreamingBufferSegment s1, s2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, filler, sizeof(filler), 0) != SC_OK);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"BBBB", 4, 3000) != SC_OK);
+    StreamingBufferSlideToOffset(sb, &cfg, 1000);
+    const uint8_t *data = NULL;
+    uint32_t data_len = 0;
+    StreamingBufferSegmentGetData(sb, &s2, &data, &data_len);
+    FAIL_IF(data == NULL || data_len != 4 || memcmp(data, "BBBB", 4) != 0);
+    FAIL_IF(sb->region.buf_offset != 500);
+    FAIL_IF(StreamingBufferGetDataAtOffset(sb, &data, &data_len, 1000) != 1 || data_len != 500 ||
+            memcmp(data, "AAAA", 4) != 0);
+    StreamingBufferFree(sb, &cfg);
+
+    /* leading gap: data [0,4) and [3000,3004), slide to 1000 */
+    sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, (const uint8_t *)"AAAA", 4, 0) != SC_OK);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"BBBB", 4, 3000) != SC_OK);
+    StreamingBufferSlideToOffset(sb, &cfg, 1000);
+    FAIL_IF(sb->region.buf_offset != 0);
+    StreamingBufferSegmentGetData(sb, &s2, &data, &data_len);
+    FAIL_IF(data == NULL || data_len != 4 || memcmp(data, "BBBB", 4) != 0);
     StreamingBufferFree(sb, &cfg);
     PASS;
 }
@@ -3724,7 +3849,9 @@ void StreamingBufferRegisterTests(void)
     UtRegisterTest("StreamingBufferTest27 compact straddling block", StreamingBufferTest27);
     UtRegisterTest("StreamingBufferTest28 merge guard", StreamingBufferTest28);
     UtRegisterTest("StreamingBufferTest29 merge next bigger", StreamingBufferTest29);
+    UtRegisterTest("StreamingBufferTest30 merge main bigger", StreamingBufferTest30);
     UtRegisterTest("StreamingBufferTest31 straddle relocate", StreamingBufferTest31);
     UtRegisterTest("StreamingBufferTest32 merge grow failure", StreamingBufferTest32);
+    UtRegisterTest("StreamingBufferTest38 slide merge buf offset", StreamingBufferTest38);
 #endif
 }
