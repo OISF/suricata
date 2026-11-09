@@ -2202,17 +2202,26 @@ void StreamingBufferSBBGetData(const StreamingBuffer *sb,
         if (sbb->offset >= region->stream_offset) {
             SCLogDebug("1");
             uint64_t offset = sbb->offset - region->stream_offset;
-            *data = region->buf + offset;
-            DEBUG_VALIDATE_BUG_ON(offset + sbb->len > region->buf_size);
-            *data_len = sbb->len;
-            return;
+            /* a region that understates its data must not hand out an OOB read */
+            if (offset + sbb->len > region->buf_size) {
+                DEBUG_VALIDATE_BUG_ON(offset + sbb->len > region->buf_size);
+            } else {
+                *data = region->buf + offset;
+                *data_len = sbb->len;
+                return;
+            }
         } else {
             SCLogDebug("2");
             uint32_t offset = (uint32_t)(region->stream_offset - sbb->offset);
             if (offset < sbb->len) {
-                *data = region->buf;
-                *data_len = sbb->len - offset;
-                return;
+                const uint32_t len = sbb->len - offset;
+                if (len > region->buf_size) {
+                    DEBUG_VALIDATE_BUG_ON(len > region->buf_size);
+                } else {
+                    *data = region->buf;
+                    *data_len = len;
+                    return;
+                }
             }
             SCLogDebug("3");
         }
@@ -2241,22 +2250,31 @@ void StreamingBufferSBBGetDataAtOffset(const StreamingBuffer *sb,
         uint32_t sbblen = (uint32_t)(sbb->len - (offset - sbb->offset));
 
         if (offset >= region->stream_offset) {
-            uint32_t data_offset = (uint32_t)(offset - region->stream_offset);
-            *data = region->buf + data_offset;
-            if (data_offset + sbblen > region->buf_size) {
-                *data_len = region->buf_size - data_offset;
-            } else {
-                *data_len = sbblen;
+            const uint32_t data_offset = (uint32_t)(offset - region->stream_offset);
+            if (data_offset > region->buf_size || sbblen > region->buf_size - data_offset) {
+                /* do not form a pointer past the allocation or underflow len */
+                DEBUG_VALIDATE_BUG_ON(
+                        data_offset > region->buf_size || sbblen > region->buf_size - data_offset);
+                *data = NULL;
+                *data_len = 0;
+                return;
             }
+            *data = region->buf + data_offset;
+            *data_len = sbblen;
             DEBUG_VALIDATE_BUG_ON(*data_len > sbblen);
             return;
         } else {
             uint32_t data_offset = (uint32_t)(region->stream_offset - sbb->offset);
             if (data_offset < sbblen) {
-                *data = region->buf;
-                *data_len = sbblen - data_offset;
-                DEBUG_VALIDATE_BUG_ON(*data_len > sbblen);
-                return;
+                const uint32_t len = sbblen - data_offset;
+                if (len > region->buf_size) {
+                    DEBUG_VALIDATE_BUG_ON(len > region->buf_size);
+                } else {
+                    *data = region->buf;
+                    *data_len = len;
+                    DEBUG_VALIDATE_BUG_ON(*data_len > sbblen);
+                    return;
+                }
             }
         }
     }
@@ -2271,27 +2289,40 @@ void StreamingBufferSegmentGetData(const StreamingBuffer *sb,
 {
     const StreamingBufferRegion *region = GetRegionForOffset(sb, seg->stream_offset);
     if (region) {
-        /* a deferred slide moves the logical start but leaves the data in place, so
-         * the bytes below the start are consumed: a segment straddling the start must
-         * read from the start, just as it would after a slide that moved the data.
-         * \test StreamingBufferTestStraddleAfterSlide */
+        /* a deferred slide moves the logical start but leaves the data in place,
+         * so the bytes below the start are consumed: a segment straddling it must
+         * read from the start, as with a slide that physically moved the data.
+         * \see StreamingBufferTestStraddleAfterSlide */
         const uint64_t logical =
                 region == &sb->region ? region->stream_offset + sb->defer : region->stream_offset;
         if (seg->stream_offset >= logical) {
-            uint32_t offset = (uint32_t)(seg->stream_offset - region->stream_offset);
-            *data = region->buf + offset;
-            if (offset + seg->segment_len > region->buf_size) {
-                *data_len = region->buf_size - offset;
-            } else {
-                *data_len = seg->segment_len;
+            const uint32_t offset = (uint32_t)(seg->stream_offset - region->stream_offset);
+            if (offset > region->buf_size || seg->segment_len > region->buf_size - offset) {
+                /* do not form a pointer past the allocation or underflow len */
+                DEBUG_VALIDATE_BUG_ON(
+                        offset > region->buf_size || seg->segment_len > region->buf_size - offset);
+                *data = NULL;
+                *data_len = 0;
+                return;
             }
+            *data = region->buf + offset;
+            *data_len = seg->segment_len;
             SCLogDebug("*data_len %u", *data_len);
             return;
         } else {
-            uint32_t offset = (uint32_t)(logical - seg->stream_offset);
-            if (offset < seg->segment_len) {
-                *data = region->buf + (uint32_t)(logical - region->stream_offset);
-                *data_len = seg->segment_len - offset;
+            const uint32_t skip = (uint32_t)(logical - seg->stream_offset);
+            if (skip < seg->segment_len) {
+                const uint32_t len = seg->segment_len - skip;
+                const uint32_t offset = (uint32_t)(logical - region->stream_offset);
+                if (offset > region->buf_size || len > region->buf_size - offset) {
+                    DEBUG_VALIDATE_BUG_ON(
+                            offset > region->buf_size || len > region->buf_size - offset);
+                    *data = NULL;
+                    *data_len = 0;
+                    return;
+                }
+                *data = region->buf + offset;
+                *data_len = len;
                 SCLogDebug("*data_len %u", *data_len);
                 return;
             }
@@ -2344,6 +2375,7 @@ int StreamingBufferGetDataAtOffset (const StreamingBuffer *sb,
 {
     const StreamingBufferRegion *region = GetRegionForOffset(sb, offset);
     if (region != NULL && region->buf != NULL && offset >= region->stream_offset &&
+            region->buf_offset <= region->buf_size &&
             offset < (region->stream_offset + region->buf_offset)) {
         DEBUG_VALIDATE_BUG_ON(offset - region->stream_offset > UINT32_MAX);
         uint32_t skip = (uint32_t)(offset - region->stream_offset);
@@ -3582,6 +3614,16 @@ static int StreamingBufferTest38(void)
     PASS;
 }
 
+/** \test a NULL buffer is a gap, not a crash */
+static int StreamingBufferTest39(void)
+{
+    const uint8_t *data = (const uint8_t *)"x";
+    uint32_t data_len = 42;
+    FAIL_IF(StreamingBufferGetDataAtOffset(NULL, &data, &data_len, 0) != 0);
+    FAIL_IF(data != NULL || data_len != 0);
+    PASS;
+}
+
 /** \test the buffer structs stay the size the memuse baseline was made with
  *
  * Every StreamingBuffer lives twice per TcpSession, so growing these structs
@@ -3936,5 +3978,6 @@ void StreamingBufferRegisterTests(void)
     UtRegisterTest("StreamingBufferTest31 straddle relocate", StreamingBufferTest31);
     UtRegisterTest("StreamingBufferTest32 merge grow failure", StreamingBufferTest32);
     UtRegisterTest("StreamingBufferTest38 slide merge buf offset", StreamingBufferTest38);
+    UtRegisterTest("StreamingBufferTest39 null buffer get data", StreamingBufferTest39);
 #endif
 }
