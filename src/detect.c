@@ -2727,7 +2727,9 @@ static void DetectRunTx(ThreadVars *tv,
             SCLogDebug("%p/%"PRIu64" no transaction to inspect",
                     tx.tx_ptr, tx_id_min);
             last_tx_skipped = !ires.has_next;
-            tx_id_min++; // next (if any) run look for +1
+            /* HTP and the generic Rust iterator leave their cursor where they
+             * returned, so a one step floor returns it once per id below it */
+            tx_id_min = ires.tx_id + 1;
             goto next;
         }
         tx.is_last = !ires.has_next;
