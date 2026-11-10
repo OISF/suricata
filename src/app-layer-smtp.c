@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2025 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -94,6 +94,8 @@
 #define SMTP_COMMAND_BDAT_LAST 8
 
 #define SMTP_DEFAULT_MAX_TX 256
+#define SMTP_DEFAULT_MAX_RCPT_SIZE (64 * 1024)
+#define SMTP_DEFAULT_MAX_RCPT      1000
 
 /* command buffer tx id for commands with no owning transaction */
 #define SMTP_NO_TX_ID UINT64_MAX
@@ -147,6 +149,8 @@ SCEnumCharMap smtp_decoder_event_table[] = {
     { "DUPLICATE_FIELDS", SMTP_DECODER_EVENT_DUPLICATE_FIELDS },
     { "UNPARSABLE_CONTENT", SMTP_DECODER_EVENT_UNPARSABLE_CONTENT },
     { "TRUNCATED_LINE", SMTP_DECODER_EVENT_TRUNCATED_LINE },
+    { "MAX_RCPT_SIZE_EXCEEDED", SMTP_DECODER_EVENT_MAX_RCPT_SIZE_EXCEEDED },
+    { "TOO_MANY_RECIPIENTS", SMTP_DECODER_EVENT_TOO_MANY_RECIPIENTS },
     { NULL, -1 },
 };
 
@@ -366,11 +370,19 @@ SMTPConfig smtp_config = {
     .content_limit = FILEDATA_CONTENT_LIMIT,
     .content_inspect_min_size = FILEDATA_CONTENT_INSPECT_MIN_SIZE,
     .content_inspect_window = FILEDATA_CONTENT_INSPECT_WINDOW,
+    .max_rcpt_size = SMTP_DEFAULT_MAX_RCPT_SIZE,
     .raw_extraction = SMTP_RAW_EXTRACTION_DEFAULT_VALUE,
+    .max_rcpt = SMTP_DEFAULT_MAX_RCPT,
     STREAMING_BUFFER_CONFIG_INITIALIZER,
 };
 
 static SMTPString *SMTPStringAlloc(void);
+
+/** \brief bytes one recipient counts against max-rcpt-size */
+static inline uint32_t SMTPStringSize(uint16_t len)
+{
+    return (uint32_t)sizeof(SMTPString) + len;
+}
 
 #define SCHEME_SUFFIX_LEN 3
 
@@ -530,6 +542,30 @@ static void SMTPConfigure(void) {
                     str);
         }
         smtp_config.max_tx = value;
+    }
+
+    smtp_config.max_rcpt_size = SMTP_DEFAULT_MAX_RCPT_SIZE;
+    if (SCConfGetNonNull("app-layer.protocols.smtp.max-rcpt-size", &str) == 1) {
+        uint32_t max_rcpt_size = 0;
+        if (ParseSizeStringU32(str, &max_rcpt_size) < 0) {
+            SCLogWarning("max-rcpt-size value cannot be deduced: %s,"
+                         " keeping default",
+                    str);
+        } else {
+            smtp_config.max_rcpt_size = max_rcpt_size;
+        }
+    }
+
+    smtp_config.max_rcpt = SMTP_DEFAULT_MAX_RCPT;
+    if (SCConfGetNonNull("app-layer.protocols.smtp.max-rcpt", &str) == 1) {
+        uint16_t max_rcpt = 0;
+        if (StringParseUint16(&max_rcpt, 10, 0, str) <= 0) {
+            SCLogWarning("max-rcpt value cannot be deduced: %s,"
+                         " keeping default",
+                    str);
+        } else {
+            smtp_config.max_rcpt = max_rcpt;
+        }
     }
 
     SCReturn;
@@ -1252,12 +1288,32 @@ static int SMTPParseCommandRCPTTO(SMTPState *state, const SMTPLine *line)
     uint8_t *rcptto;
     uint16_t rcptto_len;
 
+    if (state->curr_tx->rcpt_to_limit_reached) {
+        return 0;
+    }
+
     if (SMTPParseCommandWithParam(state, line, 7, &rcptto, &rcptto_len) == 0) {
+        const uint32_t size = SMTPStringSize(rcptto_len);
+        int event = -1;
+        if (smtp_config.max_rcpt > 0 && state->rcpt_to_cnt >= smtp_config.max_rcpt) {
+            event = SMTP_DECODER_EVENT_TOO_MANY_RECIPIENTS;
+        } else if (smtp_config.max_rcpt_size > 0 &&
+                   size > smtp_config.max_rcpt_size - state->rcpt_to_size) {
+            event = SMTP_DECODER_EVENT_MAX_RCPT_SIZE_EXCEEDED;
+        }
+        if (event >= 0) {
+            SCFree(rcptto);
+            state->curr_tx->rcpt_to_limit_reached = true;
+            SMTPSetEvent(state, (uint8_t)event);
+            return 0;
+        }
         SMTPString *rcptto_str = SMTPStringAlloc();
         if (rcptto_str) {
             rcptto_str->str = rcptto;
             rcptto_str->len = rcptto_len;
             TAILQ_INSERT_TAIL(&state->curr_tx->rcpt_to_list, rcptto_str, next);
+            state->rcpt_to_size += size;
+            state->rcpt_to_cnt++;
         } else {
             SCFree(rcptto);
             return -1;
@@ -1430,11 +1486,14 @@ static int SMTPProcessRequest(
                 SCReturnInt(-1);
             }
             if (state->curr_tx->mail_from != NULL || !TAILQ_EMPTY(&state->curr_tx->rcpt_to_list) ||
+                    state->curr_tx->rcpt_to_limit_reached ||
                     state->curr_tx->progress_ts != SMTP_REQUEST_STARTED) {
                 /* Mid-session HELO/EHLO resets the state as if a RSET
                  * had been issued (RFC 5321 4.1.4). The progress check
                  * catches a transaction with no envelope but an attempted
-                 * DATA or BDAT, such as a rejected envelope-less DATA. */
+                 * DATA or BDAT, such as a rejected envelope-less DATA. The
+                 * limit check catches a transaction whose only recipient
+                 * was not stored. */
                 state->bdat_chunk_idx = 0;
                 state->current_command = SMTP_COMMAND_RSET;
             } else {
@@ -1831,6 +1890,8 @@ static void SMTPTransactionFree(SMTPTransaction *tx, SMTPState *state)
     SMTPString *str = NULL;
     while ((str = TAILQ_FIRST(&tx->rcpt_to_list))) {
         TAILQ_REMOVE(&tx->rcpt_to_list, str, next);
+        state->rcpt_to_size -= SMTPStringSize(str->len);
+        state->rcpt_to_cnt--;
         SMTPStringFree(str);
     }
     FileContainerRecycle(&tx->files_ts, &smtp_config.sbcfg);
@@ -2205,6 +2266,8 @@ static void SMTPTestInitConfig(void)
     smtp_config.content_inspect_min_size = FILEDATA_CONTENT_INSPECT_MIN_SIZE;
 
     smtp_config.max_tx = SMTP_DEFAULT_MAX_TX;
+    smtp_config.max_rcpt_size = SMTP_DEFAULT_MAX_RCPT_SIZE;
+    smtp_config.max_rcpt = SMTP_DEFAULT_MAX_RCPT;
 
     smtp_config.sbcfg.buf_size = FILEDATA_CONTENT_INSPECT_WINDOW;
 }
@@ -4512,6 +4575,198 @@ end:
     return result;
 }
 
+static SMTPTransaction *SMTPTestNewTx(SMTPState *state)
+{
+    SMTPTransaction *tx = SMTPTransactionCreate(state);
+    if (tx == NULL) {
+        return NULL;
+    }
+    tx->tx_id = state->tx_cnt++;
+    TAILQ_INSERT_TAIL(&state->tx_list, tx, next);
+    state->nb_live_tx++;
+    state->curr_tx = tx;
+    return tx;
+}
+
+static int SMTPTestRcptCount(const SMTPTransaction *tx)
+{
+    int cnt = 0;
+    const SMTPString *str = NULL;
+    TAILQ_FOREACH (str, &tx->rcpt_to_list, next) {
+        cnt++;
+    }
+    return cnt;
+}
+
+/**
+ * \test The recipient limit covers all live transactions of a flow, and
+ *       freeing a transaction returns its share.
+ */
+static int SMTPParserTest15(void)
+{
+    SMTPTestInitConfig();
+
+    const char *cmd = "RCPT TO:<a@b.c>";
+    const SMTPLine line = {
+        .buf = (const uint8_t *)cmd, .len = (int32_t)strlen(cmd), .delim_len = 2, .lf_found = true
+    };
+    const uint32_t one = SMTPStringSize((uint16_t)strlen("<a@b.c>"));
+    smtp_config.max_rcpt_size = 2 * one;
+
+    SMTPState *state = SMTPStateAlloc(NULL, ALPROTO_UNKNOWN);
+    FAIL_IF_NULL(state);
+
+    /* the third recipient does not fit: it's not stored and the event is set */
+    SMTPTransaction *tx0 = SMTPTestNewTx(state);
+    FAIL_IF_NULL(tx0);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF(tx0->rcpt_to_limit_reached);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPTestRcptCount(tx0) == 2);
+    FAIL_IF_NOT(state->rcpt_to_size == 2 * one);
+    FAIL_IF_NOT(tx0->rcpt_to_limit_reached);
+    /* set once for the transaction, not for each recipient left out */
+    FAIL_IF_NULL(tx0->tx_data.events);
+    FAIL_IF_NOT(tx0->tx_data.events->cnt == 1);
+    FAIL_IF_NOT(tx0->tx_data.events->events[0] == SMTP_DECODER_EVENT_MAX_RCPT_SIZE_EXCEEDED);
+
+    /* a second live transaction shares the limit with the first */
+    SMTPTransaction *tx1 = SMTPTestNewTx(state);
+    FAIL_IF_NULL(tx1);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPTestRcptCount(tx1) == 0);
+    FAIL_IF_NOT(tx1->rcpt_to_limit_reached);
+
+    /* freeing the first transaction returns its share to a later one */
+    SMTPStateTransactionFree(state, tx0->tx_id);
+    FAIL_IF_NOT(state->rcpt_to_size == 0);
+    SMTPTransaction *tx2 = SMTPTestNewTx(state);
+    FAIL_IF_NULL(tx2);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPTestRcptCount(tx2) == 1);
+    FAIL_IF(tx2->rcpt_to_limit_reached);
+
+    /* 0 removes the limit */
+    smtp_config.max_rcpt_size = 0;
+    for (int i = 0; i < 8; i++) {
+        FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    }
+    FAIL_IF_NOT(SMTPTestRcptCount(tx2) == 9);
+    FAIL_IF(tx2->rcpt_to_limit_reached);
+
+    SMTPStateFree(state);
+    SMTPTestInitConfig();
+    PASS;
+}
+
+/**
+ * \test The recipient count limit covers all live transactions of a flow,
+ *       freeing a transaction returns its count, and 0 removes the limit.
+ */
+static int SMTPParserTest16(void)
+{
+    SMTPTestInitConfig();
+
+    const char *cmd = "RCPT TO:<a@b.c>";
+    const SMTPLine line = {
+        .buf = (const uint8_t *)cmd, .len = (int32_t)strlen(cmd), .delim_len = 2, .lf_found = true
+    };
+    smtp_config.max_rcpt = 2;
+    smtp_config.max_rcpt_size = 0;
+
+    SMTPState *state = SMTPStateAlloc(NULL, ALPROTO_UNKNOWN);
+    FAIL_IF_NULL(state);
+
+    /* the third recipient is over the count: it's not stored and the event is set */
+    SMTPTransaction *tx0 = SMTPTestNewTx(state);
+    FAIL_IF_NULL(tx0);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF(tx0->rcpt_to_limit_reached);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPTestRcptCount(tx0) == 2);
+    FAIL_IF_NOT(state->rcpt_to_cnt == 2);
+    FAIL_IF_NOT(tx0->rcpt_to_limit_reached);
+    FAIL_IF_NULL(tx0->tx_data.events);
+    FAIL_IF_NOT(tx0->tx_data.events->cnt == 1);
+    FAIL_IF_NOT(tx0->tx_data.events->events[0] == SMTP_DECODER_EVENT_TOO_MANY_RECIPIENTS);
+
+    /* a second live transaction shares the count with the first */
+    SMTPTransaction *tx1 = SMTPTestNewTx(state);
+    FAIL_IF_NULL(tx1);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPTestRcptCount(tx1) == 0);
+    FAIL_IF_NOT(tx1->rcpt_to_limit_reached);
+
+    /* freeing the first transaction returns its count to a later one */
+    SMTPStateTransactionFree(state, tx0->tx_id);
+    FAIL_IF_NOT(state->rcpt_to_cnt == 0);
+    SMTPTransaction *tx2 = SMTPTestNewTx(state);
+    FAIL_IF_NULL(tx2);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPTestRcptCount(tx2) == 2);
+    FAIL_IF(tx2->rcpt_to_limit_reached);
+
+    /* 0 removes the limit */
+    smtp_config.max_rcpt = 0;
+    for (int i = 0; i < 8; i++) {
+        FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    }
+    FAIL_IF_NOT(SMTPTestRcptCount(tx2) == 10);
+    FAIL_IF(tx2->rcpt_to_limit_reached);
+
+    SMTPStateFree(state);
+    SMTPTestInitConfig();
+    PASS;
+}
+
+/**
+ * \test Once a recipient does not fit, later recipients of the same
+ *       transaction are not stored, even ones that would fit.
+ */
+static int SMTPParserTest17(void)
+{
+    SMTPTestInitConfig();
+
+    const char *small_cmd = "RCPT TO:<a@b.c>";
+    const char *large_cmd = "RCPT TO:<aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@b.c>";
+    const SMTPLine small = { .buf = (const uint8_t *)small_cmd,
+        .len = (int32_t)strlen(small_cmd),
+        .delim_len = 2,
+        .lf_found = true };
+    const SMTPLine large = { .buf = (const uint8_t *)large_cmd,
+        .len = (int32_t)strlen(large_cmd),
+        .delim_len = 2,
+        .lf_found = true };
+    const uint32_t one = SMTPStringSize((uint16_t)strlen("<a@b.c>"));
+    smtp_config.max_rcpt_size = 2 * one;
+    smtp_config.max_rcpt = 0;
+
+    SMTPState *state = SMTPStateAlloc(NULL, ALPROTO_UNKNOWN);
+    FAIL_IF_NULL(state);
+    SMTPTransaction *tx = SMTPTestNewTx(state);
+    FAIL_IF_NULL(tx);
+
+    /* the small recipient fits, the large one does not */
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &small) == 0);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &large) == 0);
+    FAIL_IF_NOT(tx->rcpt_to_limit_reached);
+    /* room is left for another small recipient, but it is not stored */
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &small) == 0);
+    FAIL_IF_NOT(SMTPTestRcptCount(tx) == 1);
+    FAIL_IF_NOT(state->rcpt_to_size == one);
+    FAIL_IF_NULL(tx->tx_data.events);
+    FAIL_IF_NOT(tx->tx_data.events->cnt == 1);
+    FAIL_IF_NOT(tx->tx_data.events->events[0] == SMTP_DECODER_EVENT_MAX_RCPT_SIZE_EXCEEDED);
+
+    SMTPStateFree(state);
+    SMTPTestInitConfig();
+    PASS;
+}
+
 #endif /* UNITTESTS */
 
 void SMTPParserRegisterTests(void)
@@ -4526,5 +4781,8 @@ void SMTPParserRegisterTests(void)
     UtRegisterTest("SMTPParserTest12", SMTPParserTest12);
     UtRegisterTest("SMTPParserTest13", SMTPParserTest13);
     UtRegisterTest("SMTPParserTest14", SMTPParserTest14);
+    UtRegisterTest("SMTPParserTest15", SMTPParserTest15);
+    UtRegisterTest("SMTPParserTest16", SMTPParserTest16);
+    UtRegisterTest("SMTPParserTest17", SMTPParserTest17);
 #endif /* UNITTESTS */
 }
