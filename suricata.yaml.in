@@ -1038,6 +1038,12 @@ app-layer:
       raw-extraction: no
       # Maximum number of live SMTP transactions per flow
       # max-tx: 256
+      # Maximum memory for the RCPT TO recipients of a flow's live
+      # transactions. Set to 0 to remove the limit.
+      # max-rcpt-size: 64KiB
+      # Maximum number of RCPT TO recipients of a flow's live transactions.
+      # Set to 0 to remove the limit.
+      # max-rcpt: 1000
       # Configure SMTP-MIME Decoder
       mime:
         # Decode MIME messages from SMTP transactions

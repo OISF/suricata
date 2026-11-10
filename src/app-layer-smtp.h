@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2021 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -61,6 +61,8 @@ enum {
     SMTP_DECODER_EVENT_UNPARSABLE_CONTENT,
     /* For line >= 4KB */
     SMTP_DECODER_EVENT_TRUNCATED_LINE,
+    SMTP_DECODER_EVENT_MAX_RCPT_SIZE_EXCEEDED,
+    SMTP_DECODER_EVENT_TOO_MANY_RECIPIENTS,
 };
 
 typedef struct SMTPString_ {
@@ -96,6 +98,8 @@ typedef struct SMTPTransaction_ {
     // another DATA command within the same context
     // will trigger an app-layer event.
     bool is_data;
+    /** a recipient did not fit max-rcpt-size or max-rcpt; later ones are not stored */
+    bool rcpt_to_limit_reached;
     /** the mime decoding parser state */
     MimeStateSMTP *mime_state;
 
@@ -122,8 +126,12 @@ typedef struct SMTPConfig {
     uint32_t content_inspect_min_size;
     uint32_t content_inspect_window;
     uint64_t max_tx;
+    /** limit on the memory used by recipients of a flow's live transactions, 0 for no limit */
+    uint32_t max_rcpt_size;
 
     bool raw_extraction;
+    /** limit on the number of recipients of a flow's live transactions, 0 for no limit */
+    uint16_t max_rcpt;
 
     StreamingBufferConfig sbcfg;
 } SMTPConfig;
@@ -149,6 +157,8 @@ typedef struct SMTPState_ {
     uint32_t bdat_chunk_len;
     /** bdat chunk idx */
     uint32_t bdat_chunk_idx;
+    /** memory used by the recipients of all live transactions */
+    uint32_t rcpt_to_size;
 
     /* the request commands are store here and the reply handler uses these
      * stored command in the buffer to match the reply(ies) with the command */
@@ -171,6 +181,8 @@ typedef struct SMTPState_ {
     /* SMTP Mime decoding and file extraction */
     /** the list of files sent to the server */
     uint32_t file_track_id;
+    /** number of recipients of all live transactions */
+    uint32_t rcpt_to_cnt;
 } SMTPState;
 
 /* Create SMTP config structure */
