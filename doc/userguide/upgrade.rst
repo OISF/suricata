@@ -49,6 +49,9 @@ Major Changes
   specified in suricata.yaml is now 64 MiB instead of 0/unlimited. The limit
   also covers FTP-DATA file buffering. An invalid value also keeps the 64 MiB
   default. Set it to ``0`` to remove the limit.
+- SMTP now keeps at most 64 KiB and 1000 ``RCPT TO`` recipients per flow
+  (``max-rcpt-size``, ``max-rcpt``); recipients past either limit are not
+  logged or matched. See :ref:`suricata-yaml-configure-smtp`.
 - LLMNR protocol parser, logger and sticky buffers are implemented.
 - ERSPAN Type III (GRE protocol type ``0x22EB``) is now decoded. Only
   Ethernet frames are supported; other frame types set the

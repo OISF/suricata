@@ -2133,6 +2133,8 @@ An event ``rfb.too_long_string`` will be emitted when a string exceeds the limit
       rfb:
         max-string-length: 4 KiB
 
+.. _suricata-yaml-configure-smtp:
+
 SMTP
 ~~~~~~
 
@@ -2151,6 +2153,32 @@ incompatible with ``decode-mime``. If both are enabled,
       smtp:
         # extract messages in raw format from SMTP
         raw-extraction: true
+
+The memory used to store ``RCPT TO`` recipients is limited by
+``max-rcpt-size``, which applies to all live transactions of a flow and
+defaults to 64 KiB. Each recipient counts as its length plus the size of its
+list entry, 32 bytes on 64-bit platforms. When a recipient doesn't fit, it and
+the later recipients of the same transaction are not logged, not matched by
+``smtp.rcpt_to`` and not available to Lua scripts, and the
+``smtp.max_rcpt_size_exceeded`` event is set. The rest of the session is still
+parsed. Set the value to 0 to remove the limit.
+
+``max-rcpt`` limits the number of recipients the same way, across all live
+transactions of a flow, and defaults to 1000. When it is reached, the
+``smtp.too_many_recipients`` event is set instead. A recipient is stored only if
+it fits both limits. Set it to 0 to remove the count limit. ``max-rcpt``
+accepts values up to 65535. An invalid value for either setting logs a warning
+and keeps the default.
+
+Recipients stay counted until their transaction is freed, which needs the
+server's replies. On captures without server traffic, a flow reaches the limits
+sooner.
+
+::
+
+      smtp:
+        max-rcpt-size: 64KiB
+        max-rcpt: 1000
 
 Maximum transactions
 ~~~~~~~~~~~~~~~~~~~~
