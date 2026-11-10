@@ -74,6 +74,9 @@ Other Changes
   file was built with ``USE_PERCPU_HASH`` set to 1, the default in
   ``ebpf/xdp_filter.c``. Pinned flow tables that fail the check are
   replaced by the filter file's tables.
+- SMTP now keeps at most 64 KiB and 1000 ``RCPT TO`` recipients per flow
+  (``max-rcpt-size``, ``max-rcpt``); recipients past either limit are not
+  logged or matched. See :ref:`suricata-yaml-configure-smtp`.
 
 Changes for Plugin Developers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

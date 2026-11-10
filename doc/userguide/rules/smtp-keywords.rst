@@ -80,6 +80,9 @@ Signature example::
 
 This keyword maps to the eve.json log field ``smtp.rcpt_to[]``
 
+Recipients past the ``max-rcpt-size`` and ``max-rcpt`` limits in suricata.yaml
+are not stored, so ``smtp.rcpt_to`` can't match them.
+
 
 Frames
 ------
