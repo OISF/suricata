@@ -1,4 +1,4 @@
-/* Copyright (C) 2017 Open Information Security Foundation
+/* Copyright (C) 2017-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -20,6 +20,8 @@
 use std;
 use std::os::raw::c_void;
 use suricata_sys::sys::{AppProto, AppProtoEnum, SCLogLevel};
+#[cfg(not(test))]
+use suricata_sys::sys::SCAppLayerRequestProtocolTLSUpgrade;
 
 use crate::filecontainer::*;
 use crate::flow::Flow;
@@ -257,3 +259,14 @@ pub fn sc_app_layer_decoder_events_free_events(
         }
     }
 }
+
+/// SCAppLayerRequestProtocolTLSUpgrade wrapper
+#[cfg(not(test))]
+pub(crate) fn sc_app_layer_request_protocol_tls_upgrade(flow: *mut Flow) {
+    unsafe {
+        SCAppLayerRequestProtocolTLSUpgrade(flow);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn sc_app_layer_request_protocol_tls_upgrade(_flow: *mut Flow) {}
