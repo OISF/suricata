@@ -1,4 +1,4 @@
-/* Copyright (C) 2017 Open Information Security Foundation
+/* Copyright (C) 2017-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -19,6 +19,8 @@
 
 #[cfg(not(test))]
 use suricata_sys::sys::SCAppLayerParserTriggerRawStreamInspection;
+#[cfg(not(test))]
+use suricata_sys::sys::SCAppLayerRequestProtocolTLSUpgrade;
 use suricata_sys::sys::{AppProto, AppProtoEnum};
 
 use crate::flow::Flow;
@@ -85,3 +87,14 @@ pub(crate) fn sc_app_layer_parser_trigger_raw_stream_inspection(
     _flow: *const Flow, _direction: i32,
 ) {
 }
+
+/// SCAppLayerRequestProtocolTLSUpgrade wrapper
+#[cfg(not(test))]
+pub(crate) fn sc_app_layer_request_protocol_tls_upgrade(flow: *mut Flow) {
+    unsafe {
+        SCAppLayerRequestProtocolTLSUpgrade(flow);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn sc_app_layer_request_protocol_tls_upgrade(_flow: *mut Flow) {}
