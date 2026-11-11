@@ -119,7 +119,7 @@ typedef struct StreamTcpThread_ {
 } StreamTcpThread;
 
 extern TcpStreamCnf stream_config;
-void StreamTcpInitConfig(bool);
+int StreamTcpInitConfig(bool);
 void StreamTcpFreeConfig(bool);
 void StreamTcpRegisterTests (void);
 

@@ -204,7 +204,7 @@ ExceptionPolicyStatsSetts stream_midstream_disabled_eps_stats = {
 
 static int StreamTcpHandleFin(ThreadVars *tv, StreamTcpThread *, TcpSession *, Packet *);
 void StreamTcpReturnStreamSegments (TcpStream *);
-void StreamTcpInitConfig(bool);
+int StreamTcpInitConfig(bool);
 int StreamTcpGetFlowState(void *);
 void StreamTcpSetOSPolicy(TcpStream*, Packet*);
 
@@ -591,7 +591,7 @@ static const char *UrgentPolicyToString(enum TcpStreamUrgentHandling pol)
  *                  be get printed.
  */
 
-void StreamTcpInitConfig(bool quiet)
+int StreamTcpInitConfig(bool quiet)
 {
     intmax_t value = 0;
     uint16_t rdrange = 10;
@@ -939,7 +939,10 @@ void StreamTcpInitConfig(bool quiet)
     StreamTcpInitMemuse();
     StatsRegisterGlobalCounter("tcp.memuse", StreamTcpMemuseCounter);
 
-    StreamTcpReassembleInit(quiet);
+    /* invalid reassembly config leaves sbcnf unfilled: no memcap accounting,
+     * buf_size 0, unlimited regions */
+    if (StreamTcpReassembleInit(quiet) < 0)
+        return -1;
 
     /* set the default free function and flow state function
      * values. */
@@ -957,6 +960,7 @@ void StreamTcpInitConfig(bool quiet)
         SCMutexUnlock(&ssn_pool_mutex);
     }
 #endif
+    return 0;
 }
 
 void StreamTcpFreeConfig(bool quiet)
