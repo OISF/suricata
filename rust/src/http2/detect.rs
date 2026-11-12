@@ -433,21 +433,26 @@ fn http2_frames_get_header_value<'a>(
     } else {
         &tx.frames_tc
     };
+    let mut repeated = HTTP2RepeatedHeaders::default();
+
     for frame in frames {
         if let Some(blocks) = http2_header_blocks(frame) {
             for block in blocks.iter() {
                 if block.name.as_ref() == name.as_bytes() {
+                    if repeated.add(block) {
+                        continue;
+                    }
                     if found == 0 {
                         single = Some(Http2Header::Single(&block.value));
                         found = 1;
-                    } else if found == 1 && Rc::strong_count(&block.name) <= 2 {
+                    } else if found == 1 {
                         if let Some(Http2Header::Single(s)) = single {
                             vec.extend_from_slice(s);
                         }
                         vec.extend_from_slice(b", ");
                         vec.extend_from_slice(&block.value);
                         found = 2;
-                    } else if Rc::strong_count(&block.name) <= 2 {
+                    } else {
                         vec.extend_from_slice(b", ");
                         vec.extend_from_slice(&block.value);
                     }
