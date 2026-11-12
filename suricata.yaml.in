@@ -1005,6 +1005,8 @@ app-layer:
       # Maximum used payload size in bytes, the rest is skipped
       # Also applies as a maximum for uncompressed data
       # max-payload-size: 65535
+      # Max decompression ratio once max-payload-size is reached
+      # max-ratio: 128
     rdp:
       #enabled: yes
     ssh:

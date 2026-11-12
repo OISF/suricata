@@ -17,7 +17,7 @@
 
 use super::parser;
 use crate::applayer::{self, *};
-use crate::conf::conf_get;
+use crate::conf::{conf_get, get_memval};
 use crate::core::{
     sc_app_layer_parser_trigger_raw_stream_inspection, ALPROTO_FAILED, ALPROTO_UNKNOWN, IPPROTO_TCP,
 };
@@ -46,6 +46,8 @@ static mut WEBSOCKET_MAX_PAYLOAD_SIZE: u32 = 0xFFFF;
 
 const WEBSOCKET_DECOMPRESS_BUF_SIZE: usize = 8192;
 
+static mut WEBSOCKET_MAX_RATIO: u64 = 128;
+
 #[derive(AppLayerFrameType)]
 pub enum WebSocketFrameType {
     Header,
@@ -57,6 +59,7 @@ pub enum WebSocketFrameType {
 pub enum WebSocketEvent {
     SkipEndOfPayload,
     ReassemblyLimitReached,
+    DecompressionBomb,
 }
 
 #[derive(Default)]
@@ -95,6 +98,9 @@ pub struct WebSocketState {
 
     c2s_dec: Option<flate2::Decompress>,
     s2c_dec: Option<flate2::Decompress>,
+
+    c2s_dec_givenup: bool,
+    s2c_dec_givenup: bool,
 
     c2s_buf: WebSocketReassemblyBuffer,
     s2c_buf: WebSocketReassemblyBuffer,
@@ -201,9 +207,15 @@ impl WebSocketState {
                     if pdu.compress {
                         // RFC 7692 section 7.1.2 states that
                         // absence of precision means LZ77 sliding window of up to 2^15 bytes
-                        if direction == Direction::ToClient && self.s2c_dec.is_none() {
+                        if direction == Direction::ToClient
+                            && self.s2c_dec.is_none()
+                            && !self.s2c_dec_givenup
+                        {
                             self.s2c_dec = Some(Decompress::new_with_window_bits(false, 15));
-                        } else if direction == Direction::ToServer && self.c2s_dec.is_none() {
+                        } else if direction == Direction::ToServer
+                            && self.c2s_dec.is_none()
+                            && !self.c2s_dec_givenup
+                        {
                             self.c2s_dec = Some(Decompress::new_with_window_bits(false, 15));
                         }
                     }
@@ -233,6 +245,7 @@ impl WebSocketState {
                         std::mem::swap(&mut tx.pdu.payload, &mut buf.data);
                         buf.data.clear();
                     }
+                    let mut compression_bomb = false;
                     if compress && tx.pdu.fin {
                         buf.compress = false;
                         // cf RFC 7692 section-7.2.2
@@ -274,6 +287,18 @@ impl WebSocketState {
                                     // safety check against infinite loop : dec.total_in() should increase
                                     break;
                                 }
+                                if dec.total_out() > max_pl_size.into()
+                                    && dec.total_out()
+                                        > unsafe { WEBSOCKET_MAX_RATIO } * dec.total_in()
+                                {
+                                    if direction == Direction::ToClient {
+                                        self.s2c_dec_givenup = true;
+                                    } else {
+                                        self.c2s_dec_givenup = true;
+                                    }
+                                    compression_bomb = true;
+                                    break;
+                                }
                             }
                             if !v.is_empty() {
                                 std::mem::swap(&mut tx.pdu.payload, &mut v);
@@ -282,6 +307,15 @@ impl WebSocketState {
                     }
                     if tx.pdu.fin {
                         sc_app_layer_parser_trigger_raw_stream_inspection(flow, direction as i32);
+                    }
+                    if compression_bomb {
+                        tx.tx_data
+                            .set_event(WebSocketEvent::DecompressionBomb as u8);
+                        if direction == Direction::ToClient {
+                            self.s2c_dec = None;
+                        } else {
+                            self.c2s_dec = None;
+                        }
                     }
                     self.transactions.push_back(tx);
                 }
@@ -434,6 +468,19 @@ pub unsafe extern "C" fn SCRegisterWebSocketParser() {
                 WEBSOCKET_MAX_PAYLOAD_SIZE = v;
             } else {
                 SCLogError!("Invalid value for websocket.max-payload-size");
+            }
+        }
+        if let Some(val) = conf_get("app-layer.protocols.websocket.max-ratio") {
+            if let Ok(vu) = get_memval(val) {
+                if vu > 1032 {
+                    SCLogError!(
+                        "Invalid value for websocket.max-ratio: must be less than or equal to 1032"
+                    );
+                } else {
+                    WEBSOCKET_MAX_RATIO = vu;
+                }
+            } else {
+                SCLogError!("Invalid value for websocket.max-ratio");
             }
         }
         SCAppLayerParserRegisterLogger(IPPROTO_TCP, ALPROTO_WEBSOCKET);
