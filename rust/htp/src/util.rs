@@ -147,6 +147,10 @@ impl HtpFlags {
     pub const FIELD_REQ_CHUNK_EXTENSION: u64 = 0x0100_0000_0000;
     /// Response chunk extension, log only once.
     pub const FIELD_RESP_CHUNK_EXTENSION: u64 = 0x0200_0000_0000;
+    /// Forbidden field in a request trailer section, log only once.
+    pub const REQUEST_TRAILER_FORBIDDEN: u64 = 0x0400_0000_0000;
+    /// Forbidden field in a response trailer section, log only once.
+    pub const RESPONSE_TRAILER_FORBIDDEN: u64 = 0x0800_0000_0000;
 }
 
 #[allow(clippy::upper_case_acronyms)]
