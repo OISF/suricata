@@ -316,6 +316,10 @@ pub struct HTTP2Transaction {
     // whether the header block currently open in each direction is a trailer block
     open_block_trailer_ts: Option<bool>,
     open_block_trailer_tc: Option<bool>,
+    /// one forbidden-field event per transaction and direction, however many
+    /// frames of the trailer section carry such a field
+    trailer_forbidden_logged_ts: bool,
+    trailer_forbidden_logged_tc: bool,
 
     decoder: decompression::HTTP2Decoder,
     pub file_range: *mut HttpRangeContainerBlock,
@@ -358,6 +362,8 @@ impl HTTP2Transaction {
             final_status_tc: false,
             open_block_trailer_ts: None,
             open_block_trailer_tc: None,
+            trailer_forbidden_logged_ts: false,
+            trailer_forbidden_logged_tc: false,
             decoder: decompression::HTTP2Decoder::new(),
             file_range: std::ptr::null_mut(),
             tx_data: AppLayerTxData::new(),
@@ -891,8 +897,23 @@ impl HTTP2Transaction {
             None => panic!("no SURICATA_HTTP2_FILE_CONFIG"),
         }
     }
-}
 
+    /// True the first time per direction: guards the forbidden-field event so
+    /// repeated trailer HEADERS blocks on one stream report once, like HTTP/1
+    /// does.
+    fn trailer_forbidden_event_gate(&mut self, dir: Direction) -> bool {
+        let logged = if dir == Direction::ToServer {
+            &mut self.trailer_forbidden_logged_ts
+        } else {
+            &mut self.trailer_forbidden_logged_tc
+        };
+        if *logged {
+            return false;
+        }
+        *logged = true;
+        true
+    }
+}
 impl Drop for HTTP2Transaction {
     fn drop(&mut self) {
         if let Some(sfcm) = unsafe { SURICATA_HTTP2_FILE_CONFIG } {
@@ -900,6 +921,25 @@ impl Drop for HTTP2Transaction {
             self.ft_tc.file.free(sfcm);
         }
         self.free();
+    }
+}
+
+/// True when one of the frame's header-block fields is a field RFC 9110
+/// forbids in a trailer section.
+fn http2_trailer_has_forbidden_field(data: &HTTP2FrameTypeData) -> bool {
+    let blocks = match data {
+        HTTP2FrameTypeData::HEADERS(hd) => Some(&hd.blocks),
+        HTTP2FrameTypeData::CONTINUATION(hd) => Some(&hd.blocks),
+        _ => None,
+    };
+    match blocks {
+        Some(blocks) => blocks.iter().any(|b| {
+            matches!(b, parser::HTTP2FrameHeaderBlock::Value(_))
+                // RFC 9113 section 8.1: pseudo-header fields in trailers are malformed
+                && (b.name().starts_with(b":")
+                    || htp::trailer::is_forbidden_field(b.name()))
+        }),
+        None => false,
     }
 }
 
@@ -932,6 +972,7 @@ pub enum HTTP2Event {
     DifferentHosts,
     DifferentAuthorities,
     TooManyHeaders,
+    TrailerForbiddenField,
 }
 
 pub struct HTTP2DynTable {
@@ -1802,6 +1843,13 @@ impl HTTP2State {
                     // classify before handling: handling moves the state this frame is
                     // judged against
                     let is_trailer = tx.frame_is_trailer(&txdata, dir);
+                    if is_trailer
+                        && http2_trailer_has_forbidden_field(&txdata)
+                        && tx.trailer_forbidden_event_gate(dir)
+                    {
+                        tx.tx_data
+                            .set_event(HTTP2Event::TrailerForbiddenField as u8);
+                    }
                     if let Some(doh_req_buf) = tx.handle_frame(&head, &mut txdata, dir, is_trailer)
                     {
                         if let Ok(mut dtx) = dns_parse_request(&doh_req_buf, &DnsVariant::Dns) {
@@ -2287,6 +2335,46 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn test_trailer_forbidden_field() {
+        // RFC 9110 section 6.5.1 names
+        assert!(http2_trailer_has_forbidden_field(&headers(&[(
+            b"content-length",
+            b"5"
+        )])));
+        assert!(http2_trailer_has_forbidden_field(&headers(&[(
+            b"cookie",
+            b"session=1"
+        )])));
+        // RFC 9113 section 8.1: pseudo-header fields in a trailer section
+        assert!(http2_trailer_has_forbidden_field(&headers(&[(
+            b":path",
+            b"/svc/Call"
+        )])));
+        // RFC 9110 section 8.8.3 allows ETag in a trailer section
+        assert!(!http2_trailer_has_forbidden_field(&headers(&[(
+            b"etag",
+            b"\"abc123\""
+        )])));
+        assert!(!http2_trailer_has_forbidden_field(&headers(&[
+            (b"grpc-message", b"OK"),
+            (b"server-timing", b"dur=1"),
+        ])));
+    }
+
+    /// Repeated trailer HEADERS blocks on one stream each carry the forbidden
+    /// field; the event gate lets only the first one through, per direction.
+    #[test]
+    fn trailer_forbidden_event_fires_once_per_direction() {
+        let mut tx = HTTP2Transaction::new();
+        assert!(tx.trailer_forbidden_event_gate(Direction::ToServer));
+        assert!(!tx.trailer_forbidden_event_gate(Direction::ToServer));
+        assert!(!tx.trailer_forbidden_event_gate(Direction::ToServer));
+        assert!(tx.trailer_forbidden_event_gate(Direction::ToClient));
+        assert!(tx.trailer_forbidden_logged_ts);
+        assert!(tx.trailer_forbidden_logged_tc);
     }
 
     fn headers(pairs: &[(&[u8], &[u8])]) -> HTTP2FrameTypeData {

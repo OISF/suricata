@@ -7,6 +7,7 @@ use crate::{
     hook::DataHook,
     parsers::{parse_chunked_length, parse_content_length, parse_protocol, parse_status},
     request::HtpMethod,
+    trailer::is_forbidden_field,
     transaction::{
         Data, Header, HtpProtocol, HtpRequestProgress, HtpResponseNumber, HtpResponseProgress,
         HtpTransferCoding,
@@ -899,6 +900,21 @@ impl ConnectionParser {
                 resp.flags.set(HtpFlags::HEADERS_TOO_MANY);
             }
             return Err(HtpStatus::ERROR);
+        }
+        if is_forbidden_field(header.name.as_slice()) {
+            // Repeats of a forbidden name add no element, so without a once flag this
+            // site would queue one log entry per line and could fill the transaction
+            // log; the event itself is idempotent. Same contract as the header-count
+            // warning beside it.
+            let resp = self.response_mut().unwrap();
+            if !resp.flags.is_set(HtpFlags::RESPONSE_TRAILER_FORBIDDEN) {
+                resp.flags.set(HtpFlags::RESPONSE_TRAILER_FORBIDDEN);
+                htp_warn!(
+                    self.logger,
+                    HtpLogCode::RESPONSE_TRAILER_FORBIDDEN_FIELD,
+                    "Forbidden field in response trailer section"
+                );
+            }
         }
         let resp = self.response_mut().unwrap();
         let mut update_reps = false;

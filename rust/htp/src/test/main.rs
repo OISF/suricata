@@ -844,6 +844,33 @@ fn bytecount(hay: &[u8], needle: u8) -> usize {
 }
 
 #[test]
+fn RequestTrailerForbiddenLoggedOnce() {
+    // A trailer section repeating forbidden names must cost one log entry, not
+    // one per line: the once flag keeps the transaction log out of the
+    // 255-entry overflow the header path also guards against.
+    let mut t = Test::new_with_callbacks();
+    assert!(t.run_file("32-request-trailer-forbidden.t").is_ok());
+    let logs = t.connp.conn.get_logs();
+    let n = logs
+        .iter()
+        .filter(|l| l.msg.code == HtpLogCode::REQUEST_TRAILER_FORBIDDEN_FIELD)
+        .count();
+    assert_eq!(1, n);
+}
+
+#[test]
+fn ResponseTrailerForbiddenLoggedOnce() {
+    let mut t = Test::new_with_callbacks();
+    assert!(t.run_file("33-response-trailer-forbidden.t").is_ok());
+    let logs = t.connp.conn.get_logs();
+    let n = logs
+        .iter()
+        .filter(|l| l.msg.code == HtpLogCode::RESPONSE_TRAILER_FORBIDDEN_FIELD)
+        .count();
+    assert_eq!(1, n);
+}
+
+#[test]
 fn ResponseTrailersKeptOutOfHeaders() {
     let cfg = TestConfig();
     let mut t = Test::new(cfg);
