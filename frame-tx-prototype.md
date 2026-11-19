@@ -23,6 +23,12 @@ frames container, legacy = the flow-level container):
   `request.headers`, `response.headers`, `request.body`, `response.body`
   (the deferred-attach prototype; the Pdu is attached to the tx after the tx
   is formed).
+* **SSH**: `record.hdr`, `record.data`, `record.pdu` (one tx per connection,
+  like TLS; the generic `ssh.stream` frame stays in the legacy container).
+* **ENIP**: `hdr`, `data`, `pdu`, `cip`, `enip.item` (a message that exceeds
+  `enip.max-tx` has no tx to own its frames, so those stay legacy).
+* **WEBSOCKET**: `header`, `pdu`, `data` (one tx per message; the generic
+  `websocket.stream` frame stays in the legacy container).
 
 **Partially migrated** - the PDU is tx-child, the sub-frames still live in
 the legacy container:
@@ -31,8 +37,8 @@ the legacy container:
   `smb3.pdu` and the NBSS frames stay legacy.
 * **SMTP**: `data`, `response_line` migrated; `command_line` stays legacy.
 
-**Not migrated** - all frames in the legacy container (10 protocols):
-DCERPC, ENIP, HTTP/2, LDAP, MQTT, NFS, RFB, SSH, TELNET, WEBSOCKET.
+**Not migrated** - all frames in the legacy container (7 protocols):
+DCERPC, HTTP/2, LDAP, MQTT, NFS, RFB, TELNET.
 
 The generic `<proto>.stream` frame stays in the legacy container. The
 per-protocol POC notes below (SMB, TLS, SMTP, DNS, SIP) carry the rationale,
@@ -69,7 +75,7 @@ This splits the parsers into two lifecycle classes:
   at best, annotated with the tx id after the fact. A straight `new_in_tx`
   swap is not possible: the tx is not reachable yet.
 
-### Per-parser survey (the unmigrated protocols)
+### Per-parser survey (the remaining protocols)
 
 Classified by the tx id the parser has at frame creation (`None`/unset =
 frame-first, a value = tx-known). The Rust `Frame::new(..., tx_id)` takes an
@@ -78,9 +84,9 @@ annotate the tx id later (frame-first).
 
 | Parser    | Frame creation at parse             | Class      |
 |-----------|-------------------------------------|------------|
-| ENIP      | `Some(tx_id)` (PDU frame)           | tx-known   |
-| SSH       | `Some(0)` (single tx, like TLS)     | tx-known   |
-| WEBSOCKET | `Some(tx.tx_id)`                    | tx-known   |
+| ENIP      | `Some(tx_id)`, now in the tx        | tx-known   |
+| SSH       | `Some(0)`, now in the tx (single tx, like TLS) | tx-known |
+| WEBSOCKET | `Some(tx_id)`, now in the tx        | tx-known   |
 | DCERPC    | `None` (frame at parse, tx pushed after) | frame-first |
 | HTTP/2    | `None`                              | frame-first |
 | LDAP      | `None`                              | frame-first |
@@ -92,7 +98,9 @@ annotate the tx id later (frame-first).
 
 * **tx-known (3)** - ENIP, SSH, WEBSOCKET. The tx id is known at frame
   creation. Migration is a reorder (push the tx first) plus the `new_in_tx`
-  swap; no lifecycle restructure.
+  swap; no lifecycle restructure. **Done**: the three are now tx-child, so a
+  rule mixing their app-layer keywords with a frame part runs in the tx pass
+  (`tests/{ssh,enip,websocket}-frame-tx`).
 * **frame-first (7)** - DCERPC, HTTP/2, LDAP, MQTT, NFS, RFB, TELNET. The
   frame is created before the tx. A straight migration needs either a parser
   restructure (create the tx first, defer the frame) or a deferred-attach path
@@ -613,6 +621,50 @@ move/compact, and the parser reorder) is demonstrated, but the per-parser
 decision (which frame-first parser takes the relaxed path vs a strict
 restructure) is not made until the invasiveness across the 7 frame-first
 parsers is assessed.
+
+## POC: the tx-known class (SSH, ENIP, WEBSOCKET)
+
+These three are the tx-known class of the survey above: each already had the
+owning transaction id at frame-creation time, so migration is the reorder plus
+the API swap, with no parser restructure and no deferred attach.
+
+* **SSH** - one tx for the whole connection (id 0), like TLS. The record
+  frames are created with `new_in_tx(tx_id = 0, progress = 0)`: a record is
+  only parsed once it is fully buffered (`read_data` waits for the record
+  length), so its frames are complete at creation and `FrameGetState` never
+  needs a progress boundary.
+* **ENIP** - the request path already creates the tx before the frames, so the
+  swap is direct. The response path did the opposite (it built the tx, ran the
+  items, pushed the tx after), so both paths now share a helper that pushes
+  the tx and then adds the frames: one `process_frames` covers the header,
+  data, PDU, item and CIP frames of the message. A message in a
+  connection that exceeded `enip.max-tx` still goes to the flow container:
+  there is no tx to own it.
+* **WEBSOCKET** - `handle_frame` creates the tx, pushes it, then creates the
+  frames, so the swap is direct. The frames point into the reassembled
+  message, so no stream slice is passed - the data frame used to deref the
+  slice pointer with a fallback to the parse input, and now passes NULL with
+  the length, which is what the DNS data frames do. A latent bug surfaced
+  here: the tx id stored with the frames was the parser's 1-based push id, so
+  every websocket frame named the *next* transaction; the tx pass then
+  resolved the wrong tx. It now takes `iter().count() - 1`, the 0-based id of
+  the tx just pushed.
+
+The frames are closed with the tx (tx-child model): `FrameGetState` uses the
+tx progress, and for SSH and WEBSOCKET no `close_progress` is set since the
+frames are complete at creation. The generic `<proto>.stream` frames of SSH
+and ENIP (and websocket) stay in the flow container, as they are not created
+from a tx.
+
+Tests:
+
+* suricata-verify: `tests/ssh-frame-tx`, `tests/enip-frame-tx`,
+  `tests/websocket-frame-tx`. Each pins a mixed rule (an app-layer keyword
+  plus a frame part) matching through the tx pass with tx and frame
+  attribution, a pure frame rule carrying the 0-based tx id, and the generic
+  `<proto>.stream` frames still in the flow container (no tx id). Verified
+  positive on the branch and negative with the three parser changes stashed:
+  every attribution assertion fails.
 
 ## POC: rules mixing frame and app-layer keywords
 
