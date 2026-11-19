@@ -206,6 +206,10 @@ const char *const DetectFrameTxFramesBuffers[] = {
     "websocket.data",
     /* the frame-first class, moved to the tx with deferred attach: LDAP */
     "ldap.pdu",
+    /* DCERPC: same class, the tx is resolved from the header of the frame */
+    "dcerpc.pdu",
+    "dcerpc.hdr",
+    "dcerpc.data",
     NULL,
 };
 
@@ -652,7 +656,7 @@ static int DetectFrameTestTxFramesBuffers(void)
         "smb.nbss.hdr",
         "smb.nbss.data",
         "http2.pdu",
-        "dcerpc.pdu",
+        "mqtt.pdu",
     };
 
     int sid = 1000;

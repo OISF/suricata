@@ -180,7 +180,31 @@ pub fn is_resp_type_for_req(req: u8, resp: u8) -> bool {
     }
 }
 
-pub fn get_req_type_for_resp(t: u8) -> u8 {
+/// Whether `tx` is the one a PDU with this call id belongs to. Shared by the
+/// lookup and by the index resolution, so the two cannot drift apart.
+fn tx_matches_call_id(tx: &DCERPCTransaction, call_id: u32, dir: Direction, cmd: u8) -> bool {
+    if tx.call_id != call_id {
+        return false;
+    }
+    match dir {
+        Direction::ToServer => {
+            if tx.req_done || tx.req_lost {
+                return false;
+            }
+            /* do not match if the transaction's command does not match expected */
+            tx.req_cmd == cmd || get_req_type_for_resp(tx.resp_cmd) == cmd
+        }
+        Direction::ToClient => {
+            if tx.resp_done || tx.resp_lost {
+                return false;
+            }
+            /* do not match if the transaction's command does not match expected */
+            tx.resp_cmd == cmd || is_resp_type_for_req(tx.req_cmd, cmd)
+        }
+    }
+}
+
+fn get_req_type_for_resp(t: u8) -> u8 {
     match t {
         DCERPC_TYPE_RESPONSE => DCERPC_TYPE_REQUEST,
         DCERPC_TYPE_BINDACK => DCERPC_TYPE_BIND,
@@ -443,34 +467,23 @@ impl DCERPCState {
         &mut self, call_id: u32, dir: Direction, cmd: u8,
     ) -> Option<&mut DCERPCTransaction> {
         for tx in &mut self.transactions {
-            let found = tx.call_id == call_id;
-            if found {
-                match dir {
-                    Direction::ToServer => {
-                        if tx.req_done || tx.req_lost {
-                            continue;
-                        }
-                        /* do not match if the transaction's command does not match expected */
-                        if tx.req_cmd != cmd && get_req_type_for_resp(tx.resp_cmd) != cmd {
-                            continue;
-                        }
-                    }
-                    Direction::ToClient => {
-                        if tx.resp_done || tx.resp_lost {
-                            continue;
-                        }
-                        /* do not match if the transaction's command does not match expected */
-                        if tx.resp_cmd != cmd && !is_resp_type_for_req(tx.req_cmd, cmd) {
-                            continue;
-                        }
-                    }
-                }
+            if tx_matches_call_id(tx, call_id, dir, cmd) {
                 tx.tx_data.0.updated_tc = true;
                 tx.tx_data.0.updated_ts = true;
                 return Some(tx);
             }
         }
         None
+    }
+
+    /// The tx id the frame API takes for the tx a PDU with this call id
+    /// belongs to: AppLayerParserGetTx for DCERPC matches on `tx.id`, so this
+    /// is `tx.id - 1` and not the position in the tx list.
+    fn tx_id_by_call_id(&self, call_id: u32, dir: Direction, cmd: u8) -> Option<u64> {
+        self.transactions
+            .iter()
+            .find(|tx| tx_matches_call_id(tx, call_id, dir, cmd))
+            .map(|tx| tx.id - 1)
     }
 
     fn post_gap_housekeeping(&mut self, dir: Direction) {
@@ -935,7 +948,7 @@ impl DCERPCState {
 
             let hdrtype = hdr.hdrtype;
 
-            let _hdr = Frame::new(
+            let hdr_frame = Frame::new(
                 flow,
                 &stream_slice,
                 cur_i,
@@ -943,7 +956,7 @@ impl DCERPCState {
                 DCERPCFrameType::Hdr as u8,
                 None,
             );
-            let _pdu = Frame::new(
+            let pdu_frame = Frame::new(
                 flow,
                 &stream_slice,
                 cur_i,
@@ -951,17 +964,33 @@ impl DCERPCState {
                 DCERPCFrameType::Pdu as u8,
                 None,
             );
-            if fraglen >= DCERPC_HDR_LEN && cur_i.len() > DCERPC_HDR_LEN as usize {
-                let _data = Frame::new(
+            let data_frame = if fraglen >= DCERPC_HDR_LEN && cur_i.len() > DCERPC_HDR_LEN as usize {
+                Frame::new(
                     flow,
                     &stream_slice,
                     &cur_i[DCERPC_HDR_LEN as usize..],
                     (fraglen - DCERPC_HDR_LEN) as i64,
                     DCERPCFrameType::Data as u8,
                     None,
-                );
-            }
+                )
+            } else {
+                None
+            };
             let current_call_id = hdr.call_id;
+            // The frames are created before the tx, because the call id that
+            // resolves the tx is in the header the frames were made from. So
+            // note here which tx the arms below will land on: the one a lookup
+            // by call id resolves to, or none if they will create one.
+            let txs_before = self.transactions.len();
+            let lookup_dir = if hdrtype == DCERPC_TYPE_REQUEST
+                || hdrtype == DCERPC_TYPE_BIND
+                || hdrtype == DCERPC_TYPE_ALTER_CONTEXT
+            {
+                Direction::ToServer
+            } else {
+                Direction::ToClient
+            };
+            let tx_owner_before = self.tx_id_by_call_id(current_call_id, lookup_dir, hdrtype);
 
             debug_validate_bug_on!(parsed > fraglen);
             match hdrtype {
@@ -1075,6 +1104,26 @@ impl DCERPCState {
                 }
                 _ => {
                     SCLogDebug!("Unrecognized packet type: {:?}", hdrtype);
+                }
+            }
+            /* tx-child frames, deferred attach: the tx is only known from here
+             * on, so the frames of the PDU move to it now. An arm that created
+             * a tx pushed it at the back; an arm that paired with an older one
+             * (a response finding its request) keeps that tx, which is why the
+             * lookup runs before the arms - the flags they set would otherwise
+             * disqualify the tx they just used. A PDU type that resolves no tx
+             * leaves its frames in the flow container, as on main. */
+            let tx_owner = if self.transactions.len() > txs_before {
+                self.transactions.back().map(|tx| tx.id - 1)
+            } else {
+                tx_owner_before
+            };
+            if let Some(idx) = tx_owner {
+                for frame in [hdr_frame.as_ref(), pdu_frame.as_ref(), data_frame.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    frame.attach_to_tx(flow, idx);
                 }
             }
             consumed += fraglen as u32;

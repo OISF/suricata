@@ -41,8 +41,8 @@ the legacy container:
   `smb3.pdu` and the NBSS frames stay legacy.
 * **SMTP**: `data`, `response_line` migrated; `command_line` stays legacy.
 
-**Not migrated** - all frames in the legacy container (6 protocols):
-DCERPC, HTTP/2, MQTT, NFS, RFB, TELNET. TELNET is parked: its parser creates no
+**Not migrated** - all frames in the legacy container (5 protocols):
+HTTP/2, MQTT, NFS, RFB, TELNET. TELNET is parked: its parser creates no
 transaction at all (the tx list is never filled), so it needs a transaction
 model before it can join this one (decided 2026-11-19).
 
@@ -93,7 +93,7 @@ annotate the tx id later (frame-first).
 | ENIP      | `Some(tx_id)`, now in the tx        | tx-known   |
 | SSH       | `Some(0)`, now in the tx (single tx, like TLS) | tx-known |
 | WEBSOCKET | `Some(tx_id)`, now in the tx        | tx-known   |
-| DCERPC    | `None` (frame at parse, tx pushed after) | frame-first |
+| DCERPC    | `None`, moved to the tx once the call id resolves it | frame-first → done |
 | HTTP/2    | `None`                              | frame-first |
 | LDAP      | `None`, moved to the tx at message end | frame-first → done |
 | MQTT      | `None`                              | frame-first |
@@ -107,12 +107,12 @@ annotate the tx id later (frame-first).
   swap; no lifecycle restructure. **Done**: the three are now tx-child, so a
   rule mixing their app-layer keywords with a frame part runs in the tx pass
   (`tests/{ssh,enip,websocket}-frame-tx`).
-* **frame-first (7)** - DCERPC, HTTP/2, LDAP, MQTT, NFS, RFB, TELNET. The
+* **frame-first (6)** - HTTP/2, LDAP, MQTT, NFS, RFB, TELNET. The
   frame is created before the tx. A straight migration needs either a parser
   restructure (create the tx first, defer the frame) or a deferred-attach path
   (create the frame in the flow container, attach it to the tx once the tx is
-  formed). LDAP takes the deferred-attach path (its POC section below); TELNET
-  is parked, it has no transactions.
+  formed). LDAP and DCERPC take the deferred-attach path (their POC sections
+  below); TELNET is parked, it has no transactions.
 * **mixed (1)** - SIP. The Pdu is frame-first, the sub-frames (line / headers /
   body) are tx-known. SIP is the deferred-attach prototype (below).
 
@@ -741,6 +741,57 @@ Tests:
   positive, and negative with the parser change stashed: every attribution
   assertion goes.
 
+## POC: DCERPC frames (deferred attach, owner not the newest tx)
+
+DCERPC is the second frame-first migration, and the first where the tx a frame
+belongs to is *not* the one at the back of the list. The parser cuts three
+frames per PDU (`dcerpc.hdr`, `dcerpc.pdu`, `dcerpc.data`) from the header it
+has just read, and only then dispatches on `hdrtype`: a request creates a tx,
+a response looks one up by the `call_id` in that same header, which can be any
+of the calls still open. The whole PDU is already buffered when the frames are
+cut (the incomplete arms return before that point), so the migration is the
+deferred attach alone:
+
+    let tx_owner_before = self.tx_id_by_call_id(call_id, dir, hdrtype);  // before the arms
+    match hdrtype { ... }                                               // as today
+    if let Some(id) = tx_owner { frame.attach_to_tx(flow, id) }          // hdr, pdu, data
+
+Two details that the earlier migrations did not surface:
+
+* **The lookup has to happen before the arms run.** `get_tx_by_call_id`
+  disqualifies a tx whose `req_done`/`resp_done` flag is set, and the arms are
+  what set those flags on the tx they just used. Asking afterwards would find
+  nothing and quietly leave the frames flow-level.
+* **DCERPC numbers its txs by id, not by position.** `AppLayerParserGetTx` for
+  this parser matches `tx.id == tx_id + 1`, and `free_tx` takes completed txs
+  out of the middle of the list, so the two stop agreeing as soon as a tx is
+  freed. Every other migrated parser resolves a tx by its position, where
+  `transactions.len() - 1` is the newest one. Here the frame has to carry
+  `tx.id - 1`, which is what the lookup returns. A migration that used the
+  list position would attach the frames of a pipelined connection to the wrong
+  tx once a call completed and was freed - the check is silent because the
+  index stays in range.
+
+An unhandled PDU type or a parse error produces no tx, and its frames stay in
+the flow container, as on `main`. DCERPC emits no standalone `frame` events,
+and emitted none before this change either (measured with the parser edit
+stashed); why this parser's frames escape the logger - it is not the tx move -
+was not chased here. The `frame` object an alert carries does name the tx, so
+that is where the pin lives.
+
+Tests: `tests/dcerpc-frame-tx`, on the bind/request pair of
+`tests/dcerpc/dcerpc-dce-iface-02`: four PDU frames, tx 0 for the bind and its
+answer, tx 1 for the request and its answer, stream offsets continuing from
+one to the other, and the generic `dcerpc.stream` frame asserting the flow
+level (`frame.tx_id: null`) in the same run.
+
+`tests/dcerpc-frame-tx-pipelined` is the case the id-vs-position distinction is
+for: three calls, the first completed while the other two are pipelined and
+answered out of order, so a tx is freed from the middle of the list before the
+last frames attach. Attaching by list position instead of `tx.id - 1` fails 5 of
+its checks, and only 1 of the sequential test's - the sequential capture looks
+healthier than it tests, which is why both are here.
+
 ## POC: rules mixing frame and app-layer keywords
 
 On top of the tx-child data model, the "no mixing frame and non-frame
@@ -854,8 +905,8 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   not.) SIP is the first frame-first migration, via the deferred-attach
   prototype (`AppLayerFrameAttachToTx`, see the tx-child contract section):
   the 3 tx-known parsers (ENIP, SSH, WEBSOCKET) are a simple reorder +
-  `new_in_tx` swap, while the 7 frame-first parsers (DCERPC, HTTP/2, LDAP,
-  MQTT, NFS, RFB, TELNET) need either a strict restructure or the deferred
+  `new_in_tx` swap, while the frame-first ones (LDAP and DCERPC done; HTTP/2,
+  MQTT, NFS, RFB, TELNET left) need either a strict restructure or the deferred
   attach - decide per parser. The promotion-time scope for these - which
   frame types stay flow-level at promotion and which migrate with it - is
   postponed for now (decided 2026-09-25); until they migrate, the remaining
