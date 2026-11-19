@@ -48,6 +48,10 @@ const WEBSOCKET_DECOMPRESS_BUF_SIZE: usize = 8192;
 
 static mut WEBSOCKET_MAX_RATIO: u64 = 128;
 
+/// A websocket tx is complete as soon as it exists (its state progress
+/// callback is a constant 1), so its frames close at that state.
+const WEBSOCKET_TX_PROGRESS_DONE: u8 = 1;
+
 #[derive(AppLayerFrameType)]
 pub enum WebSocketFrameType {
     Header,
@@ -171,30 +175,19 @@ impl WebSocketState {
             match parser::parse_message(start, max_pl_size) {
                 Ok((rem, pdu)) => {
                     let mut tx = self.new_tx(direction);
-                    let _pdu = Frame::new(
-                        flow,
-                        &stream_slice,
-                        start,
-                        (start.len() - rem.len() - pdu.payload.len()) as i64,
-                        WebSocketFrameType::Header as u8,
-                        Some(tx.tx_id),
-                    );
-                    let _pdu = Frame::new(
-                        flow,
-                        &stream_slice,
-                        start,
-                        (start.len() - rem.len()) as i64,
-                        WebSocketFrameType::Pdu as u8,
-                        Some(tx.tx_id),
-                    );
-                    let _pdu = Frame::new(
-                        flow,
-                        &stream_slice,
-                        &start[(start.len() - rem.len() - pdu.payload.len())..],
-                        pdu.payload.len() as i64,
-                        WebSocketFrameType::Data as u8,
-                        Some(tx.tx_id),
-                    );
+                    // tx-child frame model: the frames of the message are
+                    // owned by this tx, and the frame API resolves the tx
+                    // through the parser state, so they are created after the
+                    // tx is pushed (below) with their geometry pinned here,
+                    // while the pdu is still the freshly parsed one. The tx id
+                    // is 0-based (get_tx_by_id() resolves tx_id + 1): it used
+                    // to be tx.tx_id, which named the next transaction.
+                    let msg_start = start;
+                    let hdr_len = (start.len() - rem.len() - pdu.payload.len()) as i64;
+                    let pdu_len = (start.len() - rem.len()) as i64;
+                    let data_start = &start[(start.len() - rem.len() - pdu.payload.len())..];
+                    let data_len = pdu.payload.len() as i64;
+                    let tx_id = tx.tx_id - 1;
                     start = rem;
                     if pdu.to_skip > 0 {
                         if direction == Direction::ToClient {
@@ -318,6 +311,34 @@ impl WebSocketState {
                         }
                     }
                     self.transactions.push_back(tx);
+                    // the tx is reachable now: create its frames
+                    let _frame = Frame::new_in_tx(
+                        flow,
+                        &stream_slice,
+                        msg_start,
+                        hdr_len,
+                        WebSocketFrameType::Header as u8,
+                        tx_id,
+                        WEBSOCKET_TX_PROGRESS_DONE,
+                    );
+                    let _frame = Frame::new_in_tx(
+                        flow,
+                        &stream_slice,
+                        msg_start,
+                        pdu_len,
+                        WebSocketFrameType::Pdu as u8,
+                        tx_id,
+                        WEBSOCKET_TX_PROGRESS_DONE,
+                    );
+                    let _frame = Frame::new_in_tx(
+                        flow,
+                        &stream_slice,
+                        data_start,
+                        data_len,
+                        WebSocketFrameType::Data as u8,
+                        tx_id,
+                        WEBSOCKET_TX_PROGRESS_DONE,
+                    );
                 }
                 Err(nom::Err::Incomplete(needed)) => {
                     if let Needed::Size(n) = needed {

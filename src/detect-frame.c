@@ -161,7 +161,9 @@ static int DetectFrameSetup(DetectEngineCtx *de_ctx, Signature *s, const char *s
  * The SMB3 transform path still creates its PDU frames in the flow-level
  * container (no tx attribution), so "smb.smb3.pdu" is not listed: a mixed
  * rule on it gets the load-time warning instead of silently matching
- * nothing.
+ * nothing. The ENIP tx-flood path (over enip.max-tx messages) keeps its
+ * frames in the flow container as there is no tx to own them, so a mixed
+ * rule does not see those few frames; the frame pass still does.
  * Note the registered names: a frame name the parser reports as
  * multi-part (e.g. "smb1.pdu") is not itself a valid protocol name, so
  * the buffer is registered with the rule's protocol prefixed
@@ -190,6 +192,18 @@ const char *const DetectFrameTxFramesBuffers[] = {
     "sip.response.headers",
     "sip.request.body",
     "sip.response.body",
+    /* the tx-known class: ENIP, SSH and WEBSOCKET */
+    "enip.hdr",
+    "enip.data",
+    "enip.pdu",
+    "enip.cip",
+    "enip.enip.item",
+    "ssh.record.hdr",
+    "ssh.record.data",
+    "ssh.record.pdu",
+    "websocket.header",
+    "websocket.pdu",
+    "websocket.data",
     NULL,
 };
 
@@ -635,7 +649,6 @@ static int DetectFrameTestTxFramesBuffers(void)
         "smb.nbss.pdu",
         "smb.nbss.hdr",
         "smb.nbss.data",
-        "enip.pdu",
         "http2.pdu",
         "dcerpc.pdu",
     };
