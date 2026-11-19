@@ -1353,6 +1353,46 @@ int AppLayerFrameAttachToTx(
     return 0;
 }
 
+/** \brief tx-child frame model: retire the tx-owned UDP frames of a direction
+ *  at the end of the packet that carried them.
+ *
+ *  A UDP frame has no stream: its offset and bytes belong to the datagram it
+ *  was created from. The flow-level container is cleared the same way (see
+ *  FramesPrune), and a tx-owned frame needs it just as much, because the tx
+ *  outlives the datagram: LDAP keeps a request tx open until its response
+ *  arrives, so without this the next to_server datagram walks that tx again
+ *  and inspects the old frame against the new packet's bytes, duplicating
+ *  alerts and crediting content to the wrong transaction. */
+static void TxFramesPruneUdp(Flow *f, const Packet *p)
+{
+    if (f->alstate == NULL || f->alproto == ALPROTO_UNKNOWN)
+        return;
+    AppLayerGetTxIteratorFunc IterFunc = AppLayerGetTxIterator(f->proto, f->alproto);
+    if (IterFunc == NULL)
+        return;
+
+    const uint64_t total_txs = AppLayerParserGetTxCnt(f, f->alstate);
+    uint64_t tx_id_min = 0;
+    AppLayerGetTxIterState state = { 0 };
+    while (1) {
+        AppLayerGetTxIterTuple ires =
+                IterFunc(f->proto, f->alproto, f->alstate, tx_id_min, total_txs, &state);
+        if (ires.tx_ptr == NULL)
+            break;
+        tx_id_min = ires.tx_id + 1;
+
+        AppLayerTxData *txd = AppLayerParserGetTxData(f->proto, f->alproto, ires.tx_ptr);
+        if (txd == NULL || txd->frames == NULL)
+            continue;
+        Frames *frames = PKT_IS_TOSERVER(p) ? &txd->frames->toserver : &txd->frames->toclient;
+        if (frames->cnt > 0) {
+            SCLogDebug("clearing tx %" PRIu64 " UDP frames (%s)", ires.tx_id,
+                    PKT_IS_TOSERVER(p) ? "toserver" : "toclient");
+            FramesClear(frames);
+        }
+    }
+}
+
 void FramesPrune(Flow *f, Packet *p)
 {
     if (f->proto == IPPROTO_TCP && f->protoctx == NULL)
@@ -1373,7 +1413,8 @@ void FramesPrune(Flow *f, Packet *p)
             }
             FramesClear(frames);
         }
-        /* UDP tx-owned frames are per datagram and die with the tx. */
+        /* tx-owned UDP frames are per datagram too: the tx may outlive it. */
+        TxFramesPruneUdp(f, p);
         return;
     }
 
