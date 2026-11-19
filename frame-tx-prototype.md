@@ -47,6 +47,15 @@ the tx's frames container is walked when the tx is inspected, and the frame's
 `tx_id` (0-based, matching `AppLayerParserGetTx`) resolves the owning tx. A
 frame and its tx live and die together.
 
+For UDP there is a second lifetime, shorter than the tx's: a frame's offset
+counts from the start of the datagram it was made from, so a UDP frame is done
+when that packet is done even if its transaction is still open (an LDAP request
+tx waits for a response that arrives in a later packet). The flow container has
+always been cleared per packet by `FramesPrune()`; the tx containers now are as
+well, for the packet's direction. A UDP frame that outlived its datagram would
+be handed the next packet's bytes by both the inspect path and `FrameJsonUdp()`,
+which duplicates alerts and credits content to the wrong transaction.
+
 This splits the parsers into two lifecycle classes:
 
 * **tx-first** - the tx is created (and pushed to the parser's tx list) before
