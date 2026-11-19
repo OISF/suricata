@@ -350,6 +350,9 @@ impl LdapState {
                 }
                 continue;
             }
+            // The message has to be parsed to know which tx it belongs to, so
+            // the frame starts out in the flow container and is moved to the
+            // tx once the tx exists (see set_frame_ts).
             if self.request_frame.is_none() {
                 self.request_frame = Frame::new(
                     flow,
@@ -542,7 +545,10 @@ impl LdapState {
     fn parse_request_udp(&mut self, flow: *mut Flow, stream_slice: StreamSlice) -> AppLayerResult {
         let input = stream_slice.as_slice();
 
-        let _pdu = Frame::new(
+        // The frame is created before the message is decoded, so that a
+        // datagram which fails to parse is still a frame (in the flow
+        // container, which for UDP is retired at the end of the packet).
+        let pdu = Frame::new(
             flow,
             &stream_slice,
             input,
@@ -550,7 +556,6 @@ impl LdapState {
             LdapFrameType::Pdu as u8,
             None,
         );
-        SCLogDebug!("ts: pdu {:?}", self.request_frame);
 
         match ldap_parse_msg(input, unsafe { LDAP_MAX_MESSAGE_SIZE }) {
             Ok((_, request)) => {
@@ -559,9 +564,15 @@ impl LdapState {
                     return AppLayerResult::err();
                 }
                 let mut tx = tx.unwrap();
+                let tx_id = tx.id() - 1; // 0-based (FFI convention)
                 tx.complete |= tx_is_complete(&request.protocol_op, Direction::ToServer);
                 tx.request = Some(request.to_static());
                 self.transactions.push_back(tx);
+                // the tx exists now, so the datagram's frame moves to it
+                if let Some(pdu) = &pdu {
+                    pdu.attach_to_tx(flow, tx_id);
+                }
+                SCLogDebug!("ts: pdu {:?}", pdu);
             }
             Err(nom::Err::Incomplete(_)) => {
                 self.set_event(LdapEvent::IncompleteData);
@@ -692,23 +703,33 @@ impl LdapState {
         if let Some(frame) = frame {
             frame.set_len(flow as *const Flow, hdr_len as i64);
             if let Some(tx_id) = tx_id {
-                frame.set_tx(flow as *const Flow, tx_id);
+                // tx_id is the parser's 1-based id; the frame API takes the
+                // 0-based one (get_tx_by_id resolves tx_id + 1)
+                frame.set_tx(flow as *const Flow, tx_id - 1);
             }
         }
     }
 
-    fn set_frame_ts(&mut self, flow: *const Flow, tx_id: u64, consumed: i64) {
+    /// Finalize the open to-server frame of a message: set its length, then
+    /// move it from the flow container to the frames container of the tx that
+    /// owns it (tx-child model, deferred attach: the message has to be parsed
+    /// to know which tx it belongs to). `tx_id` is the parser's 1-based id,
+    /// the frame API takes the 0-based one.
+    fn set_frame_ts(&mut self, flow: *mut Flow, tx_id: u64, consumed: i64) {
         if let Some(frame) = &self.request_frame {
             frame.set_len(flow, consumed);
-            frame.set_tx(flow, tx_id);
+            frame.attach_to_tx(flow, tx_id - 1);
             self.request_frame = None;
         }
     }
 
-    fn set_frame_tc(&mut self, flow: *const Flow, tx_id: u64, consumed: i64) {
+    /// Finalize the open to-client frame of a message, as `set_frame_ts`. The
+    /// tx is the one the response's message id resolves to, which is not
+    /// necessarily the most recent one.
+    fn set_frame_tc(&mut self, flow: *mut Flow, tx_id: u64, consumed: i64) {
         if let Some(frame) = &self.response_frame {
             frame.set_len(flow, consumed);
-            frame.set_tx(flow, tx_id);
+            frame.attach_to_tx(flow, tx_id - 1);
             self.response_frame = None;
         }
     }

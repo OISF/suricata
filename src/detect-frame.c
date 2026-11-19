@@ -204,6 +204,8 @@ const char *const DetectFrameTxFramesBuffers[] = {
     "websocket.header",
     "websocket.pdu",
     "websocket.data",
+    /* the frame-first class, moved to the tx with deferred attach: LDAP */
+    "ldap.pdu",
     NULL,
 };
 
