@@ -368,6 +368,12 @@ static TmEcode OutputTxLog(ThreadVars *tv, Packet *p, void *thread_data)
     if (p->flow == NULL)
         return TM_ECODE_OK;
 
+    /* Cross-proto packet (ICMP error): its tuple would misattribute the
+     * flow's records. Exception: a flush made pending by its own Detect -
+     * the bypass branch clears the flag and frees the app layer after. */
+    if (p->proto != p->flow->proto && (p->flow->flags & FLOW_APP_LAYER_FLUSH_PENDING) == 0)
+        return TM_ECODE_OK;
+
     /* A flow whose app layer gets disabled mid-flow (IPS/firewall drop,
      * parser error, bypass) must still run the tx loggers once: no
      * further app-layer update will reach them and flow end skips

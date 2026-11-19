@@ -697,8 +697,11 @@ pre_flow_drop:
             FramesPrune(p->flow, p);
         }
 
-        if ((PKT_IS_PSEUDOPKT(p)) ||
-                (p->flow->flags & (FLOW_TS_APP_UPDATED | FLOW_TC_APP_UPDATED))) {
+        /* Detect skips the tx walk for ICMP errors (p->proto != flow proto),
+         * so they must not run the tx/file cleanup either */
+        if (p->proto == p->flow->proto &&
+                ((PKT_IS_PSEUDOPKT(p)) ||
+                        (p->flow->flags & (FLOW_TS_APP_UPDATED | FLOW_TC_APP_UPDATED)))) {
             if ((p->flags & PKT_STREAM_EST) || p->proto != IPPROTO_TCP) {
                 if (PKT_IS_TOSERVER(p)) {
                     if (PKT_IS_PSEUDOPKT(p) || (p->flow->flags & (FLOW_TS_APP_UPDATED))) {
