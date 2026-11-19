@@ -29,6 +29,10 @@ frames container, legacy = the flow-level container):
   `enip.max-tx` has no tx to own its frames, so those stay legacy).
 * **WEBSOCKET**: `header`, `pdu`, `data` (one tx per message; the generic
   `websocket.stream` frame stays in the legacy container).
+* **LDAP**: `pdu` - the first parser of the frame-first class to migrate, on
+  the deferred-attach path (the frame is created while the message is still
+  being parsed, and moved to the tx once it exists, the SIP mechanism; over
+  UDP as well, so that a datagram that does not parse still gets a frame).
 
 **Partially migrated** - the PDU is tx-child, the sub-frames still live in
 the legacy container:
@@ -37,8 +41,10 @@ the legacy container:
   `smb3.pdu` and the NBSS frames stay legacy.
 * **SMTP**: `data`, `response_line` migrated; `command_line` stays legacy.
 
-**Not migrated** - all frames in the legacy container (7 protocols):
-DCERPC, HTTP/2, LDAP, MQTT, NFS, RFB, TELNET.
+**Not migrated** - all frames in the legacy container (6 protocols):
+DCERPC, HTTP/2, MQTT, NFS, RFB, TELNET. TELNET is parked: its parser creates no
+transaction at all (the tx list is never filled), so it needs a transaction
+model before it can join this one (decided 2026-11-19).
 
 The generic `<proto>.stream` frame stays in the legacy container. The
 per-protocol POC notes below (SMB, TLS, SMTP, DNS, SIP) carry the rationale,
@@ -89,7 +95,7 @@ annotate the tx id later (frame-first).
 | WEBSOCKET | `Some(tx_id)`, now in the tx        | tx-known   |
 | DCERPC    | `None` (frame at parse, tx pushed after) | frame-first |
 | HTTP/2    | `None`                              | frame-first |
-| LDAP      | `None`                              | frame-first |
+| LDAP      | `None`, moved to the tx at message end | frame-first → done |
 | MQTT      | `None`                              | frame-first |
 | NFS       | `None`                              | frame-first |
 | RFB       | `None`                              | frame-first |
@@ -105,7 +111,8 @@ annotate the tx id later (frame-first).
   frame is created before the tx. A straight migration needs either a parser
   restructure (create the tx first, defer the frame) or a deferred-attach path
   (create the frame in the flow container, attach it to the tx once the tx is
-  formed).
+  formed). LDAP takes the deferred-attach path (its POC section below); TELNET
+  is parked, it has no transactions.
 * **mixed (1)** - SIP. The Pdu is frame-first, the sub-frames (line / headers /
   body) are tx-known. SIP is the deferred-attach prototype (below).
 
@@ -666,6 +673,74 @@ Tests:
   positive on the branch and negative with the three parser changes stashed:
   every attribution assertion fails.
 
+## POC: LDAP frames (deferred attach for the frame-first class)
+
+LDAP is the first migration of the frame-first class, so it uses the
+mechanism prototyped for SIP rather than the reorder-plus-swap of the
+tx-known one.
+
+The shape of the parser forces it: a message may span many packets, and the
+frame has to exist from the first one so the whole message stays one frame.
+So `parse_request`/`parse_response` create the open `ldap.pdu` frame (length
+`-1`) *before* calling `ldap_parse_msg`, and only once the message is complete
+does the transaction exist - the request path creates it from the parsed
+message, the response path *finds* it by message id, which is not necessarily
+the most recent one. The message end is where the frame moves:
+
+    frame.set_len(flow, consumed);        // still in the flow container
+    frame.attach_to_tx(flow, tx_id - 1);  // 0-based, moves it to the tx
+
+Two things worth pinning down:
+
+* **The length needs no new API**, because it is set before the move. A
+  parser that resized a frame *after* attaching it would need a tx-scoped
+  variant of `SCAppLayerFrameSetLengthById`, which looks ids up in the flow
+  container only; that case is still ahead of us. TELNET is not an instance of
+  it: it sets its frame lengths at the message end (`set_len(consumed)`,
+  `telnet.rs` 203, 208, 317, 321) while the frames are still in the flow
+  container, and what parks TELNET is that no transaction is ever named for
+  them.
+* **The tx id was off by one.** LDAP annotated its frames with `tx.id()`, the
+  parser's 1-based push id, so on `main` the frame events of the first
+  transaction log `tx_id: 1`. That is invisible on `main`, where the field is
+  only logged, but with tx-child frames it is how the tx pass resolves the
+  owning transaction, so the frames now take `tx.id() - 1`. The version
+  dependency is why `tests/ldap-frames` no longer asserts `frame.tx_id`: it
+  is 1-based up to 8 and 0-based from 9, and suricata-verify has no
+  `max-version` to express that; the 9 behaviour is pinned in the new tests.
+
+A message that never completes (parse error, or a gap that ends the flow) has
+no tx, so its frame simply stays in the flow container and the legacy frame
+pass still covers it.
+
+The UDP request path parses first, so it could have taken the tx-known shape,
+but it keeps the frame-first one on purpose: a datagram whose message does not
+parse must still produce a frame (that is what `main` does, and what a
+`frame:` rule matches on malformed traffic). So the frame is created before
+the parse, in the flow container, and moved to the tx in the success arm; the
+error and over-`ldap.max-tx` arms simply leave it there.
+
+**UDP frames are per datagram.** A UDP frame has no stream: its offset counts
+from the start of the packet it was made from. The flow container is cleared
+after every UDP packet (`FramesPrune`), and the tx containers now get the same
+treatment for the packet's direction - a tx outlives its datagram (LDAP keeps a
+request tx open until the response arrives), and without that a later datagram
+of the same direction would walk the old frame and inspect it against the new
+packet's bytes: duplicated alerts, and content credited to the wrong
+transaction (found in review, 2026-11-19). Pinned by
+`tests/ldap-udp-frame-per-datagram` (two requests, one alert each, the second
+request's content named by tx 1 only) and `tests/ldap-udp-frame-malformed` (a
+datagram that fails to parse is still a frame, with no tx).
+
+Tests:
+
+* suricata-verify: `tests/ldap-frame-tx` (TCP: a pure frame rule, a mixed
+  `ldap.request.dn` + frame rule matching through the tx pass, and a tx with
+  two response frames, the second at a nonzero stream offset) and
+  `tests/ldap-udp-frame-tx` (the `new_in_tx` path, 0-based ids). Both verified
+  positive, and negative with the parser change stashed: every attribution
+  assertion goes.
+
 ## POC: rules mixing frame and app-layer keywords
 
 On top of the tx-child data model, the "no mixing frame and non-frame
@@ -763,6 +838,14 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
 `close_progress` mechanism supports directly.
 
 ## Follow-ups for a real (non-prototype) implementation
+
+* **Per packet tx walk for UDP pruning.** `TxFramesPruneUdp()` walks the live
+  transactions of the flow on every UDP packet that has app-layer state,
+  including the protocols that never put a frame in a tx. The cleanup path
+  already walks the txs per packet, so this is a constant factor rather than a
+  new order, but a flow or parser-state bit set by the tx-child frame creation
+  entry points (`AppLayerFrameNewInTxByAbsoluteOffset`,
+  `AppLayerFrameAttachToTx`) would skip the walk for everyone else.
 
 * Migrate the remaining C parser frame types (SMTP command_line) and the
   Rust parsers (HTTP/2, ...) to the tx API, then retire the legacy
