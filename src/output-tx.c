@@ -338,6 +338,13 @@ static TmEcode OutputTxLog(ThreadVars *tv, Packet *p, void *thread_data)
     DEBUG_VALIDATE_BUG_ON(thread_data == NULL);
     if (p->flow == NULL)
         return TM_ECODE_OK;
+
+    /* An ICMP error's tuple would misattribute the flow's records.
+     * Keep pending output on bypass as the flow worker frees the app
+     * layer immediately after logging. */
+    if (p->proto != p->flow->proto && !FlowIsBypassed(p->flow))
+        return TM_ECODE_OK;
+
     if (!PKT_IS_PSEUDOPKT(p) && p->app_update_direction == 0 &&
             ((PKT_IS_TOSERVER(p) && (p->flow->flags & FLOW_TS_APP_UPDATED) == 0) ||
                     (PKT_IS_TOCLIENT(p) && (p->flow->flags & FLOW_TC_APP_UPDATED) == 0))) {
