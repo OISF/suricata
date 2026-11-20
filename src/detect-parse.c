@@ -2867,6 +2867,40 @@ SigMatchData* SigMatchList2DataArray(SigMatch *head)
 
 extern int g_skip_prefilter;
 
+static bool SigSetupPrefilterMatch(DetectEngineCtx *de_ctx, Signature *s, SigMatch *sm)
+{
+    for (; sm != NULL; sm = sm->next) {
+        const SigTableElmt *st = &sigmatch_table[sm->type];
+        if ((st->flags & SIGMATCH_PREFILTER_IF_NO_MPM) && st->SupportsPrefilter != NULL &&
+                st->SupportsPrefilter(s)) {
+            s->init_data->prefilter_sm = sm;
+            s->flags |= SIG_FLAG_PREFILTER;
+            /* make sure the setup function runs for this type */
+            de_ctx->sm_types_prefilter[sm->type] = true;
+            SCLogDebug("sid %u: prefilter is on \"%s\"", s->id, st->name);
+            return true;
+        }
+    }
+    return false;
+}
+
+/** \internal
+ *  \brief use the prefilter of a SIGMATCH_PREFILTER_IF_NO_MPM keyword
+ *  \retval true if the rule now has a prefilter
+ */
+static bool SigSetupPrefilterIfNoMpm(DetectEngineCtx *de_ctx, Signature *s)
+{
+    for (int i = 0; i < DETECT_SM_LIST_MAX; i++) {
+        if (SigSetupPrefilterMatch(de_ctx, s, s->init_data->smlists[i]))
+            return true;
+    }
+    for (uint32_t x = 0; x < s->init_data->buffer_index; x++) {
+        if (SigSetupPrefilterMatch(de_ctx, s, s->init_data->buffers[x].head))
+            return true;
+    }
+    return false;
+}
+
 static void SigSetupPrefilter(DetectEngineCtx *de_ctx, Signature *s)
 {
     SCEnter();
@@ -2905,7 +2939,13 @@ static void SigSetupPrefilter(DetectEngineCtx *de_ctx, Signature *s)
                "s->init_data->has_possible_prefilter %s",
             s->id, de_ctx->prefilter_setting, BOOL2STR(s->init_data->has_possible_prefilter));
 
-    if (!s->init_data->has_possible_prefilter || g_skip_prefilter)
+    if (g_skip_prefilter)
+        SCReturn;
+
+    if (SigSetupPrefilterIfNoMpm(de_ctx, s))
+        SCReturn;
+
+    if (!s->init_data->has_possible_prefilter)
         SCReturn;
 
     DEBUG_VALIDATE_BUG_ON(s->flags & SIG_FLAG_PREFILTER);
