@@ -38,7 +38,8 @@ const SECTIONS_LOG_MAX: usize = 96;
 /// Called from [`SCPeLogJsonByFile`] and the unit tests.
 pub(crate) fn pe_log_json_fields(
     meta: &SCDetectPeMetadata, imports: Option<&[String]>, sections: Option<&[SectionInfo]>,
-    export_name: Option<&str>, signature: Option<&[PeCertInfo]>, js: &mut JsonBuilder,
+    export_name: Option<&str>, signature: Option<&[PeCertInfo]>, file_version: Option<u64>,
+    js: &mut JsonBuilder,
 ) -> Result<(), JsonError> {
     js.open_object("executable")?;
     js.set_string("type", "windows_pe")?;
@@ -175,6 +176,18 @@ pub(crate) fn pe_log_json_fields(
         js.set_string("cert_thumbprint", &cert.thumbprint)?;
     }
 
+    // FileVersion from the VERSIONINFO resource (dotted form), if present.
+    if let Some(v) = file_version {
+        let ver = format!(
+            "{}.{}.{}.{}",
+            (v >> 48) & 0xffff,
+            (v >> 32) & 0xffff,
+            (v >> 16) & 0xffff,
+            v & 0xffff
+        );
+        js.set_string("file_version", &ver)?;
+    }
+
     if let Some(name) = export_name {
         js.set_string("export_name", name)?;
     }
@@ -249,6 +262,10 @@ pub unsafe extern "C" fn SCPeLogJsonByFile(
         Some(&view.core.sections),
         view.core.export_name.as_deref(),
         match view.signature {
+            Located::Found(v) => Some(v),
+            _ => None,
+        },
+        match view.file_version {
             Located::Found(v) => Some(v),
             _ => None,
         },
