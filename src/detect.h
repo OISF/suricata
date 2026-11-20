@@ -1511,7 +1511,9 @@ typedef struct SigTableElmt_ {
             uint8_t flags, void *alstate, void *txv,
             const Signature *, const SigMatchCtx *);
 
-    /** File match function pointer */
+    /** File match function pointer. Returns 1 on match and 0 when the file
+     *  cannot match. A negative value means the data seen so far cannot
+     *  decide; the file is inspected again when more data arrives. */
     int (*FileMatch)(DetectEngineThreadCtx *,
         Flow *,                     /**< *LOCKED* flow */
         uint8_t flags, File *, const Signature *, const SigMatchCtx *);

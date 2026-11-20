@@ -139,6 +139,11 @@ static uint8_t DetectFileInspect(DetectEngineThreadCtx *det_ctx, Flow *f, const 
                 if (match == 0) {
                     r = DETECT_ENGINE_INSPECT_SIG_CANT_MATCH_FILES;
                     break;
+                } else if (match < 0) {
+                    /* the keyword needs more file data to decide */
+                    r = DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
+                    need_more = true;
+                    break;
                 } else if (cur->is_last) {
                     r = DETECT_ENGINE_INSPECT_SIG_MATCH;
                     break;
