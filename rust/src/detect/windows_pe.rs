@@ -1,0 +1,3447 @@
+/* Copyright (C) 2026 Open Information Security Foundation
+ *
+ * You can copy, redistribute or modify this Program under the terms of
+ * the GNU General Public License version 2 as published by the Free
+ * Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * version 2 along with this program; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
+ * 02110-1301, USA.
+ */
+
+//! # Windows PE Detection Module
+//!
+//! This module provides the `exec.windows` detection keyword for identifying Windows Portable
+//! Executable (PE) files in network traffic. The keyword inspects file data buffers to validate
+//! PE structure and match on header metadata.
+//!
+//! ## Overview
+//!
+//! Windows PE files are the standard executable format for Windows operating systems. They consist of:
+//! - A DOS header beginning with the "MZ" signature (0x5A4D)
+//! - A DOS stub program
+//! - A PE header beginning with the "PE\0\0" signature (0x00004550)
+//! - COFF header and optional header containing metadata
+//! - Section headers and section data
+//!
+//! ## PE File Structure Validation
+//!
+//! A valid PE file must satisfy:
+//! 1. **DOS Header Magic**: First 2 bytes must be "MZ" (0x4D 0x5A)
+//! 2. **Minimum Size**: At least 64 bytes for the DOS header
+//! 3. **PE Offset**: Valid offset at bytes 60-63 (little-endian) pointing to PE signature
+//! 4. **PE Signature**: "PE\0\0" (0x50 0x45 0x00 0x00) at the PE offset location
+//! 5. **Reasonable Bounds**: PE offset must be within file size and not exceed
+//!    1 MiB (`PE_HOLD_MAX`)
+//!
+//! ## Use Cases
+//!
+//! - **Malware Detection**: Identify potential malware executables in HTTP/SMTP traffic
+//! - **Policy Enforcement**: Block executable downloads in corporate environments
+//! - **Threat Hunting**: Track PE file transfers for forensic analysis
+//! - **File Classification**: Categorize and log Windows executable traffic
+//!
+//! ## Performance Considerations
+//!
+//! - The keyword works best when combined with content matches to pre-filter data
+//! - Use with `file.data` buffer for HTTP/SMTP file transfers
+//! - Consider file size limits to avoid processing very large files
+//!
+//! ## References
+//!
+//! - Microsoft PE/COFF Specification
+//! - [PE Format Documentation](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
+
+use crate::detect::uint::{detect_match_uint, detect_parse_uint, DetectUintData};
+#[cfg(test)]
+use crate::jsonbuilder::{JsonBuilder, JsonError};
+use std::collections::HashSet;
+use std::ffi::CStr;
+use std::os::raw::{c_char, c_int};
+use suricata_sys::sys::{
+    DetectEngineCtx, DetectEngineThreadCtx, File, Flow, SCDetectHelperFileKeywordRegister,
+    SCDetectHelperGetFilesBufferId, SCDetectSignatureSetFileInspect, SCFileGetData,
+    SCSigMatchAppendSMToList, SCSigTableFileLiteElmt, SigMatchCtx, Signature,
+    SIGMATCH_OPTIONAL_OPT,
+};
+
+extern "C" {
+    fn SCFilePeCacheGet(file: *const File) -> *mut std::os::raw::c_void;
+    fn SCFilePeCacheSet(file: *mut File, cache: *mut std::os::raw::c_void);
+    fn SCFileIsClosed(file: *const File) -> bool;
+    fn SCFileEnablePeCacheUpdate();
+    fn SCFilePeHoldRef();
+    fn SCFilePeHoldUnref();
+}
+
+/// Result of looking for a table or resource in the data seen so far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Located<T> {
+    /// Present and read.
+    Found(T),
+    /// Not in the file.
+    Absent,
+    /// Not decidable yet: it lies past the data seen so far.
+    Unknown,
+}
+
+/// Whether the data seen so far starts with a valid PE header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeStatus {
+    /// Valid MZ + PE\0\0 pair; holds the PE header offset.
+    Valid(usize),
+    /// Not a PE file.
+    Invalid,
+    /// Too little data to tell yet.
+    NeedMore,
+}
+
+/// Check whether `data` starts with a valid MZ + PE\0\0 header pair.
+///
+/// Returns `NeedMore` while `data` is too short to decide.
+pub(crate) fn pe_validate_status(data: &[u8]) -> PeStatus {
+    if data.len() < 2 {
+        return PeStatus::NeedMore;
+    }
+    if data[0] != b'M' || data[1] != b'Z' {
+        return PeStatus::Invalid;
+    }
+    if data.len() < 64 {
+        return PeStatus::NeedMore;
+    }
+    let pe_offset = u32::from_le_bytes([data[60], data[61], data[62], data[63]]) as usize;
+    // The loader accepts a PE header far into the file; past what is kept of
+    // a file for the parse it can never be read.
+    if pe_offset > PE_HOLD_MAX {
+        return PeStatus::Invalid;
+    }
+    if pe_offset + 4 > data.len() {
+        return PeStatus::NeedMore;
+    }
+    if &data[pe_offset..pe_offset + 4] != b"PE\0\0" {
+        return PeStatus::Invalid;
+    }
+    PeStatus::Valid(pe_offset)
+}
+
+/// Validate a PE file and return the PE header offset on success.
+///
+/// Returns `Some(pe_offset)` when the data contains a valid MZ + PE\0\0
+/// signature pair, `None` otherwise.  Callers should reuse the returned
+/// offset instead of re-reading bytes 60-63.
+pub(crate) fn pe_validate(data: &[u8]) -> Option<usize> {
+    match pe_validate_status(data) {
+        PeStatus::Valid(pe_offset) => Some(pe_offset),
+        _ => None,
+    }
+}
+
+fn read_u16(data: &[u8], off: usize) -> Option<u16> {
+    let b = data.get(off..off.checked_add(2)?)?;
+    Some(u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn read_u32(data: &[u8], off: usize) -> Option<u32> {
+    let b = data.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Read optional-header data directory entry `index` as `(address, size)`.
+///
+/// `Absent` when the optional header has no such entry: the magic is not
+/// PE32 or PE32+, NumberOfRvaAndSizes does not reach `index`, or the entry
+/// lies past SizeOfOptionalHeader. `Unknown` when the entry is past the data.
+fn data_dir_entry(data: &[u8], pe_offset: usize, index: usize) -> Located<(u32, u32)> {
+    let opt = pe_offset + 24;
+    let (opt_size, magic) = match (read_u16(data, pe_offset + 20), read_u16(data, opt)) {
+        (Some(size), Some(magic)) => (size as usize, magic),
+        _ => return Located::Unknown,
+    };
+    let (num_off, dir_off) = match magic {
+        0x10b => (opt + 0x5C, opt + 0x60), // PE32
+        0x20b => (opt + 0x6C, opt + 0x70), // PE32+
+        _ => return Located::Absent,
+    };
+    let entry = dir_off + index * 8;
+    if entry + 8 > opt + opt_size {
+        return Located::Absent;
+    }
+    match read_u32(data, num_off) {
+        Some(n) if (n as usize) <= index => return Located::Absent,
+        Some(_) => {}
+        None => return Located::Unknown,
+    }
+    match (read_u32(data, entry), read_u32(data, entry + 4)) {
+        (Some(addr), Some(size)) => Located::Found((addr, size)),
+        _ => Located::Unknown,
+    }
+}
+
+/// Parse PE header and extract metadata.
+///
+/// Extracts COFF and Optional header information from a validated PE file.
+/// Uses bounds-checked reads so truncated files return zero for missing fields.
+/// Returns None if the data is not a valid PE.
+///
+/// Fields that require deep parsing (`num_imports`, `num_exports`,
+/// `has_wx_section`) are initialized to zero/false and must be filled
+/// by the caller if needed.
+pub(crate) fn parse_pe_metadata(data: &[u8]) -> Option<SCDetectPeMetadata> {
+    let pe_offset = pe_validate(data)?;
+
+    let safe_u16_at = |offset: usize| -> u16 {
+        if offset + 2 <= data.len() {
+            u16::from_le_bytes([data[offset], data[offset + 1]])
+        } else {
+            0
+        }
+    };
+    let safe_u32_at = |offset: usize| -> u32 {
+        if offset + 4 <= data.len() {
+            u32::from_le_bytes([
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
+            ])
+        } else {
+            0
+        }
+    };
+
+    let optional_header_offset = pe_offset + 24;
+
+    Some(SCDetectPeMetadata {
+        valid: true,
+        pe_offset: pe_offset as u32,
+        architecture: safe_u16_at(pe_offset + 4),
+        num_sections: safe_u16_at(pe_offset + 6),
+        timestamp: safe_u32_at(pe_offset + 8),
+        characteristics: safe_u16_at(pe_offset + 22),
+        magic: safe_u16_at(optional_header_offset),
+        entry_point_rva: safe_u32_at(optional_header_offset + 0x10),
+        size_of_image: safe_u32_at(optional_header_offset + 0x38),
+        size_of_headers: safe_u32_at(optional_header_offset + 0x3C),
+        checksum: safe_u32_at(optional_header_offset + 0x40),
+        subsystem: safe_u16_at(optional_header_offset + 0x44),
+        dll_characteristics: safe_u16_at(optional_header_offset + 0x46),
+        num_imports: 0,
+        num_exports: 0,
+        has_wx_section: false,
+        imports_unknown: false,
+        exports_unknown: false,
+    })
+}
+
+// ============================================================================
+// PE Import Table Parsing
+// ============================================================================
+
+/// Minimal section header info needed for RVA-to-file-offset conversion.
+pub(crate) struct SectionInfo {
+    pub(crate) name: [u8; 8],
+    pub(crate) virtual_address: u32,
+    pub(crate) virtual_size: u32,
+    pub(crate) raw_data_offset: u32,
+    pub(crate) raw_data_size: u32,
+    pub(crate) characteristics: u32,
+}
+
+/// Convert an RVA to a file offset using section headers.
+///
+/// Walks the section table to find which section contains the RVA, then
+/// computes the file offset as: `rva - section.virtual_address + section.raw_data_offset`.
+fn rva_to_file_offset(rva: u32, sections: &[SectionInfo], size_of_headers: u32) -> Option<usize> {
+    // The loader maps the headers at RVA 0 as they are in the file and the
+    // sections over them, so an RVA no section covers but below
+    // SizeOfHeaders, such as a table in a PE whose headers span the image, is
+    // at the same offset.
+    rva_to_offset(rva, sections).or((rva < size_of_headers).then_some(rva as usize))
+}
+
+/// SizeOfHeaders from the optional header, or 0 when it is not in the data.
+fn pe_size_of_headers(data: &[u8], pe_offset: usize) -> u32 {
+    pe_offset
+        .checked_add(24 + 0x3C)
+        .and_then(|o| read_u32(data, o))
+        .unwrap_or(0)
+}
+
+/// Convert an RVA to a file offset through the section headers only.
+fn rva_to_offset(rva: u32, sections: &[SectionInfo]) -> Option<usize> {
+    if sections.len() > RVA_LINEAR_MAX {
+        // The loader requires sections in ascending address order, so a
+        // long table is searched by address: a file cannot make each lookup
+        // walk thousands of sections.
+        let i = sections.partition_point(|s| s.virtual_address <= rva);
+        return i
+            .checked_sub(1)
+            .and_then(|i| section_rva_offset(&sections[i], rva));
+    }
+    sections.iter().find_map(|s| section_rva_offset(s, rva))
+}
+
+/// Sections up to this many are searched in table order by [`rva_to_offset`].
+const RVA_LINEAR_MAX: usize = 96;
+
+/// File offset of `rva` within `section`, if the section covers it.
+fn section_rva_offset(section: &SectionInfo, rva: u32) -> Option<usize> {
+    // The loader uses SizeOfRawData when VirtualSize is 0.
+    let extent = if section.virtual_size == 0 {
+        section.raw_data_size
+    } else {
+        section.virtual_size
+    };
+    if rva >= section.virtual_address && rva < section.virtual_address.saturating_add(extent) {
+        let delta = rva - section.virtual_address;
+        if delta < section.raw_data_size {
+            return (section.raw_data_offset as usize).checked_add(delta as usize);
+        }
+    }
+    None
+}
+
+/// Parse section headers from a validated PE file.
+///
+/// Section headers start immediately after the optional header:
+/// `pe_offset + 24 + SizeOfOptionalHeader`.
+pub(crate) fn parse_section_headers(
+    data: &[u8], pe_offset: usize, num_sections: u16,
+) -> Vec<SectionInfo> {
+    if pe_offset + 24 > data.len() {
+        return Vec::new();
+    }
+    let size_of_optional_header =
+        u16::from_le_bytes([data[pe_offset + 20], data[pe_offset + 21]]) as usize;
+    let sections_start = pe_offset + 24 + size_of_optional_header;
+    // Every header present in the data is read: a cap would let a file hide
+    // a section, or a table in it, past the cap. Each header is 40 bytes of
+    // data already held, so the table cannot outgrow the data.
+    let count = num_sections as usize;
+    let mut out = Vec::with_capacity(count.min((data.len() - sections_start.min(data.len())) / 40));
+    for i in 0..count {
+        let base = sections_start + i * 40;
+        if base + 40 > data.len() {
+            break;
+        }
+        let mut name = [0u8; 8];
+        name.copy_from_slice(&data[base..base + 8]);
+        out.push(SectionInfo {
+            name,
+            virtual_size: u32::from_le_bytes([
+                data[base + 8],
+                data[base + 9],
+                data[base + 10],
+                data[base + 11],
+            ]),
+            virtual_address: u32::from_le_bytes([
+                data[base + 12],
+                data[base + 13],
+                data[base + 14],
+                data[base + 15],
+            ]),
+            raw_data_size: u32::from_le_bytes([
+                data[base + 16],
+                data[base + 17],
+                data[base + 18],
+                data[base + 19],
+            ]),
+            raw_data_offset: u32::from_le_bytes([
+                data[base + 20],
+                data[base + 21],
+                data[base + 22],
+                data[base + 23],
+            ]),
+            characteristics: u32::from_le_bytes([
+                data[base + 36],
+                data[base + 37],
+                data[base + 38],
+                data[base + 39],
+            ]),
+        });
+    }
+    out
+}
+
+/// Inner import parser that takes a pre-validated PE offset and section headers.
+///
+/// Avoids redundant `pe_validate` and `parse_section_headers` when the caller
+/// has already performed them. Returns an empty list when the PE has no
+/// import directory, and `None` when the import table cannot be read: it is
+/// malformed, or it or one of its DLL names lies past the end of `data`.
+pub(crate) fn parse_pe_imports_with_offset(
+    data: &[u8], pe_offset: usize, sections: &[SectionInfo],
+) -> Option<ImportList> {
+    // Import Directory is data directory entry 1.
+    let (import_rva, import_size) = match data_dir_entry(data, pe_offset, 1) {
+        Located::Found(v) => v,
+        Located::Absent => return Some(ImportList::default()), // no import directory entry
+        Located::Unknown => return None,
+    };
+    if import_rva == 0 || import_size == 0 {
+        return Some(ImportList::default()); // PE has no imports
+    }
+
+    let headers = pe_size_of_headers(data, pe_offset);
+    let import_off = rva_to_file_offset(import_rva, sections, headers)?;
+
+    let mut dlls = ImportList::default();
+
+    // Every entry up to the terminator is read: a cap would let a file hide
+    // a DLL past it. The table is bounded by the data.
+    for i in 0usize.. {
+        // import_off comes from the file; check the sums for 32-bit builds.
+        let ent = match import_off.checked_add(i * 20) {
+            Some(e) if e.checked_add(20).is_some_and(|end| end <= data.len()) => e,
+            _ => return None, // table runs past the data
+        };
+
+        // Import Directory entry bytes 12..16 = Name RVA
+        let name_rva = u32::from_le_bytes([
+            data[ent + 12],
+            data[ent + 13],
+            data[ent + 14],
+            data[ent + 15],
+        ]);
+
+        // All-zero entry terminates the table
+        if data[ent..ent + 20].iter().all(|&b| b == 0) {
+            break;
+        }
+        if name_rva == 0 {
+            continue;
+        }
+
+        let name_off = match rva_to_file_offset(name_rva, sections, headers) {
+            Some(o) => o,
+            None => continue,
+        };
+        if name_off >= data.len() {
+            return None; // name lies past the data
+        }
+
+        // Read null-terminated ASCII DLL name (max 260 chars)
+        let max_len = 260.min(data.len() - name_off);
+        let name_bytes = &data[name_off..name_off + max_len];
+        let end = match name_bytes.iter().position(|&b| b == 0) {
+            Some(e) => e,
+            None if max_len < 260 => return None, // name runs past the data
+            None => max_len,
+        };
+        if end > 0 && std::str::from_utf8(&name_bytes[..end]).is_ok() {
+            dlls.push(&name_bytes[..end]);
+        }
+    }
+
+    dlls.finish();
+    Some(dlls)
+}
+
+/// Most distinct DLL names an [`ImportList`] keeps as text, for EVE.
+pub(crate) const IMPORT_NAMES_KEPT: usize = 256;
+
+/// The DLL names of a PE's import table.
+///
+/// Every name is matched, but only the first [`IMPORT_NAMES_KEPT`] distinct
+/// names are kept as text: a crafted table can point thousands of entries at
+/// different offsets of one long string, and a string for each would hold far
+/// more memory than the file data.
+#[derive(Default)]
+pub(crate) struct ImportList {
+    /// The first distinct names, lowercase, in table order.
+    pub(crate) names: Vec<String>,
+    /// Hash of every name, lowercase; sorted and deduplicated by `finish`.
+    hashes: Vec<u64>,
+    /// Number of import entries with a name, repeats included.
+    pub(crate) count: usize,
+}
+
+fn import_name_hash(name: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for b in name {
+        h.write_u8(b.to_ascii_lowercase());
+    }
+    h.finish()
+}
+
+impl ImportList {
+    fn push(&mut self, name: &[u8]) {
+        self.count += 1;
+        self.hashes.push(import_name_hash(name));
+        if self.names.len() < IMPORT_NAMES_KEPT {
+            let lower = String::from_utf8_lossy(name).to_ascii_lowercase();
+            if !self.names.contains(&lower) {
+                self.names.push(lower);
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        self.hashes.sort_unstable();
+        self.hashes.dedup();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_names(names: &[&str]) -> ImportList {
+        let mut l = ImportList::default();
+        for n in names {
+            l.push(n.as_bytes());
+        }
+        l.finish();
+        l
+    }
+
+    /// True when the import table names `name`, compared case-insensitively.
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.hashes
+            .binary_search(&import_name_hash(name.as_bytes()))
+            .is_ok()
+    }
+}
+
+/// Parse the export directory to extract the DLL name and number of exported functions.
+///
+/// Returns `Some((export_name, num_exports))`, with `(None, 0)` when the PE
+/// has no export directory, or `None` when the export directory cannot be
+/// read: it is malformed or lies past the end of `data`. The export name is
+/// the internal DLL name from the export directory (lowercased).
+pub(crate) fn parse_pe_exports(
+    data: &[u8], pe_offset: usize, sections: &[SectionInfo],
+) -> Option<(Option<String>, u32)> {
+    // Export directory is data directory entry 0.
+    let export_rva = match data_dir_entry(data, pe_offset, 0) {
+        Located::Found((rva, _)) => rva,
+        Located::Absent => return Some((None, 0)),
+        Located::Unknown => return None,
+    };
+    if export_rva == 0 {
+        return Some((None, 0));
+    }
+
+    let headers = pe_size_of_headers(data, pe_offset);
+    let export_off = rva_to_file_offset(export_rva, sections, headers)?;
+
+    // Export directory table: 40 bytes minimum
+    if export_off
+        .checked_add(40)
+        .is_none_or(|end| end > data.len())
+    {
+        return None;
+    }
+
+    let num_functions = u32::from_le_bytes([
+        data[export_off + 20],
+        data[export_off + 21],
+        data[export_off + 22],
+        data[export_off + 23],
+    ]);
+    let name_rva = u32::from_le_bytes([
+        data[export_off + 12],
+        data[export_off + 13],
+        data[export_off + 14],
+        data[export_off + 15],
+    ]);
+
+    let export_name = match (name_rva != 0)
+        .then(|| rva_to_file_offset(name_rva, sections, headers))
+        .flatten()
+    {
+        None => None,
+        Some(off) if off >= data.len() => return None, // name lies past the data
+        Some(off) => {
+            let max_len = 260.min(data.len() - off);
+            let end = match data[off..off + max_len].iter().position(|&b| b == 0) {
+                Some(e) => e,
+                None if max_len < 260 => return None, // name runs past the data
+                None => max_len,
+            };
+            if end > 0 {
+                std::str::from_utf8(&data[off..off + end])
+                    .ok()
+                    .map(|s| s.to_ascii_lowercase())
+            } else {
+                None
+            }
+        }
+    };
+
+    Some((export_name, num_functions))
+}
+
+/// Check if any section has both WRITE and EXECUTE characteristics.
+pub(crate) const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+pub(crate) const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+
+pub(crate) fn has_wx_section(sections: &[SectionInfo]) -> bool {
+    sections.iter().any(|s| {
+        s.characteristics & IMAGE_SCN_MEM_WRITE != 0
+            && s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0
+    })
+}
+
+/// Get the printable name of a section header (up to 8 bytes, null-trimmed).
+pub(crate) fn section_name_str(name: &[u8; 8]) -> &str {
+    let end = name.iter().position(|&b| b == 0).unwrap_or(8);
+    std::str::from_utf8(&name[..end]).unwrap_or("")
+}
+
+/// Cached PE metadata used to avoid redundant header parsing across
+/// multiple sub-keyword evaluations on the same file.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub(crate) struct SCDetectPeMetadata {
+    pub(crate) valid: bool,
+    pub(crate) architecture: u16,
+    pub(crate) num_sections: u16,
+    pub(crate) subsystem: u16,
+    pub(crate) characteristics: u16,
+    pub(crate) dll_characteristics: u16,
+    pub(crate) magic: u16,
+    pub(crate) num_imports: u16,
+    pub(crate) size_of_image: u32,
+    pub(crate) entry_point_rva: u32,
+    pub(crate) pe_offset: u32,
+    pub(crate) timestamp: u32,
+    pub(crate) checksum: u32,
+    pub(crate) size_of_headers: u32,
+    pub(crate) num_exports: u32,
+    pub(crate) has_wx_section: bool,
+    /// True when the import table was not in the data, so `num_imports`
+    /// is not known.
+    pub(crate) imports_unknown: bool,
+    /// True when the export directory was not in the data, so
+    /// `num_exports` is not known.
+    pub(crate) exports_unknown: bool,
+}
+
+impl Default for SCDetectPeMetadata {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            architecture: 0,
+            num_sections: 0,
+            subsystem: 0,
+            characteristics: 0,
+            dll_characteristics: 0,
+            magic: 0,
+            num_imports: 0,
+            size_of_image: 0,
+            entry_point_rva: 0,
+            pe_offset: 0,
+            timestamp: 0,
+            checksum: 0,
+            size_of_headers: 0,
+            num_exports: 0,
+            has_wx_section: false,
+            imports_unknown: false,
+            exports_unknown: false,
+        }
+    }
+}
+
+// ============================================================================
+// Keyword context: parsed options for the exec.windows keyword
+// ============================================================================
+
+/// Context structure for the `exec.windows` keyword.
+///
+/// All options are parsed in Rust by [`SCDetectWindowsPEParse`].
+/// The C `FileMatch` callback calls matching logic in Rust.
+///
+/// Uint filter data is owned by this struct and stored as boxed types.
+/// Using `detect_parse_uint::<T>()` directly avoids FFI overhead.
+pub struct DetectWindowsPEData {
+    architecture: u16,
+    pe_type: u16, // magic filter: 0x10b=PE32, 0x20b=PE32+ (0 = no filter)
+    size: *mut DetectUintData<u32>,
+    sections: *mut DetectUintData<u16>,
+    entry_point: *mut DetectUintData<u32>,
+    subsystem: *mut DetectUintData<u16>,
+    characteristics: *mut DetectUintData<u16>,
+    dll_characteristics: *mut DetectUintData<u16>,
+    timestamp: *mut DetectUintData<u32>,
+    checksum: *mut DetectUintData<u32>,
+    size_of_headers: *mut DetectUintData<u32>,
+    num_imports: *mut DetectUintData<u16>,
+    num_exports: *mut DetectUintData<u32>,
+    import_dlls: Option<Vec<String>>,
+    section_name: Option<String>,
+    export_name: Option<String>,
+    section_wx: bool,
+    has_filters: bool,
+    /// True when the rule uses options beyond the COFF and optional header
+    /// fields: the section, import and export tables.
+    needs_deep_parse: bool,
+}
+
+impl Default for DetectWindowsPEData {
+    fn default() -> Self {
+        Self {
+            architecture: 0,
+            pe_type: 0,
+            size: std::ptr::null_mut(),
+            sections: std::ptr::null_mut(),
+            entry_point: std::ptr::null_mut(),
+            subsystem: std::ptr::null_mut(),
+            characteristics: std::ptr::null_mut(),
+            dll_characteristics: std::ptr::null_mut(),
+            timestamp: std::ptr::null_mut(),
+            checksum: std::ptr::null_mut(),
+            size_of_headers: std::ptr::null_mut(),
+            num_imports: std::ptr::null_mut(),
+            num_exports: std::ptr::null_mut(),
+            import_dlls: None,
+            section_name: None,
+            export_name: None,
+            section_wx: false,
+            has_filters: false,
+            needs_deep_parse: false,
+        }
+    }
+}
+
+impl Drop for DetectWindowsPEData {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.size.is_null() {
+                let _ = Box::from_raw(self.size);
+            }
+            if !self.sections.is_null() {
+                let _ = Box::from_raw(self.sections);
+            }
+            if !self.entry_point.is_null() {
+                let _ = Box::from_raw(self.entry_point);
+            }
+            if !self.subsystem.is_null() {
+                let _ = Box::from_raw(self.subsystem);
+            }
+            if !self.characteristics.is_null() {
+                let _ = Box::from_raw(self.characteristics);
+            }
+            if !self.dll_characteristics.is_null() {
+                let _ = Box::from_raw(self.dll_characteristics);
+            }
+            if !self.timestamp.is_null() {
+                let _ = Box::from_raw(self.timestamp);
+            }
+            if !self.checksum.is_null() {
+                let _ = Box::from_raw(self.checksum);
+            }
+            if !self.size_of_headers.is_null() {
+                let _ = Box::from_raw(self.size_of_headers);
+            }
+            if !self.num_imports.is_null() {
+                let _ = Box::from_raw(self.num_imports);
+            }
+            if !self.num_exports.is_null() {
+                let _ = Box::from_raw(self.num_exports);
+            }
+            // import_dlls, section_name, export_name are Option types and drop automatically
+        }
+    }
+}
+
+/// Parse a uint value and store it as a boxed raw pointer in the given field.
+macro_rules! parse_uint_field {
+    ($data:expr, $field:ident, $ty:ty, $val:expr) => {{
+        if !$data.$field.is_null() {
+            return None;
+        }
+        if let Ok((_, ctx)) = detect_parse_uint::<$ty>($val) {
+            $data.$field = Box::into_raw(Box::new(ctx));
+        } else {
+            return None;
+        }
+    }};
+}
+
+fn process_executable_option(data: &mut DetectWindowsPEData, key: &str, val: &str) -> Option<()> {
+    match key {
+        "arch" => {
+            let v = val.to_ascii_lowercase();
+            data.architecture = match v.as_str() {
+                "x86" | "i386" | "i686" => 0x014C,
+                "x86_64" | "x64" | "amd64" => 0x8664,
+                "arm" => 0x01C0,
+                "arm64" | "aarch64" => 0xAA64,
+                _ => return None,
+            };
+        }
+        "size" => parse_uint_field!(data, size, u32, val),
+        "sections" => parse_uint_field!(data, sections, u16, val),
+        "entry_point" => parse_uint_field!(data, entry_point, u32, val),
+        "subsystem" => parse_uint_field!(data, subsystem, u16, val),
+        "characteristics" => parse_uint_field!(data, characteristics, u16, val),
+        "dll_characteristics" => parse_uint_field!(data, dll_characteristics, u16, val),
+        "timestamp" => parse_uint_field!(data, timestamp, u32, val),
+        "checksum" => parse_uint_field!(data, checksum, u32, val),
+        "size_of_headers" => parse_uint_field!(data, size_of_headers, u32, val),
+        "num_imports" => parse_uint_field!(data, num_imports, u16, val),
+        "num_exports" => parse_uint_field!(data, num_exports, u32, val),
+        "pe_type" => {
+            let v = val.trim().to_ascii_lowercase();
+            data.pe_type = match v.as_str() {
+                "pe32" => 0x10b,
+                "pe32+" | "pe32plus" | "pe64" => 0x20b,
+                _ => return None,
+            };
+        }
+        "section_name" => {
+            data.section_name = Some(val.trim().to_lowercase());
+        }
+        "export_name" => {
+            data.export_name = Some(val.trim().to_ascii_lowercase());
+        }
+        "section_wx" => {
+            data.section_wx = true;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Split the option string on commas that are not inside double quotes.
+/// Returns `None` when a quote is not closed.
+fn split_options(input: &str) -> Option<Vec<&str>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    for (i, c) in input.char_indices() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                out.push(&input[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_quotes {
+        return None;
+    }
+    out.push(&input[start..]);
+    Some(out)
+}
+
+/// Parse all options from the exec.windows keyword argument string.
+///
+/// Handles comma-separated `key value` pairs (standard Suricata style), bare
+/// flag `section_wx` and bare DLL names. A comma inside a
+/// double-quoted value does not end the option. An option other than a
+/// DLL name may appear once.
+///
+/// Returns `None` on any parse error; partially allocated uint data
+/// is freed automatically via the `Drop` impl on [`DetectWindowsPEData`].
+fn parse_executable_options(input: &str) -> Option<DetectWindowsPEData> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Some(DetectWindowsPEData::default());
+    }
+
+    let mut data = DetectWindowsPEData::default();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for tok_raw in split_options(trimmed)? {
+        let tok = tok_raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if !tok.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        let (key, val) = match tok.find(|c: char| c.is_ascii_whitespace()) {
+            Some(pos) => (tok[..pos].to_ascii_lowercase(), tok[pos..].trim()),
+            None => (tok.to_ascii_lowercase(), ""),
+        };
+        if val.is_empty() && key != "section_wx" {
+            // A bare token containing a dot (e.g. "kernel32.dll") is a
+            // DLL import name to match in the PE Import Directory Table.
+            if !key.contains('.') {
+                return None;
+            }
+            match &mut data.import_dlls {
+                Some(dlls) => dlls.push(key),
+                None => data.import_dlls = Some(vec![key]),
+            }
+            continue;
+        }
+        if !seen.insert(key.clone()) {
+            return None;
+        }
+        process_executable_option(&mut data, &key, val)?;
+    }
+
+    data.has_filters = data.architecture != 0
+        || !data.size.is_null()
+        || !data.sections.is_null()
+        || !data.entry_point.is_null()
+        || !data.subsystem.is_null()
+        || !data.characteristics.is_null()
+        || !data.dll_characteristics.is_null()
+        || data.import_dlls.is_some()
+        || data.pe_type != 0
+        || !data.timestamp.is_null()
+        || !data.checksum.is_null()
+        || !data.size_of_headers.is_null()
+        || !data.num_imports.is_null()
+        || !data.num_exports.is_null()
+        || data.section_name.is_some()
+        || data.export_name.is_some()
+        || data.section_wx;
+
+    data.needs_deep_parse = data.import_dlls.is_some()
+        || !data.num_imports.is_null()
+        || !data.num_exports.is_null()
+        || data.export_name.is_some()
+        || data.section_name.is_some()
+        || data.section_wx;
+
+    Some(data)
+}
+
+/// Parse exec.windows keyword options from a C string.
+///
+/// Rust owns the context struct: `windows_pe_setup` calls this and attaches
+/// the returned pointer to the rule, and `windows_pe_free` frees it with
+/// [`SCDetectWindowsPEFree`].
+///
+/// A NULL `c_arg` means bare `exec.windows;` with no options (default PE
+/// validation, no metadata filters).
+#[no_mangle]
+pub unsafe extern "C" fn SCDetectWindowsPEParse(c_arg: *const c_char) -> *mut DetectWindowsPEData {
+    if c_arg.is_null() {
+        // No options -> default PE validation only
+        return Box::into_raw(Box::new(DetectWindowsPEData::default()));
+    }
+
+    let arg = match CStr::from_ptr(c_arg).to_str() {
+        Ok(s) => s,
+        Err(_) => return std::ptr::null_mut(),
+    };
+
+    match parse_executable_options(arg) {
+        Some(data) => Box::into_raw(Box::new(data)),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Free a [`DetectWindowsPEData`] allocated by [`SCDetectWindowsPEParse`].
+///
+/// The `Drop` impl on `DetectWindowsPEData` takes care of freeing any
+/// boxed uint filter data (`DetectUintData<u32>`, `DetectUintData<u16>`).
+#[no_mangle]
+pub unsafe extern "C" fn SCDetectWindowsPEFree(ptr: *mut DetectWindowsPEData) {
+    if !ptr.is_null() {
+        let _ = Box::from_raw(ptr);
+    }
+}
+
+/// Fill supplementary fields (sections, imports, exports) on an existing metadata struct.
+///
+/// `None` for a count means its table was not in the data; the count is
+/// then marked unknown.
+pub(crate) fn detect_meta_full(
+    meta: &mut SCDetectPeMetadata, sections: &[SectionInfo], num_imports: Option<u16>,
+    num_exports: Option<u32>,
+) {
+    meta.has_wx_section = has_wx_section(sections);
+    meta.num_imports = num_imports.unwrap_or(0);
+    meta.imports_unknown = num_imports.is_none();
+    meta.num_exports = num_exports.unwrap_or(0);
+    meta.exports_unknown = num_exports.is_none();
+}
+
+/// Count the parsed import list, saturating at `u16::MAX`.
+pub(crate) fn import_count(imports: &Option<ImportList>) -> Option<u16> {
+    imports
+        .as_ref()
+        .map(|v| v.count.min(u16::MAX as usize) as u16)
+}
+
+// ============================================================================
+// Per-file cache
+// ============================================================================
+
+/// Headers and tables of one file, parsed from the data seen so far.
+pub(crate) struct PeCore {
+    pub(crate) meta: SCDetectPeMetadata,
+    pub(crate) sections: Vec<SectionInfo>,
+    /// True when the whole section table was in the data.
+    pub(crate) sections_complete: bool,
+    /// Imported DLL names; `None` while the import table is unknown.
+    pub(crate) imports: Option<ImportList>,
+    /// Internal DLL name from the export directory, if any.
+    pub(crate) export_name: Option<String>,
+}
+
+impl PeCore {
+    fn invalid() -> PeCore {
+        PeCore {
+            meta: SCDetectPeMetadata::default(),
+            sections: Vec::new(),
+            sections_complete: true,
+            imports: None,
+            export_name: None,
+        }
+    }
+}
+
+/// How much offset-0 data a cached entry was parsed from.
+#[derive(Default, Clone, Copy)]
+struct Seen {
+    len: usize,
+    /// No later data can change the entry: the file was closed, or
+    /// everything the entry needs was in the data.
+    done: bool,
+}
+
+impl Seen {
+    /// Parse again once the data has doubled since the last parse, or when
+    /// the file is closed, so a large file is parsed a few times rather than
+    /// on every packet.
+    fn stale(&self, len: usize, closed: bool) -> bool {
+        !self.done && (closed || len >= self.len.saturating_mul(2).max(1))
+    }
+}
+
+/// PE data cached on a `File`. Rust owns it; C keeps an opaque pointer and
+/// frees it with [`SCFilePeCacheFree`]. Each entry is parsed once and parsed
+/// again only when more data from offset 0 can change it.
+#[derive(Default)]
+pub(crate) struct PeFileCache {
+    core: Option<PeCore>,
+    core_seen: Seen,
+}
+
+/// A shared view of one file's cache.
+pub(crate) struct PeView<'a> {
+    pub(crate) core: &'a PeCore,
+}
+
+/// Parse the headers and tables. `None` while `data` is too short to tell
+/// whether this is a PE.
+fn parse_core(data: &[u8], closed: bool) -> Option<(PeCore, bool)> {
+    let mut meta = match pe_validate_status(data) {
+        PeStatus::Valid(_) => parse_pe_metadata(data)?,
+        PeStatus::Invalid => return Some((PeCore::invalid(), true)),
+        PeStatus::NeedMore if closed => return Some((PeCore::invalid(), true)),
+        PeStatus::NeedMore => return None,
+    };
+    let pe_offset = meta.pe_offset as usize;
+    // The header fields and the signature flag come from the COFF and
+    // optional headers: while the file is open, wait until both are in the
+    // data instead of deciding on the zeros parse_pe_metadata leaves for
+    // bytes it could not read.
+    if !closed {
+        match read_u16(data, pe_offset + 20) {
+            Some(opt_size) if pe_offset + 24 + opt_size as usize <= data.len() => {}
+            _ => return None,
+        }
+    }
+    let sections = parse_section_headers(data, pe_offset, meta.num_sections);
+    let sections_complete = sections.len() == meta.num_sections as usize;
+    // Once the section table is complete, a table whose address lies in no
+    // section can never be read: count it as absent, not unknown.
+    let unmapped = |index: usize| {
+        sections_complete
+            && matches!(data_dir_entry(data, pe_offset, index),
+                Located::Found((rva, _)) if rva != 0 && rva_to_file_offset(rva, &sections, meta.size_of_headers).is_none())
+    };
+    let imports = parse_pe_imports_with_offset(data, pe_offset, &sections)
+        .or_else(|| unmapped(1).then(ImportList::default));
+    let exports =
+        parse_pe_exports(data, pe_offset, &sections).or_else(|| unmapped(0).then_some((None, 0)));
+    let num_exports = exports.as_ref().map(|e| e.1);
+    let export_name = exports.and_then(|e| e.0);
+    detect_meta_full(&mut meta, &sections, import_count(&imports), num_exports);
+    let done = closed || (sections_complete && !meta.imports_unknown && !meta.exports_unknown);
+    Some((
+        PeCore {
+            meta,
+            sections,
+            sections_complete,
+            imports,
+            export_name,
+        },
+        done,
+    ))
+}
+
+impl PeFileCache {
+    /// Parse every entry again from `data`, whatever was parsed before.
+    fn refresh(&mut self, data: &[u8], closed: bool) {
+        self.core_seen.len = 0;
+        self.update(data, closed);
+    }
+
+    /// Parse `data` (the file's buffer from offset 0) into the cache, where
+    /// it can add to it.
+    fn update(&mut self, data: &[u8], closed: bool) {
+        if self.core.is_none() || self.core_seen.stale(data.len(), closed) {
+            if let Some((core, done)) = parse_core(data, closed) {
+                self.core = Some(core);
+                self.core_seen = Seen {
+                    len: data.len(),
+                    done,
+                };
+            }
+        }
+    }
+}
+
+unsafe fn pe_cache<'a>(file: *const File, create: bool) -> Option<&'a mut PeFileCache> {
+    if file.is_null() {
+        return None;
+    }
+    if create && SCFilePeCacheGet(file).is_null() {
+        let cache = Box::into_raw(Box::<PeFileCache>::default());
+        SCFilePeCacheSet(file as *mut File, cache as *mut std::os::raw::c_void);
+    }
+    let ptr = SCFilePeCacheGet(file) as *mut PeFileCache;
+    if ptr.is_null() {
+        None
+    } else {
+        Some(&mut *ptr)
+    }
+}
+
+/// Free a `PeFileCache` attached to a `File`. Called from C's `FileFree`.
+#[no_mangle]
+pub unsafe extern "C" fn SCFilePeCacheFree(ptr: *mut std::os::raw::c_void) {
+    if !ptr.is_null() {
+        drop(Box::from_raw(ptr as *mut PeFileCache));
+    }
+}
+
+/// True when no more data will arrive for `file`.
+pub(crate) unsafe fn file_closed(file: *const File) -> bool {
+    SCFileIsClosed(file)
+}
+
+/// Update the file's cache from `data` (its buffer from offset 0, when still
+/// available) and return a view of it. `None` while too little data has been
+/// seen to tell whether this is a PE. Without `data`, only an existing cache
+/// is read; none is created.
+///
+/// All updates happen through one borrow of the cache before the shared
+/// view is taken, so the view's references stay valid.
+pub(crate) unsafe fn pe_view<'a>(
+    file: *const File, data: Option<&[u8]>, closed: bool,
+) -> Option<PeView<'a>> {
+    let cache = pe_cache(file, data.is_some())?;
+    if let Some(d) = data {
+        cache.update(d, closed);
+    }
+    let cache: &'a PeFileCache = cache;
+    Some(PeView {
+        core: cache.core.as_ref()?,
+    })
+}
+
+/// Most of the start of a file that FilePruneFile keeps for the PE tables:
+/// the default stream.reassembly.depth.
+const PE_HOLD_MAX: usize = 1 << 20;
+
+/// True while the headers, section table, import table or export directory
+/// of the cached PE can still be completed by data up to `len` bytes: all of
+/// them lie before the end of the last section.
+fn pe_hold(cache: &PeFileCache, len: usize) -> bool {
+    if cache.core_seen.done {
+        return false;
+    }
+    let core = match &cache.core {
+        Some(c) => c,
+        // The PE headers are not complete yet.
+        None => return true,
+    };
+    if !core.meta.valid {
+        return false;
+    }
+    if !core.sections_complete {
+        return true;
+    }
+    let image_end = core
+        .sections
+        .iter()
+        .map(|s| (s.raw_data_offset as usize).saturating_add(s.raw_data_size as usize))
+        .max()
+        .unwrap_or(0);
+    len < image_end
+}
+
+/// Parse the PE at the start of `file`'s buffer into its cache. Called from
+/// C's `FilePruneFile` just before the buffer moves past offset 0.
+///
+/// Returns true when the buffer should keep offset 0 for now, see
+/// `pe_hold`, up to `PE_HOLD_MAX` bytes. That needs `allow_hold`, which
+/// C sets while an `exec.windows` rule is loaded: logging alone parses what
+/// the buffer holds and never keeps it. Before it returns false, every entry
+/// is parsed from the data at hand, as the start of the file is about to go.
+#[no_mangle]
+pub unsafe extern "C" fn SCFilePeCacheUpdate(file: *mut File, allow_hold: bool) -> bool {
+    let mut data_len: u32 = 0;
+    let mut offset: u64 = 0;
+    let data = SCFileGetData(file as *const File, &mut data_len, &mut offset);
+    if data.is_null() || offset != 0 || data_len < 2 {
+        return false;
+    }
+    let buf = std::slice::from_raw_parts(data, data_len as usize);
+    if &buf[..2] != b"MZ" {
+        return false;
+    }
+    let closed = file_closed(file);
+    let _ = pe_view(file, Some(buf), closed);
+    let cache = match pe_cache(file, false) {
+        Some(c) => c,
+        None => return false,
+    };
+    let hold = allow_hold && buf.len() < PE_HOLD_MAX && pe_hold(cache, buf.len());
+    if !hold {
+        cache.refresh(buf, closed);
+    }
+    hold
+}
+
+// SCPeLogJsonByFile lives in windows_pe_logger.rs.
+
+/// Outcome of matching a rule against the data seen so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Match,
+    NoMatch,
+    /// The data that decides is not in the buffer yet.
+    Undecided,
+}
+
+/// Combine one filter's result into the running verdict (AND semantics).
+fn and_verdict(acc: Verdict, next: Verdict) -> Verdict {
+    match (acc, next) {
+        (Verdict::NoMatch, _) | (_, Verdict::NoMatch) => Verdict::NoMatch,
+        (Verdict::Undecided, _) | (_, Verdict::Undecided) => Verdict::Undecided,
+        _ => Verdict::Match,
+    }
+}
+
+fn verdict(ok: bool) -> Verdict {
+    if ok {
+        Verdict::Match
+    } else {
+        Verdict::NoMatch
+    }
+}
+
+/// Match the filters on header fields. These are decided as soon as the
+/// headers are in the data.
+///
+/// # Safety
+/// All `*mut DetectUintData<T>` pointers in `ctx` must be valid or null.
+unsafe fn pe_match_headers(meta: &SCDetectPeMetadata, ctx: &DetectWindowsPEData) -> bool {
+    if !meta.valid {
+        return false;
+    }
+
+    if ctx.architecture != 0 && !arch_matches(ctx.architecture, meta.architecture) {
+        return false;
+    }
+
+    macro_rules! check_uint {
+        ($ptr:expr, $val:expr) => {
+            if !$ptr.is_null() && !detect_match_uint(&*$ptr, $val) {
+                return false;
+            }
+        };
+    }
+
+    check_uint!(ctx.size, meta.size_of_image);
+    check_uint!(ctx.sections, meta.num_sections);
+    check_uint!(ctx.entry_point, meta.entry_point_rva);
+    check_uint!(ctx.subsystem, meta.subsystem);
+    check_uint!(ctx.characteristics, meta.characteristics);
+    check_uint!(ctx.dll_characteristics, meta.dll_characteristics);
+
+    if ctx.pe_type != 0 && meta.magic != ctx.pe_type {
+        return false;
+    }
+
+    check_uint!(ctx.timestamp, meta.timestamp);
+    check_uint!(ctx.checksum, meta.checksum);
+    check_uint!(ctx.size_of_headers, meta.size_of_headers);
+
+    true
+}
+
+/// Machine types that each `arch` value selects. `arm` covers both the
+/// classic ARM machine type and ARMNT (Thumb-2), which Windows on ARM32 uses.
+fn arch_matches(want: u16, have: u16) -> bool {
+    match want {
+        IMAGE_FILE_MACHINE_ARM => {
+            have == IMAGE_FILE_MACHINE_ARM || have == IMAGE_FILE_MACHINE_ARMNT
+        }
+        _ => want == have,
+    }
+}
+
+pub(crate) const IMAGE_FILE_MACHINE_ARM: u16 = 0x01C0;
+pub(crate) const IMAGE_FILE_MACHINE_ARMNT: u16 = 0x01C4;
+
+/// Match the filters that read the section, import and export tables.
+///
+/// # Safety
+/// All `*mut DetectUintData<T>` pointers in `ctx` must be valid or null.
+unsafe fn pe_match_tables(view: &PeView, ctx: &DetectWindowsPEData) -> Verdict {
+    let core = view.core;
+    let meta = &core.meta;
+    let mut v = Verdict::Match;
+
+    if !ctx.num_imports.is_null() {
+        v = and_verdict(
+            v,
+            if meta.imports_unknown {
+                Verdict::Undecided
+            } else {
+                verdict(detect_match_uint(&*ctx.num_imports, meta.num_imports))
+            },
+        );
+    }
+    if !ctx.num_exports.is_null() {
+        v = and_verdict(
+            v,
+            if meta.exports_unknown {
+                Verdict::Undecided
+            } else {
+                verdict(detect_match_uint(&*ctx.num_exports, meta.num_exports))
+            },
+        );
+    }
+    // A section found in a partial section table settles the filter; its
+    // absence only counts once the whole table was seen.
+    let partial_sections = if core.sections_complete {
+        Verdict::NoMatch
+    } else {
+        Verdict::Undecided
+    };
+    if ctx.section_wx {
+        v = and_verdict(
+            v,
+            if meta.has_wx_section {
+                Verdict::Match
+            } else {
+                partial_sections
+            },
+        );
+    }
+    if let Some(ref needle) = ctx.section_name {
+        let found = core
+            .sections
+            .iter()
+            .any(|s| section_name_str(&s.name).eq_ignore_ascii_case(needle.as_str()));
+        v = and_verdict(
+            v,
+            if found {
+                Verdict::Match
+            } else {
+                partial_sections
+            },
+        );
+    }
+    if let Some(ref needle) = ctx.export_name {
+        v = and_verdict(
+            v,
+            if meta.exports_unknown {
+                Verdict::Undecided
+            } else {
+                verdict(core.export_name.as_deref() == Some(needle.as_str()))
+            },
+        );
+    }
+    if let Some(ref needles) = ctx.import_dlls {
+        v = and_verdict(
+            v,
+            match core.imports {
+                Some(ref dlls) => verdict(imports_contain_all(dlls, needles)),
+                None => Verdict::Undecided,
+            },
+        );
+    }
+    v
+}
+
+/// True when every needle is in the import list.
+fn imports_contain_all(dlls: &ImportList, needles: &[String]) -> bool {
+    needles.iter().all(|n| dlls.contains(n))
+}
+
+/// Value a `FileMatch` callback returns when the data seen so far cannot
+/// decide; the file is inspected again when more data arrives.
+pub(crate) const FILE_MATCH_NEED_MORE: i32 = -1;
+
+/// Match a rule against a file's data from offset 0.
+///
+/// Header filters are decided as soon as the headers are in the data. The
+/// tables are parsed once per file, kept
+/// on the `File`, and parsed again only when more data can change them.
+/// While the file is open and a filter's data has not arrived, the result is
+/// `FILE_MATCH_NEED_MORE`; once the file is closed it is 0.
+///
+/// Returns 1 on match, 0 on no match, or `FILE_MATCH_NEED_MORE`.
+///
+/// # Safety
+/// - `file_ptr` must be a valid non-null pointer to a File object
+/// - `data` must point to `data_len` valid bytes from the start of the file
+/// - `ctx` must point to a valid `DetectWindowsPEData` struct
+#[no_mangle]
+pub unsafe extern "C" fn SCDetectWindowsPEFileMatch(
+    file_ptr: *mut File, data: *const u8, data_len: u32, ctx: *const DetectWindowsPEData,
+) -> i32 {
+    if file_ptr.is_null() || ctx.is_null() {
+        return 0;
+    }
+    let file_data = if data.is_null() {
+        None
+    } else {
+        Some(std::slice::from_raw_parts(data, data_len as usize))
+    };
+    file_match(file_ptr, file_data, file_closed(file_ptr), &*ctx)
+}
+
+/// Match a rule against the file. `data` is the file's buffer from offset 0,
+/// or `None` once the start of the file is gone; `closed` means no more data
+/// from offset 0 will be seen.
+unsafe fn file_match(
+    file: *mut File, data: Option<&[u8]>, closed: bool, ctx: &DetectWindowsPEData,
+) -> i32 {
+    let need_more = if closed { 0 } else { FILE_MATCH_NEED_MORE };
+
+    // No filters: validate the PE signature only.
+    if !ctx.has_filters {
+        if let Some(d) = data {
+            return match pe_validate_status(d) {
+                PeStatus::Valid(_) => 1,
+                PeStatus::Invalid => 0,
+                PeStatus::NeedMore => need_more,
+            };
+        }
+    }
+
+    let view = match pe_view(file, data, closed) {
+        Some(v) => v,
+        None => return need_more,
+    };
+    if !pe_match_headers(&view.core.meta, ctx) {
+        return 0;
+    }
+    if !ctx.needs_deep_parse {
+        return 1;
+    }
+
+    let v = pe_match_tables(&view, ctx);
+    match v {
+        Verdict::Match => 1,
+        Verdict::NoMatch => 0,
+        Verdict::Undecided => need_more,
+    }
+}
+
+// ============================================================================
+// Keyword registration
+// ============================================================================
+
+static mut G_WINDOWS_PE_KW_ID: u16 = 0;
+static mut G_WINDOWS_PE_FILE_LIST_ID: c_int = 0;
+
+unsafe extern "C" fn windows_pe_file_match(
+    _det_ctx: *mut DetectEngineThreadCtx, _flow: *mut Flow, _flags: u8, file: *mut File,
+    _sig: *const Signature, ctx: *const SigMatchCtx,
+) -> c_int {
+    let pe_ctx = ctx as *const DetectWindowsPEData;
+    let mut data_len: u32 = 0;
+    let mut offset: u64 = 0;
+    let data = SCFileGetData(file as *const File, &mut data_len, &mut offset);
+    if file.is_null() || pe_ctx.is_null() {
+        return 0;
+    }
+    if offset != 0 {
+        // The start of the file is gone: decide from what the cache holds,
+        // as no more data from offset 0 will arrive.
+        return file_match(file, None, true, &*pe_ctx);
+    }
+    SCDetectWindowsPEFileMatch(file, data, data_len, pe_ctx)
+}
+
+unsafe extern "C" fn windows_pe_setup(
+    de_ctx: *mut DetectEngineCtx, s: *mut Signature, raw: *const c_char,
+) -> c_int {
+    let data = SCDetectWindowsPEParse(raw);
+    if data.is_null() {
+        return -1;
+    }
+    if SCSigMatchAppendSMToList(
+        de_ctx,
+        s,
+        G_WINDOWS_PE_KW_ID,
+        data as *mut SigMatchCtx,
+        G_WINDOWS_PE_FILE_LIST_ID,
+    )
+    .is_null()
+    {
+        SCDetectWindowsPEFree(data);
+        return -1;
+    }
+    SCDetectSignatureSetFileInspect(s);
+    // Have FilePruneFile parse the PE and keep the start of the file for its
+    // tables while this rule is loaded; windows_pe_free drops the reference.
+    SCFileEnablePeCacheUpdate();
+    SCFilePeHoldRef();
+    0
+}
+
+unsafe extern "C" fn windows_pe_free(
+    _de_ctx: *mut DetectEngineCtx, ptr: *mut std::os::raw::c_void,
+) {
+    if !ptr.is_null() {
+        SCDetectWindowsPEFree(ptr as *mut DetectWindowsPEData);
+        SCFilePeHoldUnref();
+    }
+}
+
+/// Register the `exec.windows` keyword and its file-match callback.
+///
+/// Called from `DetectWindowsPERegister` in detect-windows-pe.c during
+/// engine initialization.
+#[no_mangle]
+pub unsafe extern "C" fn SCDetectWindowsPERegister() {
+    G_WINDOWS_PE_FILE_LIST_ID = SCDetectHelperGetFilesBufferId();
+
+    let kw = SCSigTableFileLiteElmt {
+        name: b"exec.windows\0".as_ptr() as *const c_char,
+        desc: b"match Windows PE files on header fields, imports, exports and sections\0".as_ptr()
+            as *const c_char,
+        url: b"/rules/file-keywords.html#exec-windows\0".as_ptr() as *const c_char,
+        FileMatch: Some(windows_pe_file_match),
+        Setup: Some(windows_pe_setup),
+        Free: Some(windows_pe_free),
+        flags: SIGMATCH_OPTIONAL_OPT,
+    };
+    G_WINDOWS_PE_KW_ID = SCDetectHelperFileKeywordRegister(&kw);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parse the list of imported DLL names from a PE file's Import Directory.
+    fn parse_pe_imports(data: &[u8]) -> Option<Vec<String>> {
+        parse_pe_import_list(data).map(|l| l.names)
+    }
+
+    fn parse_pe_import_list(data: &[u8]) -> Option<ImportList> {
+        let pe_offset = pe_validate(data)?;
+        let num_sections = u16::from_le_bytes([data[pe_offset + 6], data[pe_offset + 7]]);
+        let sections = parse_section_headers(data, pe_offset, num_sections);
+        parse_pe_imports_with_offset(data, pe_offset, &sections)
+    }
+
+    /// Parse raw PE bytes and log all metadata as JSON (test helper).
+    fn pe_log_json(data: &[u8], js: &mut JsonBuilder) -> Result<(), JsonError> {
+        let mut meta = match parse_pe_metadata(data) {
+            Some(m) => m,
+            None => return Ok(()),
+        };
+        let sections = parse_section_headers(data, meta.pe_offset as usize, meta.num_sections);
+        let imports = parse_pe_imports_with_offset(data, meta.pe_offset as usize, &sections);
+        let exports = parse_pe_exports(data, meta.pe_offset as usize, &sections);
+        let num_exports = exports.as_ref().map(|e| e.1);
+        let export_name = exports.and_then(|e| e.0);
+        detect_meta_full(&mut meta, &sections, import_count(&imports), num_exports);
+        crate::detect::windows_pe_logger::pe_log_json_fields(
+            &meta,
+            imports.as_ref().map(|i| i.names.as_slice()),
+            Some(&sections),
+            export_name.as_deref(),
+            js,
+        )
+    }
+    use std::collections::HashSet;
+
+    #[test]
+    fn test_pe_validate_minimal_pe() {
+        // Minimal valid PE: DOS header with MZ and PE offset pointing to a valid PE
+        let mut buf = vec![0u8; 100];
+
+        // Set DOS header magic "MZ"
+        buf[0] = b'M';
+        buf[1] = b'Z';
+
+        // Set PE offset (at bytes 60-63) to point to byte 64
+        let pe_offset = 64u32;
+        buf[60..64].copy_from_slice(&pe_offset.to_le_bytes());
+
+        // Set PE signature at offset 64
+        buf[64..68].copy_from_slice(b"PE\0\0");
+
+        assert!(pe_validate(&buf).is_some());
+    }
+
+    #[test]
+    fn test_pe_validate_real_pe_structure() {
+        // Simulate a more realistic PE structure
+        let mut buf = vec![0u8; 512];
+
+        // DOS header
+        buf[0..2].copy_from_slice(b"MZ");
+
+        // PE offset at 60-63: point to offset 128
+        let pe_offset = 128u32;
+        buf[60..64].copy_from_slice(&pe_offset.to_le_bytes());
+
+        // DOS stub (PE offset - 64 bytes of DOS header)
+        for (i, b) in buf[64..128].iter_mut().enumerate() {
+            *b = ((i + 64) % 256) as u8;
+        }
+
+        // PE header at offset 128
+        buf[128..132].copy_from_slice(b"PE\0\0");
+        // Machine type (little-endian, e.g., 0x014C for x86)
+        buf[132..134].copy_from_slice(&0x014Cu32.to_le_bytes()[..2]);
+
+        assert!(pe_validate(&buf).is_some());
+    }
+
+    #[test]
+    fn test_pe_validate_no_mz() {
+        let mut buf = vec![0u8; 100];
+        buf[0] = b'Z';
+        buf[1] = b'M'; // Wrong order
+
+        let pe_offset = 64u32;
+        buf[60..64].copy_from_slice(&pe_offset.to_le_bytes());
+
+        buf[64..68].copy_from_slice(b"PE\0\0");
+
+        assert!(pe_validate(&buf).is_none());
+    }
+
+    #[test]
+    fn test_pe_validate_no_pe_signature() {
+        let mut buf = vec![0u8; 100];
+
+        buf[0..2].copy_from_slice(b"MZ");
+
+        let pe_offset = 64u32;
+        buf[60..64].copy_from_slice(&pe_offset.to_le_bytes());
+
+        buf[64..68].copy_from_slice(b"XX\0\0"); // Wrong signature
+
+        assert!(pe_validate(&buf).is_none());
+    }
+
+    #[test]
+    fn test_pe_validate_invalid_pe_offset() {
+        let mut buf = vec![0u8; 100];
+
+        buf[0..2].copy_from_slice(b"MZ");
+
+        // PE offset past the most of a file kept for the parse
+        let pe_offset = (PE_HOLD_MAX + 1) as u32;
+        buf[60..64].copy_from_slice(&pe_offset.to_le_bytes());
+
+        assert!(pe_validate(&buf).is_none());
+        assert!(matches!(pe_validate_status(&buf), PeStatus::Invalid));
+    }
+
+    #[test]
+    fn test_pe_validate_large_pe_offset() {
+        // The PE header 128 KiB into the file, past a padded DOS stub.
+        let mut buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        let mut big = vec![0u8; 0x20000];
+        big[0..2].copy_from_slice(b"MZ");
+        big[60..64].copy_from_slice(&0x20000u32.to_le_bytes());
+        big.extend_from_slice(&buf.split_off(0x40));
+        assert_eq!(pe_validate(&big), Some(0x20000));
+        let meta = parse_pe_metadata(&big).unwrap();
+        assert_eq!(meta.pe_offset, 0x20000);
+        assert_eq!(meta.architecture, 0x014C);
+        // Before the header arrives the file is undecided, not invalid.
+        assert!(matches!(
+            pe_validate_status(&big[..0x10000]),
+            PeStatus::NeedMore
+        ));
+        // Exactly PE_HOLD_MAX is still accepted.
+        let mut edge = vec![0u8; 100];
+        edge[0..2].copy_from_slice(b"MZ");
+        edge[60..64].copy_from_slice(&(PE_HOLD_MAX as u32).to_le_bytes());
+        assert!(matches!(pe_validate_status(&edge), PeStatus::NeedMore));
+    }
+
+    #[test]
+    fn test_pe_validate_pe_offset_past_eof() {
+        let mut buf = vec![0u8; 100];
+
+        buf[0..2].copy_from_slice(b"MZ");
+
+        // PE offset beyond buffer size
+        let pe_offset = 200u32;
+        buf[60..64].copy_from_slice(&pe_offset.to_le_bytes());
+
+        assert!(pe_validate(&buf).is_none());
+    }
+
+    #[test]
+    fn test_pe_validate_too_small() {
+        let buf = vec![0u8; 63]; // Less than 64 bytes
+        assert!(pe_validate(&buf).is_none());
+    }
+
+    #[test]
+    fn test_pe_validate_exact_boundary() {
+        let mut buf = vec![0u8; 68]; // Exactly 68 bytes (64 + 4 for signature)
+
+        buf[0..2].copy_from_slice(b"MZ");
+
+        let pe_offset = 64u32;
+        buf[60..64].copy_from_slice(&pe_offset.to_le_bytes());
+
+        buf[64..68].copy_from_slice(b"PE\0\0");
+
+        assert!(pe_validate(&buf).is_some());
+    }
+
+    #[test]
+    fn test_parse_pe_metadata_minimal() {
+        let mut buf = vec![0u8; 300];
+
+        // DOS header
+        buf[0] = b'M';
+        buf[1] = b'Z';
+
+        // PE offset (64 bytes)
+        let pe_offset = 64u32;
+        buf[60..64].copy_from_slice(&pe_offset.to_le_bytes());
+
+        // PE signature
+        buf[64..68].copy_from_slice(b"PE\0\0");
+
+        // Machine type (x86)
+        buf[68..70].copy_from_slice(&0x014Cu16.to_le_bytes());
+
+        // Number of sections
+        buf[70..72].copy_from_slice(&0x0003u16.to_le_bytes());
+
+        // Characteristics (executable)
+        buf[86..88].copy_from_slice(&0x0102u16.to_le_bytes());
+
+        let metadata = parse_pe_metadata(&buf).unwrap();
+        assert_eq!(metadata.architecture, 0x014C);
+        assert_eq!(metadata.num_sections, 3);
+        assert_eq!(metadata.pe_offset, 64);
+    }
+
+    #[test]
+    fn test_parse_pe_metadata_with_optional_header() {
+        let mut buf = vec![0u8; 400];
+
+        // DOS header
+        buf[0..2].copy_from_slice(b"MZ");
+
+        // PE offset
+        let pe_offset = 128u32;
+        buf[60..64].copy_from_slice(&pe_offset.to_le_bytes());
+
+        // PE signature at offset 128
+        buf[128..132].copy_from_slice(b"PE\0\0");
+
+        // Machine type (x64)
+        buf[132..134].copy_from_slice(&0x8664u16.to_le_bytes());
+
+        // Number of sections
+        buf[134..136].copy_from_slice(&0x0005u16.to_le_bytes());
+
+        // Characteristics
+        buf[150..152].copy_from_slice(&0x0022u16.to_le_bytes());
+
+        // SizeOfOptionalHeader
+        buf[148..150].copy_from_slice(&0x00F0u16.to_le_bytes());
+
+        // Optional header starts at 152 (128 + 24)
+        // SizeOfImage at optional_header + 0x38 = 152 + 56 = offset 208
+        buf[208..212].copy_from_slice(&0x10000u32.to_le_bytes());
+
+        // AddressOfEntryPoint at optional_header + 0x10 = 152 + 16 = offset 168
+        buf[168..172].copy_from_slice(&0x4000u32.to_le_bytes());
+
+        let metadata = parse_pe_metadata(&buf).unwrap();
+        assert_eq!(metadata.architecture, 0x8664);
+        assert_eq!(metadata.num_sections, 5);
+        assert_eq!(metadata.size_of_image, 0x10000);
+        assert_eq!(metadata.entry_point_rva, 0x4000);
+    }
+
+    #[test]
+    fn test_parse_pe_metadata_invalid() {
+        let buf = vec![0u8; 100];
+        let metadata = parse_pe_metadata(&buf);
+        assert!(metadata.is_none());
+    }
+
+    #[test]
+    fn test_parse_machine_types() {
+        // Test common machine types
+        let machine_types: [(u16, &str); 4] = [
+            (0x014C, "x86"),
+            (0x8664, "x64"),
+            (0x01C0, "ARM"),
+            (0xAA64, "ARM64"),
+        ];
+
+        for (machine_type, _arch) in &machine_types {
+            let mut buf = vec![0u8; 300];
+            buf[0..2].copy_from_slice(b"MZ");
+            buf[60..64].copy_from_slice(&64u32.to_le_bytes());
+            buf[64..68].copy_from_slice(b"PE\0\0");
+            buf[68..70].copy_from_slice(&(*machine_type).to_le_bytes());
+            buf[70..72].copy_from_slice(&0x0001u16.to_le_bytes());
+
+            let metadata = parse_pe_metadata(&buf).unwrap();
+            assert_eq!(metadata.architecture, *machine_type);
+        }
+    }
+
+    #[test]
+    fn test_pe_log_json_type_field() {
+        // Build a minimal valid PE buffer that pe_log_json can parse.
+        let mut buf = vec![0u8; 300];
+
+        // DOS header: MZ magic
+        buf[0..2].copy_from_slice(b"MZ");
+        // e_lfanew = 64 (PE header at offset 64)
+        let pe_offset = 64u32;
+        buf[60..64].copy_from_slice(&pe_offset.to_le_bytes());
+
+        // PE signature at offset 64
+        buf[64..68].copy_from_slice(b"PE\0\0");
+
+        // COFF header: machine = 0x014C (x86), num_sections = 1
+        buf[68..70].copy_from_slice(&0x014Cu16.to_le_bytes());
+        buf[70..72].copy_from_slice(&0x0001u16.to_le_bytes());
+
+        // Run pe_log_json and capture output
+        let mut js = JsonBuilder::try_new_object().expect("JsonBuilder::try_new_object failed");
+        pe_log_json(&buf, &mut js).expect("pe_log_json failed");
+        js.close().expect("close failed");
+        let output = unsafe {
+            let ptr = crate::jsonbuilder::SCJbPtr(&mut js);
+            let len = crate::jsonbuilder::SCJbLen(&js);
+            std::str::from_utf8(std::slice::from_raw_parts(ptr, len))
+                .unwrap()
+                .to_string()
+        };
+
+        // Verify the `type` field is present and set to "windows_pe"
+        assert!(
+            output.contains("\"type\":\"windows_pe\""),
+            "Expected '\"type\":\"windows_pe\"' in JSON output, got: {}",
+            output
+        );
+    }
+
+    /// Helper: build a minimal PE32 buffer with an import table that imports
+    /// the given list of DLL names.  The buffer layout is:
+    ///
+    ///   0x000  DOS header (64 bytes, MZ magic, e_lfanew = 0x40)
+    ///   0x040  PE signature + COFF header (24 bytes)
+    ///   0x058  PE32 Optional header (0x60 = 96 bytes standard fields)
+    ///          • Magic = 0x10b (PE32)
+    ///          • NumberOfRvaAndSizes = 16 at +0x5C
+    ///          • Import Directory RVA/Size at data dir index 1
+    ///   0x0B8  Data directories (16 × 8 = 128 bytes)
+    ///   0x138  Section headers (1 section, 40 bytes)
+    ///          • VirtualAddress = 0x1000, VirtualSize = 0x2000
+    ///          • PointerToRawData = 0x200, SizeOfRawData = 0x2000
+    ///   0x200  Raw section data
+    ///          • Import Directory entries at section-relative offset 0
+    ///          • DLL name strings placed after the entries
+    fn build_pe_with_imports(dll_names: &[&str]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x2200]; // plenty of room
+
+        // DOS header
+        buf[0..2].copy_from_slice(b"MZ");
+        let pe_offset: u32 = 0x40;
+        buf[60..64].copy_from_slice(&pe_offset.to_le_bytes());
+
+        // PE signature
+        buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+
+        // COFF header
+        buf[0x44..0x46].copy_from_slice(&0x014Cu16.to_le_bytes()); // Machine: x86
+        buf[0x46..0x48].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+                                                              // SizeOfOptionalHeader: 96 standard + 128 data dirs = 224 = 0xE0
+        buf[0x54..0x56].copy_from_slice(&0x00E0u16.to_le_bytes());
+        buf[0x56..0x58].copy_from_slice(&0x0102u16.to_le_bytes()); // Characteristics
+
+        // Optional header
+        let opt = 0x58usize; // pe_offset + 24
+        buf[opt..opt + 2].copy_from_slice(&0x010bu16.to_le_bytes()); // Magic: PE32
+
+        // NumberOfRvaAndSizes at opt + 0x5C
+        buf[opt + 0x5C..opt + 0x60].copy_from_slice(&16u32.to_le_bytes());
+
+        // Data directory index 1 = Import Directory (each entry 8 bytes, index 1 starts at opt+0x60+8)
+        let import_dd = opt + 0x60 + 8;
+        // Import table lives at the start of our section: RVA = 0x1000
+        let import_rva: u32 = 0x1000;
+        let num_entries = dll_names.len();
+        let import_size: u32 = ((num_entries + 1) * 20) as u32; // +1 for null terminator entry
+        buf[import_dd..import_dd + 4].copy_from_slice(&import_rva.to_le_bytes());
+        buf[import_dd + 4..import_dd + 8].copy_from_slice(&import_size.to_le_bytes());
+
+        // Section header at 0x138 (opt + 0xE0)
+        let sh = opt + 0xE0;
+        buf[sh..sh + 8].copy_from_slice(b".idata\0\0");
+        buf[sh + 8..sh + 12].copy_from_slice(&0x2000u32.to_le_bytes()); // VirtualSize
+        buf[sh + 12..sh + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        buf[sh + 16..sh + 20].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfRawData
+        buf[sh + 20..sh + 24].copy_from_slice(&0x0200u32.to_le_bytes()); // PointerToRawData
+
+        // Section raw data starts at file offset 0x200.
+        // Import directory entries at the beginning, names follow after.
+        let raw_base = 0x200usize;
+        let names_start_rva = import_rva + import_size; // right after entries
+        let mut name_cursor = (import_size) as usize; // section-relative offset for names
+
+        for (i, dll) in dll_names.iter().enumerate() {
+            let ent = raw_base + i * 20;
+            // Bytes 12..16 = Name RVA
+            let name_rva = names_start_rva + (name_cursor - import_size as usize) as u32;
+            buf[ent + 12..ent + 16].copy_from_slice(&name_rva.to_le_bytes());
+
+            // Write the DLL name string at the computed offset
+            let name_file_off = raw_base + name_cursor;
+            buf[name_file_off..name_file_off + dll.len()].copy_from_slice(dll.as_bytes());
+            buf[name_file_off + dll.len()] = 0; // null terminator
+            name_cursor += dll.len() + 1;
+        }
+        // The null terminator entry (all zeros) is already present since buf is zero-initialized.
+
+        buf
+    }
+
+    #[test]
+    fn test_parse_core_waits_for_optional_header() {
+        let buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        // The optional header (0xE0 bytes) ends at 0x58 + 0xE0 = 0x138.
+        for len in [0x44, 0x58, 0x60, 0x137] {
+            assert!(parse_core(&buf[..len], false).is_none(), "len {:#x}", len);
+        }
+        let (core, _) = parse_core(&buf[..0x138], false).unwrap();
+        assert!(core.meta.valid);
+        assert_eq!(core.meta.magic, 0x10b);
+        // A closed file is decided on what it has.
+        assert!(parse_core(&buf[..0x60], true).is_some());
+    }
+
+    #[test]
+    fn test_parse_core_unmapped_import_is_absent() {
+        let mut buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        // Point the import directory at an RVA no section covers.
+        let import_dd = 0x58 + 0x60 + 8;
+        buf[import_dd..import_dd + 4].copy_from_slice(&0x9000u32.to_le_bytes());
+        let (core, done) = parse_core(&buf, false).unwrap();
+        assert!(done);
+        assert!(!core.meta.imports_unknown);
+        assert_eq!(core.meta.num_imports, 0);
+        // While the section table is incomplete the RVA stays unknown.
+        assert!(parse_core(&buf[..0x150], false).map_or(true, |(c, _)| !c.sections_complete));
+    }
+
+    #[test]
+    fn test_pe_hold() {
+        let buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        // The import table starts at 0x200; the section ends at 0x2200.
+        let mut cache = PeFileCache::default();
+        cache.update(&buf[..0x200], false);
+        assert!(pe_hold(&cache, 0x200));
+        assert!(!pe_hold(&cache, 0x2200));
+        cache.refresh(&buf, false);
+        assert!(!pe_hold(&cache, buf.len()));
+
+        // A huge last section with an unmapped import table: the table is
+        // absent once the section table is complete, so nothing is held.
+        let mut bad = build_pe_with_imports(&["KERNEL32.dll"]);
+        let sh = 0x58 + 0xE0;
+        bad[sh + 16..sh + 20].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let import_dd = 0x58 + 0x60 + 8;
+        bad[import_dd..import_dd + 4].copy_from_slice(&0x9000u32.to_le_bytes());
+        let mut cache = PeFileCache::default();
+        cache.update(&bad[..0x200], false);
+        assert!(!pe_hold(&cache, 0x200));
+    }
+
+    /// A PE32 with `n` sections of 0x200 bytes each, in ascending address
+    /// order. Section `wx` is writable and executable and named ".evil". The
+    /// import directory and its one DLL name, "evil.dll", lie in section
+    /// `imp`.
+    fn build_pe_many_sections(n: usize, wx: usize, imp: usize) -> Vec<u8> {
+        let opt = 0x58usize;
+        let sh = opt + 0xE0;
+        let raw_base = (sh + n * 40 + 0x1FF) & !0x1FF;
+        let mut buf = vec![0u8; raw_base + n * 0x200];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[60..64].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+        buf[0x44..0x46].copy_from_slice(&0x014Cu16.to_le_bytes());
+        buf[0x46..0x48].copy_from_slice(&(n as u16).to_le_bytes());
+        buf[0x54..0x56].copy_from_slice(&0x00E0u16.to_le_bytes());
+        buf[0x56..0x58].copy_from_slice(&0x0102u16.to_le_bytes());
+        buf[opt..opt + 2].copy_from_slice(&0x010bu16.to_le_bytes());
+        buf[opt + 0x5C..opt + 0x60].copy_from_slice(&16u32.to_le_bytes());
+        let va = |i: usize| 0x1000u32 * (i as u32 + 1);
+        for i in 0..n {
+            let h = sh + i * 40;
+            let name: &[u8; 8] = if i == wx {
+                b".evil\0\0\0"
+            } else {
+                b".data\0\0\0"
+            };
+            buf[h..h + 8].copy_from_slice(name);
+            buf[h + 8..h + 12].copy_from_slice(&0x200u32.to_le_bytes());
+            buf[h + 12..h + 16].copy_from_slice(&va(i).to_le_bytes());
+            buf[h + 16..h + 20].copy_from_slice(&0x200u32.to_le_bytes());
+            buf[h + 20..h + 24].copy_from_slice(&((raw_base + i * 0x200) as u32).to_le_bytes());
+            let ch: u32 = if i == wx {
+                IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE
+            } else {
+                0
+            };
+            buf[h + 36..h + 40].copy_from_slice(&ch.to_le_bytes());
+        }
+        // One import entry and its terminator, then the name, in section imp.
+        let import_dd = opt + 0x60 + 8;
+        buf[import_dd..import_dd + 4].copy_from_slice(&va(imp).to_le_bytes());
+        buf[import_dd + 4..import_dd + 8].copy_from_slice(&40u32.to_le_bytes());
+        let raw = raw_base + imp * 0x200;
+        buf[raw + 12..raw + 16].copy_from_slice(&(va(imp) + 40).to_le_bytes());
+        buf[raw + 40..raw + 48].copy_from_slice(b"EVIL.dll");
+        buf
+    }
+
+    #[test]
+    fn test_pe_many_sections() {
+        let m = |core: &PeCore, opts| unsafe {
+            let c = test_ctx(opts);
+            let v = pe_match_tables(&test_view(core), &*c);
+            SCDetectWindowsPEFree(c);
+            v
+        };
+        // Below, at and past the old 96-section cap, and with the table
+        // searched by address (more than RVA_LINEAR_MAX sections).
+        for (n, wx, imp) in [(3, 1, 2), (96, 95, 94), (100, 97, 98), (1000, 999, 998)] {
+            let buf = build_pe_many_sections(n, wx, imp);
+            let (core, done) = parse_core(&buf, false).unwrap();
+            assert!(done, "n {}", n);
+            assert!(core.sections_complete, "n {}", n);
+            assert_eq!(core.sections.len(), n);
+            assert!(core.meta.has_wx_section, "n {}", n);
+            assert_eq!(
+                core.imports.as_ref().map(|i| i.names.as_slice()),
+                Some(&["evil.dll".to_string()][..]),
+                "n {}",
+                n
+            );
+            assert_eq!(m(&core, "section_wx"), Verdict::Match, "n {}", n);
+            assert_eq!(m(&core, "section_name .evil"), Verdict::Match, "n {}", n);
+            assert_eq!(m(&core, "evil.dll"), Verdict::Match, "n {}", n);
+        }
+        // A section table cut short by the data is not complete, also when
+        // exactly 96 of its headers have arrived.
+        let buf = build_pe_many_sections(100, 97, 98);
+        for headers in [50, 96] {
+            let (core, _) = parse_core(&buf[..0x138 + headers * 40], false).unwrap();
+            assert!(!core.sections_complete, "{} headers", headers);
+            assert_eq!(
+                m(&core, "evil.dll"),
+                Verdict::Undecided,
+                "{} headers",
+                headers
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_pe_imports_in_headers() {
+        // build_pe_with_imports: optional header at 0x58, one section header
+        // at 0x138; the import directory entry is at 0x58 + 0x68.
+        let opt = 0x58usize;
+        let import_dd = opt + 0x60 + 8;
+        let set_headers = |buf: &mut Vec<u8>, size: u32| {
+            buf[opt + 0x3C..opt + 0x40].copy_from_slice(&size.to_le_bytes());
+        };
+        let table_in_headers = |buf: &mut Vec<u8>| {
+            // One descriptor at 0x160 and its name at 0x190, both before the
+            // section's raw data at 0x200.
+            buf[import_dd..import_dd + 4].copy_from_slice(&0x160u32.to_le_bytes());
+            buf[0x160..0x188].fill(0);
+            buf[0x160 + 12..0x160 + 16].copy_from_slice(&0x190u32.to_le_bytes());
+            buf[0x190..0x198].copy_from_slice(b"HDR.dll\0");
+        };
+        // The table lies in the headers the loader maps.
+        let mut buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        table_in_headers(&mut buf);
+        set_headers(&mut buf, 0x200);
+        let dlls = parse_pe_import_list(&buf).unwrap();
+        assert_eq!(dlls.names, vec!["hdr.dll"]);
+        // The same addresses past SizeOfHeaders are in no section.
+        set_headers(&mut buf, 0x160);
+        let (core, _) = parse_core(&buf, true).unwrap();
+        assert_eq!(core.meta.num_imports, 0);
+        assert!(!core.meta.imports_unknown);
+        // The header area ends before SizeOfHeaders: the name at 0x190 is
+        // in it only once SizeOfHeaders is past 0x190.
+        let mut buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        table_in_headers(&mut buf);
+        set_headers(&mut buf, 0x190);
+        assert!(parse_pe_imports(&buf).unwrap().is_empty());
+        set_headers(&mut buf, 0x191);
+        assert_eq!(parse_pe_imports(&buf).unwrap(), vec!["hdr.dll"]);
+        // A section over the header area wins: the import table at RVA 0x1000
+        // is read from the section's raw data at 0x200, not file offset 0x1000.
+        let mut buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        set_headers(&mut buf, 0x3000);
+        assert_eq!(parse_pe_imports(&buf).unwrap(), vec!["kernel32.dll"]);
+        // A PE with no sections whose headers span the file.
+        let mut buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        buf[0x46..0x48].copy_from_slice(&0u16.to_le_bytes());
+        table_in_headers(&mut buf);
+        let len = buf.len() as u32;
+        set_headers(&mut buf, len);
+        let (core, _) = parse_core(&buf, true).unwrap();
+        assert_eq!(
+            core.imports.as_ref().map(|i| i.names.clone()),
+            Some(vec!["hdr.dll".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_parse_pe_imports_overlapping_names() {
+        // 300 entries whose names start at successive offsets of one 600-byte
+        // string: every name is distinct, but the text kept stays capped.
+        let mut buf = build_pe_with_imports(&["x.dll"]);
+        let (raw, rva, s_off) = (0x200usize, 0x1000u32, 6100usize);
+        let mut x: u32 = 12345;
+        let name: Vec<u8> = (0..600)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                b'a' + ((x >> 16) % 26) as u8
+            })
+            .collect();
+        buf[raw + s_off..raw + s_off + 600].copy_from_slice(&name);
+        buf[raw + s_off + 600] = 0;
+        for i in 0..300 {
+            let ent = raw + i * 20;
+            buf[ent..ent + 20].fill(0);
+            buf[ent + 12..ent + 16].copy_from_slice(&(rva + (s_off + i) as u32).to_le_bytes());
+        }
+        buf[raw + 300 * 20..raw + 301 * 20].fill(0);
+        let dlls = parse_pe_import_list(&buf).unwrap();
+        assert_eq!(dlls.count, 300);
+        assert_eq!(dlls.names.len(), IMPORT_NAMES_KEPT);
+        assert!(dlls.names.iter().map(|n| n.len()).sum::<usize>() <= IMPORT_NAMES_KEPT * 260);
+        let last = std::str::from_utf8(&name[299..299 + 260]).unwrap();
+        assert!(dlls.contains(last));
+    }
+
+    #[test]
+    fn test_parse_pe_imports_past_256() {
+        let names: Vec<String> = (0..260).map(|i| format!("d{:03}.dll", i)).collect();
+        let refs: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+        let buf = build_pe_with_imports(&refs);
+        let dlls = parse_pe_import_list(&buf).unwrap();
+        assert_eq!(dlls.count, 260);
+        // Only the first IMPORT_NAMES_KEPT names are kept as text, but every
+        // name matches.
+        assert_eq!(dlls.names.len(), IMPORT_NAMES_KEPT);
+        assert_eq!(dlls.names.last().map(|d| d.as_str()), Some("d255.dll"));
+        assert!(dlls.contains("d259.dll"));
+        assert!(dlls.contains("d000.dll"));
+        assert!(!dlls.contains("d260.dll"));
+    }
+
+    #[test]
+    fn test_pe_log_json_list_limits() {
+        let count = |data: &[u8], key: &str| {
+            let mut js = JsonBuilder::try_new_object().unwrap();
+            pe_log_json(data, &mut js).unwrap();
+            js.close().unwrap();
+            let out = unsafe {
+                let ptr = crate::jsonbuilder::SCJbPtr(&mut js);
+                std::slice::from_raw_parts(ptr, crate::jsonbuilder::SCJbLen(&js))
+            };
+            let v: serde_json::Value = serde_json::from_slice(out).unwrap();
+            v["executable"][key].as_array().map_or(0, |a| a.len())
+        };
+        let buf = build_pe_many_sections(100, 97, 98);
+        assert_eq!(count(&buf, "sections_detail"), 96);
+        assert_eq!(
+            count(&build_pe_many_sections(3, 1, 2), "sections_detail"),
+            3
+        );
+        let names: Vec<String> = (0..260).map(|i| format!("d{:03}.dll", i)).collect();
+        let refs: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+        let buf = build_pe_with_imports(&refs);
+        assert_eq!(count(&buf, "imports"), 256);
+        assert_eq!(
+            count(&build_pe_with_imports(&["a.dll", "b.dll"]), "imports"),
+            2
+        );
+    }
+
+    #[test]
+    fn test_rva_to_offset_long_table() {
+        let buf = build_pe_many_sections(200, 0, 150);
+        let (core, _) = parse_core(&buf, true).unwrap();
+        let s = &core.sections;
+        for i in [0usize, 1, 99, 150, 199] {
+            let want = s[i].raw_data_offset as usize + 0x10;
+            assert_eq!(rva_to_offset(s[i].virtual_address + 0x10, s), Some(want));
+        }
+        assert_eq!(rva_to_offset(0x10, s), None);
+        assert_eq!(rva_to_offset(s[199].virtual_address + 0x200, s), None);
+    }
+
+    #[test]
+    fn test_seen_stale_doubles() {
+        let seen = Seen {
+            len: 1000,
+            done: false,
+        };
+        assert!(!seen.stale(1999, false));
+        assert!(seen.stale(2000, false));
+        assert!(seen.stale(1000, true));
+        assert!(Seen::default().stale(1, false));
+        assert!(!Seen {
+            len: 1000,
+            done: true
+        }
+        .stale(5000, true));
+    }
+
+    #[test]
+    fn test_parse_pe_imports_basic() {
+        let buf = build_pe_with_imports(&["KERNEL32.dll", "USER32.dll", "WS2_32.dll"]);
+        let imports = parse_pe_imports(&buf).expect("should parse imports");
+        assert_eq!(imports.len(), 3);
+        assert!(imports.contains(&"kernel32.dll".to_string()));
+        assert!(imports.contains(&"user32.dll".to_string()));
+        assert!(imports.contains(&"ws2_32.dll".to_string()));
+    }
+
+    #[test]
+    fn test_parse_pe_imports_empty() {
+        // Build a PE with import directory RVA=0 (no imports)
+        let mut buf = vec![0u8; 0x400];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[60..64].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+        buf[0x44..0x46].copy_from_slice(&0x014Cu16.to_le_bytes());
+        buf[0x46..0x48].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x54..0x56].copy_from_slice(&0x00E0u16.to_le_bytes());
+        let opt = 0x58usize;
+        buf[opt..opt + 2].copy_from_slice(&0x010bu16.to_le_bytes());
+        buf[opt + 0x5C..opt + 0x60].copy_from_slice(&16u32.to_le_bytes());
+        // Import dir RVA = 0 → no imports
+        let imports = parse_pe_imports(&buf).expect("should return empty vec");
+        assert!(imports.is_empty());
+    }
+
+    #[test]
+    fn test_parse_pe_imports_case_insensitive() {
+        let buf = build_pe_with_imports(&["Kernel32.DLL"]);
+        let imports = parse_pe_imports(&buf).unwrap();
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0], "kernel32.dll"); // lowercased
+    }
+
+    #[test]
+    fn test_parse_pe_imports_not_pe() {
+        let buf = vec![0u8; 100];
+        assert!(parse_pe_imports(&buf).is_none());
+    }
+
+    #[test]
+    fn test_rva_to_offset_basic() {
+        let sections = vec![SectionInfo {
+            name: [0; 8],
+            virtual_address: 0x1000,
+            virtual_size: 0x2000,
+            raw_data_offset: 0x400,
+            raw_data_size: 0x2000,
+            characteristics: 0,
+        }];
+        assert_eq!(rva_to_offset(0x1000, &sections), Some(0x400));
+        assert_eq!(rva_to_offset(0x1100, &sections), Some(0x500));
+        assert_eq!(rva_to_offset(0x0FFF, &sections), None); // before section
+        assert_eq!(rva_to_offset(0x3000, &sections), None); // after section
+    }
+
+    #[test]
+    fn test_parse_option_import_bare() {
+        // Bare DLL name (new syntax)
+        let data = parse_executable_options("kernel32.dll").unwrap();
+        let dlls = data.import_dlls.as_ref().unwrap();
+        assert_eq!(dlls.as_slice(), &["kernel32.dll"]);
+    }
+
+    #[test]
+    fn test_parse_option_import_bare_mixed_case() {
+        let data = parse_executable_options("WS2_32.DLL").unwrap();
+        let dlls = data.import_dlls.as_ref().unwrap();
+        assert_eq!(dlls.as_slice(), &["ws2_32.dll"]); // lowercased
+    }
+
+    #[test]
+    fn test_parse_option_import_bare_combined() {
+        // Bare DLL name combined with other options
+        let data = parse_executable_options("arch x86, ws2_32.dll").unwrap();
+        let dlls = data.import_dlls.as_ref().unwrap();
+        assert_eq!(dlls.as_slice(), &["ws2_32.dll"]);
+    }
+
+    #[test]
+    fn test_parse_option_import_multi_bare() {
+        // Multiple DLL names comma-separated
+        let data = parse_executable_options("ws2_32.dll, wininet.dll, kernel32.dll").unwrap();
+        let dlls = data.import_dlls.as_ref().unwrap();
+        assert_eq!(dlls.len(), 3);
+        assert!(dlls.contains(&"ws2_32.dll".to_string()));
+        assert!(dlls.contains(&"wininet.dll".to_string()));
+        assert!(dlls.contains(&"kernel32.dll".to_string()));
+    }
+
+    #[test]
+    fn test_parse_option_import_multi_with_options() {
+        // Multiple DLLs mixed with other keyword options
+        let data = parse_executable_options("arch x86, ws2_32.dll, wininet.dll").unwrap();
+        assert_eq!(data.architecture, 0x014C);
+        let dlls = data.import_dlls.as_ref().unwrap();
+        assert_eq!(dlls.len(), 2);
+        assert!(dlls.contains(&"ws2_32.dll".to_string()));
+        assert!(dlls.contains(&"wininet.dll".to_string()));
+    }
+
+    #[test]
+    fn test_parse_option_import_prefix_rejected() {
+        // The "import" prefix is no longer supported; use bare DLL names.
+        assert!(parse_executable_options("import kernel32.dll").is_none());
+    }
+
+    #[test]
+    fn test_pe_log_json_includes_imports() {
+        let buf = build_pe_with_imports(&["KERNEL32.dll", "ADVAPI32.dll"]);
+        let mut js = JsonBuilder::try_new_object().expect("JsonBuilder::try_new_object failed");
+        pe_log_json(&buf, &mut js).expect("pe_log_json failed");
+        js.close().expect("close failed");
+        let output = unsafe {
+            let ptr = crate::jsonbuilder::SCJbPtr(&mut js);
+            let len = crate::jsonbuilder::SCJbLen(&js);
+            std::str::from_utf8(std::slice::from_raw_parts(ptr, len))
+                .unwrap()
+                .to_string()
+        };
+        assert!(
+            output.contains("\"imports\""),
+            "Expected 'imports' array in JSON output, got: {}",
+            output
+        );
+        assert!(
+            output.contains("kernel32.dll"),
+            "Expected 'kernel32.dll' in imports, got: {}",
+            output
+        );
+        assert!(
+            output.contains("advapi32.dll"),
+            "Expected 'advapi32.dll' in imports, got: {}",
+            output
+        );
+    }
+
+    // ================================================================
+    // PE32+ (64-bit) import parsing tests
+    // ================================================================
+
+    /// Build a PE32+ (x86_64) binary with the given import DLL names.
+    fn build_pe32plus_with_imports(dll_names: &[&str]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x2200];
+
+        // DOS header
+        buf[0..2].copy_from_slice(b"MZ");
+        let pe_offset: u32 = 0x40;
+        buf[60..64].copy_from_slice(&pe_offset.to_le_bytes());
+
+        // PE signature
+        buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+
+        // COFF header
+        buf[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes()); // Machine: x86_64
+        buf[0x46..0x48].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+                                                              // SizeOfOptionalHeader: 112 standard + 128 data dirs = 240 = 0xF0
+        buf[0x54..0x56].copy_from_slice(&0x00F0u16.to_le_bytes());
+        buf[0x56..0x58].copy_from_slice(&0x0022u16.to_le_bytes()); // Characteristics
+
+        // Optional header
+        let opt = 0x58usize;
+        buf[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes()); // Magic: PE32+
+
+        // NumberOfRvaAndSizes at opt + 0x6C (PE32+)
+        buf[opt + 0x6C..opt + 0x70].copy_from_slice(&16u32.to_le_bytes());
+
+        // Import directory data directory at opt + 0x70 + 8 (index 1)
+        let import_dd = opt + 0x70 + 8;
+        let import_rva: u32 = 0x1000;
+        let num_entries = dll_names.len();
+        let import_size: u32 = ((num_entries + 1) * 20) as u32;
+        buf[import_dd..import_dd + 4].copy_from_slice(&import_rva.to_le_bytes());
+        buf[import_dd + 4..import_dd + 8].copy_from_slice(&import_size.to_le_bytes());
+
+        // Section header at opt + 0xF0
+        let sh = opt + 0xF0;
+        buf[sh..sh + 8].copy_from_slice(b".idata\0\0");
+        buf[sh + 8..sh + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+        buf[sh + 12..sh + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[sh + 16..sh + 20].copy_from_slice(&0x2000u32.to_le_bytes());
+        buf[sh + 20..sh + 24].copy_from_slice(&0x0200u32.to_le_bytes());
+
+        let raw_base = 0x200usize;
+        let names_start_rva = import_rva + import_size;
+        let mut name_cursor = import_size as usize;
+
+        for (i, dll) in dll_names.iter().enumerate() {
+            let ent = raw_base + i * 20;
+            let name_rva = names_start_rva + (name_cursor - import_size as usize) as u32;
+            buf[ent + 12..ent + 16].copy_from_slice(&name_rva.to_le_bytes());
+
+            let name_file_off = raw_base + name_cursor;
+            buf[name_file_off..name_file_off + dll.len()].copy_from_slice(dll.as_bytes());
+            buf[name_file_off + dll.len()] = 0;
+            name_cursor += dll.len() + 1;
+        }
+
+        buf
+    }
+
+    #[test]
+    fn test_parse_pe_imports_pe32plus() {
+        let buf = build_pe32plus_with_imports(&["KERNEL32.dll", "ntdll.dll"]);
+        let imports = parse_pe_imports(&buf).expect("PE32+ imports should parse");
+        assert_eq!(imports.len(), 2);
+        assert!(imports.contains(&"kernel32.dll".to_string()));
+        assert!(imports.contains(&"ntdll.dll".to_string()));
+    }
+
+    #[test]
+    fn test_parse_pe_imports_pe32plus_single() {
+        let buf = build_pe32plus_with_imports(&["VCRUNTIME140.dll"]);
+        let imports = parse_pe_imports(&buf).expect("single PE32+ import");
+        assert_eq!(imports, vec!["vcruntime140.dll"]);
+    }
+
+    #[test]
+    fn test_parse_pe_imports_pe32plus_many() {
+        // 10 DLLs in a PE32+ binary
+        let names: Vec<&str> = vec![
+            "KERNEL32.dll",
+            "ntdll.dll",
+            "USER32.dll",
+            "GDI32.dll",
+            "ADVAPI32.dll",
+            "SHELL32.dll",
+            "ole32.dll",
+            "OLEAUT32.dll",
+            "WS2_32.dll",
+            "WININET.dll",
+        ];
+        let buf = build_pe32plus_with_imports(&names);
+        let imports = parse_pe_imports(&buf).expect("many PE32+ imports");
+        assert_eq!(imports.len(), 10);
+        assert!(imports.contains(&"kernel32.dll".to_string()));
+        assert!(imports.contains(&"wininet.dll".to_string()));
+        assert!(imports.contains(&"oleaut32.dll".to_string()));
+    }
+
+    // ================================================================
+    // Single-import and DLL name edge cases
+    // ================================================================
+
+    #[test]
+    fn test_parse_pe_imports_single_dll() {
+        let buf = build_pe_with_imports(&["msvcrt.dll"]);
+        let imports = parse_pe_imports(&buf).unwrap();
+        assert_eq!(imports, vec!["msvcrt.dll"]);
+    }
+
+    #[test]
+    fn test_parse_pe_imports_duplicate_dlls() {
+        // A PE with the same DLL listed twice (unusual, but valid per format)
+        let buf = build_pe_with_imports(&["KERNEL32.dll", "KERNEL32.dll"]);
+        let imports = parse_pe_import_list(&buf).unwrap();
+        // Both entries count; the name is kept once and matches in any case.
+        assert_eq!(imports.count, 2);
+        assert_eq!(imports.names, vec!["kernel32.dll"]);
+        assert!(imports.contains("kernel32.dll"));
+        assert!(imports.contains("Kernel32.DLL"));
+    }
+
+    #[test]
+    fn test_parse_pe_imports_long_dll_name() {
+        // DLL name near the 260-char max
+        let long_name = format!("{}.dll", "A".repeat(250));
+        let buf = build_pe_with_imports(&[&long_name]);
+        let imports = parse_pe_imports(&buf).unwrap();
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0], long_name.to_ascii_lowercase());
+    }
+
+    // ================================================================
+    // Invalid / truncated PE import table scenarios
+    // ================================================================
+
+    #[test]
+    fn test_parse_pe_imports_bad_magic() {
+        // Valid MZ+PE signature, but bogus optional header magic
+        let mut buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        buf[0x58..0x5A].copy_from_slice(&0xFFFFu16.to_le_bytes()); // corrupt magic
+                                                                   // No valid optional header means no data directories, so no imports.
+        assert_eq!(parse_pe_imports(&buf), Some(Vec::new()));
+    }
+
+    #[test]
+    fn test_parse_pe_imports_import_size_zero() {
+        // import_rva is nonzero but import_size is zero → no imports
+        let mut buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        // Import DD size field: opt(0x58) + 0x60 + 8 + 4 = 0xC4
+        let import_dd_size = 0x58 + 0x60 + 8 + 4;
+        buf[import_dd_size..import_dd_size + 4].copy_from_slice(&0u32.to_le_bytes());
+        let imports = parse_pe_imports(&buf).unwrap();
+        assert!(imports.is_empty());
+    }
+
+    #[test]
+    fn test_parse_pe_imports_num_rva_too_small() {
+        // NumberOfRvaAndSizes < 2: the PE has no import directory entry, so
+        // it has no imports.
+        let mut buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        // NumberOfRvaAndSizes at opt + 0x5C = 0x58 + 0x5C = 0xB4
+        buf[0xB4..0xB8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(parse_pe_imports(&buf), Some(Vec::new()));
+    }
+
+    #[test]
+    fn test_parse_pe_imports_past_data() {
+        // Two DLLs: entries plus terminator fill 0x200..0x23C, names follow.
+        let buf = build_pe_with_imports(&["KERNEL32.dll", "USER32.dll"]);
+        assert_eq!(parse_pe_imports(&buf).map(|v| v.len()), Some(2));
+        // Table cut in the middle of the first entry.
+        assert!(parse_pe_imports(&buf[..0x200 + 10]).is_none());
+        // Table cut before the terminating entry.
+        assert!(parse_pe_imports(&buf[..0x200 + 50]).is_none());
+        // Table complete but the DLL names are past the data.
+        assert!(parse_pe_imports(&buf[..0x200 + 60]).is_none());
+        // First name cut before its terminating NUL.
+        assert!(parse_pe_imports(&buf[..0x200 + 60 + 4]).is_none());
+        // Everything up to the end of the last name's NUL is enough.
+        let end = 0x200 + 60 + "KERNEL32.dll".len() + 1 + "USER32.dll".len() + 1;
+        assert_eq!(parse_pe_imports(&buf[..end]).map(|v| v.len()), Some(2));
+        // Only the last name cut before its NUL.
+        assert!(parse_pe_imports(&buf[..end - 3]).is_none());
+    }
+
+    #[test]
+    fn test_parse_pe_imports_truncated_at_entries() {
+        // Truncate the file so import directory entries are partially present
+        let buf = build_pe_with_imports(&["KERNEL32.dll", "USER32.dll"]);
+        // Import entries start at file offset 0x200; truncate in the middle
+        let truncated = buf[..0x210].to_vec(); // only 16 bytes of first entry (need 20)
+                                               // rva_to_offset will resolve, but entry will be cut short → loop breaks
+        let imports = parse_pe_imports(&truncated);
+        // May return Some with 0 entries or None depending on section bounds
+        if let Some(dlls) = imports {
+            // Should have parsed 0 entries since first entry is incomplete
+            assert!(dlls.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_parse_pe_imports_name_rva_unresolvable() {
+        // Set a DLL's Name RVA to a value outside any section
+        let mut buf = build_pe_with_imports(&["KERNEL32.dll", "USER32.dll"]);
+        // First entry Name RVA at file offset 0x200 + 12
+        // Point it to an RVA that doesn't map to any section
+        buf[0x200 + 12..0x200 + 16].copy_from_slice(&0xFFFF0000u32.to_le_bytes());
+        let imports = parse_pe_imports(&buf).unwrap();
+        // First entry skipped (bad RVA), second entry still parsed
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0], "user32.dll");
+    }
+
+    // ================================================================
+    // rva_to_offset with multiple sections
+    // ================================================================
+
+    #[test]
+    fn test_rva_to_offset_multiple_sections() {
+        let sections = vec![
+            SectionInfo {
+                name: [0; 8],
+                virtual_address: 0x1000,
+                virtual_size: 0x1000,
+                raw_data_offset: 0x400,
+                raw_data_size: 0x1000,
+                characteristics: 0,
+            },
+            SectionInfo {
+                name: [0; 8],
+                virtual_address: 0x2000,
+                virtual_size: 0x2000,
+                raw_data_offset: 0x1400,
+                raw_data_size: 0x2000,
+                characteristics: 0,
+            },
+            SectionInfo {
+                name: [0; 8],
+                virtual_address: 0x5000,
+                virtual_size: 0x1000,
+                raw_data_offset: 0x3400,
+                raw_data_size: 0x800,
+                characteristics: 0,
+            },
+        ];
+        // First section
+        assert_eq!(rva_to_offset(0x1000, &sections), Some(0x400));
+        assert_eq!(rva_to_offset(0x1FFF, &sections), Some(0x13FF));
+        // Second section
+        assert_eq!(rva_to_offset(0x2000, &sections), Some(0x1400));
+        assert_eq!(rva_to_offset(0x2500, &sections), Some(0x1900));
+        // Third section
+        assert_eq!(rva_to_offset(0x5000, &sections), Some(0x3400));
+        // Third section: delta exceeds raw_data_size (0x800)
+        assert_eq!(rva_to_offset(0x5900, &sections), None);
+        // Gap between sections
+        assert_eq!(rva_to_offset(0x4000, &sections), None);
+        // Before all sections
+        assert_eq!(rva_to_offset(0x0500, &sections), None);
+    }
+
+    #[test]
+    fn test_rva_to_offset_empty_sections() {
+        let sections: Vec<SectionInfo> = vec![];
+        assert_eq!(rva_to_offset(0x1000, &sections), None);
+    }
+
+    // ================================================================
+    // parse_section_headers edge cases
+    // ================================================================
+
+    #[test]
+    fn test_parse_section_headers_multiple() {
+        let buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        // This PE has 1 section; verify parsing returns it
+        let pe_offset = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]) as usize;
+        let num_sections = u16::from_le_bytes([buf[pe_offset + 6], buf[pe_offset + 7]]);
+        let sections = parse_section_headers(&buf, pe_offset, num_sections);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].virtual_address, 0x1000);
+        assert_eq!(sections[0].raw_data_offset, 0x200);
+    }
+
+    #[test]
+    fn test_parse_section_headers_truncated() {
+        // Build a PE but truncate before section headers complete
+        let buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        let pe_offset = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]) as usize;
+        // Claim 5 sections but only provide data for 1
+        let sections = parse_section_headers(&buf[..0x160], pe_offset, 5);
+        // Should parse only 1 section (the one that fits)
+        assert_eq!(sections.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_section_headers_zero_sections() {
+        let buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        let pe_offset = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]) as usize;
+        let sections = parse_section_headers(&buf, pe_offset, 0);
+        assert!(sections.is_empty());
+    }
+
+    // ================================================================
+    // Parser + parsed-object matching integration tests
+    // ================================================================
+
+    /// Helper: parse options and return whether a PE with the given DLLs
+    /// would match the import filter (simulates detection logic).
+    fn imports_match(option_str: &str, pe_dlls: &[&str]) -> bool {
+        let data = match parse_executable_options(option_str) {
+            Some(d) => d,
+            None => return false,
+        };
+        let needles = match &data.import_dlls {
+            None => return true, // no import filter
+            Some(dlls) => dlls,
+        };
+        let lowered: Vec<String> = pe_dlls.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let import_set: HashSet<&str> = lowered.iter().map(|s| s.as_str()).collect();
+        needles.iter().all(|n| import_set.contains(n.as_str()))
+    }
+
+    #[test]
+    fn test_match_single_dll_present() {
+        assert!(imports_match(
+            "kernel32.dll",
+            &["kernel32.dll", "user32.dll"]
+        ));
+    }
+
+    #[test]
+    fn test_match_single_dll_absent() {
+        assert!(!imports_match(
+            "ws2_32.dll",
+            &["kernel32.dll", "user32.dll"]
+        ));
+    }
+
+    #[test]
+    fn test_match_multi_dll_all_present() {
+        assert!(imports_match(
+            "ws2_32.dll, wininet.dll",
+            &["kernel32.dll", "ws2_32.dll", "wininet.dll", "advapi32.dll"],
+        ));
+    }
+
+    #[test]
+    fn test_match_multi_dll_one_missing() {
+        assert!(!imports_match(
+            "ws2_32.dll, urlmon.dll",
+            &["kernel32.dll", "ws2_32.dll", "wininet.dll"],
+        ));
+    }
+
+    #[test]
+    fn test_match_multi_dll_all_missing() {
+        assert!(!imports_match(
+            "urlmon.dll, wldap32.dll",
+            &["kernel32.dll", "user32.dll"],
+        ));
+    }
+
+    #[test]
+    fn test_match_case_insensitive() {
+        assert!(imports_match("KERNEL32.DLL", &["kernel32.dll"]));
+        assert!(imports_match("kernel32.dll", &["KERNEL32.DLL"]));
+    }
+
+    #[test]
+    fn test_match_no_import_filter() {
+        // No DLLs in keyword → matches any PE
+        assert!(imports_match("arch x86", &["kernel32.dll"]));
+    }
+
+    #[test]
+    fn test_match_against_empty_imports() {
+        // PE has no imports, but rule requires one
+        assert!(!imports_match("kernel32.dll", &[]));
+    }
+
+    #[test]
+    fn test_match_combined_options_with_dlls() {
+        // Verifies parsed object has both arch and DLL filters populated
+        let data = parse_executable_options("arch x86_64, ws2_32.dll, advapi32.dll, sections <10")
+            .unwrap();
+        assert_eq!(data.architecture, 0x8664);
+        assert!(!data.sections.is_null());
+        let dlls = data.import_dlls.as_ref().unwrap();
+        assert_eq!(dlls.len(), 2);
+        assert_eq!(dlls[0], "ws2_32.dll");
+        assert_eq!(dlls[1], "advapi32.dll");
+    }
+
+    #[test]
+    fn test_match_dlls_interspersed_with_options() {
+        // DLLs interspersed with keyword options
+        let data =
+            parse_executable_options("kernel32.dll, arch x86, ws2_32.dll, subsystem 3").unwrap();
+        assert_eq!(data.architecture, 0x014C);
+        assert!(!data.subsystem.is_null());
+        let dlls = data.import_dlls.as_ref().unwrap();
+        assert_eq!(dlls.len(), 2);
+        assert!(dlls.contains(&"kernel32.dll".to_string()));
+        assert!(dlls.contains(&"ws2_32.dll".to_string()));
+    }
+
+    #[test]
+    fn test_parse_and_check_pe32_imports() {
+        // End-to-end: build a PE32, parse its imports, match against parsed options
+        let pe = build_pe_with_imports(&["KERNEL32.dll", "WS2_32.dll", "ADVAPI32.dll"]);
+        let imports = parse_pe_imports(&pe).unwrap();
+
+        // Rule: ws2_32.dll, advapi32.dll should match
+        let data = parse_executable_options("ws2_32.dll, advapi32.dll").unwrap();
+        let needles = data.import_dlls.as_ref().unwrap();
+        let import_set: HashSet<&str> = imports.iter().map(|s| s.as_str()).collect();
+        assert!(needles.iter().all(|n| import_set.contains(n.as_str())));
+    }
+
+    #[test]
+    fn test_parse_and_check_pe32plus_imports() {
+        // End-to-end: build a PE32+, parse its imports, match against parsed options
+        let pe = build_pe32plus_with_imports(&["ntdll.dll", "KERNEL32.dll", "WININET.dll"]);
+        let imports = parse_pe_imports(&pe).unwrap();
+
+        // Rule: wininet.dll should match
+        let data = parse_executable_options("wininet.dll").unwrap();
+        let needles = data.import_dlls.as_ref().unwrap();
+        let import_set: HashSet<&str> = imports.iter().map(|s| s.as_str()).collect();
+        assert!(needles.iter().all(|n| import_set.contains(n.as_str())));
+
+        // Rule: urlmon.dll should NOT match
+        let data2 = parse_executable_options("urlmon.dll").unwrap();
+        let needles2 = data2.import_dlls.as_ref().unwrap();
+        assert!(!needles2.iter().all(|n| import_set.contains(n.as_str())));
+    }
+
+    #[test]
+    fn test_parse_and_check_partial_match_fails() {
+        // Only 2 of 3 requested DLLs are present → must fail
+        let pe = build_pe_with_imports(&["KERNEL32.dll", "WS2_32.dll"]);
+        let imports = parse_pe_imports(&pe).unwrap();
+        let data = parse_executable_options("kernel32.dll, ws2_32.dll, wininet.dll").unwrap();
+        let needles = data.import_dlls.as_ref().unwrap();
+        let import_set: HashSet<&str> = imports.iter().map(|s| s.as_str()).collect();
+        assert!(!needles.iter().all(|n| import_set.contains(n.as_str())));
+    }
+
+    // ================================================================
+    // New fields: parsing and option tests
+    // ================================================================
+
+    #[test]
+    fn test_parse_pe_metadata_new_fields() {
+        let mut buf = vec![0u8; 300];
+        buf[0..2].copy_from_slice(b"MZ");
+        let pe_offset = 64u32;
+        buf[60..64].copy_from_slice(&pe_offset.to_le_bytes());
+        buf[64..68].copy_from_slice(b"PE\0\0");
+        buf[68..70].copy_from_slice(&0x014Cu16.to_le_bytes()); // machine
+        buf[70..72].copy_from_slice(&1u16.to_le_bytes()); // num_sections
+
+        // Timestamp at pe_offset+8
+        buf[72..76].copy_from_slice(&0x5F3B4C00u32.to_le_bytes());
+        // Characteristics
+        buf[86..88].copy_from_slice(&0x0102u16.to_le_bytes());
+
+        // Optional header at pe_offset+24 = 88
+        let opt = 88;
+        buf[opt..opt + 2].copy_from_slice(&0x010bu16.to_le_bytes()); // magic PE32
+                                                                     // SizeOfHeaders at opt+0x3C
+        buf[opt + 0x3C..opt + 0x40].copy_from_slice(&0x400u32.to_le_bytes());
+        // Checksum at opt+0x40
+        buf[opt + 0x40..opt + 0x44].copy_from_slice(&0xDEADBEEFu32.to_le_bytes());
+
+        let meta = parse_pe_metadata(&buf).unwrap();
+        assert_eq!(meta.magic, 0x10b);
+        assert_eq!(meta.timestamp, 0x5F3B4C00);
+        assert_eq!(meta.checksum, 0xDEADBEEF);
+        assert_eq!(meta.size_of_headers, 0x400);
+    }
+
+    #[test]
+    fn test_parse_option_pe_type() {
+        let data = parse_executable_options("pe_type pe32").unwrap();
+        assert_eq!(data.pe_type, 0x10b);
+
+        let data = parse_executable_options("pe_type pe32+").unwrap();
+        assert_eq!(data.pe_type, 0x20b);
+
+        let data = parse_executable_options("pe_type pe64").unwrap();
+        assert_eq!(data.pe_type, 0x20b);
+
+        assert!(parse_executable_options("pe_type invalid").is_none());
+    }
+
+    #[test]
+    fn test_parse_option_timestamp() {
+        let data = parse_executable_options("timestamp >0").unwrap();
+        assert!(!data.timestamp.is_null());
+    }
+
+    #[test]
+    fn test_parse_option_checksum() {
+        let data = parse_executable_options("checksum 0").unwrap();
+        assert!(!data.checksum.is_null());
+    }
+
+    #[test]
+    fn test_parse_option_size_of_headers() {
+        let data = parse_executable_options("size_of_headers >0x200").unwrap();
+        assert!(!data.size_of_headers.is_null());
+    }
+
+    #[test]
+    fn test_parse_option_num_imports() {
+        let data = parse_executable_options("num_imports >5").unwrap();
+        assert!(!data.num_imports.is_null());
+    }
+
+    #[test]
+    fn test_parse_option_num_exports() {
+        let data = parse_executable_options("num_exports >0").unwrap();
+        assert!(!data.num_exports.is_null());
+    }
+
+    #[test]
+    fn test_parse_option_section_name() {
+        let data = parse_executable_options("section_name .text").unwrap();
+        assert_eq!(data.section_name.as_deref(), Some(".text"));
+
+        // Verify case-insensitive: needle is lowercased at parse time
+        let data2 = parse_executable_options("section_name .UPX0").unwrap();
+        assert_eq!(data2.section_name.as_deref(), Some(".upx0"));
+    }
+
+    #[test]
+    fn test_parse_option_export_name() {
+        let data = parse_executable_options("export_name mydll.dll").unwrap();
+        assert_eq!(data.export_name.as_deref(), Some("mydll.dll"));
+    }
+
+    #[test]
+    fn test_parse_option_section_wx() {
+        let data = parse_executable_options("section_wx").unwrap();
+        assert!(data.section_wx);
+    }
+
+    #[test]
+    fn test_parse_option_combined_new_fields() {
+        let data = parse_executable_options(
+            "arch x86, pe_type pe32, timestamp >0, section_wx, num_imports >3",
+        )
+        .unwrap();
+        assert_eq!(data.architecture, 0x014C);
+        assert_eq!(data.pe_type, 0x10b);
+        assert!(!data.timestamp.is_null());
+        assert!(data.section_wx);
+        assert!(!data.num_imports.is_null());
+    }
+
+    #[test]
+    fn test_has_wx_section_true() {
+        let sections = vec![SectionInfo {
+            name: *b".text\0\0\0",
+            virtual_address: 0x1000,
+            virtual_size: 0x1000,
+            raw_data_offset: 0x400,
+            raw_data_size: 0x1000,
+            characteristics: IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE,
+        }];
+        assert!(has_wx_section(&sections));
+    }
+
+    #[test]
+    fn test_has_wx_section_false() {
+        let sections = vec![
+            SectionInfo {
+                name: *b".text\0\0\0",
+                virtual_address: 0x1000,
+                virtual_size: 0x1000,
+                raw_data_offset: 0x400,
+                raw_data_size: 0x1000,
+                characteristics: IMAGE_SCN_MEM_EXECUTE, // execute only, no write
+            },
+            SectionInfo {
+                name: *b".data\0\0\0",
+                virtual_address: 0x2000,
+                virtual_size: 0x1000,
+                raw_data_offset: 0x1400,
+                raw_data_size: 0x1000,
+                characteristics: IMAGE_SCN_MEM_WRITE, // write only, no execute
+            },
+        ];
+        assert!(!has_wx_section(&sections));
+    }
+
+    #[test]
+    fn test_section_name_str() {
+        assert_eq!(section_name_str(b".text\0\0\0"), ".text");
+        assert_eq!(section_name_str(b".reloc\0\0"), ".reloc");
+        assert_eq!(section_name_str(b"12345678"), "12345678"); // full 8 chars, no null
+        assert_eq!(section_name_str(b"\0\0\0\0\0\0\0\0"), "");
+    }
+
+    #[test]
+    fn test_parse_section_headers_names_and_characteristics() {
+        // Build a PE with imports and check section name/characteristics parsing
+        let buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        let pe_offset = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]) as usize;
+        let num_sections = u16::from_le_bytes([buf[pe_offset + 6], buf[pe_offset + 7]]);
+        let sections = parse_section_headers(&buf, pe_offset, num_sections);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(section_name_str(&sections[0].name), ".idata");
+    }
+
+    /// Build a PE32 with an export directory.
+    fn build_pe_with_exports(dll_name: &str, num_functions: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x2200];
+
+        // DOS header
+        buf[0..2].copy_from_slice(b"MZ");
+        let pe_offset: u32 = 0x40;
+        buf[60..64].copy_from_slice(&pe_offset.to_le_bytes());
+
+        // PE signature
+        buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+
+        // COFF header
+        buf[0x44..0x46].copy_from_slice(&0x014Cu16.to_le_bytes()); // Machine: x86
+        buf[0x46..0x48].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+        buf[0x54..0x56].copy_from_slice(&0x00E0u16.to_le_bytes()); // SizeOfOptionalHeader
+        buf[0x56..0x58].copy_from_slice(&0x0102u16.to_le_bytes()); // Characteristics
+
+        // Optional header
+        let opt = 0x58usize;
+        buf[opt..opt + 2].copy_from_slice(&0x010bu16.to_le_bytes()); // Magic: PE32
+        buf[opt + 0x5C..opt + 0x60].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+
+        // Export directory data directory at index 0 (opt+0x60)
+        let export_dd = opt + 0x60;
+        let export_rva: u32 = 0x1000;
+        buf[export_dd..export_dd + 4].copy_from_slice(&export_rva.to_le_bytes());
+        buf[export_dd + 4..export_dd + 8].copy_from_slice(&40u32.to_le_bytes()); // size
+
+        // Section header at opt+0xE0
+        let sh = opt + 0xE0;
+        buf[sh..sh + 8].copy_from_slice(b".edata\0\0");
+        buf[sh + 8..sh + 12].copy_from_slice(&0x2000u32.to_le_bytes()); // VirtualSize
+        buf[sh + 12..sh + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        buf[sh + 16..sh + 20].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfRawData
+        buf[sh + 20..sh + 24].copy_from_slice(&0x0200u32.to_le_bytes()); // PointerToRawData
+
+        // Export directory at file offset 0x200 (section base)
+        let exp = 0x200usize;
+        // NumberOfFunctions at +20
+        buf[exp + 20..exp + 24].copy_from_slice(&num_functions.to_le_bytes());
+        // Name RVA at +12: point to after the export dir table
+        let name_rva: u32 = 0x1000 + 40; // section_va + 40
+        buf[exp + 12..exp + 16].copy_from_slice(&name_rva.to_le_bytes());
+
+        // Write DLL name at file offset 0x200 + 40
+        let name_off = exp + 40;
+        buf[name_off..name_off + dll_name.len()].copy_from_slice(dll_name.as_bytes());
+        buf[name_off + dll_name.len()] = 0;
+
+        buf
+    }
+
+    #[test]
+    fn test_parse_pe_exports_basic() {
+        let buf = build_pe_with_exports("mylib.dll", 42);
+        let pe_offset = 0x40;
+        let sections = parse_section_headers(&buf, pe_offset, 1);
+        let (name, count) = parse_pe_exports(&buf, pe_offset, &sections).unwrap();
+        assert_eq!(name.as_deref(), Some("mylib.dll"));
+        assert_eq!(count, 42);
+    }
+
+    #[test]
+    fn test_parse_pe_exports_no_exports() {
+        // Build a PE with no export directory (RVA=0)
+        let mut buf = vec![0u8; 0x400];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[60..64].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+        buf[0x44..0x46].copy_from_slice(&0x014Cu16.to_le_bytes());
+        buf[0x46..0x48].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x54..0x56].copy_from_slice(&0x00E0u16.to_le_bytes());
+        let opt = 0x58usize;
+        buf[opt..opt + 2].copy_from_slice(&0x010bu16.to_le_bytes());
+        buf[opt + 0x5C..opt + 0x60].copy_from_slice(&16u32.to_le_bytes());
+        let sections = parse_section_headers(&buf, 0x40, 1);
+        let (name, count) = parse_pe_exports(&buf, 0x40, &sections).unwrap();
+        assert!(name.is_none());
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn test_parse_pe_exports_past_data() {
+        let buf = build_pe_with_exports("mylib.dll", 7);
+        let sections = parse_section_headers(&buf, 0x40, 1);
+        let export_off = rva_to_offset(0x1000, &sections).unwrap();
+        let name_rva =
+            u32::from_le_bytes(buf[export_off + 12..export_off + 16].try_into().unwrap());
+        let name_off = rva_to_offset(name_rva, &sections).unwrap();
+        let name_end = name_off + "mylib.dll".len() + 1;
+        assert_eq!(
+            parse_pe_exports(&buf[..name_end], 0x40, &sections),
+            Some((Some("mylib.dll".to_string()), 7))
+        );
+        // Directory complete, name past the data or cut before its NUL.
+        assert!(parse_pe_exports(&buf[..name_off], 0x40, &sections).is_none());
+        assert!(parse_pe_exports(&buf[..name_end - 1], 0x40, &sections).is_none());
+        // Export directory cut short: count unknown.
+        assert!(parse_pe_exports(&buf[..export_off + 39], 0x40, &sections).is_none());
+        assert!(parse_pe_exports(&buf[..export_off], 0x40, &sections).is_none());
+    }
+
+    #[test]
+    fn test_detect_meta_full_unknown_counts() {
+        let mut meta = SCDetectPeMetadata::default();
+        detect_meta_full(&mut meta, &[], None, Some(3));
+        assert!(meta.imports_unknown);
+        assert_eq!(meta.num_imports, 0);
+        assert!(!meta.exports_unknown);
+        assert_eq!(meta.num_exports, 3);
+        detect_meta_full(&mut meta, &[], Some(2), None);
+        assert!(!meta.imports_unknown);
+        assert_eq!(meta.num_imports, 2);
+        assert!(meta.exports_unknown);
+    }
+
+    unsafe fn test_ctx(opts: &str) -> *mut DetectWindowsPEData {
+        let c = std::ffi::CString::new(opts).unwrap();
+        let p = SCDetectWindowsPEParse(c.as_ptr());
+        assert!(!p.is_null(), "parse failed: {}", opts);
+        p
+    }
+
+    fn test_core(meta: SCDetectPeMetadata) -> PeCore {
+        PeCore {
+            meta,
+            sections: Vec::new(),
+            sections_complete: true,
+            imports: Some(ImportList::default()),
+            export_name: None,
+        }
+    }
+
+    fn test_view(core: &PeCore) -> PeView<'_> {
+        PeView { core }
+    }
+
+    #[test]
+    fn test_parse_options_quotes_and_repeats() {
+        // A comma inside a quoted value stays in the value.
+        let d = parse_executable_options(r#"section_name ".a,b", arch x86"#).unwrap();
+        assert_eq!(d.section_name.as_deref(), Some(r#"".a,b""#));
+        assert_eq!(d.architecture, 0x014C);
+        assert!(d.import_dlls.is_none());
+        // Unclosed quote.
+        assert!(parse_executable_options(r#"section_name ".a, arch x86"#).is_none());
+        // A token that is not an option, flag or DLL name.
+        assert!(parse_executable_options("size >1000, <5000").is_none());
+        assert!(parse_executable_options("size >1000, bogus").is_none());
+        // Options other than DLL names may appear once.
+        assert!(parse_executable_options("size >1000, size <5000").is_none());
+        assert!(parse_executable_options("sections 1, sections 5").is_none());
+        assert!(parse_executable_options("arch x86, arch arm").is_none());
+        assert!(parse_executable_options("section_wx, section_wx").is_none());
+        let d = parse_executable_options("kernel32.dll, 7z.dll, KERNEL32.DLL").unwrap();
+        assert_eq!(
+            d.import_dlls.as_deref(),
+            Some(
+                &[
+                    "kernel32.dll".to_string(),
+                    "7z.dll".to_string(),
+                    "kernel32.dll".to_string()
+                ][..]
+            )
+        );
+    }
+
+    #[test]
+    fn test_pe_match_unknown_counts() {
+        let known = SCDetectPeMetadata {
+            valid: true,
+            ..Default::default()
+        };
+        let imports_unknown = SCDetectPeMetadata {
+            imports_unknown: true,
+            ..known
+        };
+        let exports_unknown = SCDetectPeMetadata {
+            exports_unknown: true,
+            ..known
+        };
+        let m = |meta, opts| unsafe {
+            let c = test_ctx(opts);
+            let core = test_core(meta);
+            let v = pe_match_tables(&test_view(&core), &*c);
+            SCDetectWindowsPEFree(c);
+            v
+        };
+        // A count whose table has not been seen is undecided, not 0.
+        assert_eq!(m(known, "num_imports 0"), Verdict::Match);
+        assert_eq!(m(known, "num_imports >0"), Verdict::NoMatch);
+        assert_eq!(m(imports_unknown, "num_imports 0"), Verdict::Undecided);
+        assert_eq!(m(imports_unknown, "num_imports >0"), Verdict::Undecided);
+        assert_eq!(m(exports_unknown, "num_imports 0"), Verdict::Match);
+        assert_eq!(m(known, "num_exports 0"), Verdict::Match);
+        assert_eq!(m(exports_unknown, "num_exports 0"), Verdict::Undecided);
+        assert_eq!(
+            m(exports_unknown, "export_name foo.dll"),
+            Verdict::Undecided
+        );
+        assert_eq!(m(imports_unknown, "num_exports 0"), Verdict::Match);
+        // A filter known to fail decides the rule even if another is undecided.
+        assert_eq!(
+            m(imports_unknown, "num_imports 0, num_exports >0"),
+            Verdict::NoMatch
+        );
+    }
+
+    #[test]
+    fn test_pe_match_tables_partial_data() {
+        let meta = SCDetectPeMetadata {
+            valid: true,
+            ..Default::default()
+        };
+        let m = |core: &PeCore, opts| unsafe {
+            let c = test_ctx(opts);
+            let v = pe_match_tables(&test_view(core), &*c);
+            SCDetectWindowsPEFree(c);
+            v
+        };
+        let mut core = test_core(meta);
+        core.imports = None;
+        assert_eq!(m(&core, "kernel32.dll"), Verdict::Undecided);
+        core.imports = Some(ImportList::from_names(&["kernel32.dll"]));
+        assert_eq!(m(&core, "kernel32.dll"), Verdict::Match);
+        assert_eq!(m(&core, "kernel32.dll, ws2_32.dll"), Verdict::NoMatch);
+
+        let mut name = [0u8; 8];
+        name[..5].copy_from_slice(b".text");
+        core.sections = vec![SectionInfo {
+            name,
+            virtual_address: 0x1000,
+            virtual_size: 0x100,
+            raw_data_offset: 0x200,
+            raw_data_size: 0x100,
+            characteristics: 0,
+        }];
+        core.sections_complete = false;
+        assert_eq!(m(&core, "section_name .text"), Verdict::Match);
+        assert_eq!(m(&core, "section_name .rsrc"), Verdict::Undecided);
+        assert_eq!(m(&core, "section_wx"), Verdict::Undecided);
+        core.sections_complete = true;
+        assert_eq!(m(&core, "section_name .rsrc"), Verdict::NoMatch);
+        assert_eq!(m(&core, "section_wx"), Verdict::NoMatch);
+    }
+
+    #[test]
+    fn test_arch_arm_matches_armnt() {
+        unsafe {
+            let c = test_ctx("arch arm");
+            for (machine, want) in [
+                (0x01C0u16, true),
+                (0x01C4, true),
+                (0xAA64, false),
+                (0x014C, false),
+            ] {
+                let meta = SCDetectPeMetadata {
+                    valid: true,
+                    architecture: machine,
+                    ..Default::default()
+                };
+                assert_eq!(pe_match_headers(&meta, &*c), want, "machine {:#x}", machine);
+            }
+            SCDetectWindowsPEFree(c);
+        }
+    }
+
+    #[test]
+    fn test_data_dir_entry_bounds() {
+        // NumberOfRvaAndSizes = 2: entries 2 (resources) and 4 (certificates)
+        // do not exist even if the bytes where they would be are non-zero.
+        let mut buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        let opt = 0x58usize;
+        buf[opt + 0x5C..opt + 0x60].copy_from_slice(&2u32.to_le_bytes());
+        let cert = opt + 0x60 + 4 * 8;
+        buf[cert..cert + 4].copy_from_slice(&0x100u32.to_le_bytes());
+        buf[cert + 4..cert + 8].copy_from_slice(&0x40u32.to_le_bytes());
+        assert_eq!(data_dir_entry(&buf, 0x40, 4), Located::Absent);
+        // The same entry is read once NumberOfRvaAndSizes covers it...
+        buf[opt + 0x5C..opt + 0x60].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(data_dir_entry(&buf, 0x40, 4), Located::Found((0x100, 0x40)));
+        // ...but not when SizeOfOptionalHeader ends before it.
+        buf[0x54..0x56].copy_from_slice(&0x0070u16.to_le_bytes());
+        assert_eq!(data_dir_entry(&buf, 0x40, 4), Located::Absent);
+        // Entry past the data.
+        assert_eq!(
+            data_dir_entry(&buf[..0x58 + 0x60], 0x40, 0),
+            Located::Unknown
+        );
+    }
+
+    #[test]
+    fn test_rva_to_offset_virtual_size_zero() {
+        let mut name = [0u8; 8];
+        name[..6].copy_from_slice(b".idata");
+        let mut sec = SectionInfo {
+            name,
+            virtual_address: 0x2000,
+            virtual_size: 0,
+            raw_data_offset: 0x400,
+            raw_data_size: 0x200,
+            characteristics: 0,
+        };
+        // VirtualSize 0: the loader uses SizeOfRawData.
+        assert_eq!(
+            rva_to_offset(0x2010, std::slice::from_ref(&sec)),
+            Some(0x410)
+        );
+        assert_eq!(rva_to_offset(0x2200, std::slice::from_ref(&sec)), None);
+        sec.virtual_size = 0x100;
+        assert_eq!(rva_to_offset(0x2100, std::slice::from_ref(&sec)), None);
+    }
+
+    #[test]
+    fn test_cache_update_entries() {
+        let buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        let mut cache = PeFileCache::default();
+        // Import table cut short: the core waits for more data.
+        cache.update(&buf[..0x200 + 10], false);
+        assert!(cache.core.as_ref().unwrap().meta.valid);
+        assert!(!cache.core_seen.done);
+        // The tables are decided, so the core is not parsed again.
+        cache.update(&buf, false);
+        assert!(cache.core_seen.done);
+        assert_eq!(cache.core.as_ref().unwrap().meta.num_imports, 1);
+    }
+
+    #[test]
+    fn test_pe_validate_status() {
+        let buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        assert_eq!(pe_validate_status(&buf), PeStatus::Valid(0x40));
+        assert_eq!(pe_validate_status(&buf[..1]), PeStatus::NeedMore);
+        assert_eq!(pe_validate_status(&buf[..32]), PeStatus::NeedMore);
+        assert_eq!(pe_validate_status(&buf[..0x42]), PeStatus::NeedMore);
+        assert_eq!(pe_validate_status(b"ZM"), PeStatus::Invalid);
+        let mut bad = buf.clone();
+        bad[0x40] = b'X';
+        assert_eq!(pe_validate_status(&bad), PeStatus::Invalid);
+        let mut far = buf.clone();
+        far[60..64].copy_from_slice(&0x20000u32.to_le_bytes());
+        assert_eq!(pe_validate_status(&far), PeStatus::NeedMore);
+        far[60..64].copy_from_slice(&((PE_HOLD_MAX + 1) as u32).to_le_bytes());
+        assert_eq!(pe_validate_status(&far), PeStatus::Invalid);
+    }
+
+    #[test]
+    fn test_parse_core_done() {
+        let buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        // Headers only: not a final answer while the file is open.
+        assert!(parse_core(&buf[..32], false).is_none());
+        let (core, done) = parse_core(&buf[..32], true).unwrap();
+        assert!(!core.meta.valid && done);
+        let (core, done) = parse_core(&buf[..0x200 + 10], false).unwrap();
+        assert!(core.meta.valid && core.meta.imports_unknown && !done);
+        let (core, done) = parse_core(&buf, false).unwrap();
+        assert!(!core.meta.imports_unknown && done);
+        assert_eq!(
+            core.imports.as_ref().map(|i| i.names.as_slice()),
+            Some(&["kernel32.dll".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn test_pe_log_json_unknown_counts() {
+        let log = |data: &[u8]| -> String {
+            let mut js = JsonBuilder::try_new_object().expect("new");
+            pe_log_json(data, &mut js).expect("log");
+            js.close().expect("close");
+            unsafe {
+                let ptr = crate::jsonbuilder::SCJbPtr(&mut js);
+                let len = crate::jsonbuilder::SCJbLen(&js);
+                std::str::from_utf8(std::slice::from_raw_parts(ptr, len))
+                    .unwrap()
+                    .to_string()
+            }
+        };
+        // Import table complete, DLL names past the data: the import count
+        // is unknown; there is no export directory, so that count is 0.
+        let buf = build_pe_with_imports(&["KERNEL32.dll", "USER32.dll"]);
+        let out = log(&buf);
+        assert!(out.contains("\"num_imports\":2"), "{}", out);
+        let out = log(&buf[..0x200 + 60]);
+        assert!(!out.contains("num_imports"), "{}", out);
+        assert!(out.contains("\"num_exports\":0"), "{}", out);
+        // Export directory cut short: the export count is unknown.
+        let buf = build_pe_with_exports("mylib.dll", 7);
+        let sections = parse_section_headers(&buf, 0x40, 1);
+        let export_off = rva_to_offset(0x1000, &sections).unwrap();
+        let out = log(&buf);
+        assert!(out.contains("\"num_exports\":7"), "{}", out);
+        let out = log(&buf[..export_off + 20]);
+        assert!(!out.contains("num_exports"), "{}", out);
+        assert!(out.contains("\"num_imports\":0"), "{}", out);
+    }
+
+    #[test]
+    fn test_pe_log_json_new_fields() {
+        let mut buf = vec![0u8; 300];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[60..64].copy_from_slice(&64u32.to_le_bytes());
+        buf[64..68].copy_from_slice(b"PE\0\0");
+        buf[68..70].copy_from_slice(&0x014Cu16.to_le_bytes());
+        buf[70..72].copy_from_slice(&1u16.to_le_bytes());
+        // timestamp
+        buf[72..76].copy_from_slice(&12345u32.to_le_bytes());
+        // optional header at 88
+        let opt = 88;
+        buf[opt..opt + 2].copy_from_slice(&0x010bu16.to_le_bytes()); // PE32
+        buf[opt + 0x3C..opt + 0x40].copy_from_slice(&0x200u32.to_le_bytes()); // size_of_headers
+        buf[opt + 0x40..opt + 0x44].copy_from_slice(&0xABCDu32.to_le_bytes()); // checksum
+
+        let mut js = JsonBuilder::try_new_object().expect("new");
+        pe_log_json(&buf, &mut js).expect("log");
+        js.close().expect("close");
+        let output = unsafe {
+            let ptr = crate::jsonbuilder::SCJbPtr(&mut js);
+            let len = crate::jsonbuilder::SCJbLen(&js);
+            std::str::from_utf8(std::slice::from_raw_parts(ptr, len))
+                .unwrap()
+                .to_string()
+        };
+        assert!(
+            output.contains("\"pe_type\":\"PE32\""),
+            "pe_type missing: {}",
+            output
+        );
+        assert!(
+            output.contains("\"magic\":267"),
+            "magic missing: {}",
+            output
+        ); // 0x10b = 267
+        assert!(
+            output.contains("\"timestamp\":12345"),
+            "timestamp missing: {}",
+            output
+        );
+        assert!(
+            output.contains("\"checksum\":43981"),
+            "checksum missing: {}",
+            output
+        ); // 0xABCD
+        assert!(
+            output.contains("\"size_of_headers\":512"),
+            "size_of_headers missing: {}",
+            output
+        );
+        assert!(
+            output.contains("\"has_wx_section\":false"),
+            "has_wx_section missing: {}",
+            output
+        );
+    }
+}
