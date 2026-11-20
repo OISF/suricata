@@ -1671,6 +1671,10 @@ pub(crate) struct PeFileCache {
     file_version_seen: Seen,
     version_info: Option<Located<Vec<(String, String)>>>,
     version_info_seen: Seen,
+    /// Version of the detect engine whose exec.windows prefilter last added
+    /// its rules for this file. A reloaded engine has not seen the file and
+    /// starts with no stored state, so it adds the rules again.
+    prefiltered: Option<u32>,
 }
 
 /// Which entries besides the headers and tables a caller needs.
@@ -2357,12 +2361,53 @@ unsafe extern "C" fn windows_pe_free(
     }
 }
 
-/// Register the `exec.windows` keyword and its file-match callback.
+/// True the first time the detect engine `engine_version` sees `cache`.
+fn prefilter_once(cache: &mut PeFileCache, engine_version: u32) -> bool {
+    if cache.prefiltered == Some(engine_version) {
+        return false;
+    }
+    cache.prefiltered = Some(engine_version);
+    true
+}
+
+/// True the first time the detect engine `engine_version` sees `file` as a
+/// possible PE, so the prefilter adds the `exec.windows` rules once per file
+/// and engine: its data starts with "MZ", or the start of the file is gone
+/// and it has a PE cache. A rule that needs more of the file stays in the
+/// transaction's stored state. A file that is not a PE fails every
+/// `exec.windows` rule.
+#[no_mangle]
+pub unsafe extern "C" fn SCDetectWindowsPEFileMayMatch(
+    file: *mut File, engine_version: u32,
+) -> bool {
+    if file.is_null() {
+        return false;
+    }
+    let mut data_len: u32 = 0;
+    let mut offset: u64 = 0;
+    let data = SCFileGetData(file, &mut data_len, &mut offset);
+    if offset != 0 {
+        // A cache means the file was parsed from offset 0; one that is not a
+        // PE fails every rule.
+        if SCFilePeCacheGet(file).is_null() {
+            return false;
+        }
+    } else if data.is_null() || data_len < 2 || std::slice::from_raw_parts(data, 2) != b"MZ" {
+        return false;
+    }
+    match pe_cache(file, true) {
+        Some(cache) => prefilter_once(cache, engine_version),
+        None => false,
+    }
+}
+
+/// Register the `exec.windows` keyword and its file-match callback, and
+/// return its keyword id.
 ///
 /// Called from `DetectWindowsPERegister` in detect-windows-pe.c during
 /// engine initialization.
 #[no_mangle]
-pub unsafe extern "C" fn SCDetectWindowsPERegister() {
+pub unsafe extern "C" fn SCDetectWindowsPERegister() -> u16 {
     G_WINDOWS_PE_FILE_LIST_ID = SCDetectHelperGetFilesBufferId();
 
     let kw = SCSigTableFileLiteElmt {
@@ -2375,6 +2420,7 @@ pub unsafe extern "C" fn SCDetectWindowsPERegister() {
         flags: SIGMATCH_OPTIONAL_OPT,
     };
     G_WINDOWS_PE_KW_ID = SCDetectHelperFileKeywordRegister(&kw);
+    G_WINDOWS_PE_KW_ID
 }
 
 #[cfg(test)]
@@ -2945,6 +2991,20 @@ mod tests {
         }
         assert_eq!(rva_to_offset(0x10, s), None);
         assert_eq!(rva_to_offset(s[199].virtual_address + 0x200, s), None);
+    }
+
+    #[test]
+    fn test_prefilter_once_per_engine() {
+        let mut cache = PeFileCache::default();
+        assert!(prefilter_once(&mut cache, 1));
+        assert!(!prefilter_once(&mut cache, 1));
+        // A reloaded engine adds the rules again, once.
+        assert!(prefilter_once(&mut cache, 2));
+        assert!(!prefilter_once(&mut cache, 2));
+        // So does an engine with version 0.
+        let mut cache = PeFileCache::default();
+        assert!(prefilter_once(&mut cache, 0));
+        assert!(!prefilter_once(&mut cache, 0));
     }
 
     #[test]
