@@ -173,8 +173,8 @@ typedef struct File_ {
     uint64_t end;
 
     /* Cached Windows PE metadata (opaque, owned by Rust). NULL until the
-     * exec.windows keyword, an EVE logger or FilePruneFile first looks at
-     * the file; freed in FileFree via SCFilePeCacheFree(). */
+     * exec.windows keyword, its prefilter, an EVE logger or FilePruneFile
+     * first looks at the file; freed in FileFree via SCFilePeCacheFree(). */
     void *pe_cache;
 
     uint32_t *sid; /* signature id of a rule that triggered the filestore event */
