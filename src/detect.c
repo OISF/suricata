@@ -1427,6 +1427,7 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
     uint32_t inspect_flags = stored_flags ? *stored_flags : 0;
     int total_matches = 0;
     uint16_t file_no_match = 0;
+    bool file_need_more = false;
     bool mpm_before_progress = false;   // is mpm engine before progress?
     bool mpm_in_progress = false;       // is mpm engine in a buffer we will revisit?
     bool other_dir_pending = false;     // engine of the other direction left to inspect?
@@ -1611,6 +1612,8 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
                 inspect_flags |= DE_STATE_FLAG_SIG_CANT_MATCH | DE_STATE_FLAG_FILE_INSPECT;
                 file_no_match = 1;
                 break;
+            } else if (match == DETECT_ENGINE_INSPECT_SIG_NO_MATCH_MORE_DATA) {
+                file_need_more = true;
             }
             /* implied DETECT_ENGINE_INSPECT_SIG_NO_MATCH */
             if (engine->mpm && mpm_before_progress) {
@@ -1697,6 +1700,14 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
                         inspect_flags, flow_flags, file_no_match);
                 DetectRunTxKeepByteVars(det_ctx, tx, s, direction);
             }
+        } else if (file_need_more) {
+            /* a file keyword needs more data: keep the sig, as neither the
+             * mpm nor a prefilter may add it again. A firewall rule returns
+             * a partial match below until the file decides. */
+            TRACE_SID_TXS(s->id, tx, "file needs more data: storing state");
+            DetectRunStoreStateTx(scratch->sgh, f, tx->tx_ptr, tx->tx_id, s, inspect_flags,
+                    flow_flags, file_no_match);
+            DetectRunTxKeepByteVars(det_ctx, tx, s, direction);
         } else if ((inspect_flags & DE_STATE_FLAG_FULL_INSPECT) == 0 && mpm_in_progress &&
                    !(other_dir_pending && total_matches)) {
             TRACE_SID_TXS(s->id, tx, "no need to store no-match sig, "
