@@ -413,10 +413,7 @@ not ``<`` or ``>``, to check a single flag in ``characteristics`` or
    ``signature`` presence flag needs none of this. (SMTP file transfers have the
    analogous ``content-inspect-min-size``/``content-inspect-window`` settings.)
 
-The keyword is typically used in conjunction with ``file.data`` and content matches to
-detect PE file characteristics.
-
-A rule can also use ``exec.windows`` without ``file.data``. The file is then
+An ``exec.windows`` rule does not need ``file.data``. The file is
 inspected while it is still arriving: header fields are decided once the COFF
 and optional headers have arrived, and options whose data has not arrived yet are
 inspected again as more of the file comes in. Once the file is complete, or
@@ -450,7 +447,6 @@ Detect any Windows PE file download::
 
   alert http any any -> any any (msg:"Windows PE file detected"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows; \
       sid:1; rev:1;)
 
@@ -458,7 +454,6 @@ Detect x86_64 PE files::
 
   alert http any any -> any any (msg:"x86_64 PE detected"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: arch x86_64; \
       sid:2; rev:1;)
 
@@ -466,7 +461,6 @@ Detect PE file with specific size constraints::
 
   alert http any any -> any any (msg:"Medium-sized PE"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: size 100000<>500000; \
       sid:3; rev:1;)
 
@@ -474,7 +468,6 @@ Detect PE files with few sections (possibly packed)::
 
   alert http any any -> any any (msg:"Packed PE detected"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: sections <4; \
       sid:4; rev:1;)
 
@@ -482,7 +475,6 @@ Detect PE files with low entry point::
 
   alert http any any -> any any (msg:"Low entry point PE"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: entry_point <4096; \
       sid:5; rev:1;)
 
@@ -490,7 +482,6 @@ Detect PE files with subsystem::
 
   alert http any any -> any any (msg:"Console PE"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: subsystem 3; \
       sid:6; rev:1;)
 
@@ -498,7 +489,6 @@ Detect PE DLL files (DLL flag set in characteristics)::
 
   alert http any any -> any any (msg:"PE DLL download"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: characteristics &0x2000=0x2000; \
       sid:7; rev:1;)
 
@@ -506,7 +496,6 @@ Detect PE files without ASLR (DYNAMIC_BASE flag not set)::
 
   alert http any any -> any any (msg:"PE without ASLR"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: dll_characteristics &0x0040=0; \
       sid:8; rev:1;)
 
@@ -514,7 +503,6 @@ Detect PE files that import WS2_32.dll (Winsock networking)::
 
   alert http any any -> any any (msg:"PE imports Winsock"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: ws2_32.dll; \
       sid:10; rev:1;)
 
@@ -522,7 +510,6 @@ Detect PE files that import WININET.dll (HTTP/FTP client)::
 
   alert http any any -> any any (msg:"PE imports WinINet"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: wininet.dll; \
       sid:11; rev:1;)
 
@@ -530,7 +517,6 @@ Combined metadata example (all constraints in one keyword)::
 
   alert http any any -> any any (msg:"Packed x64 PE"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: arch x86_64, size >100000, sections <4, entry_point <4096; \
       sid:9; rev:1;)
 
@@ -538,7 +524,6 @@ Detect 64-bit PE files only::
 
   alert http any any -> any any (msg:"64-bit PE detected"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: pe_type pe32+; \
       sid:12; rev:1;)
 
@@ -546,7 +531,6 @@ Detect PE with zero checksum (not integrity-verified)::
 
   alert http any any -> any any (msg:"PE with zero checksum"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: checksum 0; \
       sid:13; rev:1;)
 
@@ -554,7 +538,6 @@ Detect PE with writable+executable section (code injection indicator)::
 
   alert http any any -> any any (msg:"PE with W+X section"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: section_wx; \
       sid:14; rev:1;)
 
@@ -562,7 +545,6 @@ Detect PE with many imports (potentially complex or suspicious)::
 
   alert http any any -> any any (msg:"PE with many imports"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: num_imports >20; \
       sid:15; rev:1;)
 
@@ -570,7 +552,6 @@ Detect PE with a specific section name (packer indicator)::
 
   alert http any any -> any any (msg:"PE with UPX section"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: section_name .UPX0; \
       sid:16; rev:1;)
 
@@ -578,7 +559,6 @@ Detect PE with exports (likely a DLL)::
 
   alert http any any -> any any (msg:"PE with exports"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: num_exports >0; \
       sid:17; rev:1;)
 
@@ -586,7 +566,6 @@ Detect PE with a specific export DLL name (case-insensitive)::
 
   alert http any any -> any any (msg:"PE exports as mydll.dll"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: export_name mydll.dll; \
       sid:18; rev:1;)
 
@@ -594,7 +573,6 @@ Detect any Authenticode-signed PE (presence only)::
 
   alert http any any -> any any (msg:"Signed PE download"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: signature; \
       sid:19; rev:1;)
 
@@ -602,7 +580,6 @@ Track a file signed with a known-bad certificate (by thumbprint)::
 
   alert http any any -> any any (msg:"PE signed with revoked cert"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: cert_thumbprint 29D492AD11646EB10B9F0BC7CB816D4318C7F4D6; \
       sid:20; rev:1;)
 
@@ -610,7 +587,6 @@ Match a PE signed by a specific vendor (subject substring)::
 
   alert http any any -> any any (msg:"PE signed by Acme"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: cert_subject "Acme Corp"; \
       sid:21; rev:1;)
 
@@ -618,7 +594,6 @@ Detect a PE whose FileVersion is below a patched build::
 
   alert http any any -> any any (msg:"Outdated PE version"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: file_version <6.1.7601.17514; \
       sid:22; rev:1;)
 
@@ -626,7 +601,6 @@ Detect a PE claiming a specific vendor in its version info::
 
   alert http any any -> any any (msg:"PE version info vendor"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: version_info "CompanyName: Acme Software"; \
       sid:23; rev:1;)
 
@@ -634,7 +608,6 @@ Detect a screensaver original filename via regex (masquerading)::
 
   alert http any any -> any any (msg:"PE OriginalFilename .scr"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: version_info "/OriginalFilename: .*\.scr$/i"; \
       sid:24; rev:1;)
 
@@ -644,7 +617,6 @@ Detect 64-bit native (kernel driver) executables::
 
   alert http any any -> any any (msg:"x86_64 native PE download"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: arch x86_64, characteristics &0x0002=0x0002, subsystem 1; \
       sid:100; rev:1;)
 
@@ -652,7 +624,6 @@ Detect x86 executables built without DEP/NX support (NX_COMPAT flag not set)::
 
   alert http any any -> any any (msg:"x86 PE without DEP/NX"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: arch x86, dll_characteristics &0x0100=0; \
       sid:101; rev:1;)
 
@@ -660,7 +631,6 @@ Detect large DLLs (possible backdoor or trojan library)::
 
   alert http any any -> any any (msg:"Abnormally large DLL download"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: characteristics &0x2000=0x2000, size >50000000; \
       sid:102; rev:1;)
 
@@ -668,7 +638,6 @@ Detect ARM64 executables in HTTP traffic::
 
   alert http any any -> any any (msg:"ARM64 executable in HTTP traffic"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: arch arm64; \
       sid:103; rev:1;)
 
@@ -676,7 +645,6 @@ Detect file with suspicious low entry point (code injection indicator)::
 
   alert http any any -> any any (msg:"PE with suspicious low entry point"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: entry_point <512; \
       sid:104; rev:1;)
 
@@ -684,7 +652,6 @@ Detect all x86_64 PE files with ASLR disabled (DYNAMIC_BASE flag not set)::
 
   alert http any any -> any any (msg:"x86_64 PE without ASLR/DYNAMIC_BASE"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: arch x86_64, dll_characteristics &0x0040=0; \
       sid:105; rev:1;)
 
@@ -692,7 +659,6 @@ Detect PE with writable+executable section and networking imports (likely malwar
 
   alert http any any -> any any (msg:"W+X PE with Winsock"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: section_wx, ws2_32.dll; \
       sid:106; rev:1;)
 
@@ -700,7 +666,6 @@ Detect PE files with old timestamps (potentially backdated or anomalous)::
 
   alert http any any -> any any (msg:"PE with old timestamp"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: timestamp <1000000000; \
       sid:107; rev:1;)
 
@@ -708,7 +673,6 @@ Detect packed PE with UPX section name::
 
   alert http any any -> any any (msg:"UPX-packed PE"; \
       flow:established,to_client; \
-      file.data; content:"MZ"; startswith; \
       exec.windows: section_name .UPX0; \
       sid:108; rev:1;)
 
@@ -776,9 +740,20 @@ hosts, and to log PE metadata for later analysis.
 
 **Performance Considerations**
 
-* Use ``exec.windows`` with ``file.data`` buffer for optimal performance
-* Combine with ``content:"MZ"; startswith;`` so the multi-pattern matcher (MPM)
-  selects candidate files before PE validation runs
+* An ``exec.windows`` rule without a content match of its own uses the keyword's
+  prefilter: the rule is only inspected for a file whose first two bytes are
+  ``MZ``. Such rules need no ``file.data; content:"MZ"; startswith;`` in front
+  of the keyword.
+* When the rule has another content match, such as ``http.uri;
+  content:".exe";``, that content is the rule's fast pattern. Add
+  ``prefilter;`` right after ``exec.windows`` to use the keyword's prefilter
+  instead::
+
+    alert http any any -> any any (msg:"PE from an .exe URI"; \
+        http.uri; content:".exe"; \
+        exec.windows; prefilter; \
+        sid:200; rev:1;)
+
 **Supported Protocols**
 
 The ``exec.windows`` keyword can be used with any protocol that supports file extraction:
