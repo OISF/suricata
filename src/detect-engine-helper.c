@@ -1,4 +1,4 @@
-/* Copyright (C) 2023 Open Information Security Foundation
+/* Copyright (C) 2023-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -29,6 +29,8 @@
 #include "detect-engine-prefilter.h"
 #include "detect-parse.h"
 #include "detect-engine-content-inspection.h"
+#include "util-file.h"
+#include "util-streaming-buffer.h"
 #include "rust.h"
 #include "app-layer-parser.h"
 #include "util-validate.h"
@@ -181,23 +183,36 @@ int SCDetectHelperNewKeywordId(void)
     return DETECT_TBLSIZE_IDX - 1;
 }
 
-uint16_t SCDetectHelperKeywordRegister(const SCSigTableAppLiteElmt *kw)
+/* Allocate a keyword id and fill the fields every lite keyword sets. */
+static int HelperKeywordRegister(const char *name, const char *desc, const char *url,
+        uint32_t flags, int (*Setup)(DetectEngineCtx *, Signature *, const char *),
+        void (*Free)(DetectEngineCtx *, void *))
 {
     int keyword_id = SCDetectHelperNewKeywordId();
     if (keyword_id < 0) {
         return -1;
     }
+    sigmatch_table[keyword_id].name = name;
+    sigmatch_table[keyword_id].desc = desc;
+    sigmatch_table[keyword_id].url = url;
+    sigmatch_table[keyword_id].flags = flags;
+    sigmatch_table[keyword_id].Setup = Setup;
+    sigmatch_table[keyword_id].Free = Free;
+    return keyword_id;
+}
 
-    sigmatch_table[keyword_id].name = kw->name;
-    sigmatch_table[keyword_id].desc = kw->desc;
-    sigmatch_table[keyword_id].url = kw->url;
-    sigmatch_table[keyword_id].flags = kw->flags;
+uint16_t SCDetectHelperKeywordRegister(const SCSigTableAppLiteElmt *kw)
+{
+    int keyword_id = HelperKeywordRegister(kw->name, kw->desc, kw->url, kw->flags,
+            (int (*)(DetectEngineCtx *de, Signature *s, const char *raw))kw->Setup,
+            (void (*)(DetectEngineCtx *de, void *ptr))kw->Free);
+    if (keyword_id < 0) {
+        return -1;
+    }
+
     sigmatch_table[keyword_id].AppLayerTxMatch =
-            (int (*)(DetectEngineThreadCtx * det_ctx, Flow * f, uint8_t flags, void *alstate,
-                    void *txv, const Signature *s, const SigMatchCtx *ctx)) kw->AppLayerTxMatch;
-    sigmatch_table[keyword_id].Setup =
-            (int (*)(DetectEngineCtx * de, Signature * s, const char *raw)) kw->Setup;
-    sigmatch_table[keyword_id].Free = (void (*)(DetectEngineCtx * de, void *ptr)) kw->Free;
+            (int (*)(DetectEngineThreadCtx *det_ctx, Flow *f, uint8_t flags, void *alstate,
+                    void *txv, const Signature *s, const SigMatchCtx *ctx))kw->AppLayerTxMatch;
 
     return (uint16_t)keyword_id;
 }
@@ -250,4 +265,53 @@ void SCDetectRegisterBufferLowerMd5Callbacks(const char *name)
 {
     DetectBufferTypeRegisterSetupCallback(name, DetectLowerSetupCallback);
     DetectBufferTypeRegisterValidateCallback(name, DetectMd5ValidateCallback);
+}
+
+uint16_t SCDetectHelperFileKeywordRegister(const SCSigTableFileLiteElmt *kw)
+{
+    int keyword_id =
+            HelperKeywordRegister(kw->name, kw->desc, kw->url, kw->flags, kw->Setup, kw->Free);
+    if (keyword_id < 0) {
+        return (uint16_t)-1;
+    }
+    sigmatch_table[keyword_id].FileMatch = kw->FileMatch;
+
+    return (uint16_t)keyword_id;
+}
+
+int SCDetectHelperGetFilesBufferId(void)
+{
+    return DetectBufferTypeRegister("files");
+}
+
+const uint8_t *SCFileGetData(const File *file, uint32_t *data_len_out, uint64_t *offset_out)
+{
+    if (data_len_out == NULL || offset_out == NULL) {
+        return NULL;
+    }
+    if (file == NULL || file->sb == NULL) {
+        *data_len_out = 0;
+        *offset_out = 0;
+        return NULL;
+    }
+
+    const uint8_t *data = NULL;
+    uint32_t len = 0;
+    uint64_t offset = 0;
+
+    StreamingBufferGetData(file->sb, &data, &len, &offset);
+    if (data == NULL) {
+        *data_len_out = 0;
+        *offset_out = offset;
+        return NULL;
+    }
+
+    *data_len_out = len;
+    *offset_out = offset;
+    return data;
+}
+
+void SCDetectSignatureSetFileInspect(Signature *s)
+{
+    s->file_flags |= FILE_SIG_NEED_FILE | FILE_SIG_NEED_FILECONTENT;
 }
