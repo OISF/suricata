@@ -39,7 +39,7 @@ const SECTIONS_LOG_MAX: usize = 96;
 pub(crate) fn pe_log_json_fields(
     meta: &SCDetectPeMetadata, imports: Option<&[String]>, sections: Option<&[SectionInfo]>,
     export_name: Option<&str>, signature: Option<&[PeCertInfo]>, file_version: Option<u64>,
-    js: &mut JsonBuilder,
+    version_info: Option<&[(String, String)]>, js: &mut JsonBuilder,
 ) -> Result<(), JsonError> {
     js.open_object("executable")?;
     js.set_string("type", "windows_pe")?;
@@ -188,6 +188,22 @@ pub(crate) fn pe_log_json_fields(
         js.set_string("file_version", &ver)?;
     }
 
+    // VERSIONINFO StringFileInfo strings (CompanyName, OriginalFilename, ...),
+    // as name/value pairs: the names come from the file and a PE can carry
+    // the same name once per language.
+    if let Some(entries) = version_info {
+        if !entries.is_empty() {
+            js.open_array("version_info")?;
+            for (k, v) in entries {
+                js.start_object()?;
+                js.set_string("name", k)?;
+                js.set_string("value", v)?;
+                js.close()?;
+            }
+            js.close()?;
+        }
+    }
+
     if let Some(name) = export_name {
         js.set_string("export_name", name)?;
     }
@@ -266,6 +282,10 @@ pub unsafe extern "C" fn SCPeLogJsonByFile(
             _ => None,
         },
         match view.file_version {
+            Located::Found(v) => Some(v),
+            _ => None,
+        },
+        match view.version_info {
             Located::Found(v) => Some(v),
             _ => None,
         },

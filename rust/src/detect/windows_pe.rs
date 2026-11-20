@@ -62,6 +62,7 @@ use crate::detect::uint::{detect_match_uint, detect_parse_uint, DetectUintData};
 #[cfg(test)]
 use crate::jsonbuilder::{JsonBuilder, JsonError};
 use der_parser::asn1_rs::{Any, Class, FromDer};
+use regex::{Regex, RegexBuilder};
 use sha1::{Digest, Sha1};
 use std::collections::HashSet;
 use std::ffi::CStr;
@@ -634,6 +635,192 @@ pub(crate) fn parse_pe_file_version(
     }
 }
 
+/// Round `x` up to a 4-byte boundary (VERSIONINFO nodes are DWORD-aligned).
+fn align4(x: usize) -> usize {
+    (x + 3) & !3
+}
+
+/// Decode a little-endian UTF-16 byte slice to a String, stopping at the first
+/// NUL. Lossy on malformed input so a hostile resource cannot cause an error.
+fn utf16le_to_string(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
+/// Longest VERSIONINFO key kept, in UTF-16 units. Real keys such as
+/// OriginalFilename are well under this.
+const VI_KEY_MAX: usize = 64;
+/// Longest VERSIONINFO value kept, in UTF-16 units.
+const VI_VALUE_MAX: usize = 512;
+/// Most decoded VERSIONINFO string bytes kept per file.
+const VI_TOTAL_MAX: usize = 16 * 1024;
+
+/// Parse one VERSIONINFO node header at `p` (bounded by `end` and by the
+/// node's own `wLength`).
+///
+/// Every node is `wLength(2) wValueLength(2) wType(2)` then a NUL-terminated
+/// UTF-16 `szKey`, padded to a DWORD. Returns
+/// `(w_length, w_value_length, key, value_offset)` where `value_offset` is the
+/// DWORD-aligned start of the node's Value/children.
+fn vi_node_header(data: &[u8], p: usize, end: usize) -> Option<(usize, usize, String, usize)> {
+    if p + 6 > end {
+        return None;
+    }
+    let w_length = u16::from_le_bytes([data[p], data[p + 1]]) as usize;
+    let w_value_length = u16::from_le_bytes([data[p + 2], data[p + 3]]) as usize;
+    let node_end = end.min(p + w_length.max(6));
+    let key_start = p + 6;
+    let mut k = key_start;
+    while k + 2 <= node_end {
+        if u16::from_le_bytes([data[k], data[k + 1]]) == 0 {
+            break;
+        }
+        k += 2;
+    }
+    let key = utf16le_to_string(&data[key_start..k.min(key_start + VI_KEY_MAX * 2)]);
+    Some((w_length, w_value_length, key, align4(k + 2)))
+}
+
+/// Parse the StringFileInfo key/value strings from the PE VERSIONINFO resource.
+///
+/// Walks `VS_VERSIONINFO` → `StringFileInfo` → `StringTable`(s) → `String`
+/// entries, returning `(key, value)` pairs (e.g. `("CompanyName", "...")`).
+/// Values are read as NUL-terminated UTF-16 (this avoids relying on
+/// `wValueLength`, which some producers count in words and others in
+/// bytes). Everything is bounds-checked and capped.
+pub(crate) fn parse_pe_version_strings(
+    data: &[u8], pe_offset: usize, sections: &[SectionInfo], sections_complete: bool,
+) -> Located<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    let (vi_off, end) = match locate_version_resource(data, pe_offset, sections, sections_complete)
+    {
+        Located::Found(v) => v,
+        Located::Absent => return Located::Absent,
+        Located::Unknown => return Located::Unknown,
+    };
+    // VS_VERSIONINFO node: Value is VS_FIXEDFILEINFO (w_value_length bytes).
+    let (vi_len, vi_vlen, _vi_key, vi_after_key) = match vi_node_header(data, vi_off, end) {
+        Some(v) => v,
+        None => return Located::Found(out),
+    };
+    let vi_end = (vi_off + vi_len).min(end);
+    // Children (StringFileInfo / VarFileInfo) follow the fixed-info value.
+    let mut cp = align4(vi_after_key + vi_vlen);
+    let mut cg = 0;
+    let mut total = 0;
+    'children: while cp + 6 <= vi_end && cg < 32 {
+        cg += 1;
+        let (clen, _cvlen, ckey, cafter) = match vi_node_header(data, cp, vi_end) {
+            Some(v) => v,
+            None => break,
+        };
+        if clen == 0 {
+            break;
+        }
+        let cend = (cp + clen).min(vi_end);
+        if ckey == "StringFileInfo" {
+            // Children are StringTable nodes (one per language/codepage).
+            let mut tp = cafter;
+            let mut tg = 0;
+            while tp + 6 <= cend && tg < 64 {
+                tg += 1;
+                let (tlen, _tvlen, _tkey, tafter) = match vi_node_header(data, tp, cend) {
+                    Some(v) => v,
+                    None => break,
+                };
+                if tlen == 0 {
+                    break;
+                }
+                let tend = (tp + tlen).min(cend);
+                // Children are String nodes: szKey = name, Value = UTF-16 string.
+                let mut sp = tafter;
+                let mut sg = 0;
+                while sp + 6 <= tend && sg < 256 && out.len() < 256 {
+                    sg += 1;
+                    let (slen, _svlen, skey, safter) = match vi_node_header(data, sp, tend) {
+                        Some(v) => v,
+                        None => break,
+                    };
+                    if slen == 0 {
+                        break;
+                    }
+                    let send = (sp + slen).min(tend);
+                    let value = if safter < send {
+                        utf16le_to_string(&data[safter..send.min(safter + VI_VALUE_MAX * 2)])
+                    } else {
+                        String::new()
+                    };
+                    if !skey.is_empty() {
+                        total += skey.len() + value.len();
+                        if total > VI_TOTAL_MAX {
+                            break 'children;
+                        }
+                        out.push((skey, value));
+                    }
+                    sp = align4(sp + slen);
+                }
+                tp = align4(tp + tlen);
+            }
+        }
+        cp = align4(cp + clen);
+    }
+    Located::Found(out)
+}
+
+/// A string-match filter: a case-insensitive substring or a compiled regex.
+///
+/// Rule values wrapped as `/pattern/flags` (flags `i`/`s`/`m`/`x`) compile to a
+/// regex; anything else is a lowercased substring. Used by `version_info`.
+pub(crate) enum StrMatch {
+    Substr(String),
+    Regex(Regex),
+}
+
+impl StrMatch {
+    fn parse(val: &str) -> Option<StrMatch> {
+        let v = val.trim().trim_matches('"');
+        // Regex form: /pattern/flags with at least the two delimiters.
+        if v.len() >= 2 && v.starts_with('/') {
+            if let Some(last) = v.rfind('/') {
+                if last >= 1 {
+                    let pattern = &v[1..last];
+                    let mut b = RegexBuilder::new(pattern);
+                    for f in v[last + 1..].chars() {
+                        match f {
+                            'i' => {
+                                b.case_insensitive(true);
+                            }
+                            's' => {
+                                b.dot_matches_new_line(true);
+                            }
+                            'm' => {
+                                b.multi_line(true);
+                            }
+                            'x' => {
+                                b.ignore_whitespace(true);
+                            }
+                            _ => return None,
+                        }
+                    }
+                    return b.build().ok().map(StrMatch::Regex);
+                }
+            }
+        }
+        Some(StrMatch::Substr(v.to_lowercase()))
+    }
+
+    fn is_match(&self, haystack: &str) -> bool {
+        match self {
+            StrMatch::Substr(s) => haystack.to_lowercase().contains(s.as_str()),
+            StrMatch::Regex(re) => re.is_match(haystack),
+        }
+    }
+}
+
 // ============================================================================
 // PE Import Table Parsing
 // ============================================================================
@@ -1088,6 +1275,8 @@ pub struct DetectWindowsPEData {
     cert_serial: Option<String>,
     cert_subject: Option<String>,
     cert_issuer: Option<String>,
+    /// VERSIONINFO StringFileInfo filters (each must match a "Key: Value" entry).
+    version_info: Vec<StrMatch>,
     has_filters: bool,
     /// True when the rule uses options beyond the COFF and optional header
     /// fields: the section, import and export tables, the certificate table
@@ -1121,6 +1310,7 @@ impl Default for DetectWindowsPEData {
             cert_serial: None,
             cert_subject: None,
             cert_issuer: None,
+            version_info: Vec::new(),
             has_filters: false,
             needs_deep_parse: false,
         }
@@ -1335,6 +1525,9 @@ fn process_executable_option(data: &mut DetectWindowsPEData, key: &str, val: &st
         "cert_issuer" => {
             data.cert_issuer = Some(val.trim().trim_matches('"').to_lowercase());
         }
+        "version_info" => {
+            data.version_info.push(StrMatch::parse(val)?);
+        }
         _ => return None,
     }
     Some(())
@@ -1367,8 +1560,8 @@ fn split_options(input: &str) -> Option<Vec<&str>> {
 ///
 /// Handles comma-separated `key value` pairs (standard Suricata style), bare
 /// flags (`section_wx`, `signature`) and bare DLL names. A comma inside a
-/// double-quoted value does not end the option. An option other than a
-/// DLL name may appear once.
+/// double-quoted value does not end the option. An option other than
+/// `version_info` or a DLL name may appear once.
 ///
 /// Returns `None` on any parse error; partially allocated uint data
 /// is freed automatically via the `Drop` impl on [`DetectWindowsPEData`].
@@ -1405,7 +1598,7 @@ fn parse_executable_options(input: &str) -> Option<DetectWindowsPEData> {
             }
             continue;
         }
-        if !seen.insert(key.clone()) {
+        if key != "version_info" && !seen.insert(key.clone()) {
             return None;
         }
         process_executable_option(&mut data, &key, val)?;
@@ -1433,7 +1626,8 @@ fn parse_executable_options(input: &str) -> Option<DetectWindowsPEData> {
         || data.cert_serial.is_some()
         || data.cert_subject.is_some()
         || data.cert_issuer.is_some()
-        || !data.file_version.is_null();
+        || !data.file_version.is_null()
+        || !data.version_info.is_empty();
 
     data.needs_deep_parse = data.import_dlls.is_some()
         || !data.num_imports.is_null()
@@ -1445,7 +1639,8 @@ fn parse_executable_options(input: &str) -> Option<DetectWindowsPEData> {
         || data.cert_serial.is_some()
         || data.cert_subject.is_some()
         || data.cert_issuer.is_some()
-        || !data.file_version.is_null();
+        || !data.file_version.is_null()
+        || !data.version_info.is_empty();
 
     Some(data)
 }
@@ -1566,6 +1761,8 @@ pub(crate) struct PeFileCache {
     signature_seen: Seen,
     file_version: Option<Located<u64>>,
     file_version_seen: Seen,
+    version_info: Option<Located<Vec<(String, String)>>>,
+    version_info_seen: Seen,
 }
 
 /// Which entries besides the headers and tables a caller needs.
@@ -1573,12 +1770,14 @@ pub(crate) struct PeFileCache {
 pub(crate) struct PeWant {
     pub(crate) signature: bool,
     pub(crate) file_version: bool,
+    pub(crate) version_info: bool,
 }
 
 impl PeWant {
     pub(crate) const ALL: PeWant = PeWant {
         signature: true,
         file_version: true,
+        version_info: true,
     };
 }
 
@@ -1589,6 +1788,7 @@ pub(crate) struct PeView<'a> {
     pub(crate) core: &'a PeCore,
     pub(crate) signature: Located<&'a [PeCertInfo]>,
     pub(crate) file_version: Located<u64>,
+    pub(crate) version_info: Located<&'a [(String, String)]>,
 }
 
 /// Parse the headers and tables. `None` while `data` is too short to tell
@@ -1658,9 +1858,14 @@ fn refresh<T>(
 impl PeFileCache {
     /// Parse every entry again from `data`, whatever was parsed before.
     fn refresh(&mut self, data: &[u8], closed: bool, want: PeWant) {
-        self.core_seen.len = 0;
-        self.signature_seen.len = 0;
-        self.file_version_seen.len = 0;
+        for seen in [
+            &mut self.core_seen,
+            &mut self.signature_seen,
+            &mut self.file_version_seen,
+            &mut self.version_info_seen,
+        ] {
+            seen.len = 0;
+        }
         self.update(data, closed, want);
     }
 
@@ -1682,6 +1887,8 @@ impl PeFileCache {
             signature_seen,
             file_version,
             file_version_seen,
+            version_info,
+            version_info_seen,
             ..
         } = self;
         let core = match core {
@@ -1701,6 +1908,11 @@ impl PeFileCache {
         if want.file_version {
             refresh(file_version, file_version_seen, data.len(), closed, || {
                 parse_pe_file_version(data, pe_offset, &core.sections, core.sections_complete)
+            });
+        }
+        if want.version_info {
+            refresh(version_info, version_info_seen, data.len(), closed, || {
+                parse_pe_version_strings(data, pe_offset, &core.sections, core.sections_complete)
             });
         }
     }
@@ -1768,6 +1980,7 @@ pub(crate) unsafe fn pe_view<'a>(
             _ if closed => Located::Absent,
             _ => Located::Unknown,
         },
+        version_info: view_of(&cache.version_info, closed),
     })
 }
 
@@ -1833,6 +2046,17 @@ pub unsafe extern "C" fn SCFilePeCacheUpdate(file: *mut File, allow_hold: bool) 
         cache.refresh(buf, closed, PeWant::ALL);
     }
     hold
+}
+
+/// Check the `version_info` filters against the parsed StringFileInfo entries.
+///
+/// Each filter must match at least one `"Key: Value"` entry (AND across filters).
+fn version_info_matches(entries: &[(String, String)], filters: &[StrMatch]) -> bool {
+    filters.iter().all(|f| {
+        entries
+            .iter()
+            .any(|(k, v)| f.is_match(&format!("{}: {}", k, v)))
+    })
 }
 
 /// Check the certificate-identity filters against the embedded certificates.
@@ -2112,6 +2336,7 @@ unsafe fn file_match(
             || ctx.cert_subject.is_some()
             || ctx.cert_issuer.is_some(),
         file_version: !ctx.file_version.is_null(),
+        version_info: !ctx.version_info.is_empty(),
     };
     let view = match pe_view(file, data, closed, want) {
         Some(v) => v,
@@ -2130,6 +2355,18 @@ unsafe fn file_match(
             v,
             match view.signature {
                 Located::Found(certs) => verdict(signature_matches(certs, ctx)),
+                Located::Absent => Verdict::NoMatch,
+                Located::Unknown => Verdict::Undecided,
+            },
+        );
+    }
+    if v != Verdict::NoMatch && want.version_info {
+        v = and_verdict(
+            v,
+            match view.version_info {
+                Located::Found(entries) => {
+                    verdict(version_info_matches(entries, &ctx.version_info))
+                }
                 Located::Absent => Verdict::NoMatch,
                 Located::Unknown => Verdict::Undecided,
             },
@@ -2214,7 +2451,7 @@ pub unsafe extern "C" fn SCDetectWindowsPERegister() {
 
     let kw = SCSigTableFileLiteElmt {
         name: b"exec.windows\0".as_ptr() as *const c_char,
-        desc: b"match Windows PE files on header fields, imports, exports, sections, signing certificate and file version\0".as_ptr() as *const c_char,
+        desc: b"match Windows PE files on header fields, imports, exports, sections, signing certificate and version info\0".as_ptr() as *const c_char,
         url: b"/rules/file-keywords.html#exec-windows\0".as_ptr() as *const c_char,
         FileMatch: Some(windows_pe_file_match),
         Setup: Some(windows_pe_setup),
@@ -2262,6 +2499,7 @@ mod tests {
                 Located::Found(v) => Some(v),
                 _ => None,
             },
+            None,
             js,
         )
     }
@@ -3852,6 +4090,7 @@ mod tests {
             core,
             signature: Located::Absent,
             file_version,
+            version_info: Located::Absent,
         }
     }
 
@@ -3866,17 +4105,22 @@ mod tests {
         let d = parse_executable_options(r#"cert_subject "Acme, Inc.""#).unwrap();
         assert_eq!(d.cert_subject.as_deref(), Some("acme, inc."));
         assert!(d.import_dlls.is_none());
+        let d = parse_executable_options(r#"version_info "/a{1,3}/""#).unwrap();
+        assert_eq!(d.version_info.len(), 1);
         // Unclosed quote.
         assert!(parse_executable_options(r#"cert_subject "Acme, arch x86"#).is_none());
         // A token that is not an option, flag or DLL name.
         assert!(parse_executable_options("size >1000, <5000").is_none());
         assert!(parse_executable_options("size >1000, bogus").is_none());
-        // Options other than DLL names may appear once.
+        // Options other than version_info and DLL names may appear once.
         assert!(parse_executable_options("size >1000, size <5000").is_none());
         assert!(parse_executable_options("sections 1, sections 5").is_none());
         assert!(parse_executable_options("file_version >1.0.0.0, file_version <2.0.0.0").is_none());
         assert!(parse_executable_options("arch x86, arch arm").is_none());
         assert!(parse_executable_options("section_wx, section_wx").is_none());
+        let d =
+            parse_executable_options(r#"version_info "Acme", version_info "acme_update""#).unwrap();
+        assert_eq!(d.version_info.len(), 2);
         let d = parse_executable_options("kernel32.dll, 7z.dll, KERNEL32.DLL").unwrap();
         assert_eq!(
             d.import_dlls.as_deref(),
@@ -4126,6 +4370,102 @@ mod tests {
     }
 
     #[test]
+    fn test_vi_node_key_bounded_by_node() {
+        // An 8-byte node followed by 4000 bytes without a NUL: the key scan
+        // stops at the node's own end, not at the parent's.
+        let mut data = vec![0u8; 8 + 4000];
+        data[0..2].copy_from_slice(&8u16.to_le_bytes());
+        for b in data[6..].iter_mut() {
+            *b = 0x41;
+        }
+        let (_, _, key, _) = vi_node_header(&data, 0, data.len()).unwrap();
+        assert_eq!(key.chars().count(), 1);
+        // A long node keeps at most VI_KEY_MAX units of its key.
+        data[0..2].copy_from_slice(&4000u16.to_le_bytes());
+        let (_, _, key, _) = vi_node_header(&data, 0, data.len()).unwrap();
+        assert_eq!(key.chars().count(), VI_KEY_MAX);
+    }
+
+    #[test]
+    fn test_version_info_size_caps() {
+        // Three string tables of 15 entries with 600-unit values: each node
+        // length is 16 bits, so the whole VS_VERSIONINFO stays under 64 KB,
+        // while 45 entries of VI_VALUE_MAX units exceed VI_TOTAL_MAX.
+        let long = "x".repeat(600);
+        let keys: Vec<String> = (0..15).map(|i| format!("Key{}", i)).collect();
+        let strings: Vec<(&str, &str)> = keys.iter().map(|k| (k.as_str(), long.as_str())).collect();
+        let buf = build_pe_with_version_info(&[
+            ("040904b0", &strings),
+            ("040704b0", &strings),
+            ("040c04b0", &strings),
+        ]);
+        let sections = parse_section_headers(&buf, 0x40, 1);
+        let entries = match parse_pe_version_strings(&buf, 0x40, &sections, true) {
+            Located::Found(v) => v,
+            other => panic!("{:?}", other),
+        };
+        assert!(entries.iter().all(|(_, v)| v.len() == VI_VALUE_MAX));
+        let total: usize = entries.iter().map(|(k, v)| k.len() + v.len()).sum();
+        assert!(total <= VI_TOTAL_MAX);
+        assert!(entries.len() > keys.len() && entries.len() < 3 * keys.len());
+    }
+
+    #[test]
+    fn test_version_info_two_languages() {
+        let buf = build_pe_with_version_info(&[
+            (
+                "040904b0",
+                &[("CompanyName", "Acme"), ("ProductName", "Widget")],
+            ),
+            ("040704b0", &[("CompanyName", "Acme GmbH")]),
+        ]);
+        let sections = parse_section_headers(&buf, 0x40, 1);
+        assert_eq!(
+            parse_pe_file_version(&buf, 0x40, &sections, true),
+            Located::Found(0x0006_0001_1DB1_446A)
+        );
+        let entries = match parse_pe_version_strings(&buf, 0x40, &sections, true) {
+            Located::Found(e) => e,
+            other => panic!("{:?}", other),
+        };
+        assert_eq!(
+            entries,
+            vec![
+                ("CompanyName".to_string(), "Acme".to_string()),
+                ("ProductName".to_string(), "Widget".to_string()),
+                ("CompanyName".to_string(), "Acme GmbH".to_string()),
+            ]
+        );
+        // Both CompanyName strings are logged; no JSON key is repeated.
+        let meta = parse_pe_metadata(&buf).unwrap();
+        let mut js = JsonBuilder::try_new_object().expect("new");
+        crate::detect::windows_pe_logger::pe_log_json_fields(
+            &meta,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&entries),
+            &mut js,
+        )
+        .expect("log");
+        js.close().expect("close");
+        let out = unsafe {
+            let ptr = crate::jsonbuilder::SCJbPtr(&mut js);
+            let len = crate::jsonbuilder::SCJbLen(&js);
+            std::str::from_utf8(std::slice::from_raw_parts(ptr, len))
+                .unwrap()
+                .to_string()
+        };
+        assert!(
+            out.contains(r#""version_info":[{"name":"CompanyName","value":"Acme"},{"name":"ProductName","value":"Widget"},{"name":"CompanyName","value":"Acme GmbH"}]"#),
+            "{}",
+            out
+        );
+    }
+
+    #[test]
     fn test_version_resource_past_data() {
         let buf = build_pe_with_version_info(&[("040904b0", &[("CompanyName", "Acme")])]);
         let sections = parse_section_headers(&buf, 0x40, 1);
@@ -4136,7 +4476,7 @@ mod tests {
         );
         // Directory read, VS_VERSIONINFO blob cut short.
         assert_eq!(
-            parse_pe_file_version(&buf[..0x200 + 0x70], 0x40, &sections, true),
+            parse_pe_version_strings(&buf[..0x200 + 0x70], 0x40, &sections, true),
             Located::Unknown
         );
         // Section table not seen: an unmapped RVA is not proof of absence.
@@ -4239,6 +4579,7 @@ mod tests {
         // ...while the version resource waits for more data.
         assert_eq!(cache.file_version, Some(Located::Unknown));
         assert!(!cache.file_version_seen.done);
+        assert!(matches!(cache.version_info, Some(Located::Unknown)));
         // Unsigned: the signature is settled without parsing.
         assert!(matches!(cache.signature, Some(Located::Absent)));
         // The rest of the file arrives and the file closes (growth short of
@@ -4249,6 +4590,7 @@ mod tests {
             Some(Located::Found(0x0006_0001_1DB1_446A))
         );
         assert!(cache.file_version_seen.done);
+        assert!(matches!(cache.version_info, Some(Located::Found(ref v)) if v.len() == 1));
         // Closed with the resource never seen: settled as absent.
         let mut cache = PeFileCache::default();
         cache.update(&buf[..0x210], true, PeWant::ALL);
@@ -4256,7 +4598,7 @@ mod tests {
         // Entries not asked for are left alone.
         let mut cache = PeFileCache::default();
         cache.update(&buf, false, PeWant::default());
-        assert!(cache.file_version.is_none());
+        assert!(cache.file_version.is_none() && cache.version_info.is_none());
     }
 
     #[test]
