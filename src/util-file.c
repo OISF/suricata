@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2020 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -330,6 +330,54 @@ uint64_t FileTrackedSize(const File *file)
     return 0;
 }
 
+void *SCFilePeCacheGet(const File *file)
+{
+    if (file == NULL) {
+        return NULL;
+    }
+    return file->pe_cache;
+}
+
+void SCFilePeCacheSet(File *file, void *cache)
+{
+    if (file == NULL) {
+        return;
+    }
+    if (file->pe_cache != NULL) {
+        SCFilePeCacheFree(file->pe_cache);
+    }
+    file->pe_cache = cache;
+}
+
+static bool g_file_pe_cache_update = false;
+/* number of loaded exec.windows keyword instances */
+static SC_ATOMIC_DECLARE(uint32_t, g_file_pe_hold_refs);
+
+void SCFileEnablePeCacheUpdate(void)
+{
+    g_file_pe_cache_update = true;
+}
+
+void SCFilePeHoldRef(void)
+{
+    SC_ATOMIC_ADD(g_file_pe_hold_refs, 1);
+}
+
+void SCFilePeHoldUnref(void)
+{
+    SC_ATOMIC_SUB(g_file_pe_hold_refs, 1);
+}
+
+bool SCFilePeHoldEnabled(void)
+{
+    return SC_ATOMIC_GET(g_file_pe_hold_refs) > 0;
+}
+
+bool SCFileIsClosed(const File *file)
+{
+    return file == NULL || file->state >= FILE_STATE_CLOSED;
+}
+
 /** \brief test if file is ready to be pruned
  *
  *  If a file is in the 'CLOSED' state, it means it has been processed
@@ -401,6 +449,15 @@ static int FilePruneFile(File *file, const StreamingBufferConfig *cfg)
     }
 
     if (left_edge) {
+        /* Last chance to read a Windows PE from offset 0 into its metadata
+         * cache, so detection and the EVE loggers can still use it after the
+         * slide. Keep the start of the file while the PE headers and tables
+         * are incomplete and can still arrive. */
+        if (g_file_pe_cache_update && StreamingBufferGetOffset(file->sb) == 0) {
+            if (SCFilePeCacheUpdate(file, SCFilePeHoldEnabled())) {
+                SCReturnInt(0);
+            }
+        }
         SCLogDebug("sliding to %" PRIu64, left_edge);
         StreamingBufferSlideToOffset(file->sb, cfg, left_edge);
     }
@@ -588,6 +645,8 @@ static void FileFree(File *ff, const StreamingBufferConfig *sbcfg)
         SCSha1Free(ff->sha1_ctx);
     if (ff->sha256_ctx)
         SCSha256Free(ff->sha256_ctx);
+    if (ff->pe_cache != NULL)
+        SCFilePeCacheFree(ff->pe_cache);
     SCFree(ff);
 }
 

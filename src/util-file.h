@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2021 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -172,10 +172,72 @@ typedef struct File_ {
     uint64_t start;
     uint64_t end;
 
+    /* Cached Windows PE metadata (opaque, owned by Rust). NULL until the
+     * exec.windows keyword, an EVE logger or FilePruneFile first looks at
+     * the file; freed in FileFree via SCFilePeCacheFree(). */
+    void *pe_cache;
+
     uint32_t *sid; /* signature id of a rule that triggered the filestore event */
     uint32_t sid_cnt;
     uint32_t sid_max;
 } File;
+
+/**
+ * \brief Get the PE metadata cache attached to a file.
+ * \retval opaque pointer owned by Rust, or NULL if none is attached yet
+ */
+void *SCFilePeCacheGet(const File *file);
+
+/**
+ * \brief Attach a PE metadata cache to a file, which takes ownership.
+ *
+ * Any cache already attached is freed first.
+ */
+void SCFilePeCacheSet(File *file, void *cache);
+
+/**
+ * \brief Free a PE metadata cache (defined in Rust).
+ */
+void SCFilePeCacheFree(void *cache);
+
+/**
+ * \brief Parse a Windows PE at the start of the file's buffer into its
+ * metadata cache (defined in Rust).
+ * \param allow_hold true when the buffer may keep offset 0 for PE tables that
+ *        have not arrived yet
+ * \retval true if the buffer should keep offset 0, as the PE tables are not
+ *         complete yet
+ */
+bool SCFilePeCacheUpdate(File *file, bool allow_hold);
+
+/**
+ * \brief Ask FilePruneFile to fill a file's PE metadata cache before the
+ * buffer moves past offset 0. Called by outputs that log PE metadata and
+ * when an exec.windows rule is loaded.
+ */
+void SCFileEnablePeCacheUpdate(void);
+
+/**
+ * \brief Count a loaded exec.windows keyword instance. While any is loaded,
+ * FilePruneFile keeps offset 0 of a PE until its tables are parsed.
+ */
+void SCFilePeHoldRef(void);
+
+/**
+ * \brief Drop a reference taken with SCFilePeHoldRef().
+ */
+void SCFilePeHoldUnref(void);
+
+/**
+ * \retval true while an exec.windows keyword instance is loaded
+ */
+bool SCFilePeHoldEnabled(void);
+
+/**
+ * \brief Report whether a file will receive no more data.
+ * \retval true if the file is closed, truncated or in error
+ */
+bool SCFileIsClosed(const File *file);
 
 FileContainer *FileContainerAlloc(void);
 void FileContainerFree(FileContainer *, const StreamingBufferConfig *cfg);
