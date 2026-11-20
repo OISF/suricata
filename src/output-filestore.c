@@ -27,6 +27,7 @@
 
 #include "util-conf.h"
 #include "util-misc.h"
+#include "util-file.h"
 #include "util-path.h"
 #include "util-print.h"
 
@@ -53,6 +54,8 @@ typedef struct OutputFilestoreCtx_ {
     char prefix[FILESTORE_PREFIX_MAX];
     char tmpdir[FILESTORE_PREFIX_MAX];
     bool fileinfo;
+    /* log the executable object for Windows PE files in fileinfo records */
+    bool executable;
     HttpXFFCfg *xff_cfg;
 } OutputFilestoreCtx;
 
@@ -181,8 +184,8 @@ static void OutputFilestoreFinalizeFiles(ThreadVars *tv, const OutputFilestoreLo
         strlcpy(js_metadata_filename, final_filename, sizeof(js_metadata_filename));
         strlcat(js_metadata_filename, js_metadata_filename_suffix, sizeof(js_metadata_filename));
 
-        SCJsonBuilder *js_fileinfo =
-                JsonBuildFileInfoRecord(p, ff, tx, tx_id, true, dir, ctx->xff_cfg, NULL);
+        SCJsonBuilder *js_fileinfo = JsonBuildFileInfoRecord(
+                p, ff, tx, tx_id, true, dir, ctx->xff_cfg, NULL, ctx->executable);
         if (likely(js_fileinfo != NULL)) {
             SCJbClose(js_fileinfo);
             FILE *out = fopen(js_metadata_filename, "w");
@@ -471,6 +474,15 @@ static OutputInitResult OutputFilestoreLogInitCtx(SCConfNode *conf)
     if (write_fileinfo != NULL && SCConfValIsTrue(write_fileinfo)) {
         SCLogConfig("Filestore (v2) will output fileinfo records.");
         ctx->fileinfo = true;
+    }
+
+    ctx->executable = true;
+    const char *executable = SCConfNodeLookupChildValue(conf, "executable");
+    if (executable != NULL && SCConfValIsFalse(executable)) {
+        ctx->executable = false;
+    }
+    if (ctx->fileinfo && ctx->executable) {
+        SCFileEnablePeCacheUpdate();
     }
 
     const char *force_filestore = SCConfNodeLookupChildValue(conf, "force-filestore");

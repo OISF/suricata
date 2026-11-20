@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2021 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -62,14 +62,19 @@
 #include "app-layer-htp.h"
 #include "app-layer-htp-xff.h"
 #include "util-memcmp.h"
+#include "util-streaming-buffer.h"
 #include "stream-tcp-reassemble.h"
 #include "flow.h"
+#include "flow-bindgen.h"
+#include "rust.h"
 
 typedef struct OutputFileCtx_ {
     uint32_t file_cnt;
     HttpXFFCfg *xff_cfg;
     HttpXFFCfg *parent_xff_cfg;
     OutputJsonCtx *eve_ctx;
+    /* log the executable object for Windows PE files */
+    bool log_executable;
 } OutputFileCtx;
 
 typedef struct JsonFileLogThread_ {
@@ -79,7 +84,7 @@ typedef struct JsonFileLogThread_ {
 
 SCJsonBuilder *JsonBuildFileInfoRecord(const Packet *p, const File *ff, void *tx,
         const uint64_t tx_id, const bool stored, uint8_t dir, HttpXFFCfg *xff_cfg,
-        OutputJsonCtx *eve_ctx)
+        OutputJsonCtx *eve_ctx, const bool log_executable)
 {
     enum SCOutputJsonLogDirection fdir = LOG_DIR_FLOW;
 
@@ -199,6 +204,11 @@ SCJsonBuilder *JsonBuildFileInfoRecord(const Packet *p, const File *ff, void *tx
     }
     SCJbClose(js);
 
+    /* Log PE metadata if this file starts with MZ */
+    if (log_executable) {
+        EveFilePeMetadataLog(ff, js);
+    }
+
     /* xff header */
     if (have_xff_ip && xff_cfg->flags & XFF_EXTRADATA) {
         SCJbSetString(js, "xff", xff_buffer);
@@ -216,7 +226,8 @@ static void FileWriteJsonRecord(ThreadVars *tv, JsonFileLogThread *aft, const Pa
 {
     HttpXFFCfg *xff_cfg = aft->filelog_ctx->xff_cfg != NULL ? aft->filelog_ctx->xff_cfg
                                                             : aft->filelog_ctx->parent_xff_cfg;
-    SCJsonBuilder *js = JsonBuildFileInfoRecord(p, ff, tx, tx_id, false, dir, xff_cfg, eve_ctx);
+    SCJsonBuilder *js = JsonBuildFileInfoRecord(
+            p, ff, tx, tx_id, false, dir, xff_cfg, eve_ctx, aft->filelog_ctx->log_executable);
     if (unlikely(js == NULL)) {
         return;
     }
@@ -305,6 +316,7 @@ static OutputInitResult OutputFileLogInitSub(SCConfNode *conf, OutputCtx *parent
     OutputFileCtx *output_file_ctx = SCCalloc(1, sizeof(OutputFileCtx));
     if (unlikely(output_file_ctx == NULL))
         return result;
+    output_file_ctx->log_executable = true;
 
     OutputCtx *output_ctx = SCCalloc(1, sizeof(OutputCtx));
     if (unlikely(output_ctx == NULL)) {
@@ -326,6 +338,15 @@ static OutputInitResult OutputFileLogInitSub(SCConfNode *conf, OutputCtx *parent
         }
 
         FileForceHashParseCfg(conf);
+
+        const char *executable = SCConfNodeLookupChildValue(conf, "executable");
+        if (executable != NULL && SCConfValIsFalse(executable)) {
+            output_file_ctx->log_executable = false;
+            SCLogConfig("not logging Windows PE metadata for files");
+        }
+    }
+    if (output_file_ctx->log_executable) {
+        SCFileEnablePeCacheUpdate();
     }
 
     if (conf != NULL && SCConfNodeLookupChild(conf, "xff") != NULL) {
