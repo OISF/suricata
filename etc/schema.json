@@ -1914,6 +1914,42 @@
                     "type": "string",
                     "description": "Human-readable architecture name derived from machine type (e.g., x86, x86-64, ARM, ARMNT, ARM64, or unknown)"
                 },
+                "cert_issuer": {
+                    "type": "string",
+                    "description": "Issuer of the signing certificate embedded in the Authenticode signature, in certificate order",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "cert_serial": {
+                    "type": "string",
+                    "description": "Serial number of the signing certificate, as colon-separated uppercase hex",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "cert_subject": {
+                    "type": "string",
+                    "description": "Subject of the signing certificate embedded in the Authenticode signature, in certificate order",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "cert_thumbprint": {
+                    "type": "string",
+                    "description": "SHA-1 thumbprint of the signing certificate (uppercase hex of the DER certificate)",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
                 "characteristics": {
                     "type": "integer",
                     "description": "COFF characteristics flags (e.g., 0x0002 for EXECUTABLE_IMAGE, 0x2000 for DLL)",
@@ -2215,6 +2251,18 @@
                                 "type": "string"
                             },
                             "arch_name": {
+                                "type": "string"
+                            },
+                            "cert_issuer": {
+                                "type": "string"
+                            },
+                            "cert_serial": {
+                                "type": "string"
+                            },
+                            "cert_subject": {
+                                "type": "string"
+                            },
+                            "cert_thumbprint": {
                                 "type": "string"
                             },
                             "characteristics": {

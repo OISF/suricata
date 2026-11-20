@@ -21,8 +21,8 @@
 //! and output concerns do not mix.
 
 use crate::detect::windows_pe::{
-    file_closed, pe_view, section_name_str, SCDetectPeMetadata, SectionInfo,
-    IMAGE_FILE_MACHINE_ARMNT, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE,
+    file_closed, pe_view, section_name_str, Located, PeCertInfo, PeWant, SCDetectPeMetadata,
+    SectionInfo, IMAGE_FILE_MACHINE_ARMNT, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE,
 };
 use crate::jsonbuilder::{JsonBuilder, JsonError};
 use suricata_sys::sys::File;
@@ -38,7 +38,7 @@ const SECTIONS_LOG_MAX: usize = 96;
 /// Called from [`SCPeLogJsonByFile`] and the unit tests.
 pub(crate) fn pe_log_json_fields(
     meta: &SCDetectPeMetadata, imports: Option<&[String]>, sections: Option<&[SectionInfo]>,
-    export_name: Option<&str>, js: &mut JsonBuilder,
+    export_name: Option<&str>, signature: Option<&[PeCertInfo]>, js: &mut JsonBuilder,
 ) -> Result<(), JsonError> {
     js.open_object("executable")?;
     js.set_string("type", "windows_pe")?;
@@ -167,6 +167,14 @@ pub(crate) fn pe_log_json_fields(
 
     js.set_bool("signed", meta.has_signature)?;
 
+    // Signing-certificate identity (first embedded certificate).
+    if let Some(cert) = signature.and_then(|c| c.first()) {
+        js.set_string("cert_subject", &cert.subject)?;
+        js.set_string("cert_issuer", &cert.issuer)?;
+        js.set_string("cert_serial", &cert.serial)?;
+        js.set_string("cert_thumbprint", &cert.thumbprint)?;
+    }
+
     if let Some(name) = export_name {
         js.set_string("export_name", name)?;
     }
@@ -231,7 +239,7 @@ pub unsafe extern "C" fn SCPeLogJsonByFile(
     }
     // Once the start of the file is gone, no more of it will be seen.
     let closed = file_closed(file) || buf.is_none();
-    let view = match pe_view(file, buf, closed) {
+    let view = match pe_view(file, buf, closed, PeWant::ALL) {
         Some(v) if v.core.meta.valid => v,
         _ => return false,
     };
@@ -240,6 +248,10 @@ pub unsafe extern "C" fn SCPeLogJsonByFile(
         view.core.imports.as_deref(),
         Some(&view.core.sections),
         view.core.export_name.as_deref(),
+        match view.signature {
+            Located::Found(v) => Some(v),
+            _ => None,
+        },
         js,
     )
     .is_ok()

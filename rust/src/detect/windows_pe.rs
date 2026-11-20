@@ -60,8 +60,11 @@
 use crate::detect::uint::{detect_match_uint, detect_parse_uint, DetectUintData};
 #[cfg(test)]
 use crate::jsonbuilder::{JsonBuilder, JsonError};
+use der_parser::asn1_rs::{Any, Class, FromDer};
+use sha1::{Digest, Sha1};
 use std::collections::HashSet;
 use std::ffi::CStr;
+use std::fmt::Write as _;
 use std::os::raw::{c_char, c_int};
 use suricata_sys::sys::{
     DetectEngineCtx, DetectEngineThreadCtx, File, Flow, SCDetectHelperFileKeywordRegister,
@@ -69,6 +72,7 @@ use suricata_sys::sys::{
     SCSigMatchAppendSMToList, SCSigTableFileLiteElmt, SigMatchCtx, Signature,
     SIGMATCH_OPTIONAL_OPT,
 };
+use x509_parser::prelude::X509Certificate;
 
 extern "C" {
     fn SCFilePeCacheGet(file: *const File) -> *mut std::os::raw::c_void;
@@ -88,6 +92,20 @@ pub(crate) enum Located<T> {
     Absent,
     /// Not decidable yet: it lies past the data seen so far.
     Unknown,
+}
+
+impl<T> Located<T> {
+    pub(crate) fn is_unknown(&self) -> bool {
+        matches!(self, Located::Unknown)
+    }
+
+    /// Treat `Unknown` as `Absent` once no more data will arrive.
+    fn settle(self, closed: bool) -> Located<T> {
+        match self {
+            Located::Unknown if closed => Located::Absent,
+            other => other,
+        }
+    }
 }
 
 /// Whether the data seen so far starts with a valid PE header.
@@ -252,6 +270,211 @@ pub(crate) fn parse_pe_cert_table(data: &[u8], pe_offset: usize) -> Option<(usiz
     match data_dir_entry(data, pe_offset, 4) {
         Located::Found((off, size)) if off != 0 && size != 0 => Some((off as usize, size as usize)),
         _ => None,
+    }
+}
+
+// ============================================================================
+// Authenticode signing-certificate parsing
+// ============================================================================
+
+/// Identity fields extracted from one embedded signing certificate.
+///
+/// `serial` is colon-separated uppercase hex of the serial bytes with the
+/// leading ASN.1 sign byte removed, and `thumbprint` is the uppercase hex
+/// SHA-1 of the DER certificate with no separators (the Windows
+/// "thumbprint"). Both differ from the TLS logger, which keeps the sign byte
+/// in the serial and separates the fingerprint with colons.
+/// `subject`/`issuer` are the names as x509-parser prints them, in
+/// certificate order.
+#[derive(Debug, Clone)]
+pub(crate) struct PeCertInfo {
+    pub(crate) subject: String,
+    pub(crate) issuer: String,
+    pub(crate) serial: String,
+    pub(crate) thumbprint: String,
+}
+
+fn cert_info_from_x509(cert: &X509Certificate, der: &[u8]) -> PeCertInfo {
+    // Strip the leading ASN.1 sign byte so the serial matches the display form
+    // used by openssl, Windows, and threat-intel feeds (a leading 0x00 is only
+    // present to keep the DER INTEGER positive).
+    let mut raw = cert.raw_serial();
+    while raw.len() > 1 && raw[0] == 0 {
+        raw = &raw[1..];
+    }
+    let serial = raw
+        .iter()
+        .map(|b| format!("{:02X}", b))
+        .collect::<Vec<_>>()
+        .join(":");
+    let mut thumbprint = String::new();
+    for b in Sha1::digest(der).iter() {
+        let _ = write!(thumbprint, "{:02X}", b);
+    }
+    PeCertInfo {
+        subject: cert.subject().to_string(),
+        issuer: cert.issuer().to_string(),
+        serial,
+        thumbprint,
+    }
+}
+
+/// Extract the embedded X.509 certificates from a PKCS#7 SignedData blob.
+///
+/// Authenticode wraps a PKCS#7 `SignedData` whose `certificates [0] IMPLICIT
+/// SET OF Certificate` field carries the signing cert (and usually its chain).
+/// x509-parser 0.16 has no PKCS#7 helper, so `der-parser` walks the ASN.1
+/// to reach that SET, and each concatenated `Certificate` is parsed with
+/// `X509Certificate::from_der`.  Structure:
+///
+/// ```text
+/// ContentInfo ::= SEQUENCE { contentType OID, content [0] EXPLICIT SignedData }
+/// SignedData  ::= SEQUENCE { version, digestAlgorithms SET, encapContentInfo,
+///                            certificates [0] IMPLICIT SET OPTIONAL, ... }
+/// ```
+///
+/// The certificates borrow `p7`, so it must outlive the returned `X509Certificate`
+/// values; each is converted into an owned [`PeCertInfo`] before returning.
+pub(crate) fn parse_pkcs7_certs(p7: &[u8]) -> Vec<PeCertInfo> {
+    let mut out = Vec::new();
+
+    // ContentInfo SEQUENCE.
+    let ci = match Any::from_der(p7) {
+        Ok((_, a)) if a.header.tag().0 == 16 => a,
+        _ => return out,
+    };
+    // contentType OID, then content [0] EXPLICIT.
+    let (rem, _oid) = match Any::from_der(ci.data) {
+        Ok(v) => v,
+        Err(_) => return out,
+    };
+    let c0 = match Any::from_der(rem) {
+        Ok((_, a)) if a.header.class() == Class::ContextSpecific && a.header.tag().0 == 0 => a,
+        _ => return out,
+    };
+    // Inside [0] EXPLICIT is the SignedData SEQUENCE.
+    let sd = match Any::from_der(c0.data) {
+        Ok((_, a)) if a.header.tag().0 == 16 => a,
+        _ => return out,
+    };
+    // Walk SignedData fields, capturing the [0] IMPLICIT certificates SET and the
+    // signerInfos SET (the trailing universal SET; digestAlgorithms is an earlier
+    // SET, so keeping the last one selects signerInfos).
+    let mut rem = sd.data;
+    let mut cert_bytes: Option<&[u8]> = None;
+    let mut signer_infos: Option<&[u8]> = None;
+    while let Ok((next, elem)) = Any::from_der(rem) {
+        if elem.header.class() == Class::ContextSpecific && elem.header.tag().0 == 0 {
+            cert_bytes = Some(elem.data);
+        } else if elem.header.class() == Class::Universal && elem.header.tag().0 == 17 {
+            signer_infos = Some(elem.data);
+        }
+        if next.len() >= rem.len() {
+            break; // no forward progress; bail
+        }
+        rem = next;
+    }
+    let mut certs = match cert_bytes {
+        Some(b) => b,
+        None => return out,
+    };
+
+    // The signer's issuerAndSerialNumber identifies the leaf certificate.
+    let signer_serial = signer_infos.and_then(parse_signer_serial);
+    let mut signer_idx: Option<usize> = None;
+
+    // The SET content is concatenated Certificate SEQUENCEs.
+    let mut guard = 0;
+    while !certs.is_empty() && guard < 64 {
+        guard += 1;
+        let before = certs.len();
+        match X509Certificate::from_der(certs) {
+            Ok((rest, cert)) => {
+                let der = &certs[..before - rest.len()];
+                if signer_idx.is_none() {
+                    if let Some(ref s) = signer_serial {
+                        if cert.raw_serial() == s.as_slice() {
+                            signer_idx = Some(out.len());
+                        }
+                    }
+                }
+                out.push(cert_info_from_x509(&cert, der));
+                certs = rest;
+            }
+            Err(_) => break,
+        }
+    }
+
+    // Put the signer (leaf) certificate first so logging reports the actual
+    // signer rather than an arbitrary chain/root certificate.
+    if let Some(i) = signer_idx {
+        if i != 0 {
+            out.swap(0, i);
+        }
+    }
+    out
+}
+
+/// Extract the signer's certificate serial number from a PKCS#7 `signerInfos`
+/// SET, via the first `SignerInfo`'s `issuerAndSerialNumber`.
+///
+/// ```text
+/// SignerInfo ::= SEQUENCE { version, sid SignerIdentifier, ... }
+/// SignerIdentifier ::= CHOICE { issuerAndSerialNumber IssuerAndSerialNumber,
+///                               subjectKeyIdentifier [0] ... }
+/// IssuerAndSerialNumber ::= SEQUENCE { issuer Name, serialNumber INTEGER }
+/// ```
+///
+/// Returns the raw serial INTEGER bytes (comparable to `X509Certificate::raw_serial`),
+/// or `None` for the `subjectKeyIdentifier` choice or on any parse error.
+fn parse_signer_serial(signer_infos: &[u8]) -> Option<Vec<u8>> {
+    // First SignerInfo (SEQUENCE).
+    let (_, si) = Any::from_der(signer_infos).ok()?;
+    if si.header.tag().0 != 16 {
+        return None;
+    }
+    // version INTEGER, then sid.
+    let (rem, _ver) = Any::from_der(si.data).ok()?;
+    let (_, sid) = Any::from_der(rem).ok()?;
+    // issuerAndSerialNumber is a universal SEQUENCE; the SKI choice is [0] context.
+    if sid.header.class() != Class::Universal || sid.header.tag().0 != 16 {
+        return None;
+    }
+    // issuer Name, then serialNumber INTEGER.
+    let (rem2, _issuer) = Any::from_der(sid.data).ok()?;
+    let (_, serial) = Any::from_der(rem2).ok()?;
+    if serial.header.tag().0 != 2 {
+        return None;
+    }
+    Some(serial.data.to_vec())
+}
+
+/// Locate and parse the Authenticode signing certificates of a PE.
+///
+/// Returns `Absent` when the file is unsigned or the table cannot be parsed,
+/// and `Unknown` while the certificate bytes are not all in `data` yet.
+pub(crate) fn extract_pe_signature(data: &[u8], pe_offset: usize) -> Located<Vec<PeCertInfo>> {
+    let (cert_off, cert_size) = match data_dir_entry(data, pe_offset, 4) {
+        Located::Found((off, size)) if off != 0 && size != 0 => (off as usize, size as usize),
+        Located::Unknown => return Located::Unknown,
+        _ => return Located::Absent,
+    };
+    // WIN_CERTIFICATE: dwLength(4) + wRevision(2) + wCertificateType(2) + PKCS#7 DER.
+    if cert_size < 8 {
+        return Located::Absent;
+    }
+    let end = match cert_off.checked_add(cert_size) {
+        Some(end) => end,
+        None => return Located::Absent,
+    };
+    if end > data.len() {
+        return Located::Unknown;
+    }
+    let certs = parse_pkcs7_certs(&data[cert_off + 8..end]);
+    if certs.is_empty() {
+        Located::Absent
+    } else {
+        Located::Found(certs)
     }
 }
 
@@ -614,9 +837,15 @@ pub struct DetectWindowsPEData {
     section_wx: bool,
     /// Bare flag: require the PE to be Authenticode-signed (non-empty cert table).
     signature: bool,
+    /// Signing-certificate identity filters (matched against any embedded cert).
+    cert_thumbprint: Option<String>,
+    cert_serial: Option<String>,
+    cert_subject: Option<String>,
+    cert_issuer: Option<String>,
     has_filters: bool,
     /// True when the rule uses options beyond the COFF and optional header
-    /// fields: the section, import and export tables.
+    /// fields: the section, import and export tables or the certificate
+    /// table.
     needs_deep_parse: bool,
 }
 
@@ -641,6 +870,10 @@ impl Default for DetectWindowsPEData {
             export_name: None,
             section_wx: false,
             signature: false,
+            cert_thumbprint: None,
+            cert_serial: None,
+            cert_subject: None,
+            cert_issuer: None,
             has_filters: false,
             needs_deep_parse: false,
         }
@@ -702,6 +935,36 @@ macro_rules! parse_uint_field {
     }};
 }
 
+/// Normalize a hex identifier (thumbprint/serial) to uppercase with all
+/// non-alphanumeric separators (colons, spaces) removed, so a rule value
+/// pasted in any common form compares equal to the parsed certificate value.
+fn normalize_hex(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+/// Drop a `0X` prefix from a normalized hex string.
+fn strip_hex_prefix(h: String) -> String {
+    match h.strip_prefix("0X") {
+        Some(rest) => rest.to_string(),
+        None => h,
+    }
+}
+
+/// Normalize a certificate serial for comparison: separators and a `0x`
+/// prefix removed, uppercase, and leading `00` bytes dropped. DER adds a
+/// `00` byte to keep a serial with its high bit set positive; the TLS logger
+/// keeps that byte, while the PE certificate parser removes it.
+fn normalize_serial(s: &str) -> String {
+    let mut h = strip_hex_prefix(normalize_hex(s));
+    while h.len() > 2 && h.starts_with("00") {
+        h.drain(..2);
+    }
+    h
+}
+
 fn process_executable_option(data: &mut DetectWindowsPEData, key: &str, val: &str) -> Option<()> {
     match key {
         "arch" => {
@@ -744,6 +1007,18 @@ fn process_executable_option(data: &mut DetectWindowsPEData, key: &str, val: &st
         }
         "signature" => {
             data.signature = true;
+        }
+        "cert_thumbprint" => {
+            data.cert_thumbprint = Some(strip_hex_prefix(normalize_hex(val)));
+        }
+        "cert_serial" => {
+            data.cert_serial = Some(normalize_serial(val));
+        }
+        "cert_subject" => {
+            data.cert_subject = Some(val.trim().trim_matches('"').to_lowercase());
+        }
+        "cert_issuer" => {
+            data.cert_issuer = Some(val.trim().trim_matches('"').to_lowercase());
         }
         _ => return None,
     }
@@ -838,14 +1113,22 @@ fn parse_executable_options(input: &str) -> Option<DetectWindowsPEData> {
         || data.section_name.is_some()
         || data.export_name.is_some()
         || data.section_wx
-        || data.signature;
+        || data.signature
+        || data.cert_thumbprint.is_some()
+        || data.cert_serial.is_some()
+        || data.cert_subject.is_some()
+        || data.cert_issuer.is_some();
 
     data.needs_deep_parse = data.import_dlls.is_some()
         || !data.num_imports.is_null()
         || !data.num_exports.is_null()
         || data.export_name.is_some()
         || data.section_name.is_some()
-        || data.section_wx;
+        || data.section_wx
+        || data.cert_thumbprint.is_some()
+        || data.cert_serial.is_some()
+        || data.cert_subject.is_some()
+        || data.cert_issuer.is_some();
 
     Some(data)
 }
@@ -962,11 +1245,26 @@ impl Seen {
 pub(crate) struct PeFileCache {
     core: Option<PeCore>,
     core_seen: Seen,
+    signature: Option<Located<Vec<PeCertInfo>>>,
+    signature_seen: Seen,
 }
 
-/// A shared view of one file's cache.
+/// Which entries besides the headers and tables a caller needs.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PeWant {
+    pub(crate) signature: bool,
+}
+
+impl PeWant {
+    pub(crate) const ALL: PeWant = PeWant { signature: true };
+}
+
+/// A shared view of one file's cache. An entry the caller did not ask for,
+/// or that is not decided yet, is `Unknown` (`Absent` once the file is
+/// closed).
 pub(crate) struct PeView<'a> {
     pub(crate) core: &'a PeCore,
+    pub(crate) signature: Located<&'a [PeCertInfo]>,
 }
 
 /// Parse the headers and tables. `None` while `data` is too short to tell
@@ -1018,16 +1316,32 @@ fn parse_core(data: &[u8], closed: bool) -> Option<(PeCore, bool)> {
     ))
 }
 
+/// Re-parse one cached entry when it is missing or more data can change it.
+fn refresh<T>(
+    entry: &mut Option<Located<T>>, seen: &mut Seen, len: usize, closed: bool,
+    parse: impl FnOnce() -> Located<T>,
+) {
+    if entry.is_none() || seen.stale(len, closed) {
+        let found = parse().settle(closed);
+        *seen = Seen {
+            len,
+            done: !found.is_unknown(),
+        };
+        *entry = Some(found);
+    }
+}
+
 impl PeFileCache {
     /// Parse every entry again from `data`, whatever was parsed before.
-    fn refresh(&mut self, data: &[u8], closed: bool) {
+    fn refresh(&mut self, data: &[u8], closed: bool, want: PeWant) {
         self.core_seen.len = 0;
-        self.update(data, closed);
+        self.signature_seen.len = 0;
+        self.update(data, closed, want);
     }
 
-    /// Parse `data` (the file's buffer from offset 0) into the cache, where
-    /// it can add to it.
-    fn update(&mut self, data: &[u8], closed: bool) {
+    /// Parse `data` (the file's buffer from offset 0) into the entries
+    /// `want` names, where it can add to them.
+    fn update(&mut self, data: &[u8], closed: bool, want: PeWant) {
         if self.core.is_none() || self.core_seen.stale(data.len(), closed) {
             if let Some((core, done)) = parse_core(data, closed) {
                 self.core = Some(core);
@@ -1035,6 +1349,26 @@ impl PeFileCache {
                     len: data.len(),
                     done,
                 };
+            }
+        }
+        let PeFileCache {
+            core,
+            signature,
+            signature_seen,
+            ..
+        } = self;
+        let core = match core {
+            Some(c) if c.meta.valid => c,
+            _ => return,
+        };
+        let pe_offset = core.meta.pe_offset as usize;
+        if want.signature {
+            if core.meta.has_signature {
+                refresh(signature, signature_seen, data.len(), closed, || {
+                    extract_pe_signature(data, pe_offset)
+                });
+            } else {
+                *signature = Some(Located::Absent);
             }
         }
     }
@@ -1069,6 +1403,15 @@ pub(crate) unsafe fn file_closed(file: *const File) -> bool {
     SCFileIsClosed(file)
 }
 
+fn view_of<T>(entry: &Option<Located<Vec<T>>>, closed: bool) -> Located<&[T]> {
+    match entry {
+        Some(Located::Found(v)) => Located::Found(v.as_slice()),
+        Some(Located::Absent) => Located::Absent,
+        _ if closed => Located::Absent,
+        _ => Located::Unknown,
+    }
+}
+
 /// Update the file's cache from `data` (its buffer from offset 0, when still
 /// available) and return a view of it. `None` while too little data has been
 /// seen to tell whether this is a PE. Without `data`, only an existing cache
@@ -1077,15 +1420,16 @@ pub(crate) unsafe fn file_closed(file: *const File) -> bool {
 /// All updates happen through one borrow of the cache before the shared
 /// view is taken, so the view's references stay valid.
 pub(crate) unsafe fn pe_view<'a>(
-    file: *const File, data: Option<&[u8]>, closed: bool,
+    file: *const File, data: Option<&[u8]>, closed: bool, want: PeWant,
 ) -> Option<PeView<'a>> {
     let cache = pe_cache(file, data.is_some())?;
     if let Some(d) = data {
-        cache.update(d, closed);
+        cache.update(d, closed, want);
     }
     let cache: &'a PeFileCache = cache;
     Some(PeView {
         core: cache.core.as_ref()?,
+        signature: view_of(&cache.signature, closed),
     })
 }
 
@@ -1141,16 +1485,52 @@ pub unsafe extern "C" fn SCFilePeCacheUpdate(file: *mut File, allow_hold: bool) 
         return false;
     }
     let closed = file_closed(file);
-    let _ = pe_view(file, Some(buf), closed);
+    let _ = pe_view(file, Some(buf), closed, PeWant::ALL);
     let cache = match pe_cache(file, false) {
         Some(c) => c,
         None => return false,
     };
     let hold = allow_hold && buf.len() < PE_HOLD_MAX && pe_hold(cache, buf.len());
     if !hold {
-        cache.refresh(buf, closed);
+        cache.refresh(buf, closed, PeWant::ALL);
     }
     hold
+}
+
+/// Check the certificate-identity filters against the embedded certificates.
+///
+/// Thumbprint and serial are matched exactly (after normalizing separators);
+/// subject and issuer are case-insensitive substring matches.  A filter is
+/// satisfied when *any* embedded certificate matches, so tracking a known-bad
+/// cert works whether it is the signer or elsewhere in the embedded chain.
+fn signature_matches(certs: &[PeCertInfo], ctx: &DetectWindowsPEData) -> bool {
+    if let Some(ref tp) = ctx.cert_thumbprint {
+        if !certs.iter().any(|c| &c.thumbprint == tp) {
+            return false;
+        }
+    }
+    if let Some(ref sn) = ctx.cert_serial {
+        if !certs.iter().any(|c| normalize_serial(&c.serial) == *sn) {
+            return false;
+        }
+    }
+    if let Some(ref sub) = ctx.cert_subject {
+        if !certs
+            .iter()
+            .any(|c| c.subject.to_lowercase().contains(sub.as_str()))
+        {
+            return false;
+        }
+    }
+    if let Some(ref iss) = ctx.cert_issuer {
+        if !certs
+            .iter()
+            .any(|c| c.issuer.to_lowercase().contains(iss.as_str()))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 // SCPeLogJsonByFile lives in windows_pe_logger.rs.
@@ -1340,7 +1720,7 @@ pub(crate) const FILE_MATCH_NEED_MORE: i32 = -1;
 /// Match a rule against a file's data from offset 0.
 ///
 /// Header filters are decided as soon as the headers are in the data. The
-/// tables are parsed once per file, kept
+/// tables and certificates are parsed once per file, kept
 /// on the `File`, and parsed again only when more data can change them.
 /// While the file is open and a filter's data has not arrived, the result is
 /// [`FILE_MATCH_NEED_MORE`]; once the file is closed it is 0.
@@ -1385,7 +1765,13 @@ unsafe fn file_match(
         }
     }
 
-    let view = match pe_view(file, data, closed) {
+    let want = PeWant {
+        signature: ctx.cert_thumbprint.is_some()
+            || ctx.cert_serial.is_some()
+            || ctx.cert_subject.is_some()
+            || ctx.cert_issuer.is_some(),
+    };
+    let view = match pe_view(file, data, closed, want) {
         Some(v) => v,
         None => return need_more,
     };
@@ -1396,7 +1782,17 @@ unsafe fn file_match(
         return 1;
     }
 
-    let v = pe_match_tables(&view, ctx);
+    let mut v = pe_match_tables(&view, ctx);
+    if v != Verdict::NoMatch && want.signature {
+        v = and_verdict(
+            v,
+            match view.signature {
+                Located::Found(certs) => verdict(signature_matches(certs, ctx)),
+                Located::Absent => Verdict::NoMatch,
+                Located::Unknown => Verdict::Undecided,
+            },
+        );
+    }
     match v {
         Verdict::Match => 1,
         Verdict::NoMatch => 0,
@@ -1476,8 +1872,7 @@ pub unsafe extern "C" fn SCDetectWindowsPERegister() {
 
     let kw = SCSigTableFileLiteElmt {
         name: b"exec.windows\0".as_ptr() as *const c_char,
-        desc: b"match Windows PE files on header fields, imports, exports, sections and signature\0"
-            .as_ptr() as *const c_char,
+        desc: b"match Windows PE files on header fields, imports, exports, sections and signing certificate\0".as_ptr() as *const c_char,
         url: b"/rules/file-keywords.html#exec-windows\0".as_ptr() as *const c_char,
         FileMatch: Some(windows_pe_file_match),
         Setup: Some(windows_pe_setup),
@@ -1516,6 +1911,7 @@ mod tests {
             imports.as_deref(),
             Some(&sections),
             export_name.as_deref(),
+            None,
             js,
         )
     }
@@ -1891,10 +2287,10 @@ mod tests {
         let buf = build_pe_with_imports(&["KERNEL32.dll"]);
         // The import table starts at 0x200; the section ends at 0x2200.
         let mut cache = PeFileCache::default();
-        cache.update(&buf[..0x200], false);
+        cache.update(&buf[..0x200], false, PeWant::default());
         assert!(pe_hold(&cache, 0x200));
         assert!(!pe_hold(&cache, 0x2200));
-        cache.refresh(&buf, false);
+        cache.refresh(&buf, false, PeWant::default());
         assert!(!pe_hold(&cache, buf.len()));
 
         // A huge last section with an unmapped import table: the table is
@@ -1905,7 +2301,7 @@ mod tests {
         let import_dd = 0x58 + 0x60 + 8;
         bad[import_dd..import_dd + 4].copy_from_slice(&0x9000u32.to_le_bytes());
         let mut cache = PeFileCache::default();
-        cache.update(&bad[..0x200], false);
+        cache.update(&bad[..0x200], false, PeWant::default());
         assert!(!pe_hold(&cache, 0x200));
     }
 
@@ -2960,18 +3356,25 @@ mod tests {
     }
 
     fn test_view(core: &PeCore) -> PeView<'_> {
-        PeView { core }
+        PeView {
+            core,
+            signature: Located::Absent,
+        }
     }
 
     #[test]
     fn test_parse_options_quotes_and_repeats() {
         // A comma inside a quoted value stays in the value.
-        let d = parse_executable_options(r#"section_name ".a,b", arch x86"#).unwrap();
-        assert_eq!(d.section_name.as_deref(), Some(r#"".a,b""#));
+        let d =
+            parse_executable_options(r#"cert_subject "CN=Acme, O=Acme Corp", arch x86"#).unwrap();
+        assert_eq!(d.cert_subject.as_deref(), Some("cn=acme, o=acme corp"));
         assert_eq!(d.architecture, 0x014C);
         assert!(d.import_dlls.is_none());
+        let d = parse_executable_options(r#"cert_subject "Acme, Inc.""#).unwrap();
+        assert_eq!(d.cert_subject.as_deref(), Some("acme, inc."));
+        assert!(d.import_dlls.is_none());
         // Unclosed quote.
-        assert!(parse_executable_options(r#"section_name ".a, arch x86"#).is_none());
+        assert!(parse_executable_options(r#"cert_subject "Acme, arch x86"#).is_none());
         // A token that is not an option, flag or DLL name.
         assert!(parse_executable_options("size >1000, <5000").is_none());
         assert!(parse_executable_options("size >1000, bogus").is_none());
@@ -2991,6 +3394,28 @@ mod tests {
                 ][..]
             )
         );
+    }
+
+    #[test]
+    fn test_normalize_serial_and_thumbprint() {
+        assert_eq!(normalize_serial("00:8F:AB:01"), "8FAB01");
+        assert_eq!(normalize_serial("8f:ab:01"), "8FAB01");
+        assert_eq!(normalize_serial("0x008FAB01"), "8FAB01");
+        assert_eq!(normalize_serial("00"), "00");
+        assert_eq!(normalize_serial("00:00"), "00");
+        let d = parse_executable_options("cert_serial 00:0A:1B, cert_thumbprint 0x29d4").unwrap();
+        assert_eq!(d.cert_serial.as_deref(), Some("0A1B"));
+        assert_eq!(d.cert_thumbprint.as_deref(), Some("29D4"));
+        let cert = PeCertInfo {
+            subject: String::new(),
+            issuer: String::new(),
+            serial: "8F:AB:01".to_string(),
+            thumbprint: String::new(),
+        };
+        let d = parse_executable_options("cert_serial 00:8F:AB:01").unwrap();
+        assert!(signature_matches(std::slice::from_ref(&cert), &d));
+        let d = parse_executable_options("cert_serial 8F:AB:02").unwrap();
+        assert!(!signature_matches(std::slice::from_ref(&cert), &d));
     }
 
     #[test]
@@ -3120,6 +3545,28 @@ mod tests {
     }
 
     #[test]
+    fn test_extract_pe_signature_past_data() {
+        let mut buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        let cert = 0x58 + 0x60 + 4 * 8;
+        let len = buf.len() as u32;
+        buf[cert..cert + 4].copy_from_slice(&len.to_le_bytes());
+        buf[cert + 4..cert + 8].copy_from_slice(&64u32.to_le_bytes());
+        // Certificate table starts at the end of the data seen so far.
+        assert!(extract_pe_signature(&buf, 0x40).is_unknown());
+        // Extreme offset and size: no panic, and absent once the file is closed.
+        buf[cert..cert + 4].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        buf[cert + 4..cert + 8].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        assert!(matches!(
+            extract_pe_signature(&buf, 0x40).settle(true),
+            Located::Absent
+        ));
+        // A table shorter than the WIN_CERTIFICATE header is not a signature.
+        buf[cert..cert + 4].copy_from_slice(&0x100u32.to_le_bytes());
+        buf[cert + 4..cert + 8].copy_from_slice(&4u32.to_le_bytes());
+        assert!(matches!(extract_pe_signature(&buf, 0x40), Located::Absent));
+    }
+
+    #[test]
     fn test_rva_to_offset_virtual_size_zero() {
         let mut name = [0u8; 8];
         name[..6].copy_from_slice(b".idata");
@@ -3146,13 +3593,15 @@ mod tests {
         let buf = build_pe_with_imports(&["KERNEL32.dll"]);
         let mut cache = PeFileCache::default();
         // Import table cut short: the core waits for more data.
-        cache.update(&buf[..0x200 + 10], false);
+        cache.update(&buf[..0x200 + 10], false, PeWant::ALL);
         assert!(cache.core.as_ref().unwrap().meta.valid);
         assert!(!cache.core_seen.done);
         // The tables are decided, so the core is not parsed again.
-        cache.update(&buf, false);
+        cache.update(&buf, false, PeWant::ALL);
         assert!(cache.core_seen.done);
         assert_eq!(cache.core.as_ref().unwrap().meta.num_imports, 1);
+        // Unsigned: the signature is settled without parsing.
+        assert!(matches!(cache.signature, Some(Located::Absent)));
     }
 
     #[test]
