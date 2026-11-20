@@ -234,9 +234,28 @@ pub(crate) fn parse_pe_metadata(data: &[u8]) -> Option<SCDetectPeMetadata> {
         num_imports: 0,
         num_exports: 0,
         has_wx_section: false,
+        has_signature: parse_pe_cert_table(data, pe_offset).is_some(),
         imports_unknown: false,
         exports_unknown: false,
     })
+}
+
+/// Locate the Certificate Table (optional-header data directory entry 4).
+///
+/// Unlike every other data directory entry, the Certificate Table's first
+/// dword is a **file offset** (not an RVA) to the `WIN_CERTIFICATE` structure,
+/// and the second dword is its total size.  Because the entry lives in the
+/// optional header near the front of the file, presence is detectable even on
+/// a partial capture (the certificate bytes themselves sit at the file's end).
+///
+/// Returns `Some((file_offset, size))` when a non-empty certificate table is
+/// present, `None` otherwise.
+pub(crate) fn parse_pe_cert_table(data: &[u8], pe_offset: usize) -> Option<(usize, usize)> {
+    // Certificate Table is data directory entry 4.
+    match data_dir_entry(data, pe_offset, 4) {
+        Located::Found((off, size)) if off != 0 && size != 0 => Some((off as usize, size as usize)),
+        _ => None,
+    }
 }
 
 // ============================================================================
@@ -620,6 +639,7 @@ pub(crate) struct SCDetectPeMetadata {
     pub(crate) size_of_headers: u32,
     pub(crate) num_exports: u32,
     pub(crate) has_wx_section: bool,
+    pub(crate) has_signature: bool,
     /// True when the import table was not in the data, so `num_imports`
     /// is not known.
     pub(crate) imports_unknown: bool,
@@ -647,6 +667,7 @@ impl Default for SCDetectPeMetadata {
             size_of_headers: 0,
             num_exports: 0,
             has_wx_section: false,
+            has_signature: false,
             imports_unknown: false,
             exports_unknown: false,
         }
@@ -682,6 +703,8 @@ pub struct DetectWindowsPEData {
     section_name: Option<String>,
     export_name: Option<String>,
     section_wx: bool,
+    /// Bare flag: require the PE to be Authenticode-signed (non-empty cert table).
+    signature: bool,
     has_filters: bool,
     /// True when the rule uses options beyond the COFF and optional header
     /// fields: the section, import and export tables.
@@ -708,6 +731,7 @@ impl Default for DetectWindowsPEData {
             section_name: None,
             export_name: None,
             section_wx: false,
+            signature: false,
             has_filters: false,
             needs_deep_parse: false,
         }
@@ -809,6 +833,9 @@ fn process_executable_option(data: &mut DetectWindowsPEData, key: &str, val: &st
         "section_wx" => {
             data.section_wx = true;
         }
+        "signature" => {
+            data.signature = true;
+        }
         _ => return None,
     }
     Some(())
@@ -840,7 +867,7 @@ fn split_options(input: &str) -> Option<Vec<&str>> {
 /// Parse all options from the exec.windows keyword argument string.
 ///
 /// Handles comma-separated `key value` pairs (standard Suricata style), bare
-/// flag `section_wx` and bare DLL names. A comma inside a
+/// flags (`section_wx`, `signature`) and bare DLL names. A comma inside a
 /// double-quoted value does not end the option. An option other than a
 /// DLL name may appear once.
 ///
@@ -867,7 +894,7 @@ fn parse_executable_options(input: &str) -> Option<DetectWindowsPEData> {
             Some(pos) => (tok[..pos].to_ascii_lowercase(), tok[pos..].trim()),
             None => (tok.to_ascii_lowercase(), ""),
         };
-        if val.is_empty() && key != "section_wx" {
+        if val.is_empty() && key != "section_wx" && key != "signature" {
             // A bare token containing a dot (e.g. "kernel32.dll") is a
             // DLL import name to match in the PE Import Directory Table.
             if !key.contains('.') {
@@ -901,7 +928,8 @@ fn parse_executable_options(input: &str) -> Option<DetectWindowsPEData> {
         || !data.num_exports.is_null()
         || data.section_name.is_some()
         || data.export_name.is_some()
-        || data.section_wx;
+        || data.section_wx
+        || data.signature;
 
     data.needs_deep_parse = data.import_dlls.is_some()
         || !data.num_imports.is_null()
@@ -1281,6 +1309,9 @@ unsafe fn pe_match_headers(meta: &SCDetectPeMetadata, ctx: &DetectWindowsPEData)
     check_uint!(ctx.checksum, meta.checksum);
     check_uint!(ctx.size_of_headers, meta.size_of_headers);
 
+    if ctx.signature && !meta.has_signature {
+        return false;
+    }
     true
 }
 
@@ -1528,8 +1559,8 @@ pub unsafe extern "C" fn SCDetectWindowsPERegister() {
 
     let kw = SCSigTableFileLiteElmt {
         name: b"exec.windows\0".as_ptr() as *const c_char,
-        desc: b"match Windows PE files on header fields, imports, exports and sections\0".as_ptr()
-            as *const c_char,
+        desc: b"match Windows PE files on header fields, imports, exports, sections and signature\0"
+            .as_ptr() as *const c_char,
         url: b"/rules/file-keywords.html#exec-windows\0".as_ptr() as *const c_char,
         FileMatch: Some(windows_pe_file_match),
         Setup: Some(windows_pe_setup),
@@ -3302,6 +3333,8 @@ mod tests {
         buf[cert..cert + 4].copy_from_slice(&0x100u32.to_le_bytes());
         buf[cert + 4..cert + 8].copy_from_slice(&0x40u32.to_le_bytes());
         assert_eq!(data_dir_entry(&buf, 0x40, 4), Located::Absent);
+        assert!(parse_pe_cert_table(&buf, 0x40).is_none());
+        assert!(!parse_pe_metadata(&buf).unwrap().has_signature);
         // The same entry is read once NumberOfRvaAndSizes covers it...
         buf[opt + 0x5C..opt + 0x60].copy_from_slice(&16u32.to_le_bytes());
         assert_eq!(data_dir_entry(&buf, 0x40, 4), Located::Found((0x100, 0x40)));
