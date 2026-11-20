@@ -1427,6 +1427,7 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
     uint32_t inspect_flags = stored_flags ? *stored_flags : 0;
     int total_matches = 0;
     uint16_t file_no_match = 0;
+    bool file_need_more = false;
     bool mpm_before_progress = false;   // is mpm engine before progress?
     bool mpm_in_progress = false;       // is mpm engine in a buffer we will revisit?
     bool other_dir_pending = false;     // engine of the other direction left to inspect?
@@ -1611,6 +1612,8 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
                 inspect_flags |= DE_STATE_FLAG_SIG_CANT_MATCH | DE_STATE_FLAG_FILE_INSPECT;
                 file_no_match = 1;
                 break;
+            } else if (match == DETECT_ENGINE_INSPECT_SIG_NO_MATCH_MORE_DATA) {
+                file_need_more = true;
             }
             /* implied DETECT_ENGINE_INSPECT_SIG_NO_MATCH */
             if (engine->mpm && mpm_before_progress) {
@@ -1697,6 +1700,13 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
                         inspect_flags, flow_flags, file_no_match);
                 DetectRunTxKeepByteVars(det_ctx, tx, s, direction);
             }
+        } else if (file_need_more) {
+            /* a file keyword needs more data: keep the sig, as neither the
+             * mpm nor a prefilter may add it again. */
+            TRACE_SID_TXS(s->id, tx, "file needs more data: storing state");
+            DetectRunStoreStateTx(scratch->sgh, f, tx->tx_ptr, tx->tx_id, s, inspect_flags,
+                    flow_flags, file_no_match);
+            DetectRunTxKeepByteVars(det_ctx, tx, s, direction);
         } else if ((inspect_flags & DE_STATE_FLAG_FULL_INSPECT) == 0 && mpm_in_progress &&
                    !(other_dir_pending && total_matches)) {
             TRACE_SID_TXS(s->id, tx, "no need to store no-match sig, "
@@ -1716,6 +1726,13 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
     }
     if (full_match) {
         return 1;
+    } else if (file_need_more &&
+               (s->flags & (SIG_FLAG_FIREWALL | SIG_FLAG_FW_HOOK_LTE)) == SIG_FLAG_FIREWALL) {
+        /* only a firewall rule for a range of hooks ('<') accepts packets
+         * before it matches. Any other one is no match until the file
+         * decides, so the default policy of its hook applies and the threat
+         * detection rules run. */
+        return -1;
         /* can't be a partial match if we're at the end state */
     } else if ((inspect_flags & DE_STATE_FLAG_SIG_CANT_MATCH) == 0 &&
                tx->tx_progress < tx->tx_end_state) {
