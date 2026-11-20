@@ -482,6 +482,159 @@ pub(crate) fn extract_pe_signature(data: &[u8], pe_offset: usize) -> Located<Vec
 }
 
 // ============================================================================
+// VERSIONINFO resource parsing (file_version)
+// ============================================================================
+
+/// Find a child entry in an `IMAGE_RESOURCE_DIRECTORY` at `dir_off`.
+///
+/// When `want_id` is set, returns the ID entry matching it; otherwise the first
+/// entry.  Returns `(child_offset_relative_to_resource_base, is_subdirectory)`,
+/// or `Unknown` when the directory runs past the data.
+fn resource_dir_find(data: &[u8], dir_off: usize, want_id: Option<u16>) -> Located<(u32, bool)> {
+    // IMAGE_RESOURCE_DIRECTORY: 12-byte header, then NamedEntries/IdEntries counts.
+    // Offsets come from the file: saturate so a 32-bit build reads past the
+    // data instead of wrapping.
+    let (named, ids) = match (
+        read_u16(data, dir_off.saturating_add(12)),
+        read_u16(data, dir_off.saturating_add(14)),
+    ) {
+        (Some(n), Some(i)) => (n, i),
+        _ => return Located::Unknown,
+    };
+    let total = (named as usize + ids as usize).min(1024);
+    let entries = dir_off.saturating_add(16);
+    for i in 0..total {
+        let e = entries.saturating_add(i * 8);
+        let (name, offset) = match (read_u32(data, e), read_u32(data, e.saturating_add(4))) {
+            (Some(n), Some(o)) => (n, o),
+            _ => return Located::Unknown,
+        };
+        let is_subdir = offset & 0x8000_0000 != 0;
+        let child = offset & 0x7fff_ffff;
+        match want_id {
+            // ID entries have the high bit of `name` clear (named entries set it).
+            Some(id) => {
+                if name & 0x8000_0000 == 0 && (name as u16) == id {
+                    return Located::Found((child, is_subdir));
+                }
+            }
+            None => return Located::Found((child, is_subdir)),
+        }
+    }
+    Located::Absent
+}
+
+/// Locate the `VS_VERSIONINFO` blob in the resource directory.
+///
+/// Walks data directory entry 2 (resources) down `RT_VERSION` (16) → name →
+/// language to the leaf `IMAGE_RESOURCE_DATA_ENTRY`, and returns the file
+/// `(start, end)` of the `VS_VERSIONINFO` structure. `Unknown` while part of
+/// that walk or the blob itself is past the data; `sections_complete` tells
+/// whether an RVA no section maps means "absent" or "section table not seen".
+fn locate_version_resource(
+    data: &[u8], pe_offset: usize, sections: &[SectionInfo], sections_complete: bool,
+) -> Located<(usize, usize)> {
+    let headers = pe_size_of_headers(data, pe_offset);
+    let unmapped = || {
+        if sections_complete {
+            Located::Absent
+        } else {
+            Located::Unknown
+        }
+    };
+    // Resource Table is data directory entry 2 (an RVA).
+    let res_rva = match data_dir_entry(data, pe_offset, 2) {
+        Located::Found((rva, _)) if rva != 0 => rva,
+        Located::Unknown => return Located::Unknown,
+        _ => return Located::Absent,
+    };
+    let res_base = match rva_to_file_offset(res_rva, sections, headers) {
+        Some(o) => o,
+        None => return unmapped(),
+    };
+
+    // Level 1 (type) → RT_VERSION, Level 2 (name), Level 3 (language) → leaf.
+    let (l2, s1) = match resource_dir_find(data, res_base, Some(16)) {
+        Located::Found(v) => v,
+        Located::Absent => return Located::Absent,
+        Located::Unknown => return Located::Unknown,
+    };
+    if !s1 {
+        return Located::Absent;
+    }
+    let (l3, s2) = match resource_dir_find(data, res_base.saturating_add(l2 as usize), None) {
+        Located::Found(v) => v,
+        Located::Absent => return Located::Absent,
+        Located::Unknown => return Located::Unknown,
+    };
+    if !s2 {
+        return Located::Absent;
+    }
+    let (leaf, s3) = match resource_dir_find(data, res_base.saturating_add(l3 as usize), None) {
+        Located::Found(v) => v,
+        Located::Absent => return Located::Absent,
+        Located::Unknown => return Located::Unknown,
+    };
+    if s3 {
+        return Located::Absent; // expected a data-entry leaf, not another directory
+    }
+    // IMAGE_RESOURCE_DATA_ENTRY: OffsetToData (RVA), Size, CodePage, Reserved.
+    let leaf_off = res_base.saturating_add(leaf as usize);
+    let (data_rva, size) = match (
+        read_u32(data, leaf_off),
+        read_u32(data, leaf_off.saturating_add(4)),
+    ) {
+        (Some(r), Some(s)) => (r, s as usize),
+        _ => return Located::Unknown,
+    };
+    let vi_off = match rva_to_file_offset(data_rva, sections, headers) {
+        Some(o) => o,
+        None => return unmapped(),
+    };
+    let end = vi_off.saturating_add(size);
+    if size == 0 {
+        return Located::Absent;
+    }
+    if end > data.len() {
+        return Located::Unknown;
+    }
+    Located::Found((vi_off, end))
+}
+
+/// Parse the FileVersion from the PE's VERSIONINFO resource, packed into a u64
+/// (major<<48 | minor<<32 | build<<16 | revision).
+///
+/// Finds the `VS_VERSIONINFO` blob with [`locate_version_resource`], scans it
+/// for the `VS_FIXEDFILEINFO` signature `0xFEEF04BD` and reads
+/// `dwFileVersionMS/LS`. The `.rsrc` section typically sits near the end of the
+/// file, so this returns `Unknown` on a partially reassembled buffer.
+pub(crate) fn parse_pe_file_version(
+    data: &[u8], pe_offset: usize, sections: &[SectionInfo], sections_complete: bool,
+) -> Located<u64> {
+    let (vi_off, end) = match locate_version_resource(data, pe_offset, sections, sections_complete)
+    {
+        Located::Found(v) => v,
+        Located::Absent => return Located::Absent,
+        Located::Unknown => return Located::Unknown,
+    };
+    // Scan the VS_VERSIONINFO blob for the VS_FIXEDFILEINFO signature.
+    let sig = 0xFEEF_04BDu32.to_le_bytes();
+    let blob = &data[vi_off..end];
+    let pos = match blob.windows(4).position(|w| w == sig) {
+        Some(p) => p,
+        None => return Located::Absent,
+    };
+    // dwFileVersionMS at +8, dwFileVersionLS at +12 from the signature.
+    let fixed = vi_off + pos;
+    match (read_u32(data, fixed + 8), read_u32(data, fixed + 12)) {
+        (Some(ms), Some(ls)) if fixed + 16 <= end => {
+            Located::Found(((ms as u64) << 32) | (ls as u64))
+        }
+        _ => Located::Absent,
+    }
+}
+
+// ============================================================================
 // PE Import Table Parsing
 // ============================================================================
 
@@ -922,6 +1075,8 @@ pub struct DetectWindowsPEData {
     size_of_headers: *mut DetectUintData<u32>,
     num_imports: *mut DetectUintData<u16>,
     num_exports: *mut DetectUintData<u32>,
+    /// Packed FileVersion filter (VERSIONINFO resource); see `parse_version_filter`.
+    file_version: *mut DetectUintData<u64>,
     import_dlls: Option<Vec<String>>,
     section_name: Option<String>,
     export_name: Option<String>,
@@ -935,8 +1090,8 @@ pub struct DetectWindowsPEData {
     cert_issuer: Option<String>,
     has_filters: bool,
     /// True when the rule uses options beyond the COFF and optional header
-    /// fields: the section, import and export tables or the certificate
-    /// table.
+    /// fields: the section, import and export tables, the certificate table
+    /// or the version resource.
     needs_deep_parse: bool,
 }
 
@@ -956,6 +1111,7 @@ impl Default for DetectWindowsPEData {
             size_of_headers: std::ptr::null_mut(),
             num_imports: std::ptr::null_mut(),
             num_exports: std::ptr::null_mut(),
+            file_version: std::ptr::null_mut(),
             import_dlls: None,
             section_name: None,
             export_name: None,
@@ -1007,6 +1163,9 @@ impl Drop for DetectWindowsPEData {
             if !self.num_exports.is_null() {
                 let _ = Box::from_raw(self.num_exports);
             }
+            if !self.file_version.is_null() {
+                let _ = Box::from_raw(self.file_version);
+            }
             // import_dlls, section_name, export_name are Option types and drop automatically
         }
     }
@@ -1056,6 +1215,66 @@ fn normalize_serial(s: &str) -> String {
     h
 }
 
+/// Pack a dotted "major.minor.build.revision" string into the same u64 layout
+/// used for the parsed FileVersion (missing components default to 0).
+fn parse_dotted_version(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut nums = [0u16; 4];
+    for (i, part) in s.split('.').enumerate() {
+        if i >= 4 {
+            return None;
+        }
+        nums[i] = part.trim().parse::<u16>().ok()?;
+    }
+    Some(
+        ((nums[0] as u64) << 48)
+            | ((nums[1] as u64) << 32)
+            | ((nums[2] as u64) << 16)
+            | (nums[3] as u64),
+    )
+}
+
+/// Parse a `file_version` filter value into `DetectUintData<u64>`.
+///
+/// Accepts the standard uint operators/ranges but with dotted version operands,
+/// e.g. `>6.1.0.0`, `<10.0.0.0`, `6.0.0.0-7.0.0.0`, `=6.1.7601.17514`, or a bare
+/// version (equality).  Each dotted operand is packed to its u64 value and the
+/// result reassembled into the canonical decimal form understood by
+/// [`detect_parse_uint`], reusing its operator/range logic.
+fn parse_version_filter(val: &str) -> Option<DetectUintData<u64>> {
+    let v = val.trim();
+    let (op, rest) = if let Some(r) = v.strip_prefix(">=") {
+        (">=", r)
+    } else if let Some(r) = v.strip_prefix("<=") {
+        ("<=", r)
+    } else if let Some(r) = v.strip_prefix("!=") {
+        ("!=", r)
+    } else if let Some(r) = v.strip_prefix('>') {
+        (">", r)
+    } else if let Some(r) = v.strip_prefix('<') {
+        ("<", r)
+    } else if let Some(r) = v.strip_prefix('=') {
+        ("=", r)
+    } else {
+        ("", v)
+    };
+
+    let canon = if op.is_empty() {
+        if let Some((a, b)) = rest.split_once("<>").or_else(|| rest.split_once('-')) {
+            format!("{}-{}", parse_dotted_version(a)?, parse_dotted_version(b)?)
+        } else {
+            format!("{}", parse_dotted_version(rest)?)
+        }
+    } else {
+        format!("{}{}", op, parse_dotted_version(rest)?)
+    };
+
+    detect_parse_uint::<u64>(&canon).ok().map(|(_, ctx)| ctx)
+}
+
 fn process_executable_option(data: &mut DetectWindowsPEData, key: &str, val: &str) -> Option<()> {
     match key {
         "arch" => {
@@ -1079,6 +1298,11 @@ fn process_executable_option(data: &mut DetectWindowsPEData, key: &str, val: &st
         "size_of_headers" => parse_uint_field!(data, size_of_headers, u32, val),
         "num_imports" => parse_uint_field!(data, num_imports, u16, val),
         "num_exports" => parse_uint_field!(data, num_exports, u32, val),
+        "file_version" if !data.file_version.is_null() => return None,
+        "file_version" => match parse_version_filter(val) {
+            Some(ctx) => data.file_version = Box::into_raw(Box::new(ctx)),
+            None => return None,
+        },
         "pe_type" => {
             let v = val.trim().to_ascii_lowercase();
             data.pe_type = match v.as_str() {
@@ -1208,7 +1432,8 @@ fn parse_executable_options(input: &str) -> Option<DetectWindowsPEData> {
         || data.cert_thumbprint.is_some()
         || data.cert_serial.is_some()
         || data.cert_subject.is_some()
-        || data.cert_issuer.is_some();
+        || data.cert_issuer.is_some()
+        || !data.file_version.is_null();
 
     data.needs_deep_parse = data.import_dlls.is_some()
         || !data.num_imports.is_null()
@@ -1219,7 +1444,8 @@ fn parse_executable_options(input: &str) -> Option<DetectWindowsPEData> {
         || data.cert_thumbprint.is_some()
         || data.cert_serial.is_some()
         || data.cert_subject.is_some()
-        || data.cert_issuer.is_some();
+        || data.cert_issuer.is_some()
+        || !data.file_version.is_null();
 
     Some(data)
 }
@@ -1338,16 +1564,22 @@ pub(crate) struct PeFileCache {
     core_seen: Seen,
     signature: Option<Located<Vec<PeCertInfo>>>,
     signature_seen: Seen,
+    file_version: Option<Located<u64>>,
+    file_version_seen: Seen,
 }
 
 /// Which entries besides the headers and tables a caller needs.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PeWant {
     pub(crate) signature: bool,
+    pub(crate) file_version: bool,
 }
 
 impl PeWant {
-    pub(crate) const ALL: PeWant = PeWant { signature: true };
+    pub(crate) const ALL: PeWant = PeWant {
+        signature: true,
+        file_version: true,
+    };
 }
 
 /// A shared view of one file's cache. An entry the caller did not ask for,
@@ -1356,6 +1588,7 @@ impl PeWant {
 pub(crate) struct PeView<'a> {
     pub(crate) core: &'a PeCore,
     pub(crate) signature: Located<&'a [PeCertInfo]>,
+    pub(crate) file_version: Located<u64>,
 }
 
 /// Parse the headers and tables. `None` while `data` is too short to tell
@@ -1427,6 +1660,7 @@ impl PeFileCache {
     fn refresh(&mut self, data: &[u8], closed: bool, want: PeWant) {
         self.core_seen.len = 0;
         self.signature_seen.len = 0;
+        self.file_version_seen.len = 0;
         self.update(data, closed, want);
     }
 
@@ -1446,6 +1680,8 @@ impl PeFileCache {
             core,
             signature,
             signature_seen,
+            file_version,
+            file_version_seen,
             ..
         } = self;
         let core = match core {
@@ -1461,6 +1697,11 @@ impl PeFileCache {
             } else {
                 *signature = Some(Located::Absent);
             }
+        }
+        if want.file_version {
+            refresh(file_version, file_version_seen, data.len(), closed, || {
+                parse_pe_file_version(data, pe_offset, &core.sections, core.sections_complete)
+            });
         }
     }
 }
@@ -1521,6 +1762,12 @@ pub(crate) unsafe fn pe_view<'a>(
     Some(PeView {
         core: cache.core.as_ref()?,
         signature: view_of(&cache.signature, closed),
+        file_version: match cache.file_version {
+            Some(Located::Found(v)) => Located::Found(v),
+            Some(Located::Absent) => Located::Absent,
+            _ if closed => Located::Absent,
+            _ => Located::Unknown,
+        },
     })
 }
 
@@ -1709,7 +1956,8 @@ fn arch_matches(want: u16, have: u16) -> bool {
 pub(crate) const IMAGE_FILE_MACHINE_ARM: u16 = 0x01C0;
 pub(crate) const IMAGE_FILE_MACHINE_ARMNT: u16 = 0x01C4;
 
-/// Match the filters that read the section, import and export tables.
+/// Match the filters that read the section, import and export tables and
+/// the version resource.
 ///
 /// # Safety
 /// All `*mut DetectUintData<T>` pointers in `ctx` must be valid or null.
@@ -1735,6 +1983,16 @@ unsafe fn pe_match_tables(view: &PeView, ctx: &DetectWindowsPEData) -> Verdict {
                 Verdict::Undecided
             } else {
                 verdict(detect_match_uint(&*ctx.num_exports, meta.num_exports))
+            },
+        );
+    }
+    if !ctx.file_version.is_null() {
+        v = and_verdict(
+            v,
+            match view.file_version {
+                Located::Found(fv) => verdict(detect_match_uint(&*ctx.file_version, fv)),
+                Located::Absent => Verdict::NoMatch,
+                Located::Unknown => Verdict::Undecided,
             },
         );
     }
@@ -1803,7 +2061,7 @@ pub(crate) const FILE_MATCH_NEED_MORE: i32 = -1;
 /// Match a rule against a file's data from offset 0.
 ///
 /// Header filters are decided as soon as the headers are in the data. The
-/// tables and certificates are parsed once per file, kept
+/// tables, certificates and version resource are parsed once per file, kept
 /// on the `File`, and parsed again only when more data can change them.
 /// While the file is open and a filter's data has not arrived, the result is
 /// `FILE_MATCH_NEED_MORE`; once the file is closed it is 0.
@@ -1853,6 +2111,7 @@ unsafe fn file_match(
             || ctx.cert_serial.is_some()
             || ctx.cert_subject.is_some()
             || ctx.cert_issuer.is_some(),
+        file_version: !ctx.file_version.is_null(),
     };
     let view = match pe_view(file, data, closed, want) {
         Some(v) => v,
@@ -1955,7 +2214,7 @@ pub unsafe extern "C" fn SCDetectWindowsPERegister() {
 
     let kw = SCSigTableFileLiteElmt {
         name: b"exec.windows\0".as_ptr() as *const c_char,
-        desc: b"match Windows PE files on header fields, imports, exports, sections and signing certificate\0".as_ptr() as *const c_char,
+        desc: b"match Windows PE files on header fields, imports, exports, sections, signing certificate and file version\0".as_ptr() as *const c_char,
         url: b"/rules/file-keywords.html#exec-windows\0".as_ptr() as *const c_char,
         FileMatch: Some(windows_pe_file_match),
         Setup: Some(windows_pe_setup),
@@ -1999,6 +2258,10 @@ mod tests {
             Some(&sections),
             export_name.as_deref(),
             None,
+            match parse_pe_file_version(data, meta.pe_offset as usize, &sections, true) {
+                Located::Found(v) => Some(v),
+                _ => None,
+            },
             js,
         )
     }
@@ -2469,7 +2732,7 @@ mod tests {
     fn test_pe_many_sections() {
         let m = |core: &PeCore, opts| unsafe {
             let c = test_ctx(opts);
-            let v = pe_match_tables(&test_view(core), &*c);
+            let v = pe_match_tables(&test_view(core, Located::Absent), &*c);
             SCDetectWindowsPEFree(c);
             v
         };
@@ -3584,10 +3847,11 @@ mod tests {
         }
     }
 
-    fn test_view(core: &PeCore) -> PeView<'_> {
+    fn test_view(core: &PeCore, file_version: Located<u64>) -> PeView<'_> {
         PeView {
             core,
             signature: Located::Absent,
+            file_version,
         }
     }
 
@@ -3610,6 +3874,7 @@ mod tests {
         // Options other than DLL names may appear once.
         assert!(parse_executable_options("size >1000, size <5000").is_none());
         assert!(parse_executable_options("sections 1, sections 5").is_none());
+        assert!(parse_executable_options("file_version >1.0.0.0, file_version <2.0.0.0").is_none());
         assert!(parse_executable_options("arch x86, arch arm").is_none());
         assert!(parse_executable_options("section_wx, section_wx").is_none());
         let d = parse_executable_options("kernel32.dll, 7z.dll, KERNEL32.DLL").unwrap();
@@ -3664,7 +3929,7 @@ mod tests {
         let m = |meta, opts| unsafe {
             let c = test_ctx(opts);
             let core = test_core(meta);
-            let v = pe_match_tables(&test_view(&core), &*c);
+            let v = pe_match_tables(&test_view(&core, Located::Absent), &*c);
             SCDetectWindowsPEFree(c);
             v
         };
@@ -3694,9 +3959,15 @@ mod tests {
             valid: true,
             ..Default::default()
         };
+        let mf = |core: &PeCore, fv: Located<u64>, opts| unsafe {
+            let c = test_ctx(opts);
+            let v = pe_match_tables(&test_view(core, fv), &*c);
+            SCDetectWindowsPEFree(c);
+            v
+        };
         let m = |core: &PeCore, opts| unsafe {
             let c = test_ctx(opts);
-            let v = pe_match_tables(&test_view(core), &*c);
+            let v = pe_match_tables(&test_view(core, Located::Absent), &*c);
             SCDetectWindowsPEFree(c);
             v
         };
@@ -3724,6 +3995,26 @@ mod tests {
         core.sections_complete = true;
         assert_eq!(m(&core, "section_name .rsrc"), Verdict::NoMatch);
         assert_eq!(m(&core, "section_wx"), Verdict::NoMatch);
+
+        assert_eq!(
+            mf(&core, Located::Unknown, "file_version >1.0.0.0"),
+            Verdict::Undecided
+        );
+        assert_eq!(
+            mf(&core, Located::Absent, "file_version >1.0.0.0"),
+            Verdict::NoMatch
+        );
+        let fv = Located::Found(0x0006_0001_1DB1_4A4E);
+        assert_eq!(
+            mf(&core, fv.clone(), "file_version >6.0.0.0"),
+            Verdict::Match
+        );
+        assert_eq!(mf(&core, fv, "file_version <6.0.0.0"), Verdict::NoMatch);
+        // A file whose version is 0.0.0.0 still has a version resource.
+        assert_eq!(
+            mf(&core, Located::Found(0), "file_version <1.0.0.0"),
+            Verdict::Match
+        );
     }
 
     #[test]
@@ -3745,6 +4036,125 @@ mod tests {
             }
             SCDetectWindowsPEFree(c);
         }
+    }
+
+    /// Build one VERSIONINFO node: header, UTF-16 key, value, children.
+    fn vi_node(key: &str, value: &[u8], w_value_length: u16, children: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = vec![0u8; 6];
+        for u in key.encode_utf16() {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+        b.extend_from_slice(&[0, 0]);
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+        b.extend_from_slice(value);
+        for c in children {
+            while b.len() % 4 != 0 {
+                b.push(0);
+            }
+            b.extend_from_slice(c);
+        }
+        let len = b.len() as u16;
+        b[0..2].copy_from_slice(&len.to_le_bytes());
+        b[2..4].copy_from_slice(&w_value_length.to_le_bytes());
+        b
+    }
+
+    fn utf16z(s: &str) -> Vec<u8> {
+        let mut v: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        v.extend_from_slice(&[0, 0]);
+        v
+    }
+
+    /// Build a PE32 whose only section (.rsrc, file offset 0x200) holds a
+    /// VERSIONINFO resource with FileVersion 6.1.7601.17514 and one
+    /// StringTable per entry of `tables`.
+    fn build_pe_with_version_info(tables: &[(&str, &[(&str, &str)])]) -> Vec<u8> {
+        let mut fixed = vec![0u8; 52];
+        fixed[0..4].copy_from_slice(&0xFEEF_04BDu32.to_le_bytes());
+        fixed[8..12].copy_from_slice(&((6u32 << 16) | 1).to_le_bytes());
+        fixed[12..16].copy_from_slice(&((7601u32 << 16) | 17514).to_le_bytes());
+        let string_tables: Vec<Vec<u8>> = tables
+            .iter()
+            .map(|(lang, strings)| {
+                let nodes: Vec<Vec<u8>> = strings
+                    .iter()
+                    .map(|(k, v)| vi_node(k, &utf16z(v), (v.len() + 1) as u16, &[]))
+                    .collect();
+                vi_node(lang, &[], 0, &nodes)
+            })
+            .collect();
+        let sfi = vi_node("StringFileInfo", &[], 0, &string_tables);
+        let vi = vi_node("VS_VERSION_INFO", &fixed, 52, &[sfi]);
+
+        // Resource directory: type 16 -> name 1 -> language 0x409 -> data entry.
+        let mut rsrc = vec![0u8; 0x60];
+        let dir = |r: &mut Vec<u8>, at: usize, id: u32, target: u32| {
+            r[at + 14..at + 16].copy_from_slice(&1u16.to_le_bytes());
+            r[at + 16..at + 20].copy_from_slice(&id.to_le_bytes());
+            r[at + 20..at + 24].copy_from_slice(&target.to_le_bytes());
+        };
+        dir(&mut rsrc, 0, 16, 0x8000_0018);
+        dir(&mut rsrc, 0x18, 1, 0x8000_0030);
+        dir(&mut rsrc, 0x30, 0x409, 0x48);
+        rsrc[0x48..0x4C].copy_from_slice(&(0x1000u32 + 0x60).to_le_bytes());
+        rsrc[0x4C..0x50].copy_from_slice(&(vi.len() as u32).to_le_bytes());
+        rsrc.extend_from_slice(&vi);
+
+        let mut buf = vec![0u8; 0x200];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[60..64].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+        buf[0x44..0x46].copy_from_slice(&0x014Cu16.to_le_bytes());
+        buf[0x46..0x48].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x54..0x56].copy_from_slice(&0x00E0u16.to_le_bytes());
+        let opt = 0x58usize;
+        buf[opt..opt + 2].copy_from_slice(&0x010bu16.to_le_bytes());
+        buf[opt + 0x5C..opt + 0x60].copy_from_slice(&16u32.to_le_bytes());
+        let res_dd = opt + 0x60 + 2 * 8;
+        buf[res_dd..res_dd + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[res_dd + 4..res_dd + 8].copy_from_slice(&(rsrc.len() as u32).to_le_bytes());
+        let sh = opt + 0xE0;
+        buf[sh..sh + 5].copy_from_slice(b".rsrc");
+        buf[sh + 8..sh + 12].copy_from_slice(&(rsrc.len() as u32).to_le_bytes());
+        buf[sh + 12..sh + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[sh + 16..sh + 20].copy_from_slice(&(rsrc.len() as u32).to_le_bytes());
+        buf[sh + 20..sh + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        buf.extend_from_slice(&rsrc);
+        buf
+    }
+
+    #[test]
+    fn test_version_resource_past_data() {
+        let buf = build_pe_with_version_info(&[("040904b0", &[("CompanyName", "Acme")])]);
+        let sections = parse_section_headers(&buf, 0x40, 1);
+        // Resource directory not reached yet.
+        assert_eq!(
+            parse_pe_file_version(&buf[..0x210], 0x40, &sections, true),
+            Located::Unknown
+        );
+        // Directory read, VS_VERSIONINFO blob cut short.
+        assert_eq!(
+            parse_pe_file_version(&buf[..0x200 + 0x70], 0x40, &sections, true),
+            Located::Unknown
+        );
+        // Section table not seen: an unmapped RVA is not proof of absence.
+        assert_eq!(
+            parse_pe_file_version(&buf, 0x40, &[], false),
+            Located::Unknown
+        );
+        assert_eq!(
+            parse_pe_file_version(&buf, 0x40, &[], true),
+            Located::Absent
+        );
+        // No resource directory entry at all.
+        let mut no_res = buf.clone();
+        no_res[0x58 + 0x5C..0x58 + 0x60].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            parse_pe_file_version(&no_res, 0x40, &sections, true),
+            Located::Absent
+        );
     }
 
     #[test]
@@ -3819,18 +4229,34 @@ mod tests {
 
     #[test]
     fn test_cache_update_entries() {
-        let buf = build_pe_with_imports(&["KERNEL32.dll"]);
+        let buf = build_pe_with_version_info(&[("040904b0", &[("CompanyName", "Acme")])]);
+        // Headers and section table seen, resource directory not yet.
         let mut cache = PeFileCache::default();
-        // Import table cut short: the core waits for more data.
-        cache.update(&buf[..0x200 + 10], false, PeWant::ALL);
+        cache.update(&buf[..0x210], false, PeWant::ALL);
         assert!(cache.core.as_ref().unwrap().meta.valid);
-        assert!(!cache.core_seen.done);
-        // The tables are decided, so the core is not parsed again.
-        cache.update(&buf, false, PeWant::ALL);
+        // The tables are decided, so the core is not parsed again...
         assert!(cache.core_seen.done);
-        assert_eq!(cache.core.as_ref().unwrap().meta.num_imports, 1);
+        // ...while the version resource waits for more data.
+        assert_eq!(cache.file_version, Some(Located::Unknown));
+        assert!(!cache.file_version_seen.done);
         // Unsigned: the signature is settled without parsing.
         assert!(matches!(cache.signature, Some(Located::Absent)));
+        // The rest of the file arrives and the file closes (growth short of
+        // double the data last parsed waits for the close).
+        cache.update(&buf, true, PeWant::ALL);
+        assert_eq!(
+            cache.file_version,
+            Some(Located::Found(0x0006_0001_1DB1_446A))
+        );
+        assert!(cache.file_version_seen.done);
+        // Closed with the resource never seen: settled as absent.
+        let mut cache = PeFileCache::default();
+        cache.update(&buf[..0x210], true, PeWant::ALL);
+        assert_eq!(cache.file_version, Some(Located::Absent));
+        // Entries not asked for are left alone.
+        let mut cache = PeFileCache::default();
+        cache.update(&buf, false, PeWant::default());
+        assert!(cache.file_version.is_none());
     }
 
     #[test]
