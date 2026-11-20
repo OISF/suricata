@@ -2067,6 +2067,15 @@
                         "type": "string"
                     }
                 },
+                "signed": {
+                    "type": "boolean",
+                    "description": "True if the PE has a non-empty Certificate Table (is Authenticode-signed). Presence only; the signature is not cryptographically verified",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
                 "size_of_headers": {
                     "type": "integer",
                     "description": "Combined size of DOS stub, PE header, and section headers rounded to FileAlignment",
@@ -2290,6 +2299,9 @@
                                 "items": {
                                     "type": "string"
                                 }
+                            },
+                            "signed": {
+                                "type": "boolean"
                             },
                             "size_of_headers": {
                                 "type": "integer"
