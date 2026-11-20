@@ -2002,6 +2002,15 @@
                         ]
                     }
                 },
+                "file_version": {
+                    "type": "string",
+                    "description": "FileVersion from the VERSIONINFO resource, dotted major.minor.build.revision",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
                 "has_wx_section": {
                     "type": "boolean",
                     "description": "True if any section has both WRITE and EXECUTE permissions",
@@ -2284,6 +2293,9 @@
                                 "type": "integer"
                             },
                             "export_name": {
+                                "type": "string"
+                            },
+                            "file_version": {
                                 "type": "string"
                             },
                             "has_wx_section": {
