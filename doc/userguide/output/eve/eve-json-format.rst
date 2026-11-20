@@ -664,6 +664,149 @@ range `start` and `end` value are replicated in the ``fileinfo`` fields::
         fileinfo.start: 500
         fileinfo.end: 1000
 
+.. _eve-format-executable:
+
+Executable metadata
+^^^^^^^^^^^^^^^^^^^
+
+When a file is a Windows PE executable, fileinfo events carry an
+``executable`` object next to the ``fileinfo`` object, and alerts carry it in
+each entry of their ``files`` array. A file is a PE when it starts with the
+``MZ`` DOS header and has a valid PE signature.
+
+Fields:
+
+* "type": Executable format identifier (always ``"windows_pe"``)
+* "arch": Machine type as a lowercase hex string (e.g., ``"0x014c"``, ``"0x8664"``)
+* "arch_name": Human-readable architecture (``"x86"``, ``"x86-64"``, ``"ARM"``,
+  ``"ARMNT"``, ``"ARM64"``, or ``"unknown"``)
+* "sections": Number of sections in the PE file
+* "subsystem": Human-readable subsystem name (``"WINDOWS_GUI"``,
+  ``"WINDOWS_CUI"``, ``"NATIVE"``, etc.)
+* "subsystem_id": Numeric subsystem value
+* "characteristics": Raw COFF characteristics value
+* "characteristics_names": [optional] Array of decoded characteristic flags
+  (``"EXECUTABLE_IMAGE"``, ``"DLL"``, ``"LARGE_ADDRESS_AWARE"``,
+  ``"32BIT_MACHINE"``)
+* "dll_characteristics": Raw DLL characteristics value
+* "security_features": [optional] Array of decoded security feature names
+  (``"HIGH_ENTROPY_VA"``, ``"DYNAMIC_BASE"``, ``"NX_COMPAT"``, ``"NO_SEH"``,
+  ``"GUARD_CF"``)
+* "entry_point": AddressOfEntryPoint RVA
+* "size_of_image": Total mapped image size in bytes
+* "pe_offset": Offset of the PE signature within the file
+* "pe_type": PE format type (``"PE32"`` for 32-bit, ``"PE32+"`` for 64-bit)
+* "magic": Optional header magic value (267 for PE32, 523 for PE32+)
+* "timestamp": COFF TimeDateStamp (Unix epoch seconds)
+* "checksum": Optional header checksum (0 when not set)
+* "size_of_headers": Combined size of headers
+* "num_imports": [optional] Number of imported DLLs; left out when the import
+  table is outside the data Suricata inspects from the start of the file
+* "num_exports": [optional] Number of exported functions; left out when the
+  export directory is outside the data Suricata inspects from the start of the
+  file
+* "has_wx_section": Boolean, true if any section has both WRITE and EXECUTE permissions
+* "signed": Boolean, true if the PE has a non-empty Certificate Table
+  (Authenticode-signed; not cryptographically verified)
+* "cert_subject": [optional] Subject of the embedded signing certificate
+* "cert_issuer": [optional] Issuer of the embedded signing certificate
+* "cert_serial": [optional] Serial number of the signing certificate (colon-separated hex)
+* "cert_thumbprint": [optional] SHA-1 thumbprint of the signing certificate (uppercase hex)
+* "file_version": [optional] FileVersion from the VERSIONINFO resource
+  (``major.minor.build.revision``)
+* "version_info": [optional] Array of VERSIONINFO StringFileInfo strings, each
+  an object with "name" (e.g. ``CompanyName``, ``ProductName``,
+  ``OriginalFilename``) and "value", in file order; a PE with several languages
+  can repeat a name. At most 256 entries and 16 KiB of text are kept per file;
+  a name is cut at 64 characters and a value at 512
+* "export_name": [optional] Internal DLL name from the export directory
+* "imports": [optional] Array of imported DLL names (lowercase), at most the first 256;
+  "num_imports" counts all of them
+* "sections_detail": [optional] Array of per-section objects for at most the first 96
+  sections, each containing:
+
+  * "name": Section name (e.g., ``.text``, ``.data``)
+  * "virtual_size": Size when loaded into memory
+  * "virtual_address": RVA of the section
+  * "raw_data_size": Size on disk
+  * "characteristics": Raw section characteristics flags
+  * "wx": Boolean, true if the section is both writable and executable
+
+Example ``fileinfo`` event with ``executable`` metadata::
+
+    {
+      "event_type": "fileinfo",
+      "fileinfo": {
+        "filename": "sample.exe",
+        "size": 45056,
+        "state": "CLOSED",
+        "stored": false,
+        "gaps": false,
+        "tx_id": 0
+      },
+      "executable": {
+        "type": "windows_pe",
+        "arch": "0x014c",
+        "arch_name": "x86",
+        "sections": 3,
+        "subsystem": "WINDOWS_CUI",
+        "subsystem_id": 3,
+        "characteristics": 258,
+        "characteristics_names": ["EXECUTABLE_IMAGE", "32BIT_MACHINE"],
+        "dll_characteristics": 352,
+        "security_features": ["HIGH_ENTROPY_VA", "DYNAMIC_BASE", "NX_COMPAT"],
+        "entry_point": 4096,
+        "size_of_image": 45056,
+        "pe_offset": 64,
+        "pe_type": "PE32",
+        "magic": 267,
+        "timestamp": 1709856000,
+        "checksum": 0,
+        "size_of_headers": 512,
+        "num_imports": 3,
+        "num_exports": 0,
+        "has_wx_section": false,
+        "signed": false,
+        "imports": ["kernel32.dll", "user32.dll", "ws2_32.dll"],
+        "sections_detail": [
+          {"name": ".text", "virtual_size": 8192, "virtual_address": 4096,
+           "raw_data_size": 8192, "characteristics": 1610612768, "wx": false},
+          {"name": ".rdata", "virtual_size": 4096, "virtual_address": 12288,
+           "raw_data_size": 4096, "characteristics": 1073741888, "wx": false},
+          {"name": ".data", "virtual_size": 4096, "virtual_address": 16384,
+           "raw_data_size": 4096, "characteristics": 3221225536, "wx": false}
+        ]
+      }
+    }
+
+.. note::
+
+   PE metadata is parsed once per file from the data that starts at offset 0,
+   kept with the file, and parsed again only when more of that data arrives.
+   The first of these to see the file does the parse: an ``exec.windows`` rule,
+   an earlier event, or Suricata itself just before it discards the start of
+   the file's buffer (when an eve output logs the object or an ``exec.windows``
+   rule is loaded). Every alert and fileinfo event for the file logs from that
+   parse, so the fields do not depend on which rules inspected the file. Only a
+   loaded ``exec.windows`` rule makes Suricata keep the start of the file until
+   the import table and export directory arrive; with logging alone, a count
+   whose table lies past the data kept for inspection is left out.
+
+   The ``executable`` option of an eve ``files`` output turns the object off
+   in its fileinfo events, and the same option of an eve ``alert`` output
+   turns it off in the files array of its alerts::
+
+     - alert:
+         executable: no
+     - files:
+         executable: no
+
+   The ``executable`` option of the ``file-store`` output does the same for the
+   fileinfo records it writes with ``write-fileinfo``.
+
+See also :ref:`exec.windows keyword <File Rule Keywords>` for detection rule
+syntax and options.
+
 .. _eve-format-http:
 
 Event type: HTTP
