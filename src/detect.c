@@ -1788,6 +1788,131 @@ static inline void RuleMatchCandidateMergeStateRules(
     // and come before any other element later in the list
 }
 
+static int DeStateStoreItemCompare(const void *a, const void *b)
+{
+    const DeStateStoreItem *i0 = a;
+    const DeStateStoreItem *i1 = b;
+    if (i0->sid == i1->sid)
+        return 0;
+    return i0->sid > i1->sid ? 1 : -1;
+}
+
+/** \internal
+ *  \brief sort the stored state items of a tx direction by signature id
+ *  \retval false if no memory was available to sort
+ */
+static bool DeStateSortItems(DetectEngineStateDirection *dir)
+{
+    DeStateStoreItem *items = SCMalloc(dir->cnt * sizeof(*items));
+    if (items == NULL)
+        return false;
+
+    SigIntId n = 0;
+    for (DeStateStore *st = dir->head; st != NULL && n < dir->cnt; st = st->next) {
+        for (uint32_t i = 0; i < DE_STATE_CHUNK_SIZE && n < dir->cnt; i++)
+            items[n++] = st->store[i];
+    }
+    qsort(items, n, sizeof(*items), DeStateStoreItemCompare);
+    n = 0;
+    for (DeStateStore *st = dir->head; st != NULL && n < dir->cnt; st = st->next) {
+        for (uint32_t i = 0; i < DE_STATE_CHUNK_SIZE && n < dir->cnt; i++)
+            st->store[i] = items[n++];
+    }
+    SCFree(items);
+    return true;
+}
+
+static inline void RuleMatchCandidateFromItem(const DetectEngineCtx *de_ctx,
+        RuleMatchCandidateTx *can, DeStateStoreItem *item, bool *fw_lte)
+{
+    const Signature *s = de_ctx->sig_array[item->sid];
+    can->s = s;
+    can->id = item->sid;
+    can->flags = &item->flags;
+    can->fw_lte_counted = false;
+    can->fw_lte_header_ok = false;
+    can->stream_reset = 0;
+    if (s->flags & SIG_FLAG_FW_HOOK_LTE) {
+        *fw_lte = true;
+    }
+}
+
+// Merge the rules of the tx's stored state into the candidates
+// updates array_idx on the way
+static void RuleMatchCandidateMergeStoredState(const DetectEngineCtx *de_ctx,
+        DetectEngineThreadCtx *det_ctx, DetectEngineStateDirection *dir, uint32_t *array_idx,
+        bool *fw_lte)
+{
+    /* if dir->flags has 'new file' set and sig below has
+     * 'file inspected' flag, reset the file part of the state */
+    const bool have_new_file = (dir->flags & DETECT_ENGINE_STATE_FLAG_FILE_NEW);
+    if (have_new_file) {
+        SCLogDebug("destate: need to consider new file");
+        dir->flags &= ~DETECT_ENGINE_STATE_FLAG_FILE_NEW;
+    }
+
+    const uint32_t m = dir->cnt;
+    if (m == 0)
+        return;
+
+    bool sorted = true;
+    SigIntId prev = 0;
+    SigIntId cnt = 0;
+    for (DeStateStore *st = dir->head; st != NULL && cnt < m; st = st->next) {
+        for (uint32_t i = 0; i < DE_STATE_CHUNK_SIZE && cnt < m; i++, cnt++) {
+            DeStateStoreItem *item = &st->store[i];
+            SCLogDebug("rule id %u, inspect_flags %u", item->sid, item->flags);
+            if (have_new_file && (item->flags & DE_STATE_FLAG_FILE_INSPECT)) {
+                /* remove part of the state. File inspect engine will now
+                 * be able to run again */
+                item->flags &= ~(DE_STATE_FLAG_SIG_CANT_MATCH | DE_STATE_FLAG_FULL_INSPECT |
+                                 DE_STATE_FLAG_FILE_INSPECT);
+                SCLogDebug("rule id %u, post file reset inspect_flags %u", item->sid, item->flags);
+            }
+            if (cnt > 0 && item->sid < prev)
+                sorted = false;
+            prev = item->sid;
+        }
+    }
+
+    const uint32_t n = *array_idx;
+    if (!sorted && !DeStateSortItems(dir)) {
+        /* no memory to sort the items in place: append them and sort the
+         * whole list */
+        cnt = 0;
+        for (DeStateStore *st = dir->head; st != NULL && cnt < m; st = st->next) {
+            for (uint32_t i = 0; i < DE_STATE_CHUNK_SIZE && cnt < m; i++, cnt++)
+                RuleMatchCandidateFromItem(
+                        de_ctx, &det_ctx->tx_candidates[n + cnt], &st->store[i], fw_lte);
+        }
+        *array_idx = n + m;
+        qsort(det_ctx->tx_candidates, *array_idx, sizeof(RuleMatchCandidateTx),
+                DetectRunTxSortHelper);
+        return;
+    }
+
+    /* Both lists are sorted by id now. Move the n candidates behind room for
+     * the m items, then merge forward: the write position stays behind the
+     * next candidate to read. An item goes before a candidate with the same
+     * id, as in DetectRunTxSortHelper. */
+    memmove(&det_ctx->tx_candidates[m], &det_ctx->tx_candidates[0],
+            n * sizeof(RuleMatchCandidateTx));
+    uint32_t c = m;
+    uint32_t k = 0;
+    cnt = 0;
+    for (DeStateStore *st = dir->head; st != NULL && cnt < m; st = st->next) {
+        for (uint32_t i = 0; i < DE_STATE_CHUNK_SIZE && cnt < m; i++, cnt++) {
+            DeStateStoreItem *item = &st->store[i];
+            while (c < m + n && det_ctx->tx_candidates[c].id < item->sid)
+                det_ctx->tx_candidates[k++] = det_ctx->tx_candidates[c++];
+            RuleMatchCandidateFromItem(de_ctx, &det_ctx->tx_candidates[k++], item, fw_lte);
+        }
+    }
+    while (c < m + n)
+        det_ctx->tx_candidates[k++] = det_ctx->tx_candidates[c++];
+    *array_idx = m + n;
+}
+
 struct DetectFirewallAppTxState {
     bool fw_skip_app_filter;
     bool skip_fw_hook;
@@ -2679,7 +2804,6 @@ static void DetectRunTx(ThreadVars *tv,
         det_ctx->tx_data = tx.tx_data_ptr;
         det_ctx->p = p;
 
-        bool do_sort = false; // do we need to sort the tx candidate list?
         bool fw_lte_candidates = false; // does the list have a pending LTE rule?
         uint32_t array_idx = 0;
         uint32_t total_rules = det_ctx->match_array_cnt;
@@ -2728,56 +2852,8 @@ static void DetectRunTx(ThreadVars *tv,
 
         /* merge stored state into results */
         if (tx.de_state != NULL) {
-            const uint32_t old = array_idx;
-
-            /* if tx.de_state->flags has 'new file' set and sig below has
-             * 'file inspected' flag, reset the file part of the state */
-            const bool have_new_file = (tx.de_state->flags & DETECT_ENGINE_STATE_FLAG_FILE_NEW);
-            if (have_new_file) {
-                SCLogDebug("%p/%"PRIu64" destate: need to consider new file",
-                        tx.tx_ptr, tx.tx_id);
-                tx.de_state->flags &= ~DETECT_ENGINE_STATE_FLAG_FILE_NEW;
-            }
-
-            SigIntId state_cnt = 0;
-            DeStateStore *tx_store = tx.de_state->head;
-            for (; tx_store != NULL; tx_store = tx_store->next) {
-                SCLogDebug("tx_store %p", tx_store);
-
-                SigIntId store_cnt = 0;
-                for (store_cnt = 0;
-                        store_cnt < DE_STATE_CHUNK_SIZE && state_cnt < tx.de_state->cnt;
-                        store_cnt++, state_cnt++)
-                {
-                    DeStateStoreItem *item = &tx_store->store[store_cnt];
-                    SCLogDebug("rule id %u, inspect_flags %u", item->sid, item->flags);
-                    if (have_new_file && (item->flags & DE_STATE_FLAG_FILE_INSPECT)) {
-                        /* remove part of the state. File inspect engine will now
-                         * be able to run again */
-                        item->flags &= ~(DE_STATE_FLAG_SIG_CANT_MATCH|DE_STATE_FLAG_FULL_INSPECT|DE_STATE_FLAG_FILE_INSPECT);
-                        SCLogDebug("rule id %u, post file reset inspect_flags %u", item->sid, item->flags);
-                    }
-
-                    const Signature *ss = de_ctx->sig_array[item->sid];
-                    det_ctx->tx_candidates[array_idx].s = ss;
-                    det_ctx->tx_candidates[array_idx].id = item->sid;
-                    det_ctx->tx_candidates[array_idx].flags = &item->flags;
-                    det_ctx->tx_candidates[array_idx].fw_lte_counted = false;
-                    det_ctx->tx_candidates[array_idx].fw_lte_header_ok = false;
-                    det_ctx->tx_candidates[array_idx].stream_reset = 0;
-                    if (ss->flags & SIG_FLAG_FW_HOOK_LTE) {
-                        fw_lte_candidates = true;
-                    }
-                    array_idx++;
-                }
-            }
-            do_sort |= (array_idx > old); // sort if continue list adds sids
-            SCLogDebug("%p/%" PRIu64 " rules added from 'continue' list: %u", tx.tx_ptr, tx.tx_id,
-                    array_idx - old);
-        }
-        if (do_sort) {
-            qsort(det_ctx->tx_candidates, array_idx, sizeof(RuleMatchCandidateTx),
-                    DetectRunTxSortHelper);
+            RuleMatchCandidateMergeStoredState(
+                    de_ctx, det_ctx, tx.de_state, &array_idx, &fw_lte_candidates);
         }
 
 #ifdef PROFILING
