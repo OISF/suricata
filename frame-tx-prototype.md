@@ -39,7 +39,7 @@ the legacy container:
 
 * **SMB**: `smb1.pdu`, `smb2.pdu` migrated; the `hdr`/`data` frames (SMB1/2/3),
   `smb3.pdu` and the NBSS frames stay legacy.
-* **SMTP**: `data`, `response_line` migrated; `command_line` stays legacy.
+* **SMTP**: `command_line`, `data`, `response_line` all migrated.
 
 **Not migrated** - all frames in the legacy container (4 protocols):
 HTTP/2, NFS, RFB, TELNET. TELNET has transactions in `main` now (the parser
@@ -139,8 +139,10 @@ Three ways to handle the frame-first frames:
    its natural frame-first flow. Prototyped on SIP (below).
 3. **Hybrid (current POC)** - strict for the PDU where the reorder is cheap,
    legacy for the frame-first sub-frames that can't be reordered. This is what
-   the POC does today (SMB/SMTP keep their frame-first sub-frames in the
-   legacy container).
+   the POC does today for SMB (its `hdr`/`data`/NBSS frames stay in the legacy
+   container, the PDU frames are tx children); parsers whose frame-first type is
+   worth moving have taken option 2 instead (SIP, then LDAP, DCERPC, MQTT and the
+   SMTP command line).
 
 The SIP prototype exercises the relaxed path end to end (new C API, FFI, and
 parser changes) to gauge how invasive it is before deciding which class of
@@ -418,14 +420,28 @@ suricata-verify test (frame-only and mixed `tls.sni` rules, with negatives),
 and the pre-existing `tls13-draft28-frames` test (frame-only `tls.pdu`
 rules, frame events) still passes with the frames in the tx container.
 
-## POC: SMTP frames (data + response_line)
+## POC: SMTP frames (command_line + data + response_line)
 
-The SMTP parser migrates the `data` (message body) and `response_line`
-frames to the tx-child model; `command_line` frames stay in the legacy flow
-container (the frame is created when the line starts, before the owning
-transaction exists, and re-ordering the parser to fix that is out of scope
-for the POC).
+All three SMTP frame types are children of the transaction: `command_line` (a
+command line from the client), `response_line` (a reply line) and `data` (the
+body of a `DATA` transfer). `command_line` is the frame-first case of this
+parser and takes the deferred-attach path: the frame is started as soon as the
+parser begins reading a line, so a line spread over several packets keeps one
+frame, and only once the line is complete does the parser know which command it
+carries and whether that opens a new transaction. `data` and `response_line` are
+tx-known and are created in the container directly.
 
+- `command_line`: created in the flow container by `SMTPGetLine()`, then moved to
+  the tx that `SMTPProcessRequest()` settled on, by
+  `AppLayerFrameAttachToTx()`. `close_progress` is set to
+  `SMTP_REQUEST_COMPLETE` *before* the move, because attaching copies the frame.
+  It stays in the flow container when there is no transaction to attach to, which
+  is the normal case for `QUIT`: SMTP gives a new transaction only to a command
+  that opens an envelope (and `QUIT` and `RSET` are explicitly exempt), and by
+  `QUIT` time the current one is finished and `state->curr_tx` is `NULL`.
+  The old code labelled such a frame with `AppLayerFrameSetTxId()` and left it in
+  the flow container; that labelling is now only the fallback for an attach that
+  fails.
 - `response_line`: created in the reply tx's frames container
   (`AppLayerFrameNewInTxByAbsoluteOffset` with the tx from
   `SMTPGetReplyTx`); falls back to the flow container when the reply has no
@@ -493,11 +509,36 @@ Mixed rules in SMTP are same-direction (toserver): the SMTP keywords
 TOSERVER MPM engines, so a rule is only a candidate in the toserver
 direction and the frame part can only match toserver frames (`smtp.data`).
 Cross-direction mixing (request keyword + response frame) is a POC
-limitation, as for the other protocols.
+limitation, as for the other protocols. With `command_line` migrated, a rule
+can now combine an envelope keyword with a command line (`smtp.mail_from` +
+`frame:smtp.command_line; content:"RCPT TO"`); it could not match before, because
+the transaction owned no frame of that type.
+
+Two things the measurement showed about SMTP frames, both pre-existing and left
+alone:
+
+* **SMTP cuts two frames per command line.** `SMTPGetLine()` closes the frame it
+  started when it finds the line ending, so by the time `SMTPProcessRequest()`
+  looks for an *open* frame there is none, and it creates a second one covering
+  the same line (the first includes the delimiter, the second does not). The
+  transaction gets the second one. The ids and lengths of both are unchanged by
+  this migration; `tests/smtp-frame-tx` pins the counts so that fixing the
+  duplication shows up as a deliberate change.
+* **Moving the type to the tx container costs a frame-only rule nothing.** The
+  alert sets before and after are identical on the same capture, including for
+  the unattributed `QUIT` frames: a rule whose only app-layer content is a frame
+  keyword still visits flow-container frames of a tx-child buffer name through
+  the frame pass. What changes is that a *mixed* rule now has a frame to look at.
+  A `QUIT` only stays unattributed when it arrives on its own: if it is pipelined
+  behind the end-of-data dot, the message's transaction has not been freed yet,
+  `curr_tx` still points at it, and the QUIT line is attached to it.
 
 Verified by the `smtp-frame-mix` suricata-verify test (mixed
 `smtp.mail_from` + `frame:smtp.data` rule, frame-only `response_line` and
-`data` rules, and value/frame-type mismatches as negatives), and by the
+`data` rules, and value/frame-type mismatches as negatives), by
+`tests/smtp-frame-tx` (the command lines of two messages on two transactions,
+two mixed rules over `smtp.command_line`, two cross-transaction negatives, the
+unattributed `QUIT` line and a frame-only rule that still sees it) and by the
 pre-existing SMTP frame JSON tests (`smtp-bdat-*`, which pin the `tx_id`
 association of response frames of a transaction that is freed mid-flow).
 
@@ -1001,10 +1042,10 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   entry points (`AppLayerFrameNewInTxByAbsoluteOffset`,
   `AppLayerFrameAttachToTx`) would skip the walk for everyone else.
 
-* Migrate the remaining C parser frame types (SMTP command_line) and the
+* Migrate the remaining C parser frame types and the
   Rust parsers (HTTP/2, ...) to the tx API, then retire the legacy
-  container. (SMB PDU, all TLS frames, SMTP data/response_line, DNS PDU and
-  all SIP frames are migrated; SMTP command_line and SMB NBSS/hdr/data are
+  container. (SMB PDU, all TLS frames, all SMTP frames, DNS PDU and
+  all SIP frames are migrated; SMB NBSS/hdr/data are
   not.) SIP is the first frame-first migration, via the deferred-attach
   prototype (`AppLayerFrameAttachToTx`, see the tx-child contract section):
   the 3 tx-known parsers (ENIP, SSH, WEBSOCKET) are a simple reorder +
@@ -1145,8 +1186,7 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   get_tx_by_id(&mut self)) while parse() holds its &mut self (see the NOTE
   in app-layer-frames.c).
 * Warn (or reject) at load time mixed rules that target frame types that
-  still live in the legacy container (smb*.hdr, smtp.command_line,
-  http1.stream): they are accepted today but can never
+  still live in the legacy container (smb*.hdr, http1.stream): they are accepted today but can never
   match (the SV tests pin this as a negative). (Done 2026-09-21: the load
   emits a per-buffer warning - `frame buffer %s is not created in the
   transaction's frame container, the frame part of a rule mixing frame

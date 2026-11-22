@@ -1434,7 +1434,24 @@ static int SMTPProcessRequest(
                 smtp_config.content_inspect_min_size);
     }
     if (frame != NULL && state->curr_tx) {
-        AppLayerFrameSetTxId(frame, state->curr_tx->tx_id);
+        /* POC tx-child frame model (deferred attach): the command line frame
+         * was cut in SMTPGetLine, before this tx existed - the command is
+         * only known once the line is parsed. Now that the tx is known, move
+         * the frame into the tx's frames container so frame detection on it
+         * runs in the transaction pass. The close state is set before the
+         * move, because attaching copies the frame.
+         *
+         * A frame that already carries a tx id is in a tx container already,
+         * and attaching it again would duplicate it; the parser does not put an
+         * unfinished frame there today, so this is a guard rather than a case. */
+        if (!(frame->flags & FRAME_FLAG_TX_ID_SET)) {
+            frame->close_progress = SMTP_REQUEST_COMPLETE;
+            if (AppLayerFrameAttachToTx(f, f->alstate, state->curr_tx->tx_id, 0, frame->id) != 0) {
+                /* not moved: keep the old flow-level attribution */
+                AppLayerFrameSetTxId(frame, state->curr_tx->tx_id);
+            }
+            frame = NULL;
+        }
     }
     if (tx != NULL) {
         tx->tx_data.updated_ts = true;
