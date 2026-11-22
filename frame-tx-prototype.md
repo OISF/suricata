@@ -41,10 +41,14 @@ the legacy container:
   `smb3.pdu` and the NBSS frames stay legacy.
 * **SMTP**: `data`, `response_line` migrated; `command_line` stays legacy.
 
-**Not migrated** - all frames in the legacy container (5 protocols):
-HTTP/2, MQTT, NFS, RFB, TELNET. TELNET is parked: its parser creates no
-transaction at all (the tx list is never filled), so it needs a transaction
-model before it can join this one (decided 2026-11-19).
+**Not migrated** - all frames in the legacy container (4 protocols):
+HTTP/2, NFS, RFB, TELNET. TELNET has transactions in `main` now (the parser
+fills its tx list), so it is a normal frame-first candidate rather than the
+blocked case it was when this survey was first written; its frames are held in
+state-level fields, where the length does get set at the message end
+(`frame.set_len(consumed)`, `telnet.rs` 203, 208, 317, 321) but no transaction is
+ever named for them (`set_tx` appears nowhere in the parser), so migrating it
+needs a tx id at message end plus the attach (re-checked 2026-11-22).
 
 The generic `<proto>.stream` frame stays in the legacy container. The
 per-protocol POC notes below (SMB, TLS, SMTP, DNS, SIP) carry the rationale,
@@ -96,7 +100,7 @@ annotate the tx id later (frame-first).
 | DCERPC    | `None`, moved to the tx once the call id resolves it | frame-first → done |
 | HTTP/2    | `None`                              | frame-first |
 | LDAP      | `None`, moved to the tx at message end | frame-first → done |
-| MQTT      | `None`                              | frame-first |
+| MQTT      | `None`, moved to the tx per message | frame-first → done |
 | NFS       | `None`                              | frame-first |
 | RFB       | `None`                              | frame-first |
 | TELNET    | `None` (state-level frame fields)   | frame-first |
@@ -111,8 +115,10 @@ annotate the tx id later (frame-first).
   frame is created before the tx. A straight migration needs either a parser
   restructure (create the tx first, defer the frame) or a deferred-attach path
   (create the frame in the flow container, attach it to the tx once the tx is
-  formed). LDAP and DCERPC take the deferred-attach path (their POC sections
-  below); TELNET is parked, it has no transactions.
+  formed). LDAP, DCERPC and MQTT take the deferred-attach path (their POC
+  sections below); TELNET's frames are held open in state fields and do get
+  their length there at the message end, so what it owes is a tx id at that point
+  as well as the attach.
 * **mixed (1)** - SIP. The Pdu is frame-first, the sub-frames (line / headers /
   body) are tx-known. SIP is the deferred-attach prototype (below).
 
@@ -792,7 +798,104 @@ last frames attach. Attaching by list position instead of `tx.id - 1` fails 5 of
 its checks, and only 1 of the sequential test's - the sequential capture looks
 healthier than it tests, which is why both are here.
 
+## POC: MQTT frames (deferred attach, one owner per message)
+
+MQTT cuts three frame types - `mqtt.pdu` (the whole message), `mqtt.header` (the
+fixed header: the control byte plus the 1 to 4 bytes of the remaining-length
+varint) and `mqtt.data` (the rest of the message) - from four creation
+sites in the parse loops. All are frame-first: the fixed header has to be parsed
+to know what the message is, and that happens before `handle_msg()` decides which
+transaction takes it. The migration keeps the creation order and attaches each
+message's three frames once `handle_msg()` has run, so a message that no
+transaction took keeps its frames in the flow container.
+
+`handle_msg()` records the transaction it took the message with - the one it
+pushed, or the existing one `get_tx_by_pkt_id()` matched - and returns it to the
+parse loop as `Some(tx.tx_id - 1)`. MQTT's own way of finding that transaction
+would be the packet id, but it is buried in the operation enum (one variant per
+message type), so asking for it from the parse loop means duplicating that match.
+An earlier shape of this POC diffed a snapshot of the transaction list around the
+call instead, as SMB does; that costs an allocation and a scan per message,
+which on a session with many open transactions (up to `max-tx`, 1024 by default)
+measurably slower than the record-and-return version, and it left the frames of a
+message that only set an event - a PUBREL past `MQTT_MAX_MSGS`, say - in the flow
+container because no observable field had changed.
+
+Two MQTT-specific details:
+
+* **id, not position.** `mqtt_state_get_tx()` compares `tx.tx_id == tx_id + 1`
+  and `free_tx()` removes from the middle of the list, so the frames carry
+  `tx.tx_id - 1` (the DCERPC rule). Note that the same state also exposes
+  `get_transaction_by_index()`, which is positional, and
+  `get_transaction_count()`, which is `transactions.len()` - the two agree only
+  while nothing is freed out of order. The C-facing resolution is the one that
+  counts for frame ownership.
+* **frames of a pipelined packet were aliased.** `mqtt_hdr_and_data_frames()`
+  sliced the header and data out of `stream_slice.as_slice()` rather than out of
+  the message being parsed, so in a packet carrying more than one message every
+  message after the first got `mqtt.header` and `mqtt.data` frames covering the
+  *first* message's bytes. Measured before/after on the same capture: at packet
+  12 the frame log had `header` twice at offset 63 and `data` twice at 65; it now
+  has 63/65 for tx 2 and 76/78 for tx 3. The consequence for detection is that a
+  `frame:mqtt.data` rule counted the same payload twice, and
+  `tests/mqtt-frames-xpdu` had pinned that - its counts are now split by version
+  instead of flipped. The attach work makes the bug visible (the aliased frames
+  would otherwise land on the wrong transaction), which is why it is fixed here.
+* **the header length was assumed to be two bytes.** The same function cut
+  `mqtt.header` 2 bytes long and started `mqtt.data` at offset 2, but the fixed
+  header is only 2 bytes when the remaining length fits one byte: a message of
+  128 bytes or more carries a longer varint, and then the header frame ended in
+  the middle of it and the data frame started on its last byte and lost the
+  message's last byte. Both are now derived from the message: the header is what
+  the message is long minus what the varint announced, clamped to 2..5. This is
+  pre-existing on `main`, and it covers most PUBLISH messages with a real
+  payload; `tests/mqtt-frame-tx-long-header` pins it.
+
+Two oddities noticed on the way and deliberately not touched:
+
+* the two `TRUNCATED` arms of `parse_request()` call `handle_msg(flow, msg,
+  true)`, i.e. they record a to-server message as a to-client transaction; the
+  frames still attach by id, so ownership is unaffected, but the transaction
+  direction looks wrong (pre-existing).
+* a hex content at the start of an `mqtt.data` frame (`content:"|00 03 00 06|"`)
+  does not match, while the same bytes as text, or the same bytes inside
+  `mqtt.pdu`, do. There is nothing wrong to explain: these are MQTT v5
+  UNSUBSCRIBE messages, and a property-length byte sits between the packet id
+  and the topic length, so the frame really starts `00 03 00 00 06` and the
+  four-byte pattern is not in it.
+
+Verified by `tests/mqtt-frame-tx` (pcap reused from `mqtt5-unsub-userpass`): 27
+message frames owned by 5 transactions with the two flow-level `stream` frames
+left over, the two messages pipelined into packet 12 landing on tx 2 and tx 3
+with their own offsets, each response naming the transaction of its request in
+the other direction container, one mixed rule (`mqtt.unsubscribe.topic` +
+`frame:mqtt.data`) and one across `mqtt.header`, plus two negative controls that
+mix the keyword of one transaction with the frame of another.
+`tests/mqtt-frame-tx-long-header` (crafted) adds the multi-byte remaining length:
+the 3-byte header frame and the data frame that begins after it, the short
+message that follows in the same packet keeping its own 2-byte header and its own
+bytes, and two controls for the shapes a two-byte assumption would have cut.
+As a mutation control, reverting only the parser change (leaving the buffers
+registered as tx-child) fails 17 of the first test's 19 checks and 17 of the
+second's 20 - including both negative controls, which is what mixing a
+transaction keyword with a flow-level frame does.
+
+MQTT's `tx_get_alstate` reports a request transaction's to-client side
+complete the moment the request is parsed, so with pipelined requests a
+response visit moves the to-client inspect watermark past the later
+transactions before their responses arrive. The frames of such a late
+response then attach to a transaction detection no longer reaches, and
+an inline deploy loses alerts that a release build produces (the
+SUBACK/PUBACK/UNSUBACK and PUBREL four). The attach and create paths
+reopen the direction: they clear the transaction's inspected mark for
+the frame's direction and pull the direction's tx watermark back to the
+transaction (`AppLayerParserTxGainedFrames()`), so the next visit of the
+direction inspects the new frames.
+`tests/mqtt-unsuback-frame-ips` pins the case with `--simulate-ips` on
+the pipelined UNSUBSCRIBE capture.
+
 ## POC: rules mixing frame and app-layer keywords
+
 
 On top of the tx-child data model, the "no mixing frame and non-frame
 keywords" restriction is lifted (for the POC) so a rule can combine a regular
@@ -905,8 +1008,8 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   not.) SIP is the first frame-first migration, via the deferred-attach
   prototype (`AppLayerFrameAttachToTx`, see the tx-child contract section):
   the 3 tx-known parsers (ENIP, SSH, WEBSOCKET) are a simple reorder +
-  `new_in_tx` swap, while the frame-first ones (LDAP and DCERPC done; HTTP/2,
-  MQTT, NFS, RFB, TELNET left) need either a strict restructure or the deferred
+  `new_in_tx` swap, while the frame-first ones (LDAP, DCERPC and MQTT done;
+  HTTP/2, NFS, RFB, TELNET left) need either a strict restructure or the deferred
   attach - decide per parser. The promotion-time scope for these - which
   frame types stay flow-level at promotion and which migrate with it - is
   postponed for now (decided 2026-09-25); until they migrate, the remaining

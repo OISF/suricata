@@ -210,6 +210,10 @@ const char *const DetectFrameTxFramesBuffers[] = {
     "dcerpc.pdu",
     "dcerpc.hdr",
     "dcerpc.data",
+    /* MQTT: frames are cut before the message is dispatched to a tx */
+    "mqtt.pdu",
+    "mqtt.header",
+    "mqtt.data",
     NULL,
 };
 
@@ -656,7 +660,6 @@ static int DetectFrameTestTxFramesBuffers(void)
         "smb.nbss.hdr",
         "smb.nbss.data",
         "http2.pdu",
-        "mqtt.pdu",
     };
 
     int sid = 1000;

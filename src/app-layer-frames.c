@@ -840,6 +840,21 @@ static FramesContainer *TxFrameContainerGet(Flow *f, AppLayerTxData *txd)
     return fc;
 }
 
+/** \brief tx-child frame model: reopen a tx direction that just gained a
+ *  frame after detection was done with it: clear the done marks and pull
+ *  the direction's tx inspect watermark back to this transaction. */
+static void TxFramesGainedLate(Flow *f, AppLayerTxData *txd, const uint64_t tx_id, const int dir)
+{
+    if (dir == 0) {
+        txd->updated_ts = true;
+        txd->flags &= ~APP_LAYER_TX_INSPECTED_TS;
+    } else {
+        txd->updated_tc = true;
+        txd->flags &= ~APP_LAYER_TX_INSPECTED_TC;
+    }
+    AppLayerParserTxGainedFrames(f, tx_id, dir);
+}
+
 /**
  * \brief tx-child frame model: create a new frame owned by a transaction.
  *
@@ -909,6 +924,7 @@ Frame *AppLayerFrameNewInTxByAbsoluteOffset(Flow *f, void *alstate, const uint64
         r->tx_id = tx_id;
         r->flags |= FRAME_FLAG_TX_ID_SET;
         FrameDebug("new_in_tx", frames, r);
+        TxFramesGainedLate(f, txd, tx_id, dir);
     }
     return r;
 }
@@ -1349,6 +1365,8 @@ int AppLayerFrameAttachToTx(
     /* move: drop the original from the flow container */
     if (FrameRemoveById(frames, id) != 0)
         return -1;
+
+    TxFramesGainedLate(f, txd, tx_id, dir);
 
     return 0;
 }
