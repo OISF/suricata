@@ -174,6 +174,7 @@ const char *const DetectFrameTxFramesBuffers[] = {
     "dns.pdu",
     "http1.request",
     "http1.response",
+    "smtp.command_line",
     "smtp.data",
     "smtp.response_line",
     "tls.pdu",
@@ -648,7 +649,6 @@ static int DetectFrameTestTxFramesBuffers(void)
 
     const char *const legacy[] = {
         "http1.stream",
-        "smtp.command_line",
         "smb.smb1.hdr",
         "smb.smb1.data",
         "smb.smb2.hdr",
