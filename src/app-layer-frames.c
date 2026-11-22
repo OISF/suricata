@@ -858,6 +858,40 @@ static FramesContainer *TxFrameContainerGet(Flow *f, AppLayerTxData *txd)
     return fc;
 }
 
+/** \brief tx-child frame model: reopen a tx direction that just gained a
+ *  frame after detection was done with it: clear the done marks and pull
+ *  the direction's tx inspect watermark back to this transaction. */
+static void TxFramesGainedLate(Flow *f, AppLayerTxData *txd, const uint64_t tx_id, const int dir)
+{
+    if (dir == 0) {
+        txd->updated_ts = true;
+        txd->flags &= ~APP_LAYER_TX_INSPECTED_TS;
+    } else {
+        txd->updated_tc = true;
+        txd->flags &= ~APP_LAYER_TX_INSPECTED_TC;
+    }
+    AppLayerParserTxGainedFrames(f, tx_id, dir);
+}
+
+/* Pull the tx container's left edge back to cover a frame that reaches below
+ * it: the edge can have advanced to app progress while the container was
+ * empty, before a deferred attach added an older frame. TCP only. */
+static void TxFramesEdgeInclude(Flow *f, Frames *tx_frames, const int dir, const Frame *frame)
+{
+    if (f->proto != IPPROTO_TCP || f->protoctx == NULL)
+        return;
+    TcpSession *ssn = f->protoctx;
+    const TcpStream *stream = dir == 0 ? &ssn->client : &ssn->server;
+    /* the frame needs data from its start offset: that is its left edge,
+     * conservatively also when the app layer has not reached it yet */
+    const uint64_t fle = (uint64_t)frame->offset;
+    const uint64_t base = STREAM_BASE_OFFSET(stream);
+    const uint64_t cur = (uint64_t)tx_frames->left_edge_rel + base;
+    if (fle < cur) {
+        tx_frames->left_edge_rel = fle > base ? (uint32_t)(fle - base) : 0;
+    }
+}
+
 /**
  * \brief tx-child frame model: create a new frame owned by a transaction.
  *
@@ -926,7 +960,9 @@ Frame *AppLayerFrameNewInTxByAbsoluteOffset(Flow *f, void *alstate, const uint64
         r->type = frame_type;
         r->tx_id = tx_id;
         r->flags |= FRAME_FLAG_TX_ID_SET;
+        TxFramesEdgeInclude(f, frames, dir, r);
         FrameDebug("new_in_tx", frames, r);
+        TxFramesGainedLate(f, txd, tx_id, dir);
     }
     return r;
 }
@@ -1281,6 +1317,7 @@ void AppLayerTxFramesDetachToFlow(Flow *f, const AppLayerTxData *txd)
             if (nf == NULL)
                 continue;
             FrameCopy(nf, frame);
+            TxFramesEdgeInclude(f, dst, dir, nf);
             FrameDebug("detach_to_flow", dst, nf);
         }
     }
@@ -1369,11 +1406,14 @@ int AppLayerFrameAttachToTx(
         return -1;
     FrameCopy(nf, frame);
     AppLayerFrameSetTxId(nf, tx_id);
+    TxFramesEdgeInclude(f, tx_frames, dir, nf);
     FrameDebug("attach_to_tx", tx_frames, nf);
 
     /* move: drop the original from the flow container */
     if (FrameRemoveById(frames, id) != 0)
         return -1;
+
+    TxFramesGainedLate(f, txd, tx_id, dir);
 
     return 0;
 }

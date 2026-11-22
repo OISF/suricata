@@ -816,6 +816,20 @@ uint64_t AppLayerParserGetTransactionInspectId(AppLayerParserState *pstate, uint
     SCReturnCT(pstate->inspect_id[(direction & STREAM_TOSERVER) ? 0 : 1], "uint64_t");
 }
 
+/* tx-child frame model: the named tx gained a frame in this direction; if
+ * the direction's inspect watermark has already moved past the tx (see
+ * AppLayerFrameAttachToTx), pull it back so detection revisits the tx. */
+void AppLayerParserTxGainedFrames(const Flow *f, const uint64_t tx_id, const int dir)
+{
+    AppLayerParserState *pstate = f->alparser;
+    if (pstate == NULL)
+        return;
+    const int d = dir ? 1 : 0;
+    if (tx_id < pstate->inspect_id[d]) {
+        pstate->inspect_id[d] = tx_id;
+    }
+}
+
 inline uint8_t AppLayerParserGetTxDetectProgress(AppLayerTxData *txd, const uint8_t dir)
 {
     uint8_t p = (dir & STREAM_TOSERVER) ? txd->detect_progress_ts : txd->detect_progress_tc;
