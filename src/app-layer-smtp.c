@@ -714,6 +714,11 @@ static AppLayerResult SMTPGetLine(Flow *f, StreamSlice *slice, SMTPState *state,
             }
         }
     }
+    if (direction == 0 && frame != NULL) {
+        /* carry the frame to the command parser: it is the one covering this
+         * line, and the transaction is only known once the command is parsed. */
+        state->cmd_frame_id = frame->id;
+    }
     SCLogDebug("frame %p", frame);
 
     const uint8_t *lf_idx = memchr(input->buf + input->consumed, 0x0a, input->len);
@@ -1399,15 +1404,26 @@ static int SMTPProcessRequest(
     SCEnter();
     SMTPTransaction *tx = state->curr_tx;
 
-    Frame *frame = AppLayerFrameGetLastOpenByType(f, 0, SMTP_FRAME_COMMAND_LINE);
-    if (frame) {
-        frame->len = (int64_t)line->len;
-    } else {
-        if (!(state->current_command == SMTP_COMMAND_DATA &&
-                    (state->parser_state & SMTP_PARSER_STATE_COMMAND_DATA_MODE))) {
-            frame = AppLayerFrameNewByPointer(
-                    f, slice, line->buf, line->len, 0, SMTP_FRAME_COMMAND_LINE);
+    /* The frame of this line is normally the one SMTPGetLine() started: its id
+     * is carried in the state, because by the time the command is parsed that
+     * frame is no longer open (its length was set when the line ending was
+     * found), so an open-frame lookup would miss it and a second frame would be
+     * cut over the same bytes - which is what an older version of this parser
+     * did, and made every frame rule alert twice per command line. */
+    Frame *frame =
+            state->cmd_frame_id != 0 ? AppLayerFrameGetById(f, 0, state->cmd_frame_id) : NULL;
+    state->cmd_frame_id = 0;
+    if (frame != NULL) {
+        if (frame->len == -1) {
+            /* a line the reader cut at the line limit before its ending: close
+             * it at what was returned, as the command parser has no delimiter
+             * to add. */
+            frame->len = (int64_t)line->len;
         }
+    } else if (!(state->current_command == SMTP_COMMAND_DATA &&
+                       (state->parser_state & SMTP_PARSER_STATE_COMMAND_DATA_MODE))) {
+        frame = AppLayerFrameNewByPointer(
+                f, slice, line->buf, line->len, 0, SMTP_FRAME_COMMAND_LINE);
     }
 
     /* If current input is to be discarded because it completes a long line,

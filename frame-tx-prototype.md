@@ -291,6 +291,18 @@ owns the container.
    is unchanged: the per-call consumption position is an offset into that
    call's slice, so `slice->offset + consumed` is the absolute end of the
    response there.
+5. **SMTP cut two frames per command line** (found by the `command_line`
+   migration): the line reader closes the frame it started as soon as it
+   finds the line ending, so the command parser's open-frame lookup missed it
+   and cut a second frame over the same bytes. Both were reported, so every
+   frame rule over a command line alerted twice, on `main` as well: only the
+   payload told the two records apart, since they cover the same bytes. The
+   copies differed by two bytes, as the first includes the line ending and the
+   second does not, which is what `tests/from_base64-04` matched on. The
+   command parser now takes the reader's frame by id from the state and
+   finishes that one, so a line is one frame covering the line and its ending.
+   Attribution is as before - the transaction gets the line's frame - only the
+   second record goes away.
 
 ## Test results
 
@@ -517,13 +529,12 @@ the transaction owned no frame of that type.
 Two things the measurement showed about SMTP frames, both pre-existing and left
 alone:
 
-* **SMTP cuts two frames per command line.** `SMTPGetLine()` closes the frame it
-  started when it finds the line ending, so by the time `SMTPProcessRequest()`
-  looks for an *open* frame there is none, and it creates a second one covering
-  the same line (the first includes the delimiter, the second does not). The
-  transaction gets the second one. The ids and lengths of both are unchanged by
-  this migration; `tests/smtp-frame-tx` pins the counts so that fixing the
-  duplication shows up as a deliberate change.
+* **SMTP cut two frames per command line, and this fixes it.** The ids and
+  lengths of both are unchanged by the migration itself, but it is what put
+  them on the map: one of the two went to the transaction and the other stayed
+  in the flow container, so a frame rule matched a command line twice. See
+  "Bugs found" for the detail; the command parser now finishes the frame the
+  line reader started instead of cutting a second one.
 * **Moving the type to the tx container costs a frame-only rule nothing.** The
   alert sets before and after are identical on the same capture, including for
   the unattributed `QUIT` frames: a rule whose only app-layer content is a frame
@@ -1041,6 +1052,18 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   new order, but a flow or parser-state bit set by the tx-child frame creation
   entry points (`AppLayerFrameNewInTxByAbsoluteOffset`,
   `AppLayerFrameAttachToTx`) would skip the walk for everyone else.
+
+* **SMTP: `BDAT` chunks get a `command_line` frame** (pre-existing, the same on
+  `main`): the data-mode exclusion in `SMTPGetLine()` and
+  `SMTPProcessRequest()` tests `SMTP_COMMAND_DATA` only, so the chunk bytes that
+  `SMTPPreProcessCommandBDAT()` pushes through `SMTPProcessRequest()` are cut as
+  command lines. A frame rule over `smtp.command_line` therefore sees message
+  content, not just commands; measured on a BDAT session, two such rules match
+  the chunk bytes.
+* **SMTP: command lines after a line truncated at the limit get no `frame`
+  record** (pre-existing): once a line is cut at `SMTP_LINE_BUFFER_LIMIT`, the
+  following command lines still alert with a `frame` object, but no `frame` event
+  is written for them.
 
 * Migrate the remaining C parser frame types and the
   Rust parsers (HTTP/2, ...) to the tx API, then retire the legacy
