@@ -160,6 +160,10 @@ typedef struct SMTPState_ {
     uint8_t parser_state;
     /** current command in progress */
     uint8_t current_command;
+    /** id of the command line frame the line reader started for the line being
+     *  parsed, so the command parser can finish and attach that frame instead
+     *  of cutting a second one over the same bytes. 0 when there is none. */
+    int64_t cmd_frame_id;
     /** bdat chunk len */
     uint32_t bdat_chunk_len;
     /** bdat chunk idx */
