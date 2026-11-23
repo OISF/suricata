@@ -1169,6 +1169,34 @@ anything the migrations depend on:
   moved past, which is the SSH pattern's job (stay inspectable until the flow
   ends) or a per-direction state machine's.
 
+## The tiling invariant, measured over the corpus
+
+"Frames tile the transaction's bytes" is the claim behind putting frames in the
+transaction, so it is worth checking rather than asserting. Sweeping the migrated
+parsers (112 captures, ~23k length-known frames, grouped by flow, direction and
+tx, treating a `pdu`/`record`/`request` frame as the container of its `hdr`/
+`data`/`line`/`body` views and requiring containment plus sibling disjointness)
+leaves two flags over the whole set:
+
+* `tests/dns-over-http2`: a "gap" in tx 9's range, which turns out to be tx 11
+  and tx 12's frames - HTTP/2 multiplexes, so a per-transaction grouping
+  necessarily shows holes that another transaction covers. The invariant for a
+  multiplexed parser is per *connection*, not per tx; a frame-only rule does not
+  care, and a mixed rule is evaluated inside its own tx anyway. Checker artifact,
+  not a code finding.
+* `tests/ssh-hassh-long-kexinit`: 1320 bytes between two `record.pdu` frames. Not
+  yet explained; the likeliest cause is the oversized-packet path, where the
+  parser skips bytes rather than trusting the length field, which is the same
+  class as SMTP's truncated line - bytes deliberately left outside the model,
+  and the same open question about whether a frame should still cover them.
+
+Three things this sweep can get wrong, all of them worth knowing before reporting
+a tiling bug: container/view nesting is not overlap (WEBSOCKET's `pdu` contains
+its `header` and `data`), a tunneled protocol tiles the same bytes twice on
+purpose (NBSS framing over SMB2 messages, so the 4-byte NBSS header belongs to no
+SMB2-level frame), and a frame's range must be compared against the reassembled
+direction, not the right edge at some packet (see the RFB note above).
+
 ## Follow-ups for a real (non-prototype) implementation
 
 * **Per packet tx walk for UDP pruning.** `TxFramesPruneUdp()` walks the live
