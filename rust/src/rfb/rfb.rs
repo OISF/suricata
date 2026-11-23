@@ -54,6 +54,8 @@ pub enum RFBEvent {
 
 #[derive(AppLayerFrameType)]
 pub enum RFBFrameType {
+    // One frame per handshake message. Length is that message only: a segment
+    // can carry more than one, so the running `consumed` is not a frame length.
     Pdu,
 }
 pub struct RFBTransaction {
@@ -203,12 +205,13 @@ impl RFBState {
                 parser::RFBGlobalState::TSClientProtocolVersion => {
                     match parser::parse_protocol_version(current) {
                         Ok((rem, request)) => {
-                            consumed += current.len() - rem.len();
+                            let pdu_len = current.len() - rem.len();
+                            consumed += pdu_len;
                             let _pdu = Frame::new(
                                 flow,
                                 &stream_slice,
                                 current,
-                                consumed as i64,
+                                pdu_len as i64,
                                 RFBFrameType::Pdu as u8,
                                 None,
                             );
@@ -249,12 +252,13 @@ impl RFBState {
                 parser::RFBGlobalState::TSSecurityTypeSelection => {
                     match parser::parse_security_type_selection(current) {
                         Ok((rem, request)) => {
-                            consumed += current.len() - rem.len();
+                            let pdu_len = current.len() - rem.len();
+                            consumed += pdu_len;
                             let _pdu = Frame::new(
                                 flow,
                                 &stream_slice,
                                 current,
-                                consumed as i64,
+                                pdu_len as i64,
                                 RFBFrameType::Pdu as u8,
                                 None,
                             );
@@ -313,12 +317,13 @@ impl RFBState {
                 }
                 parser::RFBGlobalState::TSVncResponse => match parser::parse_vnc_auth(current) {
                     Ok((rem, request)) => {
-                        consumed += current.len() - rem.len();
+                        let pdu_len = current.len() - rem.len();
+                        consumed += pdu_len;
                         let _pdu = Frame::new(
                             flow,
                             &stream_slice,
                             current,
-                            consumed as i64,
+                            pdu_len as i64,
                             RFBFrameType::Pdu as u8,
                             None,
                         );
@@ -355,12 +360,13 @@ impl RFBState {
                 },
                 parser::RFBGlobalState::TSClientInit => match parser::parse_client_init(current) {
                     Ok((rem, request)) => {
-                        consumed += current.len() - rem.len();
+                        let pdu_len = current.len() - rem.len();
+                        consumed += pdu_len;
                         let _pdu = Frame::new(
                             flow,
                             &stream_slice,
                             current,
-                            consumed as i64,
+                            pdu_len as i64,
                             RFBFrameType::Pdu as u8,
                             None,
                         );
@@ -450,12 +456,13 @@ impl RFBState {
                 parser::RFBGlobalState::TCServerProtocolVersion => {
                     match parser::parse_protocol_version(current) {
                         Ok((rem, request)) => {
-                            consumed += current.len() - rem.len();
+                            let pdu_len = current.len() - rem.len();
+                            consumed += pdu_len;
                             let _pdu = Frame::new(
                                 flow,
                                 &stream_slice,
                                 current,
-                                consumed as i64,
+                                pdu_len as i64,
                                 RFBFrameType::Pdu as u8,
                                 None,
                             );
@@ -491,12 +498,13 @@ impl RFBState {
                 parser::RFBGlobalState::TCSupportedSecurityTypes => {
                     match parser::parse_supported_security_types(current) {
                         Ok((rem, request)) => {
-                            consumed += current.len() - rem.len();
+                            let pdu_len = current.len() - rem.len();
+                            consumed += pdu_len;
                             let _pdu = Frame::new(
                                 flow,
                                 &stream_slice,
                                 current,
-                                consumed as i64,
+                                pdu_len as i64,
                                 RFBFrameType::Pdu as u8,
                                 None,
                             );
@@ -550,12 +558,13 @@ impl RFBState {
                     // In RFB 3.3, the server decides the authentication type
                     match parser::parse_server_security_type(current) {
                         Ok((rem, request)) => {
-                            consumed += current.len() - rem.len();
+                            let pdu_len = current.len() - rem.len();
+                            consumed += pdu_len;
                             let _pdu = Frame::new(
                                 flow,
                                 &stream_slice,
                                 current,
-                                consumed as i64,
+                                pdu_len as i64,
                                 RFBFrameType::Pdu as u8,
                                 None,
                             );
@@ -618,12 +627,13 @@ impl RFBState {
                 }
                 parser::RFBGlobalState::TCVncChallenge => match parser::parse_vnc_auth(current) {
                     Ok((rem, request)) => {
-                        consumed += current.len() - rem.len();
+                        let pdu_len = current.len() - rem.len();
+                        consumed += pdu_len;
                         let _pdu = Frame::new(
                             flow,
                             &stream_slice,
                             current,
-                            consumed as i64,
+                            pdu_len as i64,
                             RFBFrameType::Pdu as u8,
                             None,
                         );
@@ -661,12 +671,13 @@ impl RFBState {
                 parser::RFBGlobalState::TCSecurityResult => {
                     match parser::parse_security_result(current) {
                         Ok((rem, request)) => {
-                            consumed += current.len() - rem.len();
+                            let pdu_len = current.len() - rem.len();
+                            consumed += pdu_len;
                             let _pdu = Frame::new(
                                 flow,
                                 &stream_slice,
                                 current,
-                                consumed as i64,
+                                pdu_len as i64,
                                 RFBFrameType::Pdu as u8,
                                 None,
                             );
@@ -760,12 +771,13 @@ impl RFBState {
                 parser::RFBGlobalState::TCServerInit => {
                     match parser::parse_server_init(current, unsafe { MAX_STR_LEN }) {
                         Ok((rem, request)) => {
-                            consumed += current.len() - rem.len();
+                            let pdu_len = current.len() - rem.len();
+                            consumed += pdu_len;
                             let _pdu = Frame::new(
                                 flow,
                                 &stream_slice,
                                 current,
-                                consumed as i64 + request.to_skip as i64,
+                                pdu_len as i64 + request.to_skip as i64,
                                 RFBFrameType::Pdu as u8,
                                 None,
                             );
