@@ -1184,21 +1184,22 @@ leaves two flags over the whole set:
   multiplexed parser is per *connection*, not per tx; a frame-only rule does not
   care, and a mixed rule is evaluated inside its own tx anyway. Checker artifact,
   not a code finding.
-* `tests/ssh-hassh-long-kexinit`: a real bug, present identically on `main`, and
-  not about frame lengths at all. The flow's toserver stream is 66895 bytes and
-  holds three records: an oversized KEXINIT at 18 (declared 65537, 65541 total,
-  framed end to end by `record.pdu@18+65541`), a **well-formed** KEXINIT at 65559
-  (declared 1316, 1320 total) with **no frame of any kind**, and the next record
-  at 66879 (16 bytes, framed). 18 + 65541 + 1320 + 16 = 66895 exactly, so nothing
-  is skipped or unaccounted for in the stream - only the middle record's framing
-  is missing. And that record *is* parsed: the test's own rule asserts the client
-  hassh hash of the KEXINIT that follows the oversized one, and it matches. So
-  `ssh.hassh` sees a key exchange that every `frame:ssh.record.*` rule is blind
-  to, which is the asymmetry the tx-child model is supposed to remove. Suspect is
-  the framing state after the oversized path rather than the oversized path
-  itself: the following record is consumed with the frame left behind, or an
-  "already framed this record" flag still set. Neither this branch nor the
-  migration caused it; it needs a ticket of its own.
+* `tests/ssh-hassh-long-kexinit`: a hole in the *log*, not in the frames, and it
+  is a known one. The flow's toserver stream is 66895 bytes: an oversized KEXINIT
+  at 18 (declared 65537, framed end to end by `record.pdu@18+65541`), a
+  well-formed KEXINIT at 65559 (declared 1316, 1320 total), and the next record at
+  66879 (16 bytes, framed) - `18 + 65541 + 1320 + 16 = 66895`, so the stream is
+  fully accounted for. The eve frame log shows nothing for the middle record,
+  which reads exactly like a missing frame, and a first version of this note said
+  just that. It is wrong: frame rules against a build off `main` alert on that
+  record's `record.hdr`, `record.data` and `record.pdu` at offset 65559, so the
+  frames exist and are inspected; and adding the one-line logger fix from #9446
+  makes them appear in the log. What the logger cannot do is address a frame
+  whose start the stream buffer has already slid past, which is #9446 itself. So
+  the sweep result is an instrument artifact with a real ticket already attached,
+  and the lesson is the one this section keeps teaching: the eve frame log is a
+  lossy view of the frame list, so "no record in the log" is a question, not a
+  finding - ask detection.
 
 A stronger invariant than tiling, and the one that found this: *a transaction
 that the parser handled must have at least one frame covering its own bytes*.
