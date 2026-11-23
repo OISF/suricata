@@ -145,7 +145,7 @@ fn log_http2_frames(frames: &[HTTP2Frame], js: &mut JsonBuilder) -> Result<bool,
             HTTP2FrameTypeData::GOAWAY(goaway) => {
                 if !has_error_code {
                     let errcode: Option<parser::HTTP2ErrorCode> =
-                        num::FromPrimitive::from_u32(goaway.errorcode);
+                        num_traits::FromPrimitive::from_u32(goaway.errorcode);
                     match errcode {
                         Some(errstr) => {
                             js.set_string("error_code", &errstr.to_string().to_uppercase())?;
@@ -164,7 +164,7 @@ fn log_http2_frames(frames: &[HTTP2Frame], js: &mut JsonBuilder) -> Result<bool,
             HTTP2FrameTypeData::RSTSTREAM(rst) => {
                 if !has_error_code {
                     let errcode: Option<parser::HTTP2ErrorCode> =
-                        num::FromPrimitive::from_u32(rst.errorcode);
+                        num_traits::FromPrimitive::from_u32(rst.errorcode);
                     match errcode {
                         Some(errstr) => {
                             js.set_string("error_code", &errstr.to_string())?;

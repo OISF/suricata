@@ -86,19 +86,19 @@ pub fn detect_parse_uint_enum<T1: DetectIntType, T2: EnumString<T1>>(
 pub trait DetectIntType:
     std::str::FromStr
     + std::cmp::PartialOrd
-    + num::PrimInt
-    + num::Bounded
-    + num::ToPrimitive
-    + num::FromPrimitive
+    + num_traits::PrimInt
+    + num_traits::Bounded
+    + num_traits::ToPrimitive
+    + num_traits::FromPrimitive
 {
 }
 impl<T> DetectIntType for T where
     T: std::str::FromStr
         + std::cmp::PartialOrd
-        + num::PrimInt
-        + num::Bounded
-        + num::ToPrimitive
-        + num::FromPrimitive
+        + num_traits::PrimInt
+        + num_traits::Bounded
+        + num_traits::ToPrimitive
+        + num_traits::FromPrimitive
 {
 }
 
