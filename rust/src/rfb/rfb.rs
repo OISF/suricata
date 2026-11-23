@@ -730,6 +730,17 @@ impl RFBState {
                 parser::RFBGlobalState::TCFailureReason => {
                     match parser::parse_failure_reason(current, unsafe { MAX_STR_LEN }) {
                         Ok((rem, request)) => {
+                            let pdu_len = current.len() - rem.len();
+                            // to_skip holds the tail the parser truncated: it is
+                            // part of the message, so it is part of the frame
+                            let _pdu = Frame::new(
+                                flow,
+                                &stream_slice,
+                                current,
+                                pdu_len as i64 + request.to_skip as i64,
+                                RFBFrameType::Pdu as u8,
+                                None,
+                            );
                             if request.to_skip >= rem.len() as u32 {
                                 self.to_skip_tc = request.to_skip - rem.len() as u32;
                             }
