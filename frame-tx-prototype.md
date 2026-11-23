@@ -1210,7 +1210,7 @@ A stronger invariant than tiling, and the one that found this: *a transaction
 that the parser handled must have at least one frame covering its own bytes*.
 Tiling only says there is a hole; this says the hole contains a transaction.
 
-Six things a sweep like this can get wrong, and a rule about what a non-alert
+Seven things a sweep like this can get wrong, and a rule about what a non-alert
 is worth, all of them cheaper to know than to find:
 
 * container/view nesting is not overlap (WEBSOCKET's `pdu` contains its `header`
@@ -1232,6 +1232,20 @@ is worth, all of them cheaper to know than to find:
   that alerts and the `frame:` rule does not, a frame is genuinely missing. If
   neither alerts, the offset was wrong - pcap-level arithmetic and the engine's
   reassembly disagree quite easily - and nothing has been shown either way.
+* and the trap that hides all six: **an empty result is not a clean result**. A
+  sweep over a run that logged no frames at all reports perfect tiling, and there
+  are at least two common ways to get there by accident - a counter that greps a
+  pretty-printed `"event_type": "frame"` against eve's compact output, which can
+  only ever read zero, and a `--set` into a `types` list that holds bare names
+  rather than mappings, which the loader drops without a word. So the tool has to
+  count the records it is about to reason over and refuse to judge a file with
+  none.
+
+Three of the seven are the same failure wearing different clothes - a sweep
+reports the absence of evidence as though it were the evidence of absence: the
+logger dropping addressable frames, a trailing range the parser never took, and
+an empty input read as a clean bill. The discriminator is identical each time:
+ask something that can answer in both directions.
 
 So the honest shape of a sweep is: overlaps are evidence, holes are candidates,
 and a candidate becomes evidence only through a rule whose anchor has been
