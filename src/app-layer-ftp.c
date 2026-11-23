@@ -101,6 +101,12 @@ uint64_t FTPMemcapGlobalCounter(void)
     return tmpval;
 }
 
+/** \brief configured FTP memcap; FTPMemcapGlobalCounter counts memcap hits */
+uint64_t FTPGetMemcap(void)
+{
+    return ftp_config_memcap;
+}
+
 int FTPSetMemcap(uint64_t size)
 {
     if ((uint64_t)SC_ATOMIC_GET(ftp_memcap) < size) {
