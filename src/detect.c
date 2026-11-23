@@ -1578,9 +1578,16 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
                  *  - maybe we only need this for file sigs that mix with
                  *    other matches? E.g. 'POST + filename', is different than
                  *    just 'filename'.
+                 * A sig whose prefilter adds it again for each new file does
+                 * not need the state: the prefilter brings it back. A
+                 * filestore sig keeps it, as the stored state counts the
+                 * filestore sigs that cannot match so file storing can be
+                 * turned off.
                  */
-                DetectRunStoreStateTx(scratch->sgh, f, tx->tx_ptr, tx->tx_id, s,
-                        inspect_flags, flow_flags, file_no_match);
+                if (!(s->flags & SIG_FLAG_PREFILTER_PER_FILE) || (s->flags & SIG_FLAG_FILESTORE)) {
+                    DetectRunStoreStateTx(scratch->sgh, f, tx->tx_ptr, tx->tx_id, s, inspect_flags,
+                            flow_flags, file_no_match);
+                }
             }
         } else if ((inspect_flags & DE_STATE_FLAG_FULL_INSPECT) && mpm_before_progress) {
             TRACE_SID_TXS(s->id, tx, "no need to store match sig, "

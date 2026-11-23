@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2025 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -235,6 +235,9 @@ typedef struct DetectPort_ {
 #define SIG_FLAG_REQUIRE_STREAM_ONLY                                                               \
     BIT_U32(13) /**< signature is requiring stream match. Stream match is not optional, so no      \
                    fallback to packet payload. */
+
+/** the prefilter adds the signature again for each new file of a tx */
+#define SIG_FLAG_PREFILTER_PER_FILE BIT_U32(14)
 
 // vacancies
 

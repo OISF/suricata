@@ -27,6 +27,7 @@ pub const SIGMATCH_BAN_FIREWALL_RULE: u32 = 2097152;
 pub const SIGMATCH_BAN_FIREWALL_MODE: u32 = 4194304;
 pub const SIGMATCH_BAN_TD_FIREWALL_MODE: u32 = 16777216;
 pub const SIGMATCH_PREFILTER_IF_NO_MPM: u32 = 33554432;
+pub const SIGMATCH_INFO_PREFILTER_PER_FILE: u32 = 67108864;
 pub type __intmax_t = ::std::os::raw::c_long;
 pub type intmax_t = __intmax_t;
 #[repr(u32)]
