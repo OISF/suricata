@@ -1210,12 +1210,34 @@ A stronger invariant than tiling, and the one that found this: *a transaction
 that the parser handled must have at least one frame covering its own bytes*.
 Tiling only says there is a hole; this says the hole contains a transaction.
 
-Three things this sweep can get wrong, all of them worth knowing before reporting
-a tiling bug: container/view nesting is not overlap (WEBSOCKET's `pdu` contains
-its `header` and `data`), a tunneled protocol tiles the same bytes twice on
-purpose (NBSS framing over SMB2 messages, so the 4-byte NBSS header belongs to no
-SMB2-level frame), and a frame's range must be compared against the reassembled
-direction, not the right edge at some packet (see the RFB note above).
+Six things a sweep like this can get wrong, and a rule about what a non-alert
+is worth, all of them cheaper to know than to find:
+
+* container/view nesting is not overlap (WEBSOCKET's `pdu` contains its `header`
+  and `data`),
+* a tunneled protocol tiles the same bytes twice on purpose (NBSS framing over
+  SMB2 messages, so the 4-byte NBSS header belongs to no SMB2-level frame),
+* a frame's range must be compared against the reassembled direction, not the
+  right edge at some packet (see the RFB note above),
+* the logger can drop a frame whose start the stream buffer has slid past
+  (#9446, fixed by MR 261), which reads exactly like a missing frame,
+* a *trailing* hole is frequently the parser having given up rather than a frame
+  that went missing - every RFB capture with post-handshake traffic reports one
+  on both binaries, because the state machine reaches `Skip` and the
+  `//todo implement RFB messages` beside it is not implemented. That is a
+  question about parser state, not about framing,
+* and the one that makes the other five cheap: a discriminator rule means
+  nothing until its anchor is confirmed. Match the same bytes against the
+  direction's `stream` buffer, which spans everything the reassembly holds. If
+  that alerts and the `frame:` rule does not, a frame is genuinely missing. If
+  neither alerts, the offset was wrong - pcap-level arithmetic and the engine's
+  reassembly disagree quite easily - and nothing has been shown either way.
+
+So the honest shape of a sweep is: overlaps are evidence, holes are candidates,
+and a candidate becomes evidence only through a rule whose anchor has been
+proved. Where that pipeline did work end to end is RFB's failure-reason path -
+candidate hole from the sweep, confirmed by a rule that alerts on one tree and
+not the other, fixed by cutting the frame that was never made.
 
 ## Follow-ups for a real (non-prototype) implementation
 
