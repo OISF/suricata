@@ -205,6 +205,9 @@ const char *const DetectFrameTxFramesBuffers[] = {
     "websocket.header",
     "websocket.pdu",
     "websocket.data",
+    /* RFB: tx-known, one transaction for the whole connection and the frame of
+     * the first message cut after that transaction is made */
+    "rfb.pdu",
     /* the frame-first class, moved to the tx with deferred attach: LDAP */
     "ldap.pdu",
     /* DCERPC: same class, the tx is resolved from the header of the frame */

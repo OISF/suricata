@@ -58,6 +58,15 @@ pub enum RFBFrameType {
     // can carry more than one, so the running `consumed` is not a frame length.
     Pdu,
 }
+
+/// tx-child frame model: RFB makes one transaction for the whole connection
+/// (new_tx is called once), so every frame belongs to it. 0-based, as the
+/// framework resolves the owner by core tx id.
+const RFB_TX_ID: u64 = 0;
+/// RFB reports progress as a done flag, so a frame closes when the transaction
+/// reaches its end state: the end of the handshake, or the point where the
+/// parser gave up.
+const RFB_TX_PROGRESS_DONE: u8 = 1;
 pub struct RFBTransaction {
     tx_id: u64,
     pub complete: bool,
@@ -207,13 +216,14 @@ impl RFBState {
                         Ok((rem, request)) => {
                             let pdu_len = current.len() - rem.len();
                             consumed += pdu_len;
-                            let _pdu = Frame::new(
+                            let _pdu = Frame::new_in_tx(
                                 flow,
                                 &stream_slice,
                                 current,
                                 pdu_len as i64,
                                 RFBFrameType::Pdu as u8,
-                                None,
+                                RFB_TX_ID,
+                                RFB_TX_PROGRESS_DONE,
                             );
 
                             current = rem;
@@ -254,13 +264,14 @@ impl RFBState {
                         Ok((rem, request)) => {
                             let pdu_len = current.len() - rem.len();
                             consumed += pdu_len;
-                            let _pdu = Frame::new(
+                            let _pdu = Frame::new_in_tx(
                                 flow,
                                 &stream_slice,
                                 current,
                                 pdu_len as i64,
                                 RFBFrameType::Pdu as u8,
-                                None,
+                                RFB_TX_ID,
+                                RFB_TX_PROGRESS_DONE,
                             );
 
                             current = rem;
@@ -319,13 +330,14 @@ impl RFBState {
                     Ok((rem, request)) => {
                         let pdu_len = current.len() - rem.len();
                         consumed += pdu_len;
-                        let _pdu = Frame::new(
+                        let _pdu = Frame::new_in_tx(
                             flow,
                             &stream_slice,
                             current,
                             pdu_len as i64,
                             RFBFrameType::Pdu as u8,
-                            None,
+                            RFB_TX_ID,
+                            RFB_TX_PROGRESS_DONE,
                         );
 
                         current = rem;
@@ -362,13 +374,14 @@ impl RFBState {
                     Ok((rem, request)) => {
                         let pdu_len = current.len() - rem.len();
                         consumed += pdu_len;
-                        let _pdu = Frame::new(
+                        let _pdu = Frame::new_in_tx(
                             flow,
                             &stream_slice,
                             current,
                             pdu_len as i64,
                             RFBFrameType::Pdu as u8,
-                            None,
+                            RFB_TX_ID,
+                            RFB_TX_PROGRESS_DONE,
                         );
 
                         current = rem;
@@ -456,22 +469,28 @@ impl RFBState {
                 parser::RFBGlobalState::TCServerProtocolVersion => {
                     match parser::parse_protocol_version(current) {
                         Ok((rem, request)) => {
+                            let pdu_start = current;
                             let pdu_len = current.len() - rem.len();
                             consumed += pdu_len;
-                            let _pdu = Frame::new(
-                                flow,
-                                &stream_slice,
-                                current,
-                                pdu_len as i64,
-                                RFBFrameType::Pdu as u8,
-                                None,
-                            );
 
                             current = rem;
 
                             self.state = parser::RFBGlobalState::TSClientProtocolVersion;
                             let tx = self.new_tx();
                             self.transactions.push(tx);
+
+                            // the transaction this connection's frames belong to
+                            // is made below the message that starts it, so the
+                            // frame is cut once its owner exists
+                            let _pdu = Frame::new_in_tx(
+                                flow,
+                                &stream_slice,
+                                pdu_start,
+                                pdu_len as i64,
+                                RFBFrameType::Pdu as u8,
+                                RFB_TX_ID,
+                                RFB_TX_PROGRESS_DONE,
+                            );
 
                             if let Some(current_transaction) = self.get_current_tx() {
                                 current_transaction.tc_server_protocol_version = Some(request);
@@ -500,13 +519,14 @@ impl RFBState {
                         Ok((rem, request)) => {
                             let pdu_len = current.len() - rem.len();
                             consumed += pdu_len;
-                            let _pdu = Frame::new(
+                            let _pdu = Frame::new_in_tx(
                                 flow,
                                 &stream_slice,
                                 current,
                                 pdu_len as i64,
                                 RFBFrameType::Pdu as u8,
-                                None,
+                                RFB_TX_ID,
+                                RFB_TX_PROGRESS_DONE,
                             );
 
                             current = rem;
@@ -560,13 +580,14 @@ impl RFBState {
                         Ok((rem, request)) => {
                             let pdu_len = current.len() - rem.len();
                             consumed += pdu_len;
-                            let _pdu = Frame::new(
+                            let _pdu = Frame::new_in_tx(
                                 flow,
                                 &stream_slice,
                                 current,
                                 pdu_len as i64,
                                 RFBFrameType::Pdu as u8,
-                                None,
+                                RFB_TX_ID,
+                                RFB_TX_PROGRESS_DONE,
                             );
 
                             current = rem;
@@ -629,13 +650,14 @@ impl RFBState {
                     Ok((rem, request)) => {
                         let pdu_len = current.len() - rem.len();
                         consumed += pdu_len;
-                        let _pdu = Frame::new(
+                        let _pdu = Frame::new_in_tx(
                             flow,
                             &stream_slice,
                             current,
                             pdu_len as i64,
                             RFBFrameType::Pdu as u8,
-                            None,
+                            RFB_TX_ID,
+                            RFB_TX_PROGRESS_DONE,
                         );
 
                         current = rem;
@@ -673,13 +695,14 @@ impl RFBState {
                         Ok((rem, request)) => {
                             let pdu_len = current.len() - rem.len();
                             consumed += pdu_len;
-                            let _pdu = Frame::new(
+                            let _pdu = Frame::new_in_tx(
                                 flow,
                                 &stream_slice,
                                 current,
                                 pdu_len as i64,
                                 RFBFrameType::Pdu as u8,
-                                None,
+                                RFB_TX_ID,
+                                RFB_TX_PROGRESS_DONE,
                             );
 
                             current = rem;
@@ -733,13 +756,14 @@ impl RFBState {
                             let pdu_len = current.len() - rem.len();
                             // to_skip holds the tail the parser truncated: it is
                             // part of the message, so it is part of the frame
-                            let _pdu = Frame::new(
+                            let _pdu = Frame::new_in_tx(
                                 flow,
                                 &stream_slice,
                                 current,
                                 pdu_len as i64 + request.to_skip as i64,
                                 RFBFrameType::Pdu as u8,
-                                None,
+                                RFB_TX_ID,
+                                RFB_TX_PROGRESS_DONE,
                             );
                             if request.to_skip >= rem.len() as u32 {
                                 self.to_skip_tc = request.to_skip - rem.len() as u32;
@@ -784,13 +808,14 @@ impl RFBState {
                         Ok((rem, request)) => {
                             let pdu_len = current.len() - rem.len();
                             consumed += pdu_len;
-                            let _pdu = Frame::new(
+                            let _pdu = Frame::new_in_tx(
                                 flow,
                                 &stream_slice,
                                 current,
                                 pdu_len as i64 + request.to_skip as i64,
                                 RFBFrameType::Pdu as u8,
-                                None,
+                                RFB_TX_ID,
+                                RFB_TX_PROGRESS_DONE,
                             );
 
                             if request.to_skip >= rem.len() as u32 {
