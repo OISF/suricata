@@ -61,6 +61,7 @@ LiveDevice *LiveDeviceGetById(const int id);
 const char *LiveGetShortName(const char *dev);
 int LiveBuildDeviceList(const char *base);
 void LiveDeviceHasNoStats(void);
+void LiveDeviceRestoreOffloading(void);
 int LiveDeviceListClean(void);
 int LiveBuildDeviceListCustom(const char *base, const char *itemname);
 
