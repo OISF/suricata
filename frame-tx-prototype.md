@@ -1184,11 +1184,20 @@ leaves two flags over the whole set:
   multiplexed parser is per *connection*, not per tx; a frame-only rule does not
   care, and a mixed rule is evaluated inside its own tx anyway. Checker artifact,
   not a code finding.
-* `tests/ssh-hassh-long-kexinit`: 1320 bytes between two `record.pdu` frames. Not
-  yet explained; the likeliest cause is the oversized-packet path, where the
-  parser skips bytes rather than trusting the length field, which is the same
-  class as SMTP's truncated line - bytes deliberately left outside the model,
-  and the same open question about whether a frame should still cover them.
+* `tests/ssh-hassh-long-kexinit`: a real hole, and it is the unfinished-frame
+  case rather than a checker artifact. One flow's toserver record declares an
+  enormous packet length, so its `record.pdu` (offset 18, length 65541) and
+  `record.data` (offset 24, length 65535) are logged with `complete: false`, and
+  the parser later resynchronizes to a `record.hdr` at offset 66879. The 1320
+  bytes in between are covered by no frame at all, because the open frames'
+  logged lengths are the values from their last inspection rather than their
+  extent at the point the parser moved on. Filtering the check to complete frames
+  makes it look worse (the two oversized frames are exactly the ones that span
+  the hole), which is the signature of an unfinished frame whose size is never
+  settled. This is the same open question as an SMTP line cut at the line buffer
+  limit or a file transfer closed early: what should a frame that never completed
+  report - bytes consumed so far, the declared extent, or nothing - and it is
+  listed under Follow-ups below.
 
 Three things this sweep can get wrong, all of them worth knowing before reporting
 a tiling bug: container/view nesting is not overlap (WEBSOCKET's `pdu` contains
@@ -1224,6 +1233,13 @@ direction, not the right edge at some packet (see the RFB note above).
   command lines. A frame rule over `smtp.command_line` therefore sees message
   content, not just commands; measured on a BDAT session, two such rules match
   the chunk bytes.
+* **What an unfinished frame should report.** A frame that never completed - an
+  oversized or truncated record, a file transfer cut short, a line that hit the
+  parser's buffer limit - currently keeps the length from its last inspection,
+  which is neither its declared extent nor the bytes that arrived. The `ssh`
+  case above shows what that costs in observability: 1320 bytes of a flow that no
+  frame claims. Decide once, for all parsers, what `length` and `complete` mean
+  for a frame that is retired without ever finishing.
 * **SMTP: command lines after a line truncated at the limit get no `frame`
   record** (pre-existing): once a line is cut at `SMTP_LINE_BUFFER_LIMIT`, the
   following command lines still alert with a `frame` object, but no `frame` event
