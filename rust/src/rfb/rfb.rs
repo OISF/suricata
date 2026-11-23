@@ -282,6 +282,7 @@ impl RFBState {
                                     if let Some(current_transaction) = self.get_current_tx() {
                                         current_transaction
                                             .set_event(RFBEvent::UnimplementedSecurityType);
+                                        current_transaction.complete = true;
                                     }
                                     // We have just have seen a security type we don't know about.
                                     // This is not bad per se, it might just mean this is a
@@ -730,9 +731,13 @@ impl RFBState {
                                     flow,
                                     Direction::ToClient as i32,
                                 );
+                                // handshake ended in the failure message: tx done
+                                current_transaction.complete = true;
                             } else {
                                 debug_validate_fail!("no transaction set at failure reason stage");
                             }
+                            // nothing after the reason is rfb handshake
+                            self.state = parser::RFBGlobalState::Skip;
                             return AppLayerResult::ok();
                         }
                         Err(Err::Incomplete(_)) => {
