@@ -1631,6 +1631,16 @@ impl HTTP2State {
                         return AppLayerResult::err();
                     }
                     let tx = tx.unwrap();
+                    // The frames were cut before the stream was resolved, since
+                    // the header and its payload are what tell the parser which
+                    // tx owns them, so this is the deferred-attach path of the
+                    // tx-child model: move them from the flow container to the
+                    // tx now that it exists. `tx_id` is the parser's 1-based
+                    // counter, the frame API takes the 0-based one - which is
+                    // what its own tx lookup expects, and it is not the position
+                    // in the list: completed streams are removed from the
+                    // middle.
+                    let owner = tx.tx_id - 1;
                     for event in events {
                         tx.set_event(event);
                     }
@@ -1640,15 +1650,6 @@ impl HTTP2State {
                         tx.tx_id,
                         tx.progress
                     );
-                    if let Some(frame) = frame_hdr {
-                        frame.set_tx(flow, tx.tx_id);
-                    }
-                    if let Some(frame) = frame_data {
-                        frame.set_tx(flow, tx.tx_id);
-                    }
-                    if let Some(frame) = frame_pdu {
-                        frame.set_tx(flow, tx.tx_id);
-                    }
                     // Validate: per RFC 9113 only SETTINGS, WINDOW_UPDATE, PING, and GOAWAY are allowed on stream 0
                     if head.stream_id == 0
                         && head.ftype != parser::HTTP2FrameType::Settings as u8
@@ -1660,6 +1661,14 @@ impl HTTP2State {
                             tx.tx_data.set_event(HTTP2Event::DataStreamZero as u8);
                         } else {
                             tx.tx_data.set_event(HTTP2Event::InvalidFrameHeader as u8);
+                        }
+                        // this frame is not going to be handled any further, so
+                        // move it to its tx before moving on to the next one
+                        for frame in [frame_hdr.as_ref(), frame_data.as_ref(), frame_pdu.as_ref()]
+                            .into_iter()
+                            .flatten()
+                        {
+                            frame.attach_to_tx(flow, owner);
                         }
                         input = &rem[hlsafe..];
                         continue; // skip this frame, continue parsing the next
@@ -1727,6 +1736,14 @@ impl HTTP2State {
                                 self.decomp_len += ol;
                             }
                         }
+                    }
+                    // No use of tx after this point, so the borrow is over: the
+                    // frame API can walk the tx list on its own.
+                    for frame in [frame_hdr.as_ref(), frame_data.as_ref(), frame_pdu.as_ref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        frame.attach_to_tx(flow, owner);
                     }
                     sc_app_layer_parser_trigger_raw_stream_inspection(flow, dir as i32);
                     input = &rem[hlsafe..];

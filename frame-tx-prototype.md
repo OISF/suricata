@@ -33,16 +33,24 @@ frames container, legacy = the flow-level container):
   the deferred-attach path (the frame is created while the message is still
   being parsed, and moved to the tx once it exists, the SIP mechanism; over
   UDP as well, so that a datagram that does not parse still gets a frame).
+* **DCERPC**: `pdu`, `hdr`, `data` (frame-first; the owner is the transaction the
+  call id resolves to, which is not the newest one when calls are pipelined).
+* **MQTT**: `pdu`, `header`, `data` (frame-first; `handle_msg()` records the
+  transaction that took the message).
+* **SMTP**: `command_line`, `data`, `response_line` - all three types, so no
+  SMTP frame is left in the legacy container.
+* **HTTP/2**: `pdu`, `hdr`, `data` (frame-first; the three frames of one header
+  move together to the transaction its stream id resolves to, and a connection
+  level frame gets a transaction of its own).
 
 **Partially migrated** - the PDU is tx-child, the sub-frames still live in
 the legacy container:
 
 * **SMB**: `smb1.pdu`, `smb2.pdu` migrated; the `hdr`/`data` frames (SMB1/2/3),
   `smb3.pdu` and the NBSS frames stay legacy.
-* **SMTP**: `command_line`, `data`, `response_line` all migrated.
 
-**Not migrated** - all frames in the legacy container (4 protocols):
-HTTP/2, NFS, RFB, TELNET. TELNET has transactions in `main` now (the parser
+**Not migrated** - all frames in the legacy container (3 protocols): NFS, RFB,
+TELNET. TELNET has transactions in `main` now (the parser
 fills its tx list), so it is a normal frame-first candidate rather than the
 blocked case it was when this survey was first written; its frames are held in
 state-level fields, where the length does get set at the message end
@@ -98,7 +106,7 @@ annotate the tx id later (frame-first).
 | SSH       | `Some(0)`, now in the tx (single tx, like TLS) | tx-known |
 | WEBSOCKET | `Some(tx_id)`, now in the tx        | tx-known   |
 | DCERPC    | `None`, moved to the tx once the call id resolves it | frame-first → done |
-| HTTP/2    | `None`                              | frame-first |
+| HTTP/2    | `None`, moved once the stream resolves | frame-first → done |
 | LDAP      | `None`, moved to the tx at message end | frame-first → done |
 | MQTT      | `None`, moved to the tx per message | frame-first → done |
 | NFS       | `None`                              | frame-first |
@@ -945,6 +953,68 @@ transaction (`AppLayerParserTxGainedFrames()`), so the next visit of the
 direction inspects the new frames.
 `tests/mqtt-unsuback-frame-ips` pins the case with `--simulate-ips` on
 the pipelined UNSUBSCRIBE capture.
+## POC: HTTP/2 frames (deferred attach, one owner per header)
+
+HTTP/2 cuts three frames per frame header - `http2.hdr` (the 9 bytes of header),
+`http2.data` (the payload) and `http2.pdu` (the two together) - at one site, in
+`HTTP2State::parse_frames()`, and only then finds out which transaction the frame
+belongs to: `find_or_create_tx()` takes the stream id from the header, except for
+PUSH_PROMISE and CONTINUATION, where the id that matters is the one *inside* the
+payload. So HTTP/2 is frame-first and takes the deferred attach, with the three
+frames of a header moving to the transaction together.
+
+Who owns what:
+
+* **stream 0 has a transaction of its own.** A SETTINGS, PING, GOAWAY or
+  WINDOW_UPDATE on stream 0 goes to a *global* transaction, which
+  `create_global_tx()` pushes and marks state complete right away - so
+  connection-level frames are tx-child, not flow-level: on the crafted session
+  the client and server SETTINGS land on tx 0 and tx 1, and the WINDOW_UPDATE on
+  tx 4.
+* **one frame gets no transaction: SETTINGS with no payload.**
+  `parse_frames()` moves on before resolving an owner when a SETTINGS has length
+  0, which is the acknowledge. Its three frames stay in the flow container - the
+  only unattributed HTTP/2 frames in the session, and its `data` frame has length
+  0 and is never marked complete. A frame-only rule still alerts on them; a rule
+  that also names a transaction keyword cannot, since it has no transaction to be
+  the candidate of.
+* **id, not position.** `free()` removes a transaction by its own id, so a
+  completed stream goes out of the middle of the list and a later stream is no
+  longer at the position its id suggests: the crafted session's second request is
+  tx 3, and if the frames were attached by list position instead, that request's
+  own header frames do not appear in the log at all and its response DATA lands
+  on tx 4 - the transaction of a WINDOW_UPDATE that came later - which makes both
+  mixed rules stop alerting. The frames therefore carry `tx.tx_id - 1`, the DCERPC
+  and MQTT rule, and `tests/http2-frame-tx` pins the owner of every frame of the
+  session so that neither the off-by-one nor the position can come back.
+* **the parser annotated its own 1-based counter.** The three `set_tx()` calls
+  passed `tx.tx_id`, which HTTP/2 numbers from 1 and the frame API counts from 0.
+  Nothing noticed, because on `main` that field is only logged (the tx pass never
+  ran for these frames, as the buffers were registered as legacy); the attach
+  takes `tx.tx_id - 1`. No existing test pinned `frame.tx_id` for HTTP/2, which is
+  why `tests/http2-frame-tx` does.
+
+One detail of mixed rules first shows here, because HTTP/2 is the first migrated
+parser whose request and response are frames of *different directions inside one
+transaction*: the tx pass looks at the frames of the direction it is inspecting,
+so a request keyword pairs with the request's frames and a response keyword with
+the response's, and a request keyword with a response frame gives no alert. A
+frame-only rule with a `flow:` that does not match the frame's own direction gives
+none either. HTTP/1 hides this because its request and response are two
+transactions; there the pairing is across the flow.
+
+Verified by `tests/http2-frame-tx` (crafted h2c session: client preface, SETTINGS
+both ways, a SETTINGS acknowledge, two requests on streams 1 and 3 each answered
+with HEADERS and a DATA that ends the stream, and a WINDOW_UPDATE): 32 frame
+events, 30 of them the ten header triples - one each on tx 0 and tx 1, nine on tx
+2 and nine on tx 3, one triple on tx 4 and the acknowledge's three unattributed -
+plus the two generic stream frames. The pins cover the owner of each, the
+acknowledge's empty open data frame at stream offset 24, stream 3's request header
+on tx 3 (not at position 1), two mixed rules (uri with its own request header
+block, both directions), and three negatives: the other stream's bytes, a request
+keyword with a response frame, and a keyword against the acknowledge. Reverting
+only the parser change (leaving the buffers registered as tx-child) fails 10 of
+the 21 checks.
 
 ## POC: rules mixing frame and app-layer keywords
 
@@ -1053,6 +1123,16 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   entry points (`AppLayerFrameNewInTxByAbsoluteOffset`,
   `AppLayerFrameAttachToTx`) would skip the walk for everyone else.
 
+* **The same walk, at TCP transaction counts.** HTTP/2 is the migrated parser
+  with the most live transactions per flow: up to `max-streams` open streams
+  (256 by default), each owning frames. The per-packet slide, prune and
+  left-edge work in `app-layer-frames.c` runs `TxFramesForEach()` over that
+  list, so a flow with many concurrent streams pays up to three walks of it per
+  packet, where a protocol with one or two transactions per flow does not. The
+  cached-min-left-edge and skip-empty-containers ideas above help, but the scale
+  differs by protocol enough to measure before promotion rather than assume the
+  UDP case is the bound.
+
 * **SMTP: `BDAT` chunks get a `command_line` frame** (pre-existing, the same on
   `main`): the data-mode exclusion in `SMTPGetLine()` and
   `SMTPProcessRequest()` tests `SMTP_COMMAND_DATA` only, so the chunk bytes that
@@ -1072,8 +1152,8 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   not.) SIP is the first frame-first migration, via the deferred-attach
   prototype (`AppLayerFrameAttachToTx`, see the tx-child contract section):
   the 3 tx-known parsers (ENIP, SSH, WEBSOCKET) are a simple reorder +
-  `new_in_tx` swap, while the frame-first ones (LDAP, DCERPC and MQTT done;
-  HTTP/2, NFS, RFB, TELNET left) need either a strict restructure or the deferred
+  `new_in_tx` swap, while the frame-first ones (LDAP, DCERPC, MQTT and HTTP/2
+  done; NFS, RFB, TELNET left) need either a strict restructure or the deferred
   attach - decide per parser. The promotion-time scope for these - which
   frame types stay flow-level at promotion and which migrate with it - is
   postponed for now (decided 2026-09-25); until they migrate, the remaining
