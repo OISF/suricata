@@ -1197,9 +1197,14 @@ leaves two flags over the whole set:
   makes them appear in the log. What the logger cannot do is address a frame
   whose start the stream buffer has already slid past, which is #9446 itself. So
   the sweep result is an instrument artifact with a real ticket already attached,
-  and the lesson is the one this section keeps teaching: the eve frame log is a
-  lossy view of the frame list, so "no record in the log" is a question, not a
-  finding - ask detection.
+  and the lesson is the one this section keeps teaching, in two parts. The eve
+  frame log is a lossy view of the frame list, and the loss is one-way: the
+  logger never invents a frame, it only drops them. So an eve-based sweep
+  produces candidates and a detection rule produces facts - overlaps are
+  definite, holes are questions until a `frame:` rule with `startswith` aimed at
+  the middle of the range says otherwise. Measured that way, the two binaries
+  agree and the three frames of the middle record tile it exactly
+  (`65559 + 1320 = 66879`).
 
 A stronger invariant than tiling, and the one that found this: *a transaction
 that the parser handled must have at least one frame covering its own bytes*.
