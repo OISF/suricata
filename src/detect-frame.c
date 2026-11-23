@@ -36,6 +36,7 @@
 #include "detect-content.h"
 #include "detect-engine-content-inspection.h"
 #include "detect-frame.h"
+#include "detect-engine-frame.h"
 
 #include "flow.h"
 #include "flow-util.h"
@@ -185,6 +186,9 @@ static int DetectFrameTestBadRules(void)
 static void DetectFrameRegisterTests(void)
 {
     UtRegisterTest("DetectFrameTestBadRules", DetectFrameTestBadRules);
+#ifdef BUILD_HYPERSCAN
+    FrameMpmStreamRegisterTests();
+#endif
 }
 #endif
 

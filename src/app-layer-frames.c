@@ -28,6 +28,7 @@
 #include "stream-tcp.h"
 #include "rust.h"
 #include "app-layer-frames.h"
+#include "detect-engine-frame.h"
 #include "app-layer-parser.h"
 #include "util-debug.h"
 #include "util-validate.h"
@@ -229,6 +230,8 @@ static Frame *FrameNew(Frames *frames, uint64_t offset, int64_t len)
 
 static void FrameClean(Frame *frame)
 {
+    FrameStreamCtxFree(frame->stream_ctx);
+    frame->stream_ctx = NULL;
     memset(frame, 0, sizeof(*frame));
 }
 
@@ -236,6 +239,8 @@ static void FrameCopy(Frame *dst, Frame *src)
 {
     DEBUG_VALIDATE_BUG_ON(dst == src);
     memcpy(dst, src, sizeof(*dst));
+    /* ownership of the detection stream state moves with the frame */
+    src->stream_ctx = NULL;
 }
 
 #ifdef DEBUG

@@ -8236,6 +8236,21 @@
                                 }
                             }
                         },
+                        "frame_stream": {
+                            "type": "object",
+                            "description": "Statistics for the frame:stream streaming MPM prefilter",
+                            "additionalProperties": false,
+                            "properties": {
+                                "memuse": {
+                                    "type": "integer",
+                                    "description": "Memory used by per-flow frame:stream stream state and match tables"
+                                },
+                                "streams": {
+                                    "type": "integer",
+                                    "description": "Number of open frame:stream Hyperscan streams"
+                                }
+                            }
+                        },
                         "lua": {
                             "type": "object",
                             "additionalProperties": false,

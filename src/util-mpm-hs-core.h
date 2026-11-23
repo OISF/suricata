@@ -30,6 +30,7 @@
 
 #include "suricata-common.h"
 #include "suricata.h"
+#include "util-mpm.h"
 
 #ifdef BUILD_HYPERSCAN
 #include <hs.h>
@@ -65,6 +66,7 @@ typedef struct SCHSCtx_ {
 
     /** size of database, for accounting. */
     size_t hs_db_size;
+
 } SCHSCtx;
 
 typedef struct SCHSThreadCtx_ {
@@ -81,8 +83,15 @@ typedef struct PatternDatabase_ {
     hs_database_t *hs_db;
     uint32_t pattern_cnt;
 
+    /** stream-mode database used by the per-frame streaming prefilter */
+    hs_database_t *hs_stream_db;
+    /** size of the stream database, for memory accounting */
+    size_t hs_stream_db_size;
+    /** size of one stream state, charged per open stream */
+    size_t hs_stream_state_size;
+
     /** Reference count: number of MPM contexts using this pattern database. */
-    uint32_t ref_cnt;
+    SC_ATOMIC_DECLARE(uint32_t, ref_cnt);
     /** Signals if the matcher has loaded/saved the pattern database to disk */
     bool cached;
     /** Matcher will not cache this pattern DB */
@@ -101,6 +110,20 @@ typedef struct PatternDatabaseCache_ {
 } PatternDatabaseCache;
 
 const char *HSErrorToStr(hs_error_t error_code);
+
+/** streaming prefilter API */
+typedef int (*SCHSStreamMatchCb)(unsigned int pat_id, unsigned long long to, void *ctx);
+
+bool SCHSHasStreamDb(const MpmCtx *mpm_ctx);
+const PatternDatabase *SCHSStreamGetPd(const MpmCtx *mpm_ctx);
+int SCHSStreamOpen(const MpmCtx *mpm_ctx, hs_stream_t **out, PatternDatabase **pd_out);
+int SCHSStreamScan(hs_stream_t *hs, MpmThreadCtx *mtc, const uint8_t *buf, uint32_t len,
+        SCHSStreamMatchCb cb, void *cb_data);
+void SCHSStreamClose(hs_stream_t *hs, MpmThreadCtx *mtc, SCHSStreamMatchCb cb, void *cb_data);
+void SCHSStreamRelease(PatternDatabase *pd);
+size_t SCHSStreamSize(const PatternDatabase *pd);
+bool SCHSStreamPatternSids(
+        const PatternDatabase *pd, unsigned int pat_id, const SigIntId **sids, uint32_t *sids_size);
 
 #endif /* BUILD_HYPERSCAN */
 #endif /* SURICATA_UTIL_MPM_HS_CORE__H */

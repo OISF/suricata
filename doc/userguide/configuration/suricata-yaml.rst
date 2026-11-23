@@ -777,6 +777,35 @@ To let Suricata make these decisions set default to 'auto':
     prefilter:
       default: auto
 
+.. _suricata-yaml-frame-mpm-streaming:
+
+Frame MPM streaming
+~~~~~~~~~~~~~~~~~~~
+
+The ``frame:stream`` prefilter can use a Hyperscan/Vectorscan stream-mode
+database instead of re-scanning a window of the stream with the block-mode
+MPM on every app-layer update. The stream database is fed each frame byte
+once; matches are replayed into the candidate list for the window the block
+prefilter would have scanned. Only the ``frame:stream`` buffer uses this
+path. Fast-pattern ``offset``/``depth`` are compiled frame-relative into the
+stream database. Transform lists and other frame types stay on the block
+path; a frame whose stream cannot start at the frame start also falls back.
+
+Streaming needs the Hyperscan *matcher*, not only a build with Hyperscan support,
+so ``mpm-algo`` has to be ``hs``, or ``auto`` in a build where that resolves to
+Hyperscan. With ``ac`` or ``ac-ks`` the block prefilter is used and the mismatch
+is warned about once per option at startup. The setting is disabled by default:
+
+::
+
+  detect:
+    mpm:
+      frame:
+        streaming: no
+        # optional memory caps, 0 means unlimited
+        #streaming-memcap: 256mb
+        #streaming-flow-memcap: 256kb
+
 .. _suricata-yaml-thresholds:
 
 Thresholding Settings

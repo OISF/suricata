@@ -1056,6 +1056,7 @@ static DetectRunScratchpad DetectRunSetup(const DetectEngineCtx *de_ctx,
     det_ctx->base64_decoded_len = 0;
     det_ctx->raw_stream_progress = 0;
     det_ctx->match_array_cnt = 0;
+    det_ctx->de_ctx_changed = false;
     det_ctx->json_content_len = 0;
     /* a fresh (zeroed) context has byte_values_max == 0, which would
      * walk a bogus slot 0 in the per-run clear: start with none written */
@@ -1101,6 +1102,7 @@ static DetectRunScratchpad DetectRunSetup(const DetectEngineCtx *de_ctx,
             pflow->de_ctx_version = de_ctx->version;
         } else if (pflow->de_ctx_version != de_ctx->version) {
             /* first time we inspect flow with this de_ctx, reset */
+            det_ctx->de_ctx_changed = true;
             pflow->flags &= ~FLOW_SGH_TOSERVER;
             pflow->flags &= ~FLOW_SGH_TOCLIENT;
             pflow->sgh_toserver = NULL;

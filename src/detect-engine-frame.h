@@ -26,10 +26,18 @@
 #include "app-layer-frames.h"
 
 void DetectRunPrefilterFrame(DetectEngineThreadCtx *det_ctx, const SigGroupHead *sgh, Packet *p,
-        const Frames *frames, const Frame *frame, const AppProto alproto);
+        Frames *frames, Frame *frame, const AppProto alproto);
 bool DetectRunFrameInspectRule(ThreadVars *tv, DetectEngineThreadCtx *det_ctx, const Signature *s,
         Flow *f, Packet *p, const Frames *frames, const Frame *frame);
 
 int DetectEngineInspectFrameBufferGeneric(DetectEngineThreadCtx *det_ctx,
         const DetectEngineFrameInspectionEngine *engine, const Signature *s, Packet *p,
         const Frames *frames, const Frame *frame);
+
+void FrameStreamInitCtx(void);
+void FrameStreamRegisterGlobalCounters(void);
+void FrameStreamCtxFree(void *ptr);
+
+#ifdef UNITTESTS
+void FrameMpmStreamRegisterTests(void);
+#endif

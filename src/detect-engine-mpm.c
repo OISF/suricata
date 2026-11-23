@@ -29,6 +29,7 @@
 
 #include "app-layer-protos.h"
 #include "app-layer-parser.h"
+#include "app-layer-frames.h"
 
 #include "decode.h"
 #include "detect.h"
@@ -1677,6 +1678,36 @@ void MpmStoreFree(DetectEngineCtx *de_ctx)
     de_ctx->mpm_hash_table = NULL;
 }
 
+/* One warning per streaming option per run: the option and the matcher are
+ * configured independently, and a ruleset can reach this with any number of
+ * stores. SC_ATOMIC_ADD returns the previous value, so the first caller warns. */
+static SC_ATOMIC_DECL_AND_INIT(unsigned, frame_stream_nomatch_warned);
+
+static void MpmStoreStreamMatcherWarn(const char *knob, uint8_t mpm_type)
+{
+    const char *name = mpm_table[mpm_type].name;
+    SCLogWarning("%s needs the Hyperscan matcher, which is set to '%s' here: using the block "
+                 "prefilter instead",
+            knob, name ? name : "unset");
+}
+
+/**
+ * \brief Check that the matcher in use can support a streaming prefilter.
+ *
+ * The stream state and the stream-mode database are Hyperscan only, so a
+ * streaming flag must never end up on a context that uses another matcher: the
+ * prefilter would then read the Hyperscan context of an Aho-Corasick one.
+ *
+ * \param ms store being set up; its mpm_ctx is already initialized
+ *
+ * \retval true  the matcher supports streaming
+ * \retval false streaming stays off for this context
+ */
+static bool MpmStoreStreamMatcherSupported(const MpmStore *ms)
+{
+    return ms->mpm_ctx->mpm_type == MPM_HS;
+}
+
 static void MpmStoreSetup(const DetectEngineCtx *de_ctx, MpmStore *ms)
 {
     const Signature *s = NULL;
@@ -1718,6 +1749,13 @@ static void MpmStoreSetup(const DetectEngineCtx *de_ctx, MpmStore *ms)
     }
 
     MpmInitCtx(ms->mpm_ctx, de_ctx->mpm_matcher);
+    if (ms->mpm_stream) {
+        if (MpmStoreStreamMatcherSupported(ms)) {
+            ms->mpm_ctx->flags |= MPMCTX_FLAGS_MPM_STREAM;
+        } else if (SC_ATOMIC_ADD(frame_stream_nomatch_warned, 1) == 0) {
+            MpmStoreStreamMatcherWarn("detect.mpm.frame.streaming", ms->mpm_ctx->mpm_type);
+        }
+    }
 
     if (de_ctx->mpm_cfg && de_ctx->mpm_cfg->cache_dir_path)
         ms->mpm_ctx->flags |= MPMCTX_FLAGS_CACHE_TO_DISK;
@@ -1883,7 +1921,7 @@ MpmStore *MpmStorePrepareBuffer(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
         return NULL;
     }
 
-    MpmStore lookup = { sids_array, max_sid, direction, buf, sm_list, 0, 0, NULL };
+    MpmStore lookup = { sids_array, max_sid, direction, buf, sm_list, 0, 0, NULL, false };
 
     MpmStore *result = MpmStoreLookup(de_ctx, &lookup);
     if (result == NULL) {
@@ -1935,7 +1973,7 @@ static MpmStore *MpmStorePrepareBufferAppLayer(DetectEngineCtx *de_ctx, SigGroup
             am->sm_list);
 
     MpmStore lookup = { sa->sids_array, sa->sids_array_size, am->direction, MPMB_MAX, am->sm_list,
-        0, am->app_v2.alproto, NULL };
+        0, am->app_v2.alproto, NULL, false };
     SCLogDebug("am->direction %d am->sm_list %d sgh_mpm_context %d", am->direction, am->sm_list,
             am->sgh_mpm_context);
 
@@ -1982,7 +2020,7 @@ static MpmStore *MpmStorePrepareBufferPkt(DetectEngineCtx *de_ctx, SigGroupHead 
         return NULL;
 
     MpmStore lookup = { sa->sids_array, sa->sids_array_size, SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT,
-        MPMB_MAX, am->sm_list, 0, 0, NULL };
+        MPMB_MAX, am->sm_list, 0, 0, NULL, false };
     SCLogDebug("am->sm_list %d", am->sm_list);
 
     MpmStore *result = MpmStoreLookup(de_ctx, &lookup);
@@ -2025,7 +2063,7 @@ static MpmStore *MpmStorePrepareBufferFrame(DetectEngineCtx *de_ctx, SigGroupHea
         return NULL;
 
     MpmStore lookup = { sa->sids_array, sa->sids_array_size, am->direction, MPMB_MAX, am->sm_list,
-        0, am->frame_v1.alproto, NULL };
+        0, am->frame_v1.alproto, NULL, false };
     SCLogDebug("am->sm_list %d", am->sm_list);
 
     MpmStore *result = MpmStoreLookup(de_ctx, &lookup);
@@ -2049,6 +2087,10 @@ static MpmStore *MpmStorePrepareBufferFrame(DetectEngineCtx *de_ctx, SigGroupHea
         copy->sm_list = am->sm_list;
         copy->sgh_mpm_context = am->sgh_mpm_context;
         copy->alproto = am->frame_v1.alproto;
+        int streaming = 0;
+        (void)SCConfGetBool("detect.mpm.frame.streaming", &streaming);
+        copy->mpm_stream =
+                streaming != 0 && am->transforms.cnt == 0 && am->frame_v1.type == FRAME_STREAM_TYPE;
 
         MpmStoreSetup(de_ctx, copy);
         MpmStoreAdd(de_ctx, copy);

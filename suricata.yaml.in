@@ -1934,6 +1934,19 @@ detect:
     # Use --list-keywords=all to see which keywords support prefiltering.
     default: mpm
 
+  mpm:
+    frame:
+      # Use a stream-mode Hyperscan/Vectorscan database for the
+      # frame:stream prefilter. Requires the Hyperscan matcher, so
+      # mpm-algo: hs or auto in a Hyperscan build; with ac or ac-ks the
+      # block prefilter is used. Only the frame:stream buffer is
+      # affected; offset/depth are frame-relative.
+      # Transform lists and other frame types stay on the block-mode path.
+      streaming: no
+      # Memory caps for the per-flow stream state. 0 means unlimited.
+      #streaming-memcap: 256mb
+      #streaming-flow-memcap: 256kb
+
   # the grouping values above control how many groups are created per
   # direction. Port priority setting forces that port to get its own group.
   # Very common ports will benefit, as well as ports with many expensive
