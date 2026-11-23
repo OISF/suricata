@@ -332,6 +332,20 @@ void LiveDeviceHasNoStats(void)
     live_devices_stats = 0;
 }
 
+/**
+ * \brief Restore the offload settings of all live devices
+ *
+ * For exits during startup that don't call LiveDeviceListClean().
+ */
+void LiveDeviceRestoreOffloading(void)
+{
+    LiveDevice *pd;
+
+    TAILQ_FOREACH (pd, &live_devices, next) {
+        RestoreIfaceOffloading(pd);
+    }
+}
+
 int LiveDeviceListClean(void)
 {
     SCEnter();
