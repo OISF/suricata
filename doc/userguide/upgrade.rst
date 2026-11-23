@@ -176,6 +176,15 @@ Removals
 Keyword Changes
 ~~~~~~~~~~~~~~~
 
+- SMTP command lines are now cut as one frame instead of two. The frame covers
+  the command line including its terminator, as the other line frames do, so a
+  rule that tests the end of the line has to ask for the CRLF as well::
+
+    frame:smtp.command_line; content:"QUIT\r\n"; endswith;
+
+  A rule that matched only the trimmed second copy of a line stops alerting, and
+  one that matched both copies now alerts once instead of twice.
+
 - HTTP2 keywords have now better progress defined, with the http2 transaction progress
   being split per direction. This means that some rules should match sooner,
   some rules will have less false negatives, and some rules will trigger once per transaction
