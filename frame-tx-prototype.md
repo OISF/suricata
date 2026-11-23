@@ -1184,20 +1184,25 @@ leaves two flags over the whole set:
   multiplexed parser is per *connection*, not per tx; a frame-only rule does not
   care, and a mixed rule is evaluated inside its own tx anyway. Checker artifact,
   not a code finding.
-* `tests/ssh-hassh-long-kexinit`: a real hole, and it is the unfinished-frame
-  case rather than a checker artifact. One flow's toserver record declares an
-  enormous packet length, so its `record.pdu` (offset 18, length 65541) and
-  `record.data` (offset 24, length 65535) are logged with `complete: false`, and
-  the parser later resynchronizes to a `record.hdr` at offset 66879. The 1320
-  bytes in between are covered by no frame at all, because the open frames'
-  logged lengths are the values from their last inspection rather than their
-  extent at the point the parser moved on. Filtering the check to complete frames
-  makes it look worse (the two oversized frames are exactly the ones that span
-  the hole), which is the signature of an unfinished frame whose size is never
-  settled. This is the same open question as an SMTP line cut at the line buffer
-  limit or a file transfer closed early: what should a frame that never completed
-  report - bytes consumed so far, the declared extent, or nothing - and it is
-  listed under Follow-ups below.
+* `tests/ssh-hassh-long-kexinit`: a real bug, present identically on `main`, and
+  not about frame lengths at all. The flow's toserver stream is 66895 bytes and
+  holds three records: an oversized KEXINIT at 18 (declared 65537, 65541 total,
+  framed end to end by `record.pdu@18+65541`), a **well-formed** KEXINIT at 65559
+  (declared 1316, 1320 total) with **no frame of any kind**, and the next record
+  at 66879 (16 bytes, framed). 18 + 65541 + 1320 + 16 = 66895 exactly, so nothing
+  is skipped or unaccounted for in the stream - only the middle record's framing
+  is missing. And that record *is* parsed: the test's own rule asserts the client
+  hassh hash of the KEXINIT that follows the oversized one, and it matches. So
+  `ssh.hassh` sees a key exchange that every `frame:ssh.record.*` rule is blind
+  to, which is the asymmetry the tx-child model is supposed to remove. Suspect is
+  the framing state after the oversized path rather than the oversized path
+  itself: the following record is consumed with the frame left behind, or an
+  "already framed this record" flag still set. Neither this branch nor the
+  migration caused it; it needs a ticket of its own.
+
+A stronger invariant than tiling, and the one that found this: *a transaction
+that the parser handled must have at least one frame covering its own bytes*.
+Tiling only says there is a hole; this says the hole contains a transaction.
 
 Three things this sweep can get wrong, all of them worth knowing before reporting
 a tiling bug: container/view nesting is not overlap (WEBSOCKET's `pdu` contains
