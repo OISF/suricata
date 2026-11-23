@@ -1151,12 +1151,14 @@ anything the migrations depend on:
   toserver offset 13 and is cut as a frame two bytes long, which runs to the end
   of the stream and one byte past it. Single-message calls are unaffected - the
   same capture's ServerInit frame (toclient offset 15, length 54) is exactly its
-  message - which is why this has stayed hidden. Nothing keys on RFB frame
-  lengths today (there are no `frame:rfb.pdu` rules, and the tx pass never runs
-  for a type that is in neither registry), so it is not a live bug, but it is one
-  the moment the frames move to the transaction. It is the same property the
-  SMTP section above argues for: a parser's frames should cover its bytes once,
-  no more and no less.
+  message - which is why this has stayed hidden. It is not a bug in anything this
+  branch does, but it is live for rules today: a `frame:rfb.pdu` buffer is
+  (pointer, length), so a rule can match bytes that belong to the *following*
+  message. It is the same property the SMTP section above argues for - a
+  parser's frames should cover its bytes once, no more and no less - and since
+  `rust/src/rfb/rfb.rs` is byte-identical between `main` and this branch (the
+  prototype never touched RFB), the fix belongs on a branch off `main` with an
+  `upgrade.rst` entry, not here.
 * **RFB's progress getter is direction blind.** `rfb_tx_get_alstate_progress`
   returns `complete ? 1 : 0` for both directions, and the one transaction is
   marked `complete` only on paths that end the handshake - the `Err` arms, and
