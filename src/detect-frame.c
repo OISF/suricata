@@ -215,6 +215,11 @@ const char *const DetectFrameTxFramesBuffers[] = {
     "mqtt.pdu",
     "mqtt.header",
     "mqtt.data",
+    /* HTTP/2: one set of frames per header, moved to the tx the stream id
+     * resolves to (a global tx for the connection-level ones) */
+    "http2.pdu",
+    "http2.hdr",
+    "http2.data",
     NULL,
 };
 
@@ -659,7 +664,6 @@ static int DetectFrameTestTxFramesBuffers(void)
         "smb.nbss.pdu",
         "smb.nbss.hdr",
         "smb.nbss.data",
-        "http2.pdu",
     };
 
     int sid = 1000;
