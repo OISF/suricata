@@ -8918,6 +8918,64 @@
                         }
                     }
                 },
+                "resources": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "memory": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "estimate": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "headroom": {
+                                            "type": "integer",
+                                            "description": "Headroom in bytes added to the most recent estimate. Only logged when resources.memory.headroom is set"
+                                        },
+                                        "worst_case": {
+                                            "type": "integer",
+                                            "description": "Memory estimate in bytes from the check after thread setup, including headroom; 0 if the check did not run"
+                                        }
+                                    }
+                                },
+                                "limit": {
+                                    "type": "integer",
+                                    "description": "Memory limit in bytes from resources.memory.limit, checked at startup. Only logged when set"
+                                },
+                                "memcaps": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "in_use": {
+                                            "type": "integer",
+                                            "description": "Memory allocated under the memcaps, in bytes. Can't grow past total"
+                                        },
+                                        "total": {
+                                            "type": "integer",
+                                            "description": "Sum of the configured memcaps in bytes"
+                                        }
+                                    }
+                                },
+                                "rss": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "current": {
+                                            "type": "integer",
+                                            "description": "Resident set size of the process in bytes"
+                                        },
+                                        "peak": {
+                                            "type": "integer",
+                                            "description": "Largest resident set size the process has reached, in bytes"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
                 "sctp": {
                     "type": "object",
                     "description": "Statistics on SCTP chunk types",
