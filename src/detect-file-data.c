@@ -606,7 +606,8 @@ uint8_t DetectEngineInspectFiledata(DetectEngineCtx *de_ctx, DetectEngineThreadC
                 engine->sm_list, engine->sm_list_base, local_file_id, txv);
         /* a keyword prefilter that adds the rule once per file will not add
          * it again for later data: keep the rule while the file is open */
-        if ((s->flags & SIG_FLAG_PREFILTER) && file->state < FILE_STATE_CLOSED)
+        if ((s->flags & SIG_FLAG_PREFILTER) && (s->flags & SIG_FLAG_PREFILTER_PER_FILE) &&
+                file->state < FILE_STATE_CLOSED)
             need_more = true;
         if (buffer == NULL) {
             local_file_id++;
