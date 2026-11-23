@@ -25,6 +25,22 @@ What the Frame support offers is the ability to "point" to a specific portion of
 
 The goal of the stream *Frame* is to expose application layer protocol `PDUs <https://en.wikipedia.org/wiki/Protocol_data_unit>`_ and other such arbitrary elements to the detection engine directly, instead of relying on Transactions. The main purpose is to bring *TCP data* processing times down by specialising/ filtering down traffic detection.
 
+A frame describes a range of stream bytes, and the frames of a parser are
+expected to tile its traffic without leaving ranges out. For line oriented
+protocols that means the line ending belongs to the line's frame: a
+``sip.request.line`` frame covers ``INVITE sip:bob@example.com SIP/2.0\r\n``, and
+so do the SMTP ``command_line`` and ``response_line`` frames. The consequence for
+rule writers is that a buffer always ends where the next frame begins, so a test
+for the end of a line has to include the terminator, as in
+``frame:smtp.command_line; content:"QUIT|0d 0a|"; endswith;``.
+
+Covering exactly one element also means a frame ends where its message ends.
+When the RFB parser was handed more than one handshake message at once, every
+frame after the first was given a length that ran past the end of its message,
+so a frame rule could match bytes of the next message and ``endswith`` did not
+match at the message end; that framing bug is fixed, and the FailureReason
+message now gets a ``pdu`` frame of its own.
+
 Adding Frame Support to a Parser
 ================================
 

@@ -110,7 +110,7 @@ annotate the tx id later (frame-first).
 | LDAP      | `None`, moved to the tx at message end | frame-first → done |
 | MQTT      | `None`, moved to the tx per message | frame-first → done |
 | NFS       | `None`                              | frame-first |
-| RFB       | `None`                              | frame-first |
+| RFB       | `None`, but the tx exists at 9 of the 10 sites | tx-known |
 | TELNET    | `None` (state-level frame fields)   | frame-first |
 | SIP       | Pdu `None`; sub-frames `Some(tx_id)`| mixed      |
 
@@ -119,7 +119,16 @@ annotate the tx id later (frame-first).
   swap; no lifecycle restructure. **Done**: the three are now tx-child, so a
   rule mixing their app-layer keywords with a frame part runs in the tx pass
   (`tests/{ssh,enip,websocket}-frame-tx`).
-* **frame-first (6)** - HTTP/2, LDAP, MQTT, NFS, RFB, TELNET. The
+* **tx-known, unmigrated (1)** - RFB. One transaction per connection, made at
+  `rfb.rs:465` in the first arm of the state machine, so 9 of its 10 `Pdu`
+  sites already have the transaction in hand and pass `None` anyway; the
+  tenth is the server's ProtocolVersion, whose frame is cut 12 lines above
+  the `new_tx()`. So its migration is the SSH/ENIP shape, not a deferred
+  attach. Its progress getter (`rfb_tx_get_alstate_progress`) ignores the
+  direction and returns `complete ? 1 : 0`, which is harmless only because
+  nothing after the handshake is parsed - see the note below on its frame
+  lengths.
+* **frame-first (5)** - HTTP/2, LDAP, MQTT, NFS, TELNET. The
   frame is created before the tx. A straight migration needs either a parser
   restructure (create the tx first, defer the frame) or a deferred-attach path
   (create the frame in the flow container, attach it to the tx once the tx is
@@ -534,8 +543,8 @@ can now combine an envelope keyword with a command line (`smtp.mail_from` +
 `frame:smtp.command_line; content:"RCPT TO"`); it could not match before, because
 the transaction owned no frame of that type.
 
-Two things the measurement showed about SMTP frames, both pre-existing and left
-alone:
+Three things the measurement showed about SMTP frames, the first pre-existing
+and fixed here, the other two worth knowing when a rule is written:
 
 * **SMTP cut two frames per command line, and this fixes it.** The ids and
   lengths of both are unchanged by the migration itself, but it is what put
@@ -551,6 +560,21 @@ alone:
   A `QUIT` only stays unattributed when it arrives on its own: if it is pipelined
   behind the end-of-data dot, the message's transaction has not been freed yet,
   `curr_tx` still points at it, and the QUIT line is attached to it.
+* **A line frame includes its terminator.** `command_line` and `response_line`
+  cover the line *with* its CRLF - measured on the same capture: `EHLO
+  client.example.org\r\n` logs length 25, `250 PIPELINING\r\n` length 16. That is
+  how the other migrated line-ish frames behave too (SIP's `request.line` logs
+  `INVITE sip:bob@example.com SIP/2.0\r\n`, length 36, and its headers frame
+  starts where the line frame ends), and it is what keeps the property that a
+  transaction's frames tile its bytes with no gap. The cost: `SMTPGetLine()`
+  subtracts the delimiter from `line->len` for the parser's own use, so a rule
+  written as `frame:smtp.command_line; content:"..."; endswith` matched on `main`
+  only because the duplicate frame happened to cover the trimmed form of the
+  same bytes (measured with a rule of that shape; `from_base64-04` itself uses no
+  `endswith`, it just sees both payloads because it matches the line's content).
+  With one frame per line such a rule needs the terminator in the content
+  (`content:"...\r\n"; endswith`), and that is said in `doc/userguide/upgrade.rst`
+  under Keyword Changes.
 
 Verified by the `smtp-frame-mix` suricata-verify test (mixed
 `smtp.mail_from` + `frame:smtp.data` rule, frame-only `response_line` and
@@ -1113,6 +1137,36 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
 `request_line` frame tied to `HTP_REQUEST_PROGRESS_LINE`), which the
 `close_progress` mechanism supports directly.
 
+## Survey notes on the parsers not migrated here
+
+Two things found while reading the remaining candidates, neither of them
+anything the migrations depend on:
+
+* **RFB's pdu frames can overlap instead of tiling.** All ten frame sites on this
+  branch pass a running total as the length (`consumed as i64`, and `consumed +
+  request.to_skip` at the ServerInit site) instead of the length of the message
+  being cut, while the frame's own start is that message. When one call handles
+  more than one message the frames therefore reach past their message: measured
+  on `tests/rfb-parser/input.pcap`, the client's ClientInit is one byte at
+  toserver offset 13 and is cut as a frame two bytes long, which runs to the end
+  of the stream and one byte past it. Single-message calls are unaffected - the
+  same capture's ServerInit frame (toclient offset 15, length 54) is exactly its
+  message - which is why this has stayed hidden. Nothing keys on RFB frame
+  lengths today (there are no `frame:rfb.pdu` rules, and the tx pass never runs
+  for a type that is in neither registry), so it is not a live bug, but it is one
+  the moment the frames move to the transaction. It is the same property the
+  SMTP section above argues for: a parser's frames should cover its bytes once,
+  no more and no less.
+* **RFB's progress getter is direction blind.** `rfb_tx_get_alstate_progress`
+  returns `complete ? 1 : 0` for both directions, and the one transaction is
+  marked `complete` only on paths that end the handshake - the `Err` arms, and
+  the ServerInit arm, which sets the state to `Skip` *before* marking it
+  complete. So it is not the lifecycle problem it first looks like; but once the
+  `//todo implement RFB messages` in the `Skip` arm is filled, post-handshake
+  messages would land on a transaction the in-order inspection walk has already
+  moved past, which is the SSH pattern's job (stay inspectable until the flow
+  ends) or a per-direction state machine's.
+
 ## Follow-ups for a real (non-prototype) implementation
 
 * **Per packet tx walk for UDP pruning.** `TxFramesPruneUdp()` walks the live
@@ -1153,8 +1207,8 @@ than re-checking on every visit) — and to add finer-grained frames (e.g. a
   prototype (`AppLayerFrameAttachToTx`, see the tx-child contract section):
   the 3 tx-known parsers (ENIP, SSH, WEBSOCKET) are a simple reorder +
   `new_in_tx` swap, while the frame-first ones (LDAP, DCERPC, MQTT and HTTP/2
-  done; NFS, RFB, TELNET left) need either a strict restructure or the deferred
-  attach - decide per parser. The promotion-time scope for these - which
+  done; NFS and TELNET left; RFB is tx-known) need either a strict restructure
+  or the deferred attach - decide per parser. The promotion-time scope for these - which
   frame types stay flow-level at promotion and which migrate with it - is
   postponed for now (decided 2026-09-25); until they migrate, the remaining
   types stay flow-level and frame-only rules on them keep working through the
