@@ -43,6 +43,14 @@ Keyword Changes
 - ``flowint`` addition and subtraction no longer wrap around; results
   are capped at 4294967295 and floored at 0. See :ref:`flowint`.
 
+Other Changes
+~~~~~~~~~~~~~
+
+- ``dnp3`` now recovers from TCP gaps. A gap no longer ends DNP3 parsing
+  for the rest of the flow: the partial frame is dropped, open transactions
+  in that direction are closed, and the parser resynchronizes on the next
+  link-layer start bytes.
+
 Upgrading to 8.0.8
 ------------------
 
