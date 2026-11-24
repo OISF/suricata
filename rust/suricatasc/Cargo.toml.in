@@ -17,13 +17,13 @@ clap.workspace = true
 rustyline = { version = "18.0.1", default-features = false }
 rustyline-derive = { version = "~0.13.0" }
 
-thiserror = { version = "2.0.20" }
+thiserror = { version = "2.0.21" }
 
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 
 # Not used directly by us, but by rustyline.
-unicode-segmentation = { version = "=1.13.3" }
+unicode-segmentation = { version = "=1.14.0" }
 
 # Not used directly by us, but by serde_json.
-indexmap = { version = "=2.14.0" }
+indexmap = { version = "=2.15.0" }
