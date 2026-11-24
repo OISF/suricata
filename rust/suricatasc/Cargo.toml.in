@@ -14,9 +14,8 @@ name = "suricatasc"
 [target.'cfg(unix)'.dependencies]
 clap.workspace = true
 
-# Held at 14 to support Rust 1.75.0.
-rustyline = { version = "14.0.0" }
-rustyline-derive = { version = "~0.11.1" }
+rustyline = { version = "18.0.1", default-features = false }
+rustyline-derive = { version = "~0.13.0" }
 
 thiserror = { version = "2.0.20" }
 
@@ -24,7 +23,6 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 
 # Not used directly by us, but by rustyline.
-home = { version = "=0.5.11" }
 unicode-segmentation = { version = "=1.13.3" }
 
 # Not used directly by us, but by serde_json.
