@@ -195,6 +195,12 @@ Other Changes
   for the rest of the flow: the partial frame is dropped, open transactions
   in that direction are closed, and the parser resynchronizes on the next
   link-layer start bytes.
+- ``dnp3`` now checks the link-layer rules when it reads a link header: the
+  function code must be defined for the PRM bit, FCV and FCB must be set as
+  the function requires, and a function without user data must have a
+  LENGTH of 5. A header with a valid CRC that breaks one of these rules
+  raises the new event ``dnp3.bad_link_rule`` and the parser resynchronizes
+  from the next octet, instead of waiting for the body the header declares.
 - Hyperscan caching (`detect.sgh-mpm-caching`), when enabled, prunes
   cache files that have not been used in the last 7 days by default.
   See :ref:`Hyperscan caching configuration
