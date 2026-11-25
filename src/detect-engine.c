@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2022 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -4202,6 +4202,23 @@ DetectEngineCtx *DetectEngineGetCurrent(void)
 
     SCMutexUnlock(&master->lock);
     return NULL;
+}
+
+/**
+ * \brief lock the list of detection engines, as a rule reload does while it
+ *        builds the new thread contexts
+ *
+ * Take it before tv_root_lock, and don't call DetectEngineGetCurrent() while
+ * holding it.
+ */
+void DetectEngineMasterLock(void)
+{
+    SCMutexLock(&g_master_de_ctx.lock);
+}
+
+void DetectEngineMasterUnlock(void)
+{
+    SCMutexUnlock(&g_master_de_ctx.lock);
 }
 
 DetectEngineCtx *DetectEngineReference(DetectEngineCtx *de_ctx)
