@@ -30,8 +30,12 @@ enum MemoryLimitSamplePoint {
     MEMORY_SAMPLE_BASE = 0,
     /** after PreRunInit: hash tables and preallocated objects exist */
     MEMORY_SAMPLE_PRERUN,
+    /** after the outputs and datasets are set up, before the rules load */
+    MEMORY_SAMPLE_OUTPUTS,
     /** after the detection engine is built */
     MEMORY_SAMPLE_RULES,
+    /** after all threads finish their setup, before packets are processed */
+    MEMORY_SAMPLE_THREADS,
     MEMORY_SAMPLE_MAX,
 };
 
@@ -43,11 +47,15 @@ uint64_t MemoryLimitGetRss(void);
 uint64_t MemoryLimitGetRssPeak(void);
 uint64_t MemoryLimitGetHeapInUse(void);
 
+void MemoryLimitCaptureAdd(uint64_t bytes);
+void MemoryLimitCaptureSub(uint64_t bytes);
+uint64_t MemoryLimitCaptureGet(void);
+
 int MemoryLimitConfigure(void);
 void MemoryLimitRegisterGlobalCounters(void);
 
 int MemoryLimitCheckConfig(void);
-int MemoryLimitCheckInit(void);
+int MemoryLimitCheckInit(bool rules_loaded);
 int MemoryLimitReport(bool detailed);
 
 #endif /* SURICATA_UTIL_MEMORY_LIMIT_H */
