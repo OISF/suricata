@@ -1,4 +1,4 @@
-/* Copyright (C) 2011-2021 Open Information Security Foundation
+/* Copyright (C) 2011-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -51,6 +51,8 @@
 #include "util-privs.h"
 #include "util-checksum.h"
 #include "util-ioctl.h"
+#include "util-memory-limit.h"
+#include "util-unittest.h"
 #include "util-host-info.h"
 #include "tmqh-packetpool.h"
 #include "source-af-packet.h"
@@ -300,6 +302,8 @@ typedef struct AFPThreadVars_
     /* handle state */
     uint8_t afp_state;
     uint8_t copy_mode;
+    /** ring_buflen is counted in the memory limit's capture buffers */
+    bool ring_counted;
     unsigned int flags;
 
     /* IPS peer */
@@ -1128,6 +1132,15 @@ static int AFPDerefSocket(AFPPeer* peer)
     return 1;
 }
 
+/** \brief remove this thread's ring from the memory limit's capture buffers */
+static void AFPRingUncount(AFPThreadVars *ptv)
+{
+    if (ptv->ring_counted) {
+        MemoryLimitCaptureSub(ptv->ring_buflen);
+        ptv->ring_counted = false;
+    }
+}
+
 static void AFPCloseSocket(AFPThreadVars *ptv)
 {
     if (ptv->mpeer != NULL)
@@ -1148,6 +1161,7 @@ static void AFPCloseSocket(AFPThreadVars *ptv)
     if (ptv->socket != -1) {
         SCLogDebug("Cleaning socket connected to '%s'", ptv->iface);
         munmap(ptv->ring_buf, ptv->ring_buflen);
+        AFPRingUncount(ptv);
         close(ptv->socket);
         ptv->socket = -1;
     }
@@ -1547,7 +1561,7 @@ int AFPGetLinkType(const char *ifname)
     return ltype;
 }
 
-static int AFPComputeRingParams(AFPThreadVars *ptv, int order)
+static int AFPComputeRingParams(AFPThreadVars *ptv, int order, bool quiet)
 {
     /* Compute structure:
        Target is to store all pending packets
@@ -1578,13 +1592,16 @@ sockaddr_ll) + ETH_HLEN) - ETH_HLEN);
 
     if (snaplen == 0) {
         if (ptv->cluster_type & PACKET_FANOUT_FLAG_DEFRAG) {
-            SCLogConfig("%s: defrag enabled, setting snaplen to %d", ptv->iface,
-                    DEFAULT_TPACKET_DEFRAG_SNAPLEN);
+            if (!quiet)
+                SCLogConfig("%s: defrag enabled, setting snaplen to %d", ptv->iface,
+                        DEFAULT_TPACKET_DEFRAG_SNAPLEN);
             snaplen = DEFAULT_TPACKET_DEFRAG_SNAPLEN;
         } else {
             snaplen = GetIfaceMaxPacketSize(ptv->livedev);
             if (snaplen <= 0) {
-                SCLogWarning("%s: unable to get MTU, setting snaplen default of 1514", ptv->iface);
+                if (!quiet)
+                    SCLogWarning(
+                            "%s: unable to get MTU, setting snaplen default of 1514", ptv->iface);
                 snaplen = 1514;
             }
         }
@@ -1595,20 +1612,23 @@ sockaddr_ll) + ETH_HLEN) - ETH_HLEN);
     ptv->req.v2.tp_block_size = getpagesize() << order;
     int frames_per_block = ptv->req.v2.tp_block_size / ptv->req.v2.tp_frame_size;
     if (frames_per_block == 0) {
-        SCLogError("%s: Frame size bigger than block size", ptv->iface);
+        if (!quiet)
+            SCLogError("%s: Frame size bigger than block size", ptv->iface);
         return -1;
     }
     ptv->req.v2.tp_frame_nr = ptv->ring_size;
     ptv->req.v2.tp_block_nr = ptv->req.v2.tp_frame_nr / frames_per_block + 1;
     /* exact division */
     ptv->req.v2.tp_frame_nr = ptv->req.v2.tp_block_nr * frames_per_block;
-    SCLogPerf("%s: rx ring: block_size=%d block_nr=%d frame_size=%d frame_nr=%d", ptv->iface,
-            ptv->req.v2.tp_block_size, ptv->req.v2.tp_block_nr, ptv->req.v2.tp_frame_size,
-            ptv->req.v2.tp_frame_nr);
+    if (!quiet)
+        SCLogPerf("%s: rx ring: block_size=%d block_nr=%d frame_size=%d frame_nr=%d", ptv->iface,
+                ptv->req.v2.tp_block_size, ptv->req.v2.tp_block_nr, ptv->req.v2.tp_frame_size,
+                ptv->req.v2.tp_frame_nr);
     return 1;
 }
 
-static int AFPComputeRingParamsWithBlockSize(AFPThreadVars *ptv, unsigned int block_size)
+static int AFPComputeRingParamsWithBlockSize(
+        AFPThreadVars *ptv, unsigned int block_size, bool quiet)
 {
     /* Compute structure:
        Target is to store all pending packets
@@ -1639,13 +1659,16 @@ sockaddr_ll) + ETH_HLEN) - ETH_HLEN);
 
     if (snaplen == 0) {
         if (ptv->cluster_type & PACKET_FANOUT_FLAG_DEFRAG) {
-            SCLogConfig("%s: defrag enabled, setting snaplen to %d", ptv->iface,
-                    DEFAULT_TPACKET_DEFRAG_SNAPLEN);
+            if (!quiet)
+                SCLogConfig("%s: defrag enabled, setting snaplen to %d", ptv->iface,
+                        DEFAULT_TPACKET_DEFRAG_SNAPLEN);
             snaplen = DEFAULT_TPACKET_DEFRAG_SNAPLEN;
         } else {
             snaplen = GetIfaceMaxPacketSize(ptv->livedev);
             if (snaplen <= 0) {
-                SCLogWarning("%s: unable to get MTU, setting snaplen default of 1514", ptv->iface);
+                if (!quiet)
+                    SCLogWarning(
+                            "%s: unable to get MTU, setting snaplen default of 1514", ptv->iface);
                 snaplen = 1514;
             }
         }
@@ -1659,20 +1682,22 @@ sockaddr_ll) + ETH_HLEN) - ETH_HLEN);
     ptv->req.v2.tp_block_size = block_size;
     int frames_per_block = ptv->req.v2.tp_block_size / ptv->req.v2.tp_frame_size;
     if (frames_per_block == 0) {
-        SCLogError("%s: Frame size bigger than block size", ptv->iface);
+        if (!quiet)
+            SCLogError("%s: Frame size bigger than block size", ptv->iface);
         return -1;
     }
     ptv->req.v2.tp_frame_nr = ptv->ring_size;
     ptv->req.v2.tp_block_nr = ptv->req.v2.tp_frame_nr / frames_per_block + 1;
     /* exact division */
     ptv->req.v2.tp_frame_nr = ptv->req.v2.tp_block_nr * frames_per_block;
-    SCLogPerf("%s: rx ring: block_size=%d block_nr=%d frame_size=%d frame_nr=%d", ptv->iface,
-            ptv->req.v2.tp_block_size, ptv->req.v2.tp_block_nr, ptv->req.v2.tp_frame_size,
-            ptv->req.v2.tp_frame_nr);
+    if (!quiet)
+        SCLogPerf("%s: rx ring: block_size=%d block_nr=%d frame_size=%d frame_nr=%d", ptv->iface,
+                ptv->req.v2.tp_block_size, ptv->req.v2.tp_block_nr, ptv->req.v2.tp_frame_size,
+                ptv->req.v2.tp_frame_nr);
     return 1;
 }
 
-static int AFPComputeRingParamsV3(AFPThreadVars *ptv)
+static int AFPComputeRingParamsV3(AFPThreadVars *ptv, bool quiet)
 {
     ptv->req.v3.tp_block_size = ptv->block_size;
     ptv->req.v3.tp_frame_size = 2048;
@@ -1683,7 +1708,8 @@ static int AFPComputeRingParamsV3(AFPThreadVars *ptv)
     if (snaplen == 0) {
         snaplen = GetIfaceMaxPacketSize(ptv->livedev);
         if (snaplen <= 0) {
-            SCLogWarning("%s: unable to get MTU, setting snaplen default of 1514", ptv->iface);
+            if (!quiet)
+                SCLogWarning("%s: unable to get MTU, setting snaplen default of 1514", ptv->iface);
             snaplen = 1514;
         }
     }
@@ -1693,8 +1719,9 @@ static int AFPComputeRingParamsV3(AFPThreadVars *ptv)
     frames_per_block = ptv->req.v3.tp_block_size / ptv->req.v3.tp_frame_size;
 
     if (frames_per_block == 0) {
-        SCLogError("%s: block size is too small, it should be at least %d", ptv->iface,
-                ptv->req.v3.tp_frame_size);
+        if (!quiet)
+            SCLogError("%s: block size is too small, it should be at least %d", ptv->iface,
+                    ptv->req.v3.tp_frame_size);
         return -1;
     }
     ptv->req.v3.tp_block_nr = ptv->ring_size / frames_per_block + 1;
@@ -1702,11 +1729,41 @@ static int AFPComputeRingParamsV3(AFPThreadVars *ptv)
     ptv->req.v3.tp_frame_nr = ptv->req.v3.tp_block_nr * frames_per_block;
     ptv->req.v3.tp_retire_blk_tov = ptv->block_timeout;
     ptv->req.v3.tp_feature_req_word = TP_FT_REQ_FILL_RXHASH;
-    SCLogPerf("%s: rx ring params: block_size=%d block_nr=%d frame_size=%d frame_nr=%d (mem: %d)",
-            ptv->iface, ptv->req.v3.tp_block_size, ptv->req.v3.tp_block_nr,
-            ptv->req.v3.tp_frame_size, ptv->req.v3.tp_frame_nr,
-            ptv->req.v3.tp_block_size * ptv->req.v3.tp_block_nr);
+    if (!quiet)
+        SCLogPerf(
+                "%s: rx ring params: block_size=%d block_nr=%d frame_size=%d frame_nr=%d (mem: %d)",
+                ptv->iface, ptv->req.v3.tp_block_size, ptv->req.v3.tp_block_nr,
+                ptv->req.v3.tp_frame_size, ptv->req.v3.tp_frame_nr,
+                ptv->req.v3.tp_block_size * ptv->req.v3.tp_block_nr);
     return 1;
+}
+
+/**
+ * \brief count this thread's ring in the memory limit's capture buffers
+ *
+ * The socket and its ring are set up when the capture loop starts, after the
+ * startup memory check, so the ring size is computed here from the same
+ * parameters. AFPSetupRing computes them again and logs them, and replaces
+ * this count with the size of the ring it maps.
+ */
+static void AFPRingCountExpected(AFPThreadVars *ptv)
+{
+    int r;
+    if (ptv->flags & AFP_TPACKET_V3)
+        r = AFPComputeRingParamsV3(ptv, true);
+    else if (ptv->v2_block_size)
+        r = AFPComputeRingParamsWithBlockSize(ptv, ptv->v2_block_size, true);
+    else
+        r = AFPComputeRingParams(ptv, AFP_BLOCK_SIZE_DEFAULT_ORDER, true);
+    if (r != 1)
+        return;
+
+    if (ptv->flags & AFP_TPACKET_V3)
+        ptv->ring_buflen = ptv->req.v3.tp_block_nr * ptv->req.v3.tp_block_size;
+    else
+        ptv->ring_buflen = ptv->req.v2.tp_block_nr * ptv->req.v2.tp_block_size;
+    MemoryLimitCaptureAdd(ptv->ring_buflen);
+    ptv->ring_counted = true;
 }
 
 static int AFPSetupRing(AFPThreadVars *ptv, char *devname)
@@ -1769,7 +1826,7 @@ static int AFPSetupRing(AFPThreadVars *ptv, char *devname)
 
     /* Allocate RX ring */
     if (ptv->flags & AFP_TPACKET_V3) {
-        if (AFPComputeRingParamsV3(ptv) != 1) {
+        if (AFPComputeRingParamsV3(ptv, false) != 1) {
             return AFP_FATAL_ERROR;
         }
         r = setsockopt(ptv->socket, SOL_PACKET, PACKET_RX_RING,
@@ -1781,7 +1838,7 @@ static int AFPSetupRing(AFPThreadVars *ptv, char *devname)
     } else {
         if (ptv->v2_block_size) {
 
-            if (AFPComputeRingParamsWithBlockSize(ptv, ptv->v2_block_size) != 1) {
+            if (AFPComputeRingParamsWithBlockSize(ptv, ptv->v2_block_size, false) != 1) {
                 SCLogError("%s: ring parameters are incorrect. Please file a bug report", devname);
                 return AFP_FATAL_ERROR;
             }
@@ -1800,7 +1857,7 @@ static int AFPSetupRing(AFPThreadVars *ptv, char *devname)
 
         } else {
             for (order = AFP_BLOCK_SIZE_DEFAULT_ORDER; order >= 0; order--) {
-                if (AFPComputeRingParams(ptv, order) != 1) {
+                if (AFPComputeRingParams(ptv, order, false) != 1) {
                     SCLogError(
                             "%s: ring parameters are incorrect. Please file a bug report", devname);
                     return AFP_FATAL_ERROR;
@@ -1828,6 +1885,7 @@ static int AFPSetupRing(AFPThreadVars *ptv, char *devname)
     }
 
     /* Allocate the Ring */
+    AFPRingUncount(ptv);
     if (ptv->flags & AFP_TPACKET_V3) {
         ptv->ring_buflen = ptv->req.v3.tp_block_nr * ptv->req.v3.tp_block_size;
     } else {
@@ -1842,6 +1900,8 @@ static int AFPSetupRing(AFPThreadVars *ptv, char *devname)
         SCLogError("%s: failed to mmap: %s", devname, strerror(errno));
         goto mmap_err;
     }
+    MemoryLimitCaptureAdd(ptv->ring_buflen);
+    ptv->ring_counted = true;
     if (ptv->flags & AFP_TPACKET_V3) {
         ptv->ring.v3 = SCMalloc(ptv->req.v3.tp_block_nr * sizeof(*ptv->ring.v3));
         if (!ptv->ring.v3) {
@@ -1876,6 +1936,7 @@ static int AFPSetupRing(AFPThreadVars *ptv, char *devname)
 
 postmmap_err:
     munmap(ptv->ring_buf, ptv->ring_buflen);
+    AFPRingUncount(ptv);
     if (ptv->ring.v2)
         SCFree(ptv->ring.v2);
     if (ptv->ring.v3)
@@ -2657,6 +2718,8 @@ TmEcode ReceiveAFPThreadInit(ThreadVars *tv, const void *initdata, void **data)
         ptv->flags |= AFP_VLAN_IN_HEADER;
     }
 
+    AFPRingCountExpected(ptv);
+
     SCReturnInt(TM_ECODE_OK);
 }
 
@@ -2790,6 +2853,64 @@ TmEcode DecodeAFPThreadDeinit(ThreadVars *tv, void *data)
     if (data != NULL)
         DecodeThreadVarsFree(tv, data);
     SCReturnInt(TM_ECODE_OK);
+}
+
+#ifdef UNITTESTS
+static int AFPRingCountCheck(unsigned int flags, int v2_block_size)
+{
+    AFPThreadVars ptv;
+    memset(&ptv, 0, sizeof(ptv));
+    strlcpy(ptv.iface, "test", sizeof(ptv.iface));
+    ptv.flags = flags;
+    ptv.block_size = 32768;
+    ptv.v2_block_size = v2_block_size;
+    ptv.ring_size = 2048;
+
+    const uint64_t before = MemoryLimitCaptureGet();
+    AFPRingCountExpected(&ptv);
+    FAIL_IF_NOT(ptv.ring_counted);
+    /* the block size AFPSetupRing would use for this configuration */
+    if (flags & AFP_TPACKET_V3)
+        FAIL_IF_NOT(ptv.req.v3.tp_block_size == (unsigned int)ptv.block_size);
+    else if (v2_block_size)
+        FAIL_IF_NOT(ptv.req.v2.tp_block_size == (unsigned int)v2_block_size);
+    else {
+        const unsigned int def = (unsigned int)getpagesize() << AFP_BLOCK_SIZE_DEFAULT_ORDER;
+        FAIL_IF_NOT(ptv.req.v2.tp_block_size == def);
+    }
+    /* the ring holds ring_size packets of default_packet_size bytes */
+    FAIL_IF(ptv.ring_buflen < (uint64_t)ptv.ring_size * default_packet_size);
+    FAIL_IF_NOT(MemoryLimitCaptureGet() - before == ptv.ring_buflen);
+
+    AFPRingUncount(&ptv);
+    FAIL_IF(ptv.ring_counted);
+    FAIL_IF_NOT(MemoryLimitCaptureGet() == before);
+    /* the mmap error path and the socket cleanup can both uncount the ring */
+    AFPRingUncount(&ptv);
+    FAIL_IF_NOT(MemoryLimitCaptureGet() == before);
+    PASS;
+}
+
+/** \test the ring is counted at thread setup and uncounted once */
+static int AFPRingCountTest01(void)
+{
+    const uint32_t saved = default_packet_size;
+    default_packet_size = 1514;
+    int r = AFPRingCountCheck(AFP_TPACKET_V3, 0);
+    if (r == 1)
+        r = AFPRingCountCheck(0, 131072);
+    if (r == 1)
+        r = AFPRingCountCheck(0, 0);
+    default_packet_size = saved;
+    return r;
+}
+#endif /* UNITTESTS */
+
+void SourceAFPRegisterTests(void)
+{
+#ifdef UNITTESTS
+    UtRegisterTest("AFPRingCountTest01", AFPRingCountTest01);
+#endif
 }
 
 #endif /* HAVE_AF_PACKET */
