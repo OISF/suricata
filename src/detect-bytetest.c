@@ -109,16 +109,16 @@ static inline const char *DetectBytetestBaseName(const DetectBytetestData *data)
     }
 }
 
-static inline bool DetectBytetestValidateNbytesOnly(const DetectBytetestData *data, int32_t nbytes)
+static inline bool DetectBytetestValidateNbytesOnly(const DetectBytetestData *data, uint8_t nbytes)
 {
     if (data->flags & DETECT_BYTETEST_STRING) {
-        return nbytes >= 0 && nbytes <= DetectBytetestStringMaxNbytes(data);
+        return nbytes <= DetectBytetestStringMaxNbytes(data);
     }
-    return nbytes >= 0 && nbytes <= 8;
+    return nbytes <= 8;
 }
 
 static bool DetectBytetestValidateNbytes(
-        const DetectBytetestData *data, int32_t nbytes, const char *optstr)
+        const DetectBytetestData *data, uint8_t nbytes, const char *optstr)
 {
     if (!DetectBytetestValidateNbytesOnly(data, nbytes)) {
         if (data->flags & DETECT_BYTETEST_STRING) {
@@ -164,7 +164,7 @@ static bool DetectBytetestValidateNbytes(
  */
 int DetectBytetestDoMatch(DetectEngineThreadCtx *det_ctx, const Signature *s,
         const SigMatchCtx *ctx, const uint8_t *payload, uint32_t payload_len, uint16_t flags,
-        int32_t offset, int32_t nbytes, uint64_t value)
+        int32_t offset, uint8_t nbytes, uint64_t value)
 {
     SCEnter();
 
@@ -175,7 +175,7 @@ int DetectBytetestDoMatch(DetectEngineThreadCtx *det_ctx, const Signature *s,
     const DetectBytetestData *data = (const DetectBytetestData *)ctx;
     if (data->flags & DETECT_BYTETEST_NBYTES_VAR) {
         if (!DetectBytetestValidateNbytesOnly(data, nbytes)) {
-            SCLogDebug("Invalid byte_test nbytes seen in byte_test - %d", nbytes);
+            SCLogDebug("Invalid byte_test nbytes seen in byte_test - %" PRIu8, nbytes);
             SCReturnInt(0);
         }
     }
@@ -215,9 +215,9 @@ int DetectBytetestDoMatch(DetectEngineThreadCtx *det_ctx, const Signature *s,
     /* Validate that the to-be-extracted is within the packet.
      * \todo Should this validate it is in the *payload*?
      */
-    if (ptr < payload || nbytes < 0 || nbytes > len) {
-        SCLogDebug("Data not within payload pkt=%p, ptr=%p, len=%" PRIu32 ", nbytes=%d", payload,
-                ptr, len, nbytes);
+    if (ptr < payload || nbytes > len) {
+        SCLogDebug("Data not within payload pkt=%p, ptr=%p, len=%" PRIi32 ", nbytes=%" PRIu8,
+                payload, ptr, len, nbytes);
         SCReturnInt(0);
     }
 
@@ -233,7 +233,7 @@ int DetectBytetestDoMatch(DetectEngineThreadCtx *det_ctx, const Signature *s,
                 SCLogDebug("No Numeric value");
                 SCReturnInt(0);
             } else {
-                SCLogDebug("error extracting %d "
+                SCLogDebug("error extracting %" PRIu8 " "
                            "bytes of string data: %d",
                         nbytes, extbytes);
                 SCReturnInt(-1);
@@ -246,9 +246,9 @@ int DetectBytetestDoMatch(DetectEngineThreadCtx *det_ctx, const Signature *s,
     else {
         int endianness = (flags & DETECT_BYTETEST_LITTLE) ?
                           BYTE_LITTLE_ENDIAN : BYTE_BIG_ENDIAN;
-        extbytes = ByteExtractUint64(&val, endianness, (uint16_t)nbytes, ptr);
+        extbytes = ByteExtractUint64(&val, endianness, nbytes, ptr);
         if (extbytes != nbytes) {
-            SCLogDebug("error extracting %d bytes "
+            SCLogDebug("error extracting %" PRIu8 " bytes "
                        "of numeric data: %d",
                     nbytes, extbytes);
             SCReturnInt(-1);
@@ -335,7 +335,7 @@ static DetectBytetestData *DetectBytetestParse(
     int res = 0;
     size_t pcre2_len;
     int i;
-    uint32_t nbytes = 0;
+    uint8_t nbytes = 0;
     const char *str_ptr = NULL;
     pcre2_match_data *match = NULL;
 
@@ -398,7 +398,7 @@ static DetectBytetestData *DetectBytetestParse(
             goto error;
         data->flags |= DETECT_BYTETEST_NBYTES_VAR;
     } else {
-        if (StringParseUint32(&nbytes, 10, 0, args[0]) <= 0) {
+        if (StringParseUint8(&nbytes, 10, 0, args[0]) <= 0) {
             SCLogError("Malformed number of bytes: %s", str_ptr);
             goto error;
         }
@@ -530,7 +530,7 @@ static DetectBytetestData *DetectBytetestParse(
         }
 
         /* This is max 23 so it will fit in a byte (see above) */
-        data->nbytes = (uint8_t)nbytes;
+        data->nbytes = nbytes;
     }
 
     if (bitmask_index != -1 && data->flags & DETECT_BYTETEST_BITMASK) {

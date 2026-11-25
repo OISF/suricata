@@ -537,7 +537,7 @@ static int DetectEngineContentInspectionInternal(DetectEngineThreadCtx *det_ctx,
         uint16_t btflags = btd->flags;
         int32_t offset = btd->offset;
         uint64_t value = btd->value;
-        int32_t nbytes = btd->nbytes;
+        uint8_t nbytes = btd->nbytes;
         if (btflags & DETECT_BYTETEST_OFFSET_VAR) {
             if (det_ctx->byte_values[offset].value > INT32_MAX) {
                 goto no_match;
@@ -548,10 +548,10 @@ static int DetectEngineContentInspectionInternal(DetectEngineThreadCtx *det_ctx,
             value = det_ctx->byte_values[value].value;
         }
         if (btflags & DETECT_BYTETEST_NBYTES_VAR) {
-            if (det_ctx->byte_values[nbytes].value > INT32_MAX) {
+            if (det_ctx->byte_values[nbytes].value > UINT8_MAX) {
                 goto no_match;
             }
-            nbytes = (int32_t)det_ctx->byte_values[nbytes].value;
+            nbytes = (uint8_t)det_ctx->byte_values[nbytes].value;
         }
 
         /* if we have dce enabled we will have to use the endianness
@@ -574,7 +574,7 @@ static int DetectEngineContentInspectionInternal(DetectEngineThreadCtx *det_ctx,
         const DetectBytejumpData *bjd = (const DetectBytejumpData *)smd->ctx;
         uint16_t bjflags = bjd->flags;
         int32_t offset = bjd->offset;
-        int32_t nbytes;
+        uint8_t nbytes;
 
         if (bjflags & DETECT_BYTEJUMP_OFFSET_VAR) {
             if (det_ctx->byte_values[offset].value > INT32_MAX) {
@@ -585,14 +585,15 @@ static int DetectEngineContentInspectionInternal(DetectEngineThreadCtx *det_ctx,
         }
 
         if (bjflags & DETECT_BYTEJUMP_NBYTES_VAR) {
-            if (det_ctx->byte_values[bjd->nbytes].value > INT32_MAX) {
+            if (det_ctx->byte_values[bjd->nbytes].value > UINT8_MAX) {
                 goto no_match;
             }
-            nbytes = (int32_t)det_ctx->byte_values[bjd->nbytes].value;
-            SCLogDebug("[BJ] using nbytes value %d [index %d]", nbytes, bjd->nbytes);
+            nbytes = (uint8_t)det_ctx->byte_values[bjd->nbytes].value;
+            SCLogDebug(
+                    "[BJ] using nbytes value %" PRIu8 " [index %" PRIu8 "]", nbytes, bjd->nbytes);
         } else {
             nbytes = bjd->nbytes;
-            SCLogDebug("[BJ] using nbytes value %d [index n/a]", nbytes);
+            SCLogDebug("[BJ] using nbytes value %" PRIu8 " [index n/a]", nbytes);
         }
 
         /* if we have dce enabled we will have to use the endianness
