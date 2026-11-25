@@ -289,12 +289,24 @@ static void DisableAppLayer(ThreadVars *tv, Flow *f, Packet *p)
  * worth of segments before we see the opposing stream. This
  * leads to risks of resource starvation.
  *
- * Here a cutoff point is enforced. If we've stored 100k in
- * one direction and we've seen no data in the other direction,
- * we give up.
+ * Here a cutoff point is enforced. If a direction has carried
+ * more than its limit and we've seen no data in the other
+ * direction, we give up.
  *
  * Giving up means we disable applayer an set an applayer event
  */
+/* At least 100000 bytes whatever the conditions, more when the window is bigger
+ * and the configuration allows it, capped by the reassembly depth: reassembly
+ * stores nothing beyond it, so detection would stall undecided. Depth 0 means
+ * no reassembly limit, so only the floor. */
+static uint64_t ProtoDetectBailLimit(uint32_t window)
+{
+    if (stream_config.reassembly_depth == 0) {
+        return 100000;
+    }
+    return MIN(MAX(100000, window), stream_config.reassembly_depth);
+}
+
 static void TCPProtoDetectCheckBailConditions(ThreadVars *tv,
         Flow *f, TcpSession *ssn, Packet *p)
 {
@@ -303,16 +315,24 @@ static void TCPProtoDetectCheckBailConditions(ThreadVars *tv,
         return;
     }
 
-    const uint32_t size_ts = StreamDataAvailableForProtoDetect(&ssn->client);
-    const uint32_t size_tc = StreamDataAvailableForProtoDetect(&ssn->server);
-    SCLogDebug("size_ts %" PRIu32 ", size_tc %" PRIu32, size_ts, size_tc);
+    /* Measure bytes carried on the wire, not just buffered data: data that is
+     * never ACKed stops being stored, so buffered-only measurement stays flat
+     * and detection never concludes -- in firewall mode an accept:hook rule on
+     * app-layer-protocol:unknown then carries the flow forever. The flow byte
+     * counters cap the sequence-space estimate (an unanchored stream holds a
+     * foreign next_seq); FlowSwap() swaps them along with the streams. */
+    const uint64_t size_ts = MAX((uint64_t)StreamDataAvailableForProtoDetect(&ssn->client),
+            MIN(StreamDataCarriedForProtoDetect(
+                        &ssn->client, ssn->flags & STREAMTCP_FLAG_CTRL_TS_PAST),
+                    f->todstbytecnt));
+    const uint64_t size_tc = MAX((uint64_t)StreamDataAvailableForProtoDetect(&ssn->server),
+            MIN(StreamDataCarriedForProtoDetect(
+                        &ssn->server, ssn->flags & STREAMTCP_FLAG_CTRL_TC_IN_SEQ),
+                    f->tosrcbytecnt));
+    SCLogDebug("size_ts %" PRIu64 ", size_tc %" PRIu64, size_ts, size_tc);
 
-    /* at least 100000 whatever the conditions
-     * and can be more if window is bigger and if configuration allows it */
-    const uint32_t size_tc_limit =
-            MAX(100000, MIN(ssn->client.window, stream_config.reassembly_depth));
-    const uint32_t size_ts_limit =
-            MAX(100000, MIN(ssn->server.window, stream_config.reassembly_depth));
+    const uint64_t size_tc_limit = ProtoDetectBailLimit(ssn->client.window);
+    const uint64_t size_ts_limit = ProtoDetectBailLimit(ssn->server.window);
 
     if (ProtoDetectDone(f, ssn, STREAM_TOSERVER) &&
         ProtoDetectDone(f, ssn, STREAM_TOCLIENT))

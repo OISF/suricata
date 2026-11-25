@@ -228,6 +228,19 @@ static inline void TcpStreamFlowSwap(Flow *f)
     SWAP_VARS(TcpStream, ssn->server, ssn->client);
     SWAP_VARS(uint16_t, ssn->max_regions.server, ssn->max_regions.client);
     StreamTcpUrgSessionSwapped(ssn);
+    /* the control-sequence markers are per direction, so they follow the
+     * streams across the swap: a server FIN that was already in next_seq
+     * becomes a client FIN that is already in next_seq */
+    const bool tc_in_seq = (ssn->flags & STREAMTCP_FLAG_CTRL_TC_IN_SEQ) != 0;
+    const bool ts_past = (ssn->flags & STREAMTCP_FLAG_CTRL_TS_PAST) != 0;
+    ssn->flags &= ~(STREAMTCP_FLAG_CTRL_TC_IN_SEQ | STREAMTCP_FLAG_CTRL_TS_FIN |
+                    STREAMTCP_FLAG_CTRL_TS_PAST);
+    if (tc_in_seq) {
+        ssn->flags |= STREAMTCP_FLAG_CTRL_TS_FIN | STREAMTCP_FLAG_CTRL_TS_PAST;
+    }
+    if (ts_past) {
+        ssn->flags |= STREAMTCP_FLAG_CTRL_TC_IN_SEQ;
+    }
     if (ssn->data_first_seen_dir & STREAM_TOSERVER) {
         ssn->data_first_seen_dir = STREAM_TOCLIENT;
     } else if (ssn->data_first_seen_dir & STREAM_TOCLIENT) {
