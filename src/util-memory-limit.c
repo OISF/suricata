@@ -20,18 +20,20 @@
  *
  * Startup memory estimate, memory limit check and resources.memory stats.
  *
- * The estimate is the memory the process already uses plus the room each
- * memcap still allows it to grow. Memory a memcap covers that is already
- * allocated (hash tables, preallocated flows and sessions) is part of the
- * process RSS, so only the part of each memcap that is not in use is added.
+ * The estimate is the worst case: memory in use before setup, what setup,
+ * rule loading and thread setup allocate outside the memcaps (from heap
+ * statistics when available, RSS otherwise), the detection engine a second
+ * time when detection is enabled since a rule reload holds two engines,
+ * capture buffers, every memcap in full, and headroom.
  *
  * Two checks run at startup when resources.memory.limit is set:
  *
- * - after PreRunInit, before rules load: RSS plus every memcap in full plus
- *   one packet pool per CPU. This leaves out the detection engine, so it is
- *   the smallest the estimate can be.
+ * - after PreRunInit, before rules load: RSS outside the memcaps plus every
+ *   memcap in full plus one packet pool per CPU. This leaves out the
+ *   detection engine and the threads, so it is the smallest the estimate
+ *   can be.
  * - after all threads finish their setup and before they process packets:
- *   RSS plus the unused part of every memcap.
+ *   the worst-case estimate above.
  *
  * Either check stops Suricata when the estimate exceeds the limit, unless
  * resources.memory.report-only is set.
@@ -48,11 +50,14 @@
 #include "decode.h"
 #include "defrag-hash.h"
 #include "detect-engine-threshold.h"
+#include "detect-engine.h"
 #include "flow.h"
 #include "host.h"
 #include "ippair.h"
 #include "stream-tcp-reassemble.h"
 #include "stream-tcp.h"
+#include "threadvars.h"
+#include "tm-threads.h"
 #include "util-conf.h"
 #include "util-cpu.h"
 #include "util-debug.h"
@@ -121,12 +126,38 @@ static struct {
     uint64_t headroom_bytes;
     bool report_only;
     bool analysis_mode;
-    uint64_t sample[MEMORY_SAMPLE_MAX];
+    /** RSS, heap in use and the memcaps' memuse at each sample point */
+    uint64_t sample_rss[MEMORY_SAMPLE_MAX];
+    uint64_t sample_heap[MEMORY_SAMPLE_MAX];
+    uint64_t sample_memuse[MEMORY_SAMPLE_MAX];
+    bool sampled[MEMORY_SAMPLE_MAX];
     /** worst-case estimate from the check after thread setup, 0 until it runs */
     uint64_t estimate_init;
     /** headroom in bytes added by the most recent estimate */
     uint64_t headroom_used;
+    /** size of one detection thread context and the number of flow workers,
+     *  measured after thread setup */
+    uint64_t detect_ctx_size;
+    uint32_t detect_ctx_cnt;
 } mlimit;
+
+/** capture buffers mapped by the capture threads, e.g. AF_PACKET rings */
+SC_ATOMIC_DECLARE(uint64_t, capture_bytes);
+
+void MemoryLimitCaptureAdd(uint64_t bytes)
+{
+    (void)SC_ATOMIC_ADD(capture_bytes, bytes);
+}
+
+void MemoryLimitCaptureSub(uint64_t bytes)
+{
+    (void)SC_ATOMIC_SUB(capture_bytes, bytes);
+}
+
+uint64_t MemoryLimitCaptureGet(void)
+{
+    return SC_ATOMIC_GET(capture_bytes);
+}
 
 void MemoryLimitSetAnalysisMode(void)
 {
@@ -264,6 +295,10 @@ uint64_t MemoryLimitGetHeapInUse(void);
  *  which its first mallctl() call does on its own. */
 static void HeapStatsInit(void)
 {
+    static bool done = false;
+    if (done)
+        return;
+    done = true;
     HeapStatsSetup();
     if (heap.name != NULL && MemoryLimitGetHeapInUse() == 0) {
         SCLogConfig("heap statistics from %s read as 0, not using them", heap.name);
@@ -300,10 +335,70 @@ uint64_t MemoryLimitGetHeapInUse(void)
     return 0;
 }
 
+static uint64_t MemcapMemuseTotal(void)
+{
+    uint64_t total = 0;
+    for (size_t i = 0; i < ARRAY_SIZE(memcaps); i++)
+        total += memcaps[i].GetMemuse();
+    return total;
+}
+
+/** \brief heap in use, or RSS when the heap statistics are unavailable */
+static uint64_t MemNow(void)
+{
+    return heap.name != NULL ? MemoryLimitGetHeapInUse() : MemoryLimitGetRss();
+}
+
+/**
+ * \brief measure one detection thread context
+ *
+ * A rule reload builds a new detection context for every flow worker before
+ * it frees the old ones. Build one the same way while the threads are paused
+ * after their setup, measure it and free it.
+ */
+static void MeasureDetectThreadCtx(void)
+{
+    if (!DetectEngineEnabled())
+        return;
+    DetectEngineCtx *de_ctx = DetectEngineGetCurrent();
+    if (de_ctx == NULL)
+        return;
+    SCMutexLock(&tv_root_lock);
+    ThreadVars *worker = NULL;
+    uint32_t cnt = 0;
+    for (ThreadVars *tv = tv_root[TVT_PPT]; tv != NULL; tv = tv->next) {
+        if ((tv->tmm_flags & TM_FLAG_FLOWWORKER_TM) == 0)
+            continue;
+        if (worker == NULL)
+            worker = tv;
+        cnt++;
+    }
+    if (worker != NULL) {
+        const uint64_t before = MemNow();
+        DetectEngineThreadCtx *det_ctx = DetectEngineThreadCtxInitForReload(worker, de_ctx, 1);
+        if (det_ctx != NULL) {
+            const uint64_t after = MemNow();
+            mlimit.detect_ctx_size = after > before ? after - before : 0;
+            mlimit.detect_ctx_cnt = cnt;
+            DetectEngineThreadCtxDeinit(NULL, det_ctx);
+        }
+    }
+    SCMutexUnlock(&tv_root_lock);
+    DetectEngineDeReference(&de_ctx);
+}
+
 void MemoryLimitSample(enum MemoryLimitSamplePoint point)
 {
-    if (point < MEMORY_SAMPLE_MAX)
-        mlimit.sample[point] = MemoryLimitGetRss();
+    if (point >= MEMORY_SAMPLE_MAX)
+        return;
+    HeapStatsInit();
+    mlimit.sample_rss[point] = MemoryLimitGetRss();
+    mlimit.sample_heap[point] = MemoryLimitGetHeapInUse();
+    mlimit.sample_memuse[point] = point == MEMORY_SAMPLE_BASE ? 0 : MemcapMemuseTotal();
+    mlimit.sampled[point] = true;
+    /* after the sample, so the context built here isn't counted in it */
+    if (point == MEMORY_SAMPLE_THREADS)
+        MeasureDetectThreadCtx();
 }
 
 static void FormatSize(uint64_t bytes, char *out, size_t out_len)
@@ -444,7 +539,7 @@ int MemoryLimitCheckConfig(void)
         memuse += memcaps[i].GetMemuse();
     }
     uint32_t workers;
-    uint64_t estimate = mlimit.sample[MEMORY_SAMPLE_PRERUN];
+    uint64_t estimate = mlimit.sample_rss[MEMORY_SAMPLE_PRERUN];
     estimate -= MIN(estimate, memuse);
     estimate += memcap + PacketPoolEstimate(&workers);
     mlimit.headroom_used = Headroom(estimate);
@@ -457,27 +552,160 @@ int MemoryLimitCheckConfig(void)
     return Verdict("before loading rules", estimate);
 }
 
+/** threads counted by name, e.g. "W" for workers and "RX" for receive threads */
+#define THREAD_GROUPS_MAX 16
+typedef struct ThreadCounts_ {
+    uint32_t packet;
+    uint32_t management;
+    uint32_t ngroups;
+    struct {
+        char name[16];
+        uint32_t cnt;
+        bool packet;
+    } groups[THREAD_GROUPS_MAX];
+} ThreadCounts;
+
+static void CountThreads(ThreadCounts *tc)
+{
+    memset(tc, 0, sizeof(*tc));
+    SCMutexLock(&tv_root_lock);
+    for (int t = 0; t < TVT_MAX; t++) {
+        if (t != TVT_PPT && t != TVT_MGMT)
+            continue;
+        for (ThreadVars *tv = tv_root[t]; tv != NULL; tv = tv->next) {
+            if (t == TVT_PPT)
+                tc->packet++;
+            else
+                tc->management++;
+
+            /* thread names look like "W#01-eth0"; group by the part before '#' */
+            char name[16];
+            strlcpy(name, tv->name, sizeof(name));
+            char *hash = strchr(name, '#');
+            if (hash != NULL)
+                *hash = '\0';
+            uint32_t g = 0;
+            while (g < tc->ngroups && (strcmp(tc->groups[g].name, name) != 0 ||
+                                              tc->groups[g].packet != (t == TVT_PPT)))
+                g++;
+            if (g == tc->ngroups) {
+                if (tc->ngroups == THREAD_GROUPS_MAX)
+                    continue;
+                strlcpy(tc->groups[g].name, name, sizeof(tc->groups[g].name));
+                tc->groups[g].packet = t == TVT_PPT;
+                tc->ngroups++;
+            }
+            tc->groups[g].cnt++;
+        }
+    }
+    SCMutexUnlock(&tv_root_lock);
+}
+
+typedef struct MemoryEstimate_ {
+    /** RSS before setup: code, libraries, configuration */
+    uint64_t base;
+    /** setup memory outside the memcaps */
+    uint64_t setup;
+    /** one detection engine */
+    uint64_t detect;
+    /** 2 when a rule reload can hold two engines at once */
+    uint32_t detect_copies;
+    /** one detection thread context and the flow workers that have one; a
+     *  rule reload builds a second set before freeing the first */
+    uint64_t detect_ctx_size;
+    uint32_t detect_ctx_cnt;
+    /** memory the threads allocated during their setup, outside the memcaps;
+     *  estimated as packet pools when the threads were not created */
+    uint64_t threads;
+    bool threads_measured;
+    /** workers assumed for the packet pool estimate */
+    uint32_t pool_workers;
+    /** capture buffers mapped by the capture threads */
+    uint64_t capture;
+    uint64_t memcaps;
+    int unlimited;
+    uint64_t headroom;
+    uint64_t total;
+} MemoryEstimate;
+
+static uint64_t SampleMem(enum MemoryLimitSamplePoint p)
+{
+    /* the heap counts allocations whether or not their pages were touched;
+     * RSS leaves untouched pages out */
+    return heap.name != NULL ? mlimit.sample_heap[p] : mlimit.sample_rss[p];
+}
+
+/** \brief growth between two samples, minus what the memcaps account for */
+static uint64_t Growth(enum MemoryLimitSamplePoint from, enum MemoryLimitSamplePoint to)
+{
+    const uint64_t a = SampleMem(from), b = SampleMem(to);
+    const uint64_t grown = b > a ? b - a : 0;
+    const uint64_t mf = mlimit.sample_memuse[from], mt = mlimit.sample_memuse[to];
+    const uint64_t memcap_grown = mt > mf ? mt - mf : 0;
+    return grown > memcap_grown ? grown - memcap_grown : 0;
+}
+
+/**
+ * \brief worst-case estimate: every memcap full and, when detection is
+ *        enabled, two detection engines during a rule reload
+ */
+static void ComputeEstimate(MemoryEstimate *e)
+{
+    memset(e, 0, sizeof(*e));
+    e->base = mlimit.sample_rss[MEMORY_SAMPLE_BASE];
+    /* outputs and datasets are set up between PreRunInit and the rule load;
+     * they count as setup, since a rule reload doesn't copy them */
+    e->setup = Growth(MEMORY_SAMPLE_BASE, MEMORY_SAMPLE_OUTPUTS);
+    e->detect = Growth(MEMORY_SAMPLE_OUTPUTS, MEMORY_SAMPLE_RULES);
+    /* SIGUSR2 and the unix socket can reload rules whenever detection is on */
+    e->detect_copies = DetectEngineEnabled() ? 2 : 1;
+    if (mlimit.sampled[MEMORY_SAMPLE_THREADS]) {
+        e->threads = Growth(MEMORY_SAMPLE_RULES, MEMORY_SAMPLE_THREADS);
+        e->threads_measured = true;
+        /* the first set is part of the threads' setup */
+        if (e->detect_copies > 1) {
+            e->detect_ctx_size = mlimit.detect_ctx_size;
+            e->detect_ctx_cnt = mlimit.detect_ctx_cnt;
+        }
+    } else {
+        e->threads = PacketPoolEstimate(&e->pool_workers);
+    }
+    e->capture = SC_ATOMIC_GET(capture_bytes);
+    for (size_t i = 0; i < ARRAY_SIZE(memcaps); i++) {
+        uint64_t memcap = memcaps[i].GetMemcap();
+        if (MemcapIsUnlimited(&memcaps[i], memcap))
+            e->unlimited++;
+        e->memcaps += memcap;
+    }
+    uint64_t subtotal = e->base + e->setup + e->detect * e->detect_copies +
+                        e->detect_ctx_size * e->detect_ctx_cnt + e->threads + e->capture +
+                        e->memcaps;
+    e->headroom = Headroom(subtotal);
+    e->total = subtotal + e->headroom;
+}
+
 /**
  * \brief second check, after all threads finish their setup
  *
+ * \param rules_loaded false when detect.delayed-detect loads the rules after
+ *        this check, which leaves the detection engine out of the estimate
+ *
  * \retval 0 to continue, -1 to stop Suricata
  */
-int MemoryLimitCheckInit(void)
+int MemoryLimitCheckInit(bool rules_loaded)
 {
-    uint64_t estimate = MemoryLimitGetRss();
-    for (size_t i = 0; i < ARRAY_SIZE(memcaps); i++) {
-        uint64_t memcap = memcaps[i].GetMemcap();
-        uint64_t memuse = memcaps[i].GetMemuse();
-        if (memcap > memuse)
-            estimate += memcap - memuse;
-    }
-    mlimit.headroom_used = Headroom(estimate);
-    estimate += mlimit.headroom_used;
-    mlimit.estimate_init = estimate;
+    MemoryLimitSample(MEMORY_SAMPLE_THREADS);
+    MemoryEstimate e;
+    ComputeEstimate(&e);
+    mlimit.headroom_used = e.headroom;
+    mlimit.estimate_init = e.total;
 
     if (mlimit.limit == 0)
         return 0;
-    return Verdict("after thread setup", estimate);
+    if (!rules_loaded)
+        SCLogWarning("detect.delayed-detect loads the rules after the memory limit check, so "
+                     "the estimate leaves out the detection engine");
+    return Verdict("after thread setup", e.total);
 }
 
 static void WriteAnalysisJson(json_t *js)
@@ -491,12 +719,148 @@ static void WriteAnalysisJson(json_t *js)
     SCLogNotice("memory analysis written to %s", path);
 }
 
+static void LogRow(const char *label, uint64_t bytes, const char *note)
+{
+    char s[32];
+    FormatSize(bytes, s, sizeof(s));
+    if (note != NULL && note[0] != '\0')
+        SCLogNotice("  %-45s %12s  (%s)", label, s, note);
+    else
+        SCLogNotice("  %-45s %12s", label, s);
+}
+
+static void ReportDetailed(const MemoryEstimate *e, const ThreadCounts *tc)
+{
+    char note[256], s1[32], s2[32];
+    json_t *js = json_object();
+    json_t *jcomp = json_object();
+    json_t *jcaps = json_array();
+
+    SCLogNotice("memory analysis (worst case, measured with %s):",
+            heap.name != NULL ? "heap statistics" : "RSS");
+    LogRow("process before setup", e->base, NULL);
+    LogRow("setup outside memcaps", e->setup, NULL);
+    FormatSize(e->detect, s1, sizeof(s1));
+    snprintf(note, sizeof(note), "%u x %s%s", e->detect_copies, s1,
+            e->detect_copies > 1 ? ", a rule reload holds two engines" : "");
+    LogRow("detection engine", e->detect * e->detect_copies, note);
+
+    uint32_t workers = e->pool_workers;
+    if (e->threads_measured) {
+        workers = tc->packet;
+        size_t n = 0;
+        for (int packet = 1; packet >= 0 && n < sizeof(note); packet--) {
+            const uint32_t cnt = packet ? tc->packet : tc->management;
+            n += (size_t)snprintf(note + n, sizeof(note) - n,
+                    "%s%u %s thread%s:", packet ? "" : "; ", cnt, packet ? "packet" : "management",
+                    cnt == 1 ? "" : "s");
+            for (uint32_t g = 0; g < tc->ngroups && n < sizeof(note); g++) {
+                if (tc->groups[g].packet != (packet == 1))
+                    continue;
+                n += (size_t)snprintf(note + n, sizeof(note) - n, " %s %u", tc->groups[g].name,
+                        tc->groups[g].cnt);
+            }
+        }
+        LogRow("threads", e->threads, note);
+        if (e->detect_ctx_cnt > 0) {
+            FormatSize(e->detect_ctx_size, s1, sizeof(s1));
+            snprintf(note, sizeof(note), "%u x %s, a rule reload builds a second set",
+                    e->detect_ctx_cnt, s1);
+            LogRow("detection thread contexts", e->detect_ctx_size * e->detect_ctx_cnt, note);
+        }
+    } else {
+        FormatSize(SIZE_OF_PACKET, s2, sizeof(s2));
+        snprintf(note, sizeof(note), "estimated: %u workers x %u packets x %s", workers,
+                max_pending_packets, s2);
+        LogRow("packet pools", e->threads, note);
+    }
+    LogRow("capture buffers", e->capture, NULL);
+
+    for (size_t i = 0; i < ARRAY_SIZE(memcaps); i++) {
+        uint64_t memcap = memcaps[i].GetMemcap();
+        uint64_t memuse = memcaps[i].GetMemuse();
+        bool unl = MemcapIsUnlimited(&memcaps[i], memcap);
+        FormatSize(memcap, s1, sizeof(s1));
+        FormatSize(memuse, s2, sizeof(s2));
+        SCLogNotice("  %-45s %12s  (%s in use)", memcaps[i].name, unl ? "unlimited" : s1, s2);
+
+        json_t *jc = json_object();
+        json_object_set_new(jc, "name", json_string(memcaps[i].name));
+        json_object_set_new(jc, "memcap", json_integer((json_int_t)memcap));
+        json_object_set_new(jc, "memuse", json_integer((json_int_t)memuse));
+        json_object_set_new(jc, "unlimited", json_boolean(unl));
+        json_array_append_new(jcaps, jc);
+    }
+    LogRow("headroom", e->headroom, NULL);
+    LogRow("total", e->total, NULL);
+
+    uint64_t per_thread = 0;
+    if (e->threads_measured && tc->packet > 0) {
+        per_thread = (e->threads + e->capture) / tc->packet;
+        LogRow("per packet thread", per_thread, "threads and capture buffers / packet threads");
+    }
+    if (heap.name != NULL) {
+        FormatSize(MemoryLimitGetHeapInUse(), s1, sizeof(s1));
+        SCLogNotice("  heap in use now: %s (%s)", s1, heap.name);
+    }
+    if (e->threads_measured)
+        SCLogNotice("  not counted: app-layer state for protocols without a memcap");
+    else
+        SCLogNotice("  not counted: per-thread detection contexts, capture buffers, "
+                    "app-layer state for protocols without a memcap; give a capture "
+                    "interface or pcap to create the threads and measure them");
+
+    json_object_set_new(jcomp, "process_before_setup", json_integer((json_int_t)e->base));
+    json_object_set_new(jcomp, "setup_outside_memcaps", json_integer((json_int_t)e->setup));
+    json_object_set_new(jcomp, "detection_engine", json_integer((json_int_t)e->detect));
+    json_object_set_new(jcomp, "detection_engine_copies", json_integer(e->detect_copies));
+    json_object_set_new(jcomp, "threads", json_integer((json_int_t)e->threads));
+    json_object_set_new(
+            jcomp, "detection_thread_context", json_integer((json_int_t)e->detect_ctx_size));
+    json_object_set_new(jcomp, "detection_thread_context_count", json_integer(e->detect_ctx_cnt));
+    json_object_set_new(jcomp, "capture_buffers", json_integer((json_int_t)e->capture));
+    json_object_set_new(jcomp, "memcaps", json_integer((json_int_t)e->memcaps));
+    json_object_set_new(jcomp, "headroom", json_integer((json_int_t)e->headroom));
+
+    json_object_set_new(js, "limit", json_integer((json_int_t)mlimit.limit));
+    json_object_set_new(js, "estimate", json_integer((json_int_t)e->total));
+    json_object_set_new(js, "fits", json_boolean(mlimit.limit == 0 || e->total <= mlimit.limit));
+    json_object_set_new(js, "measured_with", json_string(heap.name != NULL ? "heap" : "rss"));
+    if (heap.name != NULL) {
+        json_object_set_new(js, "allocator", json_string(heap.name));
+        json_object_set_new(js, "heap_in_use", json_integer((json_int_t)MemoryLimitGetHeapInUse()));
+    }
+    json_object_set_new(js, "threads_measured", json_boolean(e->threads_measured));
+    json_object_set_new(js, "workers", json_integer(workers));
+    if (e->threads_measured) {
+        json_t *jt = json_object();
+        json_t *jpg = json_object();
+        json_t *jmg = json_object();
+        json_object_set_new(jt, "packet", json_integer(tc->packet));
+        json_object_set_new(jt, "management", json_integer(tc->management));
+        for (uint32_t g = 0; g < tc->ngroups; g++)
+            json_object_set_new(tc->groups[g].packet ? jpg : jmg, tc->groups[g].name,
+                    json_integer(tc->groups[g].cnt));
+        json_object_set_new(jt, "packet_by_name", jpg);
+        json_object_set_new(jt, "management_by_name", jmg);
+        json_object_set_new(js, "threads", jt);
+        json_object_set_new(js, "per_packet_thread", json_integer((json_int_t)per_thread));
+    }
+    json_object_set_new(js, "max_pending_packets", json_integer(max_pending_packets));
+    json_object_set_new(js, "packet_size", json_integer((json_int_t)SIZE_OF_PACKET));
+    json_object_set_new(js, "components", jcomp);
+    json_object_set_new(js, "memcaps", jcaps);
+    WriteAnalysisJson(js);
+    json_decref(js);
+}
+
 /**
  * \brief report the estimate for -T and --memory-analysis
  *
- * Runs after the rules load. Threads haven't started, so packet pools are
- * estimated as one per CPU. Per-thread detection contexts and capture
- * buffers are not counted.
+ * With --memory-analysis and a capture source, this runs after the threads
+ * finish their setup and the estimate includes what they allocated. With -T,
+ * or --memory-analysis without a capture source, it runs after the rules
+ * load and packet pools are estimated as one per CPU.
  *
  * \param detailed log every component and write memory-analysis.json
  *
@@ -504,119 +868,38 @@ static void WriteAnalysisJson(json_t *js)
  */
 int MemoryLimitReport(bool detailed)
 {
-    MemoryLimitSample(MEMORY_SAMPLE_RULES);
+    if (!mlimit.sampled[MEMORY_SAMPLE_RULES])
+        MemoryLimitSample(MEMORY_SAMPLE_RULES);
 
-    const uint64_t base = mlimit.sample[MEMORY_SAMPLE_BASE];
-    const uint64_t prerun = mlimit.sample[MEMORY_SAMPLE_PRERUN];
-    const uint64_t rules = mlimit.sample[MEMORY_SAMPLE_RULES];
-
-    uint64_t memcap_total = 0, memuse_total = 0;
-    int unlimited = 0;
-    for (size_t i = 0; i < ARRAY_SIZE(memcaps); i++) {
-        uint64_t memcap = memcaps[i].GetMemcap();
-        if (MemcapIsUnlimited(&memcaps[i], memcap))
-            unlimited++;
-        memcap_total += memcap;
-        memuse_total += memcaps[i].GetMemuse();
-    }
-
-    /* setup memory not covered by a memcap: what PreRunInit and the setup
-     * before it allocated, minus what the memcaps already account for */
-    const uint64_t setup = prerun > base ? prerun - base : 0;
-    const uint64_t setup_other = setup > memuse_total ? setup - memuse_total : 0;
-    const uint64_t detect = rules > prerun ? rules - prerun : 0;
-    uint32_t workers;
-    const uint64_t pools = PacketPoolEstimate(&workers);
-
-    uint64_t estimate = base + setup_other + detect + pools + memcap_total;
-    const uint64_t headroom = Headroom(estimate);
-    estimate += headroom;
+    MemoryEstimate e;
+    ComputeEstimate(&e);
+    ThreadCounts tc;
+    memset(&tc, 0, sizeof(tc));
+    if (e.threads_measured)
+        CountThreads(&tc);
 
     char s1[32], s2[32];
-    if (detailed) {
-        json_t *js = json_object();
-        json_t *jcomp = json_object();
-        json_t *jcaps = json_array();
-
-        SCLogNotice("memory analysis:");
-        FormatSize(base, s1, sizeof(s1));
-        SCLogNotice("  %-45s %12s", "process before setup", s1);
-        FormatSize(setup_other, s1, sizeof(s1));
-        SCLogNotice("  %-45s %12s", "setup outside memcaps", s1);
-        FormatSize(detect, s1, sizeof(s1));
-        SCLogNotice("  %-45s %12s", "detection engine", s1);
-        FormatSize(pools, s1, sizeof(s1));
-        FormatSize(SIZE_OF_PACKET, s2, sizeof(s2));
-        SCLogNotice("  %-45s %12s  (%u workers x %u packets x %s)", "packet pools", s1, workers,
-                max_pending_packets, s2);
-        for (size_t i = 0; i < ARRAY_SIZE(memcaps); i++) {
-            uint64_t memcap = memcaps[i].GetMemcap();
-            uint64_t memuse = memcaps[i].GetMemuse();
-            bool unl = MemcapIsUnlimited(&memcaps[i], memcap);
-            FormatSize(memcap, s1, sizeof(s1));
-            FormatSize(memuse, s2, sizeof(s2));
-            SCLogNotice("  %-45s %12s  (%s in use)", memcaps[i].name, unl ? "unlimited" : s1, s2);
-
-            json_t *jc = json_object();
-            json_object_set_new(jc, "name", json_string(memcaps[i].name));
-            json_object_set_new(jc, "memcap", json_integer((json_int_t)memcap));
-            json_object_set_new(jc, "memuse", json_integer((json_int_t)memuse));
-            json_object_set_new(jc, "unlimited", json_boolean(unl));
-            json_array_append_new(jcaps, jc);
-        }
-        FormatSize(headroom, s1, sizeof(s1));
-        SCLogNotice("  %-45s %12s", "headroom", s1);
-        FormatSize(estimate, s1, sizeof(s1));
-        SCLogNotice("  %-45s %12s", "total", s1);
-        if (heap.name != NULL) {
-            FormatSize(MemoryLimitGetHeapInUse(), s1, sizeof(s1));
-            SCLogNotice("  heap in use now: %s (%s)", s1, heap.name);
-        }
-        SCLogNotice("  not counted: per-thread detection contexts, capture buffers, "
-                    "app-layer state for protocols without a memcap");
-
-        json_object_set_new(jcomp, "process_before_setup", json_integer((json_int_t)base));
-        json_object_set_new(jcomp, "setup_outside_memcaps", json_integer((json_int_t)setup_other));
-        json_object_set_new(jcomp, "detection_engine", json_integer((json_int_t)detect));
-        json_object_set_new(jcomp, "packet_pools", json_integer((json_int_t)pools));
-        json_object_set_new(jcomp, "memcaps", json_integer((json_int_t)memcap_total));
-        json_object_set_new(jcomp, "headroom", json_integer((json_int_t)headroom));
-
-        json_object_set_new(js, "limit", json_integer((json_int_t)mlimit.limit));
-        json_object_set_new(js, "estimate", json_integer((json_int_t)estimate));
-        json_object_set_new(
-                js, "fits", json_boolean(mlimit.limit == 0 || estimate <= mlimit.limit));
-        if (heap.name != NULL) {
-            json_object_set_new(js, "allocator", json_string(heap.name));
-            json_object_set_new(
-                    js, "heap_in_use", json_integer((json_int_t)MemoryLimitGetHeapInUse()));
-        }
-        json_object_set_new(js, "workers", json_integer(workers));
-        json_object_set_new(js, "max_pending_packets", json_integer(max_pending_packets));
-        json_object_set_new(js, "packet_size", json_integer((json_int_t)SIZE_OF_PACKET));
-        json_object_set_new(js, "components", jcomp);
-        json_object_set_new(js, "memcaps", jcaps);
-        WriteAnalysisJson(js);
-        json_decref(js);
-    }
+    if (detailed)
+        ReportDetailed(&e, &tc);
 
     /* -T fails on unlimited memcaps the same way startup does; the
      * analysis report only warns */
-    const bool unlimited_fails = unlimited && mlimit.limit != 0 && !mlimit.report_only && !detailed;
-    if (unlimited)
+    const bool unlimited_fails =
+            e.unlimited && mlimit.limit != 0 && !mlimit.report_only && !detailed;
+    if (e.unlimited)
         ReportUnlimited(unlimited_fails);
 
     if (mlimit.limit == 0) {
-        FormatSize(estimate, s1, sizeof(s1));
+        FormatSize(e.total, s1, sizeof(s1));
         SCLogNotice("no memory limit set, expected to use %s", s1);
         return 0;
     }
 
     FormatSize(mlimit.limit, s1, sizeof(s1));
-    FormatSize(estimate, s2, sizeof(s2));
+    FormatSize(e.total, s2, sizeof(s2));
     if (unlimited_fails)
         return -1;
-    if (estimate > mlimit.limit) {
+    if (e.total > mlimit.limit) {
         if (mlimit.report_only) {
             SCLogWarning("memory limit of %s exceeded, expected to use %s", s1, s2);
             return 0;
@@ -651,14 +934,6 @@ static uint64_t CounterMemcapTotal(void)
     return total;
 }
 
-static uint64_t CounterMemuseTotal(void)
-{
-    uint64_t total = 0;
-    for (size_t i = 0; i < ARRAY_SIZE(memcaps); i++)
-        total += memcaps[i].GetMemuse();
-    return total;
-}
-
 void MemoryLimitRegisterGlobalCounters(void)
 {
     HeapStatsInit();
@@ -677,6 +952,6 @@ void MemoryLimitRegisterGlobalCounters(void)
     } else {
         SCLogConfig("heap statistics not available for this allocator");
     }
-    StatsRegisterGlobalCounter("resources.memory.memcaps.in_use", CounterMemuseTotal);
+    StatsRegisterGlobalCounter("resources.memory.memcaps.in_use", MemcapMemuseTotal);
     StatsRegisterGlobalCounter("resources.memory.memcaps.total", CounterMemcapTotal);
 }
