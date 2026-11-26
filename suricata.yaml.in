@@ -948,6 +948,8 @@ app-layer:
   protocols:
     telnet:
       enabled: yes
+      # Maximum number of live telnet transactions per flow
+      # max-tx: 32
     rfb:
       enabled: yes
       detection-ports:

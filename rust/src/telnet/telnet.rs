@@ -17,7 +17,9 @@
 
 use super::parser;
 use crate::applayer::{self, *};
+use crate::conf::conf_get;
 use crate::core::{ALPROTO_UNKNOWN, IPPROTO_TCP};
+use crate::direction::Direction;
 use crate::flow::Flow;
 use crate::frames::*;
 use std;
@@ -28,9 +30,24 @@ use suricata_sys::sys::{
 };
 
 static mut ALPROTO_TELNET: AppProto = ALPROTO_UNKNOWN;
+// one tx per client line, closed by the next one: the live count stays
+// at one or two unless the client pipelines
+static mut TELNET_MAX_TX: usize = 32;
+
+/// Per-direction tx progress values. A tx is complete when the auth
+/// decision is known; a flow end finalizes whatever is still open.
+const TELNET_PROGRESS_NONE: u8 = 0;
+const TELNET_PROGRESS_LOGIN: u8 = 1;
+const TELNET_PROGRESS_PASSWORD: u8 = 2;
+const TELNET_PROGRESS_DONE: u8 = 3;
+
+/// Cap for the request/response data stored in a tx.
+const TELNET_MAX_DATA: usize = 512;
 
 #[derive(AppLayerEvent)]
-enum TelnetEvent {}
+enum TelnetEvent {
+    TooManyTransactions,
+}
 
 #[derive(AppLayerFrameType)]
 pub enum TelnetFrameType {
@@ -39,10 +56,134 @@ pub enum TelnetFrameType {
     Data,
 }
 
-#[derive(Default)]
+/// Result of a login exchange.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TelnetAuth {
+    Pending,
+    Success,
+    Failure,
+}
+
+/// State of one login exchange.
+#[derive(Debug, PartialEq)]
+pub enum TelnetProtocolState {
+    /// server login prompt seen, waiting for the client login line
+    LoginPrompt,
+    /// client login line seen, waiting for the password prompt
+    LoginSent,
+    /// server password prompt seen, waiting for the client password
+    PasswordPrompt,
+    /// client password line seen, waiting for the auth result
+    PasswordSent,
+    /// auth decision: success
+    AuthOk,
+    /// auth decision: failure
+    AuthFail,
+}
+
 pub struct TelnetTransaction {
     tx_id: u64,
+    /// client data of the login exchange (login name, password)
+    request: Vec<u8>,
+    /// server prompts of the login exchange
+    response: Vec<u8>,
+    truncated: bool,
+    /// login name, if seen
+    login: Option<String>,
+    /// auth result
+    result: TelnetAuth,
+    /// state of this login exchange
+    state: TelnetProtocolState,
+    progress_ts: u8,
+    progress_tc: u8,
+    complete: bool,
     tx_data: AppLayerTxData,
+}
+
+impl TelnetTransaction {
+    fn new(tx_id: u64) -> TelnetTransaction {
+        TelnetTransaction {
+            tx_id,
+            request: Vec::new(),
+            response: Vec::new(),
+            truncated: false,
+            login: None,
+            result: TelnetAuth::Pending,
+            state: TelnetProtocolState::LoginPrompt,
+            progress_ts: TELNET_PROGRESS_NONE,
+            progress_tc: TELNET_PROGRESS_NONE,
+            complete: false,
+            tx_data: AppLayerTxData::new(),
+        }
+    }
+
+    fn append_data(data: &mut Vec<u8>, truncated: &mut bool, line: &[u8]) {
+        if !data.is_empty() {
+            if data.len() < TELNET_MAX_DATA {
+                data.push(b'\n');
+            } else {
+                // a full buffer must not grow with the separator
+                *truncated = true;
+            }
+        }
+        let room = TELNET_MAX_DATA.saturating_sub(data.len());
+        if room < line.len() {
+            *truncated = true;
+        }
+        data.extend_from_slice(&line[..room.min(line.len())]);
+    }
+
+    fn add_request(&mut self, line: &[u8]) {
+        Self::append_data(&mut self.request, &mut self.truncated, line);
+    }
+
+    fn add_response(&mut self, line: &[u8]) {
+        Self::append_data(&mut self.response, &mut self.truncated, line);
+    }
+
+    /// Set the event unless the tx carries it already: the overflow path
+    /// runs once per dropped tx and must not stack duplicates.
+    fn set_event_once(&mut self, event: TelnetEvent) {
+        let id = event as u8;
+        let events = self.tx_data.0.events;
+        if !events.is_null() {
+            // SAFETY: owned by tx_data, valid for its lifetime
+            let dev = unsafe { &*events };
+            if !dev.events.is_null()
+                && (0..dev.cnt as usize).any(|i| unsafe { *dev.events.add(i) == id })
+            {
+                return;
+            }
+        }
+        self.tx_data.set_event(id);
+    }
+
+    fn set_login(&mut self, line: &[u8]) {
+        if self.login.is_some() {
+            return;
+        }
+        let s = String::from_utf8_lossy(line);
+        let t: String = s.trim().chars().take(64).collect();
+        if !t.is_empty() {
+            self.login = Some(t);
+        }
+    }
+
+    /// Mark the tx finished. A Pending result means the exchange was
+    /// never decided (flow end) and the state stays where it failed.
+    fn complete(&mut self, result: TelnetAuth) {
+        self.result = result;
+        if result == TelnetAuth::Success {
+            self.state = TelnetProtocolState::AuthOk;
+        } else if result == TelnetAuth::Failure {
+            self.state = TelnetProtocolState::AuthFail;
+        }
+        self.progress_ts = TELNET_PROGRESS_DONE;
+        self.progress_tc = TELNET_PROGRESS_DONE;
+        self.complete = true;
+        self.tx_data.0.updated_ts = true;
+        self.tx_data.0.updated_tc = true;
+    }
 }
 
 impl Transaction for TelnetTransaction {
@@ -51,20 +192,13 @@ impl Transaction for TelnetTransaction {
     }
 }
 
-pub enum TelnetProtocolState {
-    Idle,
-    LoginSent,
-    LoginRecv,
-    PasswdSent,
-    PasswdRecv,
-    AuthOk,
-    AuthFail,
-}
-
 pub struct TelnetState {
     state_data: AppLayerStateData,
     tx_id: u64,
     transactions: Vec<TelnetTransaction>,
+    /// auth result of the last completed tx; a successful login means
+    /// the session is a raw shell until a re-login prompt
+    last_auth: Option<TelnetAuth>,
     request_gap: bool,
     response_gap: bool,
 
@@ -75,7 +209,6 @@ pub struct TelnetState {
     request_specific_frame: Option<Frame>,
     /// either control or data frame
     response_specific_frame: Option<Frame>,
-    state: TelnetProtocolState,
 }
 
 impl State<TelnetTransaction> for TelnetState {
@@ -100,13 +233,13 @@ impl TelnetState {
             state_data: AppLayerStateData::default(),
             tx_id: 0,
             transactions: Vec::new(),
+            last_auth: None,
             request_gap: false,
             response_gap: false,
             request_frame: None,
             request_specific_frame: None,
             response_frame: None,
             response_specific_frame: None,
-            state: TelnetProtocolState::Idle,
         }
     }
 
@@ -125,9 +258,153 @@ impl TelnetState {
         self.transactions.iter().find(|tx| tx.tx_id == tx_id + 1)
     }
 
-    fn _find_request(&mut self) -> Option<&mut TelnetTransaction> {
-        // TODO
-        None
+    /// The open (not yet complete) login exchange, if any.
+    fn active_tx(&mut self) -> Option<&mut TelnetTransaction> {
+        self.transactions.iter_mut().rev().find(|tx| !tx.complete)
+    }
+
+    /// Start a new login exchange. On overflow the open txs are
+    /// finalized with a TooManyTransactions event; when all retained
+    /// txs are already complete the event is carried by the last one
+    /// so the dropped exchange is still reported.
+    fn new_tx(&mut self) -> Option<usize> {
+        if self.transactions.len() >= unsafe { TELNET_MAX_TX } {
+            let mut marked = false;
+            for tx in &mut self.transactions {
+                if !tx.complete {
+                    tx.complete(TelnetAuth::Pending);
+                    tx.set_event_once(TelnetEvent::TooManyTransactions);
+                    marked = true;
+                }
+            }
+            // all retained txs are complete: the dropped exchange has
+            // no tx of its own, surface the overflow on the last one
+            if !marked {
+                if let Some(tx) = self.transactions.last_mut() {
+                    tx.set_event_once(TelnetEvent::TooManyTransactions);
+                }
+            }
+            return None;
+        }
+        self.tx_id += 1;
+        let tx = TelnetTransaction::new(self.tx_id);
+        self.transactions.push(tx);
+        Some(self.transactions.len() - 1)
+    }
+
+    /// Finalize the open tx at flow end so it is still logged and
+    /// inspected; the login is left as Pending.
+    fn finalize(&mut self) {
+        if let Some(tx) = self.active_tx() {
+            tx.complete(TelnetAuth::Pending);
+        }
+    }
+
+    /// Handle a client data line.
+    fn process_request_line(&mut self, line: &[u8]) {
+        // after a successful login the session is a raw shell: lines
+        // are not part of any tx, only matchable via frames
+        if self.last_auth == Some(TelnetAuth::Success) {
+            return;
+        }
+
+        if let Some(tx) = self.active_tx() {
+            tx.tx_data.0.updated_ts = true;
+            tx.add_request(line);
+            match tx.state {
+                // first client line of the exchange: the login name
+                TelnetProtocolState::LoginPrompt => {
+                    tx.set_login(line);
+                    tx.state = TelnetProtocolState::LoginSent;
+                    tx.progress_ts = TELNET_PROGRESS_LOGIN;
+                }
+                // the password; it may arrive before the prompt
+                TelnetProtocolState::LoginSent | TelnetProtocolState::PasswordPrompt => {
+                    tx.state = TelnetProtocolState::PasswordSent;
+                    tx.progress_ts = TELNET_PROGRESS_PASSWORD;
+                }
+                // extra client lines after the password: no state change
+                _ => {}
+            }
+            return;
+        }
+
+        // client data before a recognized prompt: start the tx with
+        // this line as the login name
+        if let Some(index) = self.new_tx() {
+            let tx = &mut self.transactions[index];
+            tx.state = TelnetProtocolState::LoginSent;
+            tx.progress_ts = TELNET_PROGRESS_LOGIN;
+            tx.set_login(line);
+            tx.tx_data.0.updated_ts = true;
+            tx.add_request(line);
+        }
+    }
+
+    /// Handle a server data line.
+    fn process_response_line(&mut self, line: &[u8]) {
+        // the auth decision is only looked for while the exchange is
+        // waiting for it, so shell output after the login can never
+        // flip the result
+        if let Some(tx) = self.active_tx() {
+            tx.tx_data.0.updated_tc = true;
+            tx.add_response(line);
+            match tx.state {
+                // waiting for the password prompt
+                TelnetProtocolState::LoginPrompt => {
+                    if parser::is_password_prompt(line) {
+                        tx.state = TelnetProtocolState::PasswordPrompt;
+                        tx.progress_tc = TELNET_PROGRESS_PASSWORD;
+                    }
+                }
+                // login name sent: the prompt, or a rejection
+                TelnetProtocolState::LoginSent => {
+                    if parser::is_password_prompt(line) {
+                        tx.state = TelnetProtocolState::PasswordPrompt;
+                        tx.progress_tc = TELNET_PROGRESS_PASSWORD;
+                    } else if is_auth_fail(line) {
+                        // rejected before a password prompt
+                        tx.complete(TelnetAuth::Failure);
+                        self.last_auth = Some(TelnetAuth::Failure);
+                    }
+                }
+                // waiting for the client password
+                TelnetProtocolState::PasswordPrompt => {
+                    if is_auth_fail(line) {
+                        tx.complete(TelnetAuth::Failure);
+                        self.last_auth = Some(TelnetAuth::Failure);
+                    }
+                }
+                // waiting for the auth result
+                TelnetProtocolState::PasswordSent => {
+                    if is_auth_success(line) {
+                        tx.complete(TelnetAuth::Success);
+                        self.last_auth = Some(TelnetAuth::Success);
+                    } else if is_auth_fail(line) {
+                        tx.complete(TelnetAuth::Failure);
+                        self.last_auth = Some(TelnetAuth::Failure);
+                    }
+                    // banner lines before the result
+                }
+                // AuthOk/AuthFail: tx complete, no active tx
+                _ => {}
+            }
+            return;
+        }
+
+        // no open exchange: a login prompt starts a (re-)login
+        if parser::is_login_prompt(line) {
+            if let Some(index) = self.new_tx() {
+                // a new exchange starts: client lines belong to it again
+                self.last_auth = None;
+                let tx = &mut self.transactions[index];
+                tx.state = TelnetProtocolState::LoginPrompt;
+                tx.progress_tc = TELNET_PROGRESS_LOGIN;
+                tx.tx_data.0.updated_tc = true;
+                tx.add_response(line);
+            }
+        }
+        // otherwise: shell output, frames only
     }
 
     // app-layer-frame-documentation tag start: parse_request
@@ -200,23 +477,11 @@ impl TelnetState {
                     }
 
                     if let parser::TelnetMessageType::Data(d) = request {
-                        match self.state {
-                            TelnetProtocolState::LoginSent => {
-                                self.state = TelnetProtocolState::LoginRecv;
-                            }
-                            TelnetProtocolState::PasswdSent => {
-                                self.state = TelnetProtocolState::PasswdRecv;
-                            }
-                            TelnetProtocolState::AuthOk => {
-                                let _message = std::str::from_utf8(d);
-                                if let Ok(_message) = _message {
-                                    SCLogDebug!("=> {}", _message);
-                                }
-                            }
-                            _ => {}
+                        if !d.is_empty() {
+                            self.process_request_line(d);
                         }
                     } else if let parser::TelnetMessageType::Control(_c) = request {
-                        SCLogDebug!("request {:?}", _c);
+                        SCLogDebug!("request ctl {:?}", _c);
                     }
                 }
                 Err(nom8::Err::Incomplete(_)) => {
@@ -284,15 +549,13 @@ impl TelnetState {
                 }
             }
 
-            let r = match self.state {
-                TelnetProtocolState::Idle => parser::parse_welcome_message(start),
-                TelnetProtocolState::AuthFail => parser::parse_welcome_message(start),
-                TelnetProtocolState::LoginRecv => parser::parse_welcome_message(start),
-                _ => parser::parse_message(start),
-            };
+            let r = parser::parse_message(start);
             match r {
                 Ok((rem, response)) => {
                     let consumed = start.len() - rem.len();
+                    if rem.len() == start.len() {
+                        panic!("lockup");
+                    }
                     start = rem;
 
                     if let Some(frame) = &self.response_frame {
@@ -305,38 +568,11 @@ impl TelnetState {
                     }
 
                     if let parser::TelnetMessageType::Data(d) = response {
-                        match self.state {
-                            TelnetProtocolState::Idle | TelnetProtocolState::AuthFail => {
-                                self.state = TelnetProtocolState::LoginSent;
-                            }
-                            TelnetProtocolState::LoginRecv => {
-                                self.state = TelnetProtocolState::PasswdSent;
-                            }
-                            TelnetProtocolState::PasswdRecv => {
-                                if let Ok(message) = std::str::from_utf8(d) {
-                                    match message {
-                                        "Login incorrect" => {
-                                            SCLogDebug!("LOGIN FAILED");
-                                            self.state = TelnetProtocolState::AuthFail;
-                                        }
-                                        "" => {}
-                                        &_ => {
-                                            SCLogDebug!("LOGIN OK");
-                                            self.state = TelnetProtocolState::AuthOk;
-                                        }
-                                    }
-                                }
-                            }
-                            TelnetProtocolState::AuthOk => {
-                                let _message = std::str::from_utf8(d);
-                                if let Ok(_message) = _message {
-                                    SCLogDebug!("<= {}", _message);
-                                }
-                            }
-                            _ => {}
+                        if !d.is_empty() {
+                            self.process_response_line(d);
                         }
                     } else if let parser::TelnetMessageType::Control(_c) = response {
-                        SCLogDebug!("response {:?}", _c);
+                        SCLogDebug!("response ctl {:?}", _c);
                     }
                 }
                 Err(nom8::Err::Incomplete(_)) => {
@@ -362,6 +598,49 @@ impl TelnetState {
     fn on_response_gap(&mut self, _size: u32) {
         self.response_gap = true;
     }
+}
+
+/// Auth failure markers, case-insensitive substrings. Heuristic:
+/// evaluated only while a tx waits for the auth result, so a match
+/// outside that window is shell output, not a failed login.
+const AUTH_FAIL_PATTERNS: &[&str] = &[
+    "login incorrect",
+    "login failed",
+    "login timeout",
+    "logon failed",
+    "invalid username",
+    "invalid password",
+    "invalid login",
+    "incorrect password",
+    "password incorrect",
+    "password invalid",
+    "authentication failed",
+    "authentication failure",
+    "access denied",
+    "permission denied",
+    "unknown user",
+    "user not found",
+    "bad password",
+];
+
+fn is_auth_fail(line: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(line) else {
+        return false;
+    };
+    let lower = s.to_ascii_lowercase();
+    AUTH_FAIL_PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// Auth success markers, case-insensitive substrings. The classic one
+/// is the "Last login:" line.
+const AUTH_SUCCESS_PATTERNS: &[&str] = &["last login:"];
+
+fn is_auth_success(line: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(line) else {
+        return false;
+    };
+    let lower = s.to_ascii_lowercase();
+    AUTH_SUCCESS_PATTERNS.iter().any(|p| lower.contains(p))
 }
 
 /// Probe for a valid header.
@@ -411,15 +690,9 @@ unsafe extern "C" fn telnet_parse_request(
     stream_slice: StreamSlice, _data: *mut std::os::raw::c_void,
 ) -> AppLayerResult {
     let eof = SCAppLayerParserStateIssetFlag(pstate, APP_LAYER_PARSER_EOF_TS) > 0;
-
-    if eof {
-        // If needed, handle EOF, or pass it into the parser.
-        return AppLayerResult::ok();
-    }
-
     let state = cast_pointer!(state, TelnetState);
 
-    if stream_slice.is_gap() {
+    let result = if stream_slice.is_gap() {
         // Here we have a gap signaled by the input being null, but a greater
         // than 0 input_len which provides the size of the gap.
         state.on_request_gap(stream_slice.gap_size());
@@ -427,17 +700,24 @@ unsafe extern "C" fn telnet_parse_request(
     } else {
         let buf = stream_slice.as_slice();
         state.parse_request(flow, &stream_slice, buf)
+    };
+
+    // The call that delivers the final data also sets EOF: parse that
+    // data first, then finalize the open tx so it is still processed.
+    if eof {
+        state.finalize();
     }
+    result
 }
 
 unsafe extern "C" fn telnet_parse_response(
     flow: *mut Flow, state: *mut std::os::raw::c_void, pstate: *mut AppLayerParserState,
     stream_slice: StreamSlice, _data: *mut std::os::raw::c_void,
 ) -> AppLayerResult {
-    let _eof = SCAppLayerParserStateIssetFlag(pstate, APP_LAYER_PARSER_EOF_TC) > 0;
+    let eof = SCAppLayerParserStateIssetFlag(pstate, APP_LAYER_PARSER_EOF_TC) > 0;
     let state = cast_pointer!(state, TelnetState);
 
-    if stream_slice.is_gap() {
+    let result = if stream_slice.is_gap() {
         // Here we have a gap signaled by the input being null, but a greater
         // than 0 input_len which provides the size of the gap.
         state.on_response_gap(stream_slice.gap_size());
@@ -445,7 +725,14 @@ unsafe extern "C" fn telnet_parse_response(
     } else {
         let buf = stream_slice.as_slice();
         state.parse_response(flow, &stream_slice, buf)
+    };
+
+    // The call that delivers the final data also sets EOF: parse that
+    // data first, then finalize the open tx so it is still processed.
+    if eof {
+        state.finalize();
     }
+    result
 }
 
 unsafe extern "C" fn telnet_state_get_tx(
@@ -468,15 +755,34 @@ unsafe extern "C" fn telnet_state_get_tx_count(state: *mut std::os::raw::c_void)
 }
 
 unsafe extern "C" fn telnet_tx_get_alstate_progress(
-    tx: *mut std::os::raw::c_void, _direction: u8,
+    tx: *mut std::os::raw::c_void, direction: u8,
 ) -> std::os::raw::c_int {
-    let _tx = cast_pointer!(tx, TelnetTransaction);
-    // TODO
-    return 0;
+    let tx = cast_pointer!(tx, TelnetTransaction);
+    if direction == u8::from(Direction::ToServer) {
+        return tx.progress_ts as i32;
+    }
+    return tx.progress_tc as i32;
 }
 
 export_tx_data_get!(telnet_get_tx_data, TelnetTransaction);
 export_state_data_get!(telnet_get_state_data, TelnetState);
+
+/// C-facing accessor for unit tests and future keyword work.
+#[no_mangle]
+pub unsafe extern "C" fn SCTelnetTxGetAuthResult(tx: *const std::os::raw::c_void) -> u8 {
+    let tx = cast_pointer!(tx, TelnetTransaction);
+    match tx.result {
+        TelnetAuth::Pending => 0,
+        TelnetAuth::Success => 1,
+        TelnetAuth::Failure => 2,
+    }
+}
+
+/// C-facing setter for the max-tx limit, used by the unit tests.
+#[no_mangle]
+pub unsafe extern "C" fn SCTelnetMaxTxSet(limit: usize) {
+    TELNET_MAX_TX = limit;
+}
 
 // Parser name as a C style string.
 const PARSER_NAME: &[u8] = b"telnet\0";
@@ -499,8 +805,8 @@ pub unsafe extern "C" fn SCRegisterTelnetParser() {
         parse_tc: telnet_parse_response,
         get_tx_count: telnet_state_get_tx_count,
         get_tx: telnet_state_get_tx,
-        tx_comp_st_ts: 1,
-        tx_comp_st_tc: 1,
+        tx_comp_st_ts: TELNET_PROGRESS_DONE as i32,
+        tx_comp_st_tc: TELNET_PROGRESS_DONE as i32,
         tx_get_progress: telnet_tx_get_alstate_progress,
         get_eventinfo: Some(TelnetEvent::get_event_info),
         get_eventinfo_byid: Some(TelnetEvent::get_event_info_by_id),
@@ -526,8 +832,183 @@ pub unsafe extern "C" fn SCRegisterTelnetParser() {
         if SCAppLayerParserConfParserEnabled(ip_proto_str.as_ptr(), parser.name) != 0 {
             let _ = AppLayerRegisterParser(&parser, alproto);
         }
+        if let Some(val) = conf_get("app-layer.protocols.telnet.max-tx") {
+            if let Ok(v) = val.parse::<usize>() {
+                TELNET_MAX_TX = v;
+            } else {
+                SCLogError!("Invalid value for telnet.max-tx");
+            }
+        }
         SCLogDebug!("Rust telnet parser registered.");
     } else {
         SCLogDebug!("Protocol detector and parser disabled for TELNET.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn last_tx(s: &TelnetState) -> &TelnetTransaction {
+        s.transactions.last().unwrap()
+    }
+
+    /// A realistic login: the server prompts without a line end and
+    /// the client answers before the line end arrives; the prompt is
+    /// re-presented with the server's echo.
+    fn realistic_login(s: &mut TelnetState) {
+        s.process_response_line(b"login: ");
+        s.process_request_line(b"root");
+        s.process_response_line(b"login: root");
+        s.process_response_line(b"Password: ");
+        s.process_request_line(b"secret");
+        s.process_response_line(b"Password: \r");
+        s.process_response_line(b"Last login: Mon Nov 17 10:00:00 2026");
+    }
+
+    #[test]
+    fn test_login_success() {
+        let mut s = TelnetState::new();
+        realistic_login(&mut s);
+        assert_eq!(s.tx_id, 1);
+        let tx = last_tx(&s);
+        assert!(tx.complete);
+        assert_eq!(tx.result, TelnetAuth::Success);
+        assert_eq!(tx.state, TelnetProtocolState::AuthOk);
+        assert_eq!(tx.progress_ts, TELNET_PROGRESS_DONE);
+        assert_eq!(tx.progress_tc, TELNET_PROGRESS_DONE);
+        assert_eq!(tx.login.as_deref(), Some("root"));
+        assert_eq!(s.last_auth, Some(TelnetAuth::Success));
+    }
+
+    #[test]
+    fn test_shell_after_success() {
+        let mut s = TelnetState::new();
+        realistic_login(&mut s);
+        // shell traffic after the login: no new tx, the result stands
+        s.process_request_line(b"cat /etc/shadow");
+        s.process_response_line(b"cat: /etc/shadow: Permission denied");
+        assert_eq!(s.tx_id, 1);
+        assert_eq!(last_tx(&s).result, TelnetAuth::Success);
+    }
+
+    #[test]
+    fn test_login_fail() {
+        let mut s = TelnetState::new();
+        s.process_response_line(b"login: ");
+        s.process_request_line(b"root");
+        s.process_response_line(b"Password: ");
+        s.process_request_line(b"wrong");
+        s.process_response_line(b"Login incorrect");
+        let tx = last_tx(&s);
+        assert!(tx.complete);
+        assert_eq!(tx.result, TelnetAuth::Failure);
+        assert_eq!(tx.state, TelnetProtocolState::AuthFail);
+        assert_eq!(s.last_auth, Some(TelnetAuth::Failure));
+
+        // the server re-prompts: a new exchange starts
+        s.process_response_line(b"login: ");
+        assert_eq!(s.tx_id, 2);
+        assert_eq!(last_tx(&s).state, TelnetProtocolState::LoginPrompt);
+        assert!(!last_tx(&s).complete);
+    }
+
+    #[test]
+    fn test_login_fail_without_password() {
+        let mut s = TelnetState::new();
+        s.process_response_line(b"login: ");
+        s.process_request_line(b"root");
+        s.process_response_line(b"Login incorrect");
+        let tx = last_tx(&s);
+        assert!(tx.complete);
+        assert_eq!(tx.result, TelnetAuth::Failure);
+    }
+
+    #[test]
+    fn test_client_before_prompt() {
+        // no recognizable prompt: the tx starts on the client data
+        let mut s = TelnetState::new();
+        s.process_request_line(b"root");
+        assert_eq!(s.tx_id, 1);
+        let tx = last_tx(&s);
+        assert_eq!(tx.state, TelnetProtocolState::LoginSent);
+        assert_eq!(tx.progress_ts, TELNET_PROGRESS_LOGIN);
+        assert_eq!(tx.login.as_deref(), Some("root"));
+
+        s.process_response_line(b"Password: ");
+        assert_eq!(last_tx(&s).state, TelnetProtocolState::PasswordPrompt);
+        s.process_request_line(b"secret");
+        assert_eq!(last_tx(&s).state, TelnetProtocolState::PasswordSent);
+        s.process_response_line(b"Last login: Mon Jan 1 00:00:00 UTC 2024");
+        assert!(last_tx(&s).complete);
+        assert_eq!(last_tx(&s).result, TelnetAuth::Success);
+    }
+
+    #[test]
+    fn test_relogin_after_success() {
+        let mut s = TelnetState::new();
+        realistic_login(&mut s);
+
+        // shell traffic: no new tx
+        s.process_request_line(b"ls -la");
+        s.process_response_line(b"total 0");
+        assert_eq!(s.tx_id, 1);
+
+        // re-login prompt
+        s.process_response_line(b"login: ");
+        assert_eq!(s.tx_id, 2);
+        let tx = last_tx(&s);
+        assert_eq!(tx.state, TelnetProtocolState::LoginPrompt);
+        assert!(!tx.complete);
+
+        s.process_request_line(b"bob");
+        assert_eq!(last_tx(&s).login.as_deref(), Some("bob"));
+    }
+
+    #[test]
+    fn test_max_tx_overflow() {
+        // fill the tx vector to the default limit with complete
+        // exchanges; the re-login prompt must overflow. No global
+        // max-tx change: parallel tests keep the default limit.
+        let mut s = TelnetState::new();
+        for i in 1..=unsafe { TELNET_MAX_TX } as u64 {
+            let mut tx = TelnetTransaction::new(i);
+            tx.complete(TelnetAuth::Success);
+            s.transactions.push(tx);
+        }
+        s.tx_id = unsafe { TELNET_MAX_TX } as u64;
+        s.last_auth = Some(TelnetAuth::Success);
+        s.process_response_line(b"login: ");
+        assert_eq!(s.tx_id, unsafe { TELNET_MAX_TX } as u64);
+        assert_eq!(s.transactions.len(), unsafe { TELNET_MAX_TX });
+        assert!(s.transactions.iter().all(|tx| tx.complete));
+        // the session stays a shell: the dropped prompt did not reopen it
+        assert_eq!(s.last_auth, Some(TelnetAuth::Success));
+    }
+
+    #[test]
+    fn test_eof_finalizes_open_tx() {
+        let mut s = TelnetState::new();
+        s.process_response_line(b"login: ");
+        s.process_request_line(b"root");
+        // flow ends mid-login
+        s.finalize();
+        let tx = last_tx(&s);
+        assert!(tx.complete);
+        assert_eq!(tx.result, TelnetAuth::Pending);
+        // the state stays where the exchange stopped
+        assert_eq!(tx.state, TelnetProtocolState::LoginSent);
+        assert_eq!(tx.progress_ts, TELNET_PROGRESS_DONE);
+        assert_eq!(tx.progress_tc, TELNET_PROGRESS_DONE);
+    }
+
+    #[test]
+    fn test_auth_patterns() {
+        assert!(is_auth_fail(b"Login incorrect"));
+        assert!(is_auth_fail(b"ACCESS DENIED"));
+        assert!(!is_auth_fail(b"Last login: Mon Jan 1 00:00:00 UTC 2024"));
+        assert!(!is_auth_fail(b"Welcome to the system"));
+        assert!(is_auth_success(b"Last login: Mon Jan 1 00:00:00 UTC 2024"));
+        assert!(!is_auth_success(b"Password: "));
     }
 }

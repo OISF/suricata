@@ -1,0 +1,384 @@
+/* Copyright (C) 2026 Open Information Security Foundation
+ *
+ * You can copy, redistribute or modify this Program under the terms of
+ * the GNU General Public License version 2 as published by the Free
+ * Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * version 2 along with this program; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
+ * 02110-1301, USA.
+ */
+
+/**
+ * \file
+ *
+ * \author Victor Julien <victor@inliniac.net>
+ *
+ * Registration and unit tests for the Rust telnet parser.
+ *
+ */
+
+#include "suricata-common.h"
+#include "suricata.h"
+#include "util-debug.h"
+
+#include "app-layer-telnet.h"
+#include "rust.h"
+#include "rust-bindings.h"
+
+void TelnetParserRegisterTests(void);
+
+#ifdef UNITTESTS
+
+#include "app-layer-parser.h"
+#include "app-layer-protos.h"
+#include "decode.h"
+#include "flow.h"
+#include "flow-util.h"
+#include "stream-tcp.h"
+#include "stream-tcp-util.h"
+#include "util-unittest-helper.h"
+
+/** tx progress values, must match the Rust parser */
+#define TELNET_PROGRESS_NONE     0
+#define TELNET_PROGRESS_LOGIN    1
+#define TELNET_PROGRESS_PASSWORD 2
+#define TELNET_PROGRESS_DONE     3
+
+/** auth result values, must match SCTelnetTxGetAuthResult */
+#define TELNET_AUTH_PENDING 0
+#define TELNET_AUTH_SUCCESS 1
+#define TELNET_AUTH_FAILURE 2
+
+/** decoder event ids, must match the Rust TelnetEvent enum */
+#define TELNET_EVENT_TOO_MANY_TRANSACTIONS 0
+
+static void TelnetParserTestUtilInit(Flow *f, TcpSession *ssn)
+{
+    memset(f, 0, sizeof(*f));
+    memset(ssn, 0, sizeof(*ssn));
+    FLOW_INITIALIZE(f);
+    f->protoctx = (void *)ssn;
+    f->proto = IPPROTO_TCP;
+    f->alproto = ALPROTO_TELNET;
+    StreamTcpInitConfig(true);
+}
+
+static void TelnetParserTestUtilCleanup(Flow *f, AppLayerParserThreadCtx *alp_tctx)
+{
+    FLOW_DESTROY(f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+}
+
+/** \test Realistic login success: the server prompts without a line
+ *  end, the client answers before the line end arrives. The stream
+ *  engine re-presents the unconsumed prompt, emulated here by passing
+ *  the cumulative buffer; the parser consumes the prompt itself, so
+ *  both presentations work. */
+static int TelnetParserTest01(void)
+{
+    Flow f;
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    TelnetParserTestUtilInit(&f, &ssn);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"login: ", strlen("login: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"root\r\n", strlen("root\r\n")));
+    /* the server re-presents the prompt with the echo */
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"login: root\r\n", strlen("login: root\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Password: ", strlen("Password: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"secret\r\n", strlen("secret\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Password: \r\n", strlen("Password: \r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Last login: Mon Nov 17 10:00:00 2026\r\n",
+            strlen("Last login: Mon Nov 17 10:00:00 2026\r\n")));
+
+    void *state = f.alstate;
+    FAIL_IF_NULL(state);
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 0);
+    FAIL_IF_NULL(tx);
+    FAIL_IF(SCTelnetTxGetAuthResult(tx) != TELNET_AUTH_SUCCESS);
+    FAIL_IF(AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_TELNET, tx, STREAM_TOSERVER) !=
+            TELNET_PROGRESS_DONE);
+    FAIL_IF(AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_TELNET, tx, STREAM_TOCLIENT) !=
+            TELNET_PROGRESS_DONE);
+
+    TelnetParserTestUtilCleanup(&f, alp_tctx);
+    PASS;
+}
+
+/** \test A successful login stays a success: shell output after the
+ *  login, including failure markers, does not flip the result. */
+static int TelnetParserTest02(void)
+{
+    Flow f;
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    TelnetParserTestUtilInit(&f, &ssn);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"login: ", strlen("login: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"root\r\n", strlen("root\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"login: root\r\n", strlen("login: root\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Password: ", strlen("Password: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"secret\r\n", strlen("secret\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Password: \r\n", strlen("Password: \r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Last login: Mon Nov 17 10:00:00 2026\r\n",
+            strlen("Last login: Mon Nov 17 10:00:00 2026\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"cat /etc/shadow\r\n", strlen("cat /etc/shadow\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"cat: /etc/shadow: Permission denied\r\n",
+            strlen("cat: /etc/shadow: Permission denied\r\n")));
+
+    void *state = f.alstate;
+    FAIL_IF_NULL(state);
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 0);
+    FAIL_IF_NULL(tx);
+    FAIL_IF(SCTelnetTxGetAuthResult(tx) != TELNET_AUTH_SUCCESS);
+
+    TelnetParserTestUtilCleanup(&f, alp_tctx);
+    PASS;
+}
+
+/** \test Realistic login failure: the auth result is failure, and the
+ *  re-login prompt starts a new exchange. */
+static int TelnetParserTest03(void)
+{
+    Flow f;
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    TelnetParserTestUtilInit(&f, &ssn);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"login: ", strlen("login: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"victor\r\n", strlen("victor\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Password: ", strlen("Password: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"wrong\r\n", strlen("wrong\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Login incorrect\r\n", strlen("Login incorrect\r\n")));
+
+    void *state = f.alstate;
+    FAIL_IF_NULL(state);
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
+
+    void *tx1 = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 0);
+    FAIL_IF_NULL(tx1);
+    FAIL_IF(SCTelnetTxGetAuthResult(tx1) != TELNET_AUTH_FAILURE);
+
+    /* the server re-prompts: a new exchange starts */
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"login: ", strlen("login: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"bob\r\n", strlen("bob\r\n")));
+
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 2);
+    void *tx2 = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 1);
+    FAIL_IF_NULL(tx2);
+    FAIL_IF(SCTelnetTxGetAuthResult(tx2) != TELNET_AUTH_PENDING);
+    FAIL_IF(AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_TELNET, tx2, STREAM_TOSERVER) !=
+            TELNET_PROGRESS_LOGIN);
+
+    TelnetParserTestUtilCleanup(&f, alp_tctx);
+    PASS;
+}
+
+/** \test IAC commands in the client stream: the line after the IAC EL
+ *  is still parsed and starts the tx. */
+static int TelnetParserTest04(void)
+{
+    Flow f;
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    TelnetParserTestUtilInit(&f, &ssn);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"\xff\xf8root\r\n", strlen("\xff\xf8root\r\n")));
+
+    void *state = f.alstate;
+    FAIL_IF_NULL(state);
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 0);
+    FAIL_IF_NULL(tx);
+    FAIL_IF(AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_TELNET, tx, STREAM_TOSERVER) !=
+            TELNET_PROGRESS_LOGIN);
+
+    TelnetParserTestUtilCleanup(&f, alp_tctx);
+    PASS;
+}
+
+/** \test Login abandoned at flow end: the open tx is finalized, left
+ *  pending, at the completion progress. */
+static int TelnetParserTest05(void)
+{
+    Flow f;
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    TelnetParserTestUtilInit(&f, &ssn);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"login: ", strlen("login: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"victor\r\n", strlen("victor\r\n")));
+    /* flow ends mid-login */
+    uint8_t eof = 0;
+    FAIL_IF(AppLayerParserParse(
+                    NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT | STREAM_EOF, &eof, 0) < 0);
+
+    void *state = f.alstate;
+    FAIL_IF_NULL(state);
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 0);
+    FAIL_IF_NULL(tx);
+    FAIL_IF(AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_TELNET, tx, STREAM_TOSERVER) !=
+            TELNET_PROGRESS_DONE);
+    FAIL_IF(AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_TELNET, tx, STREAM_TOCLIENT) !=
+            TELNET_PROGRESS_DONE);
+    FAIL_IF(SCTelnetTxGetAuthResult(tx) != TELNET_AUTH_PENDING);
+
+    TelnetParserTestUtilCleanup(&f, alp_tctx);
+    PASS;
+}
+
+/** \test The final auth line arrives with EOF: the data is parsed
+ *  before the open tx is finalized, so the result is failure,
+ *  not pending. */
+static int TelnetParserTest06(void)
+{
+    Flow f;
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    TelnetParserTestUtilInit(&f, &ssn);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"login: ", strlen("login: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"victor\r\n", strlen("victor\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Password: ", strlen("Password: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"wrong\r\n", strlen("wrong\r\n")));
+    /* the result line is the last data: delivered with the EOF flag */
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT | STREAM_EOF,
+            (uint8_t *)"Login incorrect\r\n", strlen("Login incorrect\r\n")));
+
+    void *state = f.alstate;
+    FAIL_IF_NULL(state);
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 0);
+    FAIL_IF_NULL(tx);
+    FAIL_IF(SCTelnetTxGetAuthResult(tx) != TELNET_AUTH_FAILURE);
+
+    TelnetParserTestUtilCleanup(&f, alp_tctx);
+    PASS;
+}
+
+/** \test max-tx overflow: a re-login exchange over the limit is
+ *  dropped, and the too-many-transactions event is carried by the
+ *  retained tx so the rule can still report it; further drops do not
+ *  stack the same event. */
+static int TelnetParserTest07(void)
+{
+    Flow f;
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    SCTelnetMaxTxSet(1);
+    TelnetParserTestUtilInit(&f, &ssn);
+
+    /* a completed login: the single retained tx */
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"login: ", strlen("login: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"root\r\n", strlen("root\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Password: ", strlen("Password: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"secret\r\n", strlen("secret\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Last login: Mon Nov 17 10:00:00 2026\r\n",
+            strlen("Last login: Mon Nov 17 10:00:00 2026\r\n")));
+
+    void *state = f.alstate;
+    FAIL_IF_NULL(state);
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
+
+    /* the re-login prompt overflows the limit: the new exchange is
+       dropped and the event is carried by the retained tx */
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"login: ", strlen("login: ")));
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 0);
+    FAIL_IF_NULL(tx);
+    FAIL_IF(SCTelnetTxGetAuthResult(tx) != TELNET_AUTH_SUCCESS);
+    AppLayerDecoderEvents *devents = AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_TELNET, tx);
+    FAIL_IF_NULL(devents);
+    FAIL_IF(devents->cnt < 1);
+    FAIL_IF(devents->events[0] != TELNET_EVENT_TOO_MANY_TRANSACTIONS);
+
+    /* two more dropped txs: the event is set once */
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"ls\r\n", strlen("ls\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"id\r\n", strlen("id\r\n")));
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
+    devents = AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_TELNET, tx);
+    FAIL_IF_NULL(devents);
+    FAIL_IF(devents->cnt != 1);
+    FAIL_IF(devents->events[0] != TELNET_EVENT_TOO_MANY_TRANSACTIONS);
+
+    SCTelnetMaxTxSet(32);
+    TelnetParserTestUtilCleanup(&f, alp_tctx);
+    PASS;
+}
+
+void TelnetParserRegisterTests(void)
+{
+    UtRegisterTest("TelnetParserTest01 - realistic login success", TelnetParserTest01);
+    UtRegisterTest("TelnetParserTest02 - shell lines after success", TelnetParserTest02);
+    UtRegisterTest("TelnetParserTest03 - realistic login failure", TelnetParserTest03);
+    UtRegisterTest("TelnetParserTest04 - IAC commands in the client stream", TelnetParserTest04);
+    UtRegisterTest("TelnetParserTest05 - abandoned login at flow end", TelnetParserTest05);
+    UtRegisterTest("TelnetParserTest06 - auth result line delivered with EOF", TelnetParserTest06);
+    UtRegisterTest("TelnetParserTest07 - max-tx overflow event", TelnetParserTest07);
+}
+
+#endif /* UNITTESTS */
+
+void TelnetParserRegister(void)
+{
+    SCRegisterTelnetParser();
+#ifdef UNITTESTS
+    AppLayerParserRegisterProtocolUnittests(IPPROTO_TCP, ALPROTO_TELNET, TelnetParserRegisterTests);
+#endif
+    return;
+}
