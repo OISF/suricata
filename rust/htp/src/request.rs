@@ -745,6 +745,7 @@ impl ConnectionParser {
                 let new_cl = parse_content_length(&header.value, None);
                 // Ambiguous response C-L value.
                 if existing_cl.is_none() || new_cl.is_none() || existing_cl != new_cl {
+                    h_existing.flags.set(HeaderFlags::FIELD_CL_CONFLICT);
                     htp_warn!(
                         self.logger,
                         HtpLogCode::DUPLICATE_CONTENT_LENGTH_FIELD_IN_REQUEST,
@@ -861,6 +862,11 @@ impl ConnectionParser {
                         flags,
                         HtpFlags::FIELD_INVALID
                     );
+                }
+                // A continued line moves the end of the value, so keep folding
+                // with the header. The header word is HtpFlags, not HeaderFlags.
+                if h.value.flags.is_set(HeaderFlags::FOLDING) {
+                    flags |= HtpFlags::FIELD_FOLDED;
                 }
                 self.process_request_header(Header::new_with_flags(
                     h.name.name.into(),
