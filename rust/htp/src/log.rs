@@ -168,6 +168,26 @@ pub enum HtpLogCode {
     COMPRESSION_BOMB_DOUBLE_LZMA,
     /// Invalid content-encoding detected.
     INVALID_CONTENT_ENCODING,
+    /// Request chunk size has leading zeros.
+    REQUEST_CHUNK_LEADING_ZEROS,
+    /// Response chunk size has leading zeros.
+    RESPONSE_CHUNK_LEADING_ZEROS,
+    /// Request chunk size is padded with whitespace.
+    REQUEST_CHUNK_WHITESPACE,
+    /// Response chunk size is padded with whitespace.
+    RESPONSE_CHUNK_WHITESPACE,
+    /// Request chunk framing ends lines with a bare LF.
+    REQUEST_CHUNK_BARE_LF,
+    /// Response chunk framing ends lines with a bare LF.
+    RESPONSE_CHUNK_BARE_LF,
+    /// Request chunk data is not followed by CRLF.
+    REQUEST_CHUNK_BAD_SEPARATOR,
+    /// Response chunk data is not followed by CRLF.
+    RESPONSE_CHUNK_BAD_SEPARATOR,
+    /// Request chunk size is followed by data that is not BWS or an extension.
+    REQUEST_CHUNK_TRAILING,
+    /// Response chunk size is followed by data that is not BWS or an extension.
+    RESPONSE_CHUNK_TRAILING,
     /// Request body framing is ambiguous, so front end and back end may
     /// disagree on where the request ends.
     REQUEST_SMUGGLING,
@@ -258,6 +278,7 @@ impl Log {
 #[macro_export]
 macro_rules! htp_log {
     ($logger:expr, $level:expr, $code:expr, $msg:expr) => {{
+        #[allow(unused_imports)]
         use $crate::log::{HtpLogCode, HtpLogLevel};
         $logger.log(file!(), line!(), $level, $code, $msg.to_string());
     }};

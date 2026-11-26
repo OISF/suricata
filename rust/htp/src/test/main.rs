@@ -1570,6 +1570,7 @@ fn ResponseContainsTeAndCl() {
     assert_eq!(HtpResponseProgress::COMPLETE, tx.response_progress);
 
     assert!(tx.flags.is_set(HtpFlags::RESPONSE_SMUGGLING));
+
     let logs = t.connp.conn.get_logs();
     assert!(logs
         .iter()
@@ -1615,6 +1616,7 @@ fn ResponseMultipleClMismatch() {
     assert_eq!(HtpResponseProgress::COMPLETE, tx.response_progress);
 
     assert!(tx.flags.is_set(HtpFlags::RESPONSE_SMUGGLING));
+
     assert_response_header_eq!(tx, "Content-Length", "12");
     assert_response_header_flag_contains!(tx, "Content-Length", HtpFlags::FIELD_REPEATED);
     assert_response_header_flag_contains!(tx, "Content-Length", HtpFlags::FIELD_CL_CONFLICT);
