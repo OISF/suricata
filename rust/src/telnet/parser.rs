@@ -15,7 +15,6 @@
  * 02110-1301, USA.
  */
 
-use crate::common::nom8::take_until_and_consume;
 use nom8::bytes::streaming::{tag, take};
 use nom8::combinator::peek;
 use nom8::number::streaming::le_u8;
@@ -29,7 +28,20 @@ pub fn peek_message_is_ctl(i: &[u8]) -> IResult<&[u8], bool> {
 #[derive(Debug, PartialEq)]
 pub enum TelnetMessageType<'a> {
     Control(&'a [u8]),
+    /// A complete data line; the terminator is consumed.
     Data(&'a [u8]),
+    /// A data line clipped at max-line-length. `open`: no line end was in
+    /// the buffer; the tail is discarded as it arrives, up to the next
+    /// line end (the FTP max-line-length semantics).
+    TruncatedData(&'a [u8], bool),
+    /// The discarded tail of an over-long line. `open`: no line end in
+    /// this buffer - it is consumed and the tail continues, so nothing
+    /// is held and each byte is scanned once.
+    TailDiscard(bool),
+    /// Line bytes before a control sequence inside the line: the
+    /// line continues after the control (RFC 854: a doubled IAC is
+    /// data, a single one is negotiation).
+    PartialData(&'a [u8]),
 }
 
 /// Parse a single IAC control message.
@@ -156,27 +168,256 @@ pub fn is_password_prompt(line: &[u8]) -> bool {
     prompt_line_match(line, PASSWD_PROMPTS)
 }
 
-pub fn parse_message(i: &[u8]) -> IResult<&[u8], TelnetMessageType<'_>> {
+/// The first IAC that starts a control sequence, past doubled IAC
+/// escapes. A trailing lone IAC counts: what follows it is decided
+/// when it arrives, the same way the line terminators are.
+fn find_ctl_start(i: &[u8]) -> Option<usize> {
+    let mut k = 0;
+    while k < i.len() {
+        if i[k] == b'\xff' {
+            if i.get(k + 1) == Some(&b'\xff') {
+                // the escaped data byte 255: it stays in the line
+                k += 2;
+                continue;
+            }
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// The end (exclusive) of a data line: a line ends at LF, CR NUL or
+/// CR LF (RFC 854 sends a bare CR as CR NUL); a bare CR is data.
+fn line_terminator_end(i: &[u8]) -> Option<usize> {
+    i.iter().enumerate().find_map(|(pos, &b)| match b {
+        b'\n' => Some(pos + 1),
+        b'\r'
+            if i.get(pos + 1)
+                .copied()
+                .is_some_and(|b| b == b'\n' || b == b'\x00') =>
+        {
+            Some(pos + 2)
+        }
+        _ => None,
+    })
+}
+
+pub fn parse_message(
+    i: &[u8], max_line: usize, tail_discard: bool, tail_prev_cr: bool,
+) -> IResult<&[u8], TelnetMessageType<'_>> {
     let (i, v) = peek(le_u8).parse(i)?;
+    if tail_discard {
+        // the tail of an over-long line is dropped as it arrives, up
+        // to its line end, byte by byte, ctl or not
+        if tail_prev_cr && i.first() == Some(&b'\x00') {
+            // the NUL of a CR NUL terminator split across the chunks
+            return Ok((&i[1..], TelnetMessageType::TailDiscard(false)));
+        }
+        return match line_terminator_end(i) {
+            Some(end) => Ok((&i[end..], TelnetMessageType::TailDiscard(false))),
+            None => Ok((&i[i.len()..], TelnetMessageType::TailDiscard(true))),
+        };
+    }
     if v == b'\xff' {
         let (i, c) = parse_ctl_message(i)?;
         Ok((i, TelnetMessageType::Control(c)))
-    } else if let Ok((i, line)) =
-        take_until_and_consume::<nom8::error::Error<&[u8]>>(b"\n").parse(i)
-    {
-        Ok((i, TelnetMessageType::Data(line)))
-    } else if let Some(prompt) = parse_prompt(i) {
-        // pending login/password prompt: consumed now, the client
-        // answers before the line end arrives
-        Ok((&i[prompt.len()..], TelnetMessageType::Data(prompt)))
     } else {
-        Err(nom8::Err::Incomplete(nom8::Needed::new(1)))
+        // a control sequence is not line data: an IAC that is not an
+        // escape ends the line region here, the line continues after
+        // the control message
+        let term = line_terminator_end(i);
+        if let Some(p) = find_ctl_start(i) {
+            if p > 0 && p < max_line && term.is_none_or(|e| p < e) {
+                return Ok((&i[p..], TelnetMessageType::PartialData(&i[..p])));
+            }
+        }
+        // the terminator is consumed
+        match term {
+            Some(end) => {
+                let line_end = if end >= 2 && i[end - 2] == b'\r' {
+                    end - 2
+                } else {
+                    end - 1
+                };
+                if line_end > max_line {
+                    // the line ends here: clip it, nothing carries over
+                    Ok((
+                        &i[end..],
+                        TelnetMessageType::TruncatedData(&i[..max_line], false),
+                    ))
+                } else {
+                    Ok((&i[end..], TelnetMessageType::Data(&i[..line_end])))
+                }
+            }
+            None => {
+                if i.len() > max_line {
+                    if i[max_line] == b'\r' {
+                        if i.len() == max_line + 1 {
+                            // the byte after the CR decides it
+                            return Err(nom8::Err::Incomplete(nom8::Needed::new(1)));
+                        }
+                        if i[max_line + 1] == b'\n' || i[max_line + 1] == b'\x00' {
+                            // a full line, terminated at the cap
+                            return Ok((
+                                &i[max_line + 2..],
+                                TelnetMessageType::Data(&i[..max_line]),
+                            ));
+                        }
+                    }
+                    // a data byte past the cap: the line is clipped
+                    // here, the tail is discarded as it arrives, up
+                    // to the next line end
+                    Ok((
+                        &i[i.len()..],
+                        TelnetMessageType::TruncatedData(&i[..max_line], true),
+                    ))
+                } else if let Some(prompt) = parse_prompt(i) {
+                    // pending login/password prompt: consumed now, the
+                    // client answers before the line end arrives
+                    Ok((&i[prompt.len()..], TelnetMessageType::Data(prompt)))
+                } else {
+                    Err(nom8::Err::Incomplete(nom8::Needed::new(1)))
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_data_line_ends() {
+        // RFC 854 line ends: LF, CR NUL and CR LF end a data line,
+        // the terminator is consumed; a bare CR is data
+        let cases: [(&[u8], &[u8], usize); 6] = [
+            (b"abc\r\x00", b"abc", 0),
+            (b"abc\r\n", b"abc", 0),
+            (b"abc\n", b"abc", 0),
+            (b"abc\rd\r\n", b"abc\rd", 0),
+            (b"abc\r\x00def\r\n", b"abc", 5),
+            (b"\r\n", b"", 0),
+        ];
+        for (data, line, expect) in cases {
+            let (rem, msg) = parse_message(data, 4096, false, false).unwrap();
+            match msg {
+                TelnetMessageType::Data(l) => assert_eq!(l, line),
+                _ => panic!("expected a data line"),
+            }
+            assert_eq!(rem.len(), expect, "unexpected remainder");
+        }
+        // a trailing bare CR: not a terminator yet, the next byte
+        // decides
+        match parse_message(b"abc\r", 4096, false, false) {
+            Err(nom8::Err::Incomplete(_)) => {}
+            _ => panic!("expected incomplete for a trailing bare CR"),
+        }
+        // no line end at all: not a data line
+        match parse_message(b"abc", 4096, false, false) {
+            Err(nom8::Err::Incomplete(_)) => {}
+            _ => panic!("expected incomplete for a line without an end"),
+        }
+    }
+
+    #[test]
+    fn test_message_max_line() {
+        // a complete line over the limit is clipped; the line end
+        // terminates it and nothing carries over
+        let mut over = b"A".repeat(4100);
+        over.push(b'\n');
+        let (rem, msg) = parse_message(&over, 4096, false, false).unwrap();
+        assert!(rem.is_empty());
+        let clipped = b"A".repeat(4096);
+        assert_eq!(
+            msg,
+            TelnetMessageType::TruncatedData(clipped.as_slice(), false)
+        );
+
+        // a line at exactly the limit is not truncated
+        let mut at = b"A".repeat(4096);
+        at.push(b'\n');
+        let (rem, msg) = parse_message(&at, 4096, false, false).unwrap();
+        assert!(rem.is_empty());
+        let full = b"A".repeat(4096);
+        assert_eq!(msg, TelnetMessageType::Data(full.as_slice()));
+
+        // no line end at the limit: held. What follows the limit
+        // decides whether the line ends there or runs past it
+        let open = b"A".repeat(4096);
+        assert!(matches!(
+            parse_message(open.as_slice(), 4096, false, false),
+            Err(nom8::Err::Incomplete(_))
+        ));
+
+        // the terminator can split too: a CR at the limit still holds
+        let mut at_cr = b"A".repeat(4096);
+        at_cr.push(b'\r');
+        assert!(matches!(
+            parse_message(at_cr.as_slice(), 4096, false, false),
+            Err(nom8::Err::Incomplete(_))
+        ));
+
+        // CR LF or CR NUL after a full-length line end it at the
+        // limit, untruncated
+        let mut at_crlf = b"A".repeat(4096);
+        at_crlf.extend_from_slice(b"\r\n");
+        let (rem, msg) = parse_message(at_crlf.as_slice(), 4096, false, false).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(msg, TelnetMessageType::Data(b"A".repeat(4096).as_slice()));
+
+        let mut at_crnul = b"A".repeat(4096);
+        at_crnul.extend_from_slice(b"\r\x00");
+        let (rem, msg) = parse_message(at_crnul.as_slice(), 4096, false, false).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(msg, TelnetMessageType::Data(b"A".repeat(4096).as_slice()));
+
+        // a data byte past the limit: clipped and open, the tail is
+        // discarded as it arrives, up to the next line end
+        let mut over_cr = b"A".repeat(4096);
+        over_cr.extend_from_slice(b"\rA");
+        let (rem, msg) = parse_message(over_cr.as_slice(), 4096, false, false).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(
+            msg,
+            TelnetMessageType::TruncatedData(b"A".repeat(4096).as_slice(), true)
+        );
+
+        // the tail is consumed as it arrives: nothing is held, each
+        // byte is scanned once
+        let tail = b"A".repeat(100);
+        let (rem, msg) = parse_message(tail.as_slice(), 4096, true, false).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(msg, TelnetMessageType::TailDiscard(true));
+
+        // the tail discard runs to the line end, ctl or not
+        let (rem, msg) = parse_message(b"\xff\xf1tail\r\nrest", 4096, true, false).unwrap();
+        assert_eq!(rem, b"rest");
+        assert_eq!(msg, TelnetMessageType::TailDiscard(false));
+
+        // a CR NUL terminator split across the cap boundary: the CR
+        // holds the decision, the NUL ends a full, untruncated line
+        let mut split = b"A".repeat(4095);
+        split.push(b'\r');
+        assert!(matches!(
+            parse_message(split.as_slice(), 4096, false, false),
+            Err(nom8::Err::Incomplete(_))
+        ));
+        let mut whole = split.clone();
+        whole.push(b'\x00');
+        let (rem, msg) = parse_message(whole.as_slice(), 4096, false, false).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(msg, TelnetMessageType::Data(b"A".repeat(4095).as_slice()));
+
+        // a tail chunk ending in a bare CR: the NUL alone ends the tail
+        let (rem, msg) = parse_message(b"xy\r", 4096, true, false).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(msg, TelnetMessageType::TailDiscard(true));
+        let (rem, msg) = parse_message(b"\x00rest", 4096, true, true).unwrap();
+        assert_eq!(rem, b"rest");
+        assert_eq!(msg, TelnetMessageType::TailDiscard(false));
+    }
 
     #[test]
     fn test_ctl_will() {
@@ -265,15 +506,51 @@ mod tests {
     #[test]
     fn test_message_data_line() {
         // the trailing newline is consumed, not part of the line
-        let (rem, msg) = parse_message(b"victor\nand more").unwrap();
+        let (rem, msg) = parse_message(b"victor\nand more", 4096, false, false).unwrap();
         assert_eq!(rem, b"and more");
         assert_eq!(msg, TelnetMessageType::Data(b"victor"));
     }
 
     #[test]
+    fn test_message_ctl_splits_line() {
+        // RFC 854: a single IAC inside a line is negotiation, not
+        // data: the line bytes up to it are a partial line, the
+        // control message follows as the next message
+        let (rem, msg) = parse_message(b"Passwort: \xff\xfb\x01", 4096, false, false).unwrap();
+        assert_eq!(msg, TelnetMessageType::PartialData(b"Passwort: "));
+        assert_eq!(rem, b"\xff\xfb\x01");
+        let (rem, msg) = parse_message(rem, 4096, false, false).unwrap();
+        assert!(matches!(msg, TelnetMessageType::Control(_)));
+        assert!(rem.is_empty());
+
+        // a doubled IAC is the data byte 255: it stays in the line,
+        // un-decoded here, the record decodes it
+        let (rem, msg) = parse_message(b"AB\xff\xffCD\r\n", 4096, false, false).unwrap();
+        assert_eq!(msg, TelnetMessageType::Data(b"AB\xff\xffCD"));
+        assert!(rem.is_empty());
+
+        // a line end before the control: the line is complete and
+        // the control follows it as its own message
+        let (rem, msg) = parse_message(b"AB\r\n\xff\xfb\x01", 4096, false, false).unwrap();
+        assert_eq!(msg, TelnetMessageType::Data(b"AB"));
+        let (_, msg) = parse_message(rem, 4096, false, false).unwrap();
+        assert!(matches!(msg, TelnetMessageType::Control(_)));
+
+        // a trailing lone IAC: partial line bytes and an incomplete
+        // control, decided together when the command byte arrives
+        let (rem, msg) = parse_message(b"AB\xff", 4096, false, false).unwrap();
+        assert_eq!(msg, TelnetMessageType::PartialData(b"AB"));
+        assert_eq!(rem, b"\xff");
+        match parse_message(rem, 4096, false, false) {
+            Err(nom8::Err::Incomplete(_)) => {}
+            _ => panic!("expected incomplete for a split IAC"),
+        }
+    }
+
+    #[test]
     fn test_message_data_incomplete() {
         assert!(matches!(
-            parse_message(b"victo"),
+            parse_message(b"victo", 4096, false, false),
             Err(nom8::Err::Incomplete(_))
         ));
     }
@@ -281,11 +558,11 @@ mod tests {
     #[test]
     fn test_message_pending_prompt() {
         // a prompt without a line end is consumed as its own message
-        let (rem, msg) = parse_message(b"login: ").unwrap();
+        let (rem, msg) = parse_message(b"login: ", 4096, false, false).unwrap();
         assert!(rem.is_empty());
         assert_eq!(msg, TelnetMessageType::Data(b"login: "));
 
-        let (rem, msg) = parse_message(b"Password: x").unwrap();
+        let (rem, msg) = parse_message(b"Password: x", 4096, false, false).unwrap();
         assert_eq!(rem, b"x");
         assert_eq!(msg, TelnetMessageType::Data(b"Password: "));
     }
@@ -293,11 +570,11 @@ mod tests {
     #[test]
     fn test_message_mixed() {
         let input = b"\xff\xfb\x01\xff\xfa\x18\x01\xff\xf0user\n";
-        let (rem, m1) = parse_message(input).unwrap();
+        let (rem, m1) = parse_message(input, 4096, false, false).unwrap();
         assert_eq!(m1, TelnetMessageType::Control(b"\xff\xfb\x01"));
-        let (rem, m2) = parse_message(rem).unwrap();
+        let (rem, m2) = parse_message(rem, 4096, false, false).unwrap();
         assert_eq!(m2, TelnetMessageType::Control(b"\xff\xfa\x18\x01\xff\xf0"));
-        let (rem, m3) = parse_message(rem).unwrap();
+        let (rem, m3) = parse_message(rem, 4096, false, false).unwrap();
         assert!(rem.is_empty());
         assert_eq!(m3, TelnetMessageType::Data(b"user"));
     }
