@@ -60,6 +60,24 @@ unsafe extern "C" fn dtls_tx_get_version(
     }
 }
 
+/// The buffer is the JA4 fingerprint of a DTLS ClientHello. Only client
+/// hellos populate it, so the buffer is unset for the other messages.
+unsafe extern "C" fn dtls_tx_get_ja4(
+    tx: *const c_void, _flags: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+) -> bool {
+    let tx = cast_pointer!(tx, DtlsTransaction);
+    if let Some(ja4) = tx.hello.as_ref().and_then(|h| h.ja4.as_ref()) {
+        let ja4: &str = ja4.as_ref();
+        *buffer = ja4.as_ptr();
+        *buffer_len = ja4.len() as u32;
+        true
+    } else {
+        *buffer = ptr::null();
+        *buffer_len = 0;
+        false
+    }
+}
+
 unsafe extern "C" fn dtls_sni_setup(
     de: *mut DetectEngineCtx, s: *mut Signature, _raw: *const std::os::raw::c_char,
 ) -> c_int {
@@ -67,6 +85,22 @@ unsafe extern "C" fn dtls_sni_setup(
         return -1;
     }
     if SCDetectBufferSetActiveList(de, s, G_DTLS_SNI_BUFFER_ID) < 0 {
+        return -1;
+    }
+    return 0;
+}
+
+unsafe extern "C" fn dtls_ja4_setup(
+    de: *mut DetectEngineCtx, s: *mut Signature, _raw: *const std::os::raw::c_char,
+) -> c_int {
+    if !cfg!(feature = "ja4") {
+        SCLogError!("no JA4 support built in");
+        return -1;
+    }
+    if SCDetectSignatureSetAppProto(s, ALPROTO_DTLS) != 0 {
+        return -1;
+    }
+    if SCDetectBufferSetActiveList(de, s, G_DTLS_JA4_BUFFER_ID) < 0 {
         return -1;
     }
     return 0;
@@ -86,6 +120,7 @@ unsafe extern "C" fn dtls_version_setup(
 
 static mut G_DTLS_SNI_BUFFER_ID: c_int = 0;
 static mut G_DTLS_VERSION_BUFFER_ID: c_int = 0;
+static mut G_DTLS_JA4_BUFFER_ID: c_int = 0;
 
 #[no_mangle]
 pub unsafe extern "C" fn SCDetectDtlsRegister() {
@@ -117,5 +152,20 @@ pub unsafe extern "C" fn SCDetectDtlsRegister() {
         ALPROTO_DTLS,
         STREAM_TOSERVER | STREAM_TOCLIENT,
         Some(dtls_tx_get_version),
+    );
+
+    let kw = SigTableElmtStickyBuffer {
+        name: String::from("dtls.ja4"),
+        desc: String::from("sticky buffer to match on the DTLS JA4 fingerprint"),
+        url: String::from("/rules/dtls-keywords.html#dtls-ja4"),
+        setup: dtls_ja4_setup,
+    };
+    helper_keyword_register_sticky_buffer(&kw);
+    G_DTLS_JA4_BUFFER_ID = SCDetectHelperBufferMpmRegister(
+        b"dtls.ja4\0".as_ptr() as *const libc::c_char,
+        b"DTLS JA4\0".as_ptr() as *const libc::c_char,
+        ALPROTO_DTLS,
+        STREAM_TOSERVER,
+        Some(dtls_tx_get_ja4),
     );
 }

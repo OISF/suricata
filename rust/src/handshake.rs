@@ -35,6 +35,7 @@ pub struct HandshakeParams {
     pub(crate) domain: bool,
     pub(crate) alpns: Vec<Vec<u8>>,
     pub(crate) quic: bool,
+    pub(crate) dtls: bool,
 }
 
 impl Default for HandshakeParams {
@@ -62,6 +63,7 @@ impl HandshakeParams {
             domain: false,
             alpns: Vec::with_capacity(4),
             quic: false,
+            dtls: false,
         }
     }
 

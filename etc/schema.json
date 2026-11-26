@@ -1516,6 +1516,15 @@
                     },
                     "description": "JA3 from server, as in TLS"
                 },
+                "ja4": {
+                    "type": "string",
+                    "description": "JA4 client fingerprint",
+                    "suricata": {
+                        "keywords": [
+                            "dtls.ja4"
+                        ]
+                    }
+                },
                 "sni": {
                     "type": "string",
                     "description": "Server Name Indication"
