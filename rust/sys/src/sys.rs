@@ -1419,6 +1419,9 @@ extern "C" {
     ) -> bool;
 }
 extern "C" {
+    pub fn SCAppLayerRequestProtocolChange(f: *mut Flow, dp: u16, expect_proto: AppProto) -> bool;
+}
+extern "C" {
     pub fn SCAppLayerRequestProtocolTLSUpgrade(f: *mut Flow) -> bool;
 }
 extern "C" {

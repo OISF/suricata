@@ -117,7 +117,7 @@ int AppLayerProtoDetectSetup(void);
  */
 void AppLayerProtoDetectReset(Flow *);
 
-bool AppLayerRequestProtocolChange(Flow *f, uint16_t dp, AppProto expect_proto);
+bool SCAppLayerRequestProtocolChange(Flow *f, uint16_t dp, AppProto expect_proto);
 bool SCAppLayerRequestProtocolTLSUpgrade(Flow *f);
 
 void SCAppLayerForceProtocolChange(Flow *f, AppProto new_proto);
