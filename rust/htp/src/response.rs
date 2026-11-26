@@ -5,7 +5,10 @@ use crate::{
     error::Result,
     headers::HeaderFlags,
     hook::DataHook,
-    parsers::{parse_chunked_length, parse_content_length, parse_protocol, parse_status},
+    parsers::{
+        chunk_term_condition, chunk_term_partial, parse_chunked_length, parse_content_length,
+        parse_protocol, parse_status, TERM_NONE,
+    },
     request::HtpMethod,
     transaction::{
         Data, Header, HtpProtocol, HtpRequestProgress, HtpResponseNumber, HtpResponseProgress,
@@ -142,11 +145,20 @@ impl ConnectionParser {
             self.response_data_consume(input, len);
             let resp = self.response_mut().unwrap();
             resp.response_message_len = resp.response_message_len.wrapping_add(len as u64);
+            // Anything but CRLF here shifts the framing of what follows; part of
+            // the terminator may have arrived in an earlier segment.
+            let cond = chunk_term_condition(self.response_chunk_term, line);
+            self.response_chunk_term = TERM_NONE;
+            if cond != 0 {
+                self.chunk_conditions(cond, true);
+            }
             self.response_state = State::BodyChunkedLength;
             Ok(())
         } else {
             // Advance to end. Dont need to buffer
             resp.response_message_len = resp.response_message_len.wrapping_add(input.len() as u64);
+            self.response_chunk_term =
+                chunk_term_partial(self.response_chunk_term, input.as_slice());
             self.response_data_consume(input, input.len());
             Err(HtpStatus::DATA_BUFFER)
         }
@@ -178,6 +190,7 @@ impl ConnectionParser {
             // Have we seen the entire chunk?
             if *len == 0 {
                 self.response_state = State::BodyChunkedDataEnd;
+                self.response_chunk_term = TERM_NONE;
                 return Ok(());
             }
         }
@@ -219,19 +232,9 @@ impl ConnectionParser {
                         (resp.response_message_len).wrapping_add(data2.len() as u64);
 
                     match parse_chunked_length(&data2) {
-                        Ok((len, ext)) => {
+                        Ok((len, conditions)) => {
                             self.response_chunked_length = len;
-                            if ext {
-                                let mut flags = 0; // unused but needed by macro
-                                htp_warn_once!(
-                                    self.logger,
-                                    HtpLogCode::RESPONSE_CHUNK_EXTENSION,
-                                    "Response chunk extension",
-                                    self.response_mut().unwrap().flags,
-                                    flags,
-                                    HtpFlags::FIELD_RESP_CHUNK_EXTENSION
-                                );
-                            }
+                            self.chunk_conditions(conditions, true);
                             // Handle chunk length
                             if let Some(len) = len {
                                 match len.cmp(&0) {
