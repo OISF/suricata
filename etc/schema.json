@@ -9459,7 +9459,7 @@
         },
         "telnet": {
             "type": "object",
-            "description": "Telnet transaction, one record per login exchange",
+            "description": "Telnet transaction: one record per login exchange and one per post-auth command line",
             "additionalProperties": false,
             "properties": {
                 "auth_result": {
@@ -9483,10 +9483,15 @@
                 },
                 "response": {
                     "type": "array",
-                    "description": "Server-side lines of the exchange (prompts, banner and result lines), line ends stripped",
+                    "description": "Server-side lines of the exchange (prompts, banner and result lines); a login exchange also carries the server lines up to the first client line after the result line; for a command transaction a capped excerpt of the response. Line ends stripped",
                     "items": {
                         "type": "string"
                     }
+                },
+                "response_len": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Command response bytes seen so far, ctl bytes included; command transactions only"
                 },
                 "truncated": {
                     "type": "boolean",

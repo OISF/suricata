@@ -69,6 +69,28 @@ fn log_lines(
 
 fn log_telnet(tx: &TelnetTransaction, js: &mut JsonBuilder) -> Result<(), JsonError> {
     js.open_object("telnet")?;
+    if tx.command {
+        // a post-auth command tx: no login, no auth result; the
+        // response is the capped excerpt plus its full length
+        let redact: &[usize] = if unsafe { TELNET_LOG_PASSWORDS } {
+            &[]
+        } else {
+            &tx.redacted
+        };
+        let redacted = log_lines(js, "request", &tx.request, redact)?;
+        log_lines(js, "response", &tx.response, &[])?;
+        if tx.response_len > 0 {
+            js.set_uint("response_len", tx.response_len as u64)?;
+        }
+        if redacted {
+            js.set_bool("password_redacted", true)?;
+        }
+        if tx.truncated {
+            js.set_bool("truncated", true)?;
+        }
+        js.close()?;
+        return Ok(());
+    }
     if let Some(login) = &tx.login {
         js.set_string("login", login)?;
     }
@@ -98,7 +120,7 @@ fn log_telnet(tx: &TelnetTransaction, js: &mut JsonBuilder) -> Result<(), JsonEr
 }
 
 /// C-facing writer for the eve-log telnet sub-module: one record per
-/// completed login exchange.
+/// completed login exchange and per post-auth command.
 #[no_mangle]
 pub extern "C" fn SCTelnetLogJson(tx: &TelnetTransaction, js: &mut JsonBuilder) -> bool {
     log_telnet(tx, js).is_ok()
