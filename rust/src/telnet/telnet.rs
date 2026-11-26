@@ -139,12 +139,9 @@ impl TelnetState {
             return AppLayerResult::ok();
         }
 
-        // If there was gap, check we can sync up again.
-        if self.request_gap {
-            // It looks like we're in sync with a message header, clear gap
-            // state and keep parsing.
-            self.request_gap = false;
-        }
+        // telnet is a line stream: after a gap any data can start a
+        // line, so clear the gap and keep parsing
+        self.request_gap = false;
 
         let mut start = input;
         while !start.is_empty() {
@@ -248,11 +245,9 @@ impl TelnetState {
             return AppLayerResult::ok();
         }
 
-        if self.response_gap {
-            // It looks like we're in sync with a message header, clear gap
-            // state and keep parsing.
-            self.response_gap = false;
-        }
+        // telnet is a line stream: after a gap any data can start a
+        // line, so clear the gap and keep parsing
+        self.response_gap = false;
         let mut start = input;
         while !start.is_empty() {
             if self.response_frame.is_none() {
