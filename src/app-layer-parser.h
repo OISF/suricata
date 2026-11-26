@@ -301,8 +301,17 @@ void AppLayerParserRegisterGetStateFuncs(uint8_t ipproto, AppProto alproto,
         AppLayerParserGetStateIdByNameFn GetStateIdByName,
         AppLayerParserGetStateNameByIdFn GetStateNameById);
 
-/** \brief register state<>name funcs for a substate */
+/** \brief register a substate: its name, per-direction completion and
+ *         state<>name funcs
+ *
+ *  The completion values must match what the parser puts in each tx's
+ *  tx_type_eop_ts/tc for this sub state.
+ *
+ *  Tx loggers are selected by sub state: a parser that sets tx_type must
+ *  register its logger once per sub state (see http2), a logger
+ *  registered at sub state 0 writes nothing for those txs. */
 void SCAppLayerParserRegisterGetTxSubStateFuncs(AppProto alproto, const uint8_t sub_state,
+        const char *name, const uint8_t complete_ts, const uint8_t complete_tc,
         AppLayerParserGetStateIdByNameFn GetIdByNameFunc,
         AppLayerParserGetStateNameByIdFn GetNameByIdFunc);
 
@@ -343,6 +352,8 @@ int8_t AppLayerParserGetSubStateProgressId(
 const char *AppLayerParserGetSubStateProgressName(const AppProto alproto, const uint8_t sub_state,
         const uint8_t state, const uint8_t dir_flag);
 uint8_t AppLayerParserGetSubStateCompletion(const AppProto alproto, const uint8_t sub_state);
+uint8_t AppLayerParserGetSubStateCompletionDir(
+        const AppProto alproto, const uint8_t sub_state, const uint8_t direction);
 uint8_t AppLayerParserGetStateProgressCompletionStatus(AppProto alproto, uint8_t direction);
 const char *AppLayerParserGetSubStateName(const AppProto alproto, const uint8_t sub_state);
 uint8_t AppLayerParserGetMaxSubState(const AppProto alproto);

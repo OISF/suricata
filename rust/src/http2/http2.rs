@@ -2066,18 +2066,26 @@ pub unsafe extern "C" fn SCRegisterHttp2Parser() {
         }
         SCAppLayerParserRegisterLogger(IPPROTO_TCP, ALPROTO_HTTP2);
 
-        SCAppLayerParserRegisterGetTxSubStateFuncs(
-            ALPROTO_HTTP2,
-            HTTP2TxType::HTTP2TxTypeStream as u8,
-            Some(HTTP2TxProgress::ffi_id_from_name),
-            Some(HTTP2TxProgress::ffi_name_from_id),
-        );
-        SCAppLayerParserRegisterGetTxSubStateFuncs(
-            ALPROTO_HTTP2,
-            HTTP2TxType::HTTP2TxTypeGlobal as u8,
-            Some(HTTP2TxGlobalProgress::ffi_id_from_name),
-            Some(HTTP2TxGlobalProgress::ffi_name_from_id),
-        );
+        unsafe {
+            SCAppLayerParserRegisterGetTxSubStateFuncs(
+                ALPROTO_HTTP2,
+                HTTP2TxType::HTTP2TxTypeStream as u8,
+                b"stream\0".as_ptr() as *const std::os::raw::c_char,
+                HTTP2TxProgress::HTTP2ProgComplete as u8,
+                HTTP2TxProgress::HTTP2ProgComplete as u8,
+                Some(HTTP2TxProgress::ffi_id_from_name),
+                Some(HTTP2TxProgress::ffi_name_from_id),
+            );
+            SCAppLayerParserRegisterGetTxSubStateFuncs(
+                ALPROTO_HTTP2,
+                HTTP2TxType::HTTP2TxTypeGlobal as u8,
+                b"global\0".as_ptr() as *const std::os::raw::c_char,
+                HTTP2TxGlobalProgress::HTTP2ProgGlobalComplete as u8,
+                HTTP2TxGlobalProgress::HTTP2ProgGlobalComplete as u8,
+                Some(HTTP2TxGlobalProgress::ffi_id_from_name),
+                Some(HTTP2TxGlobalProgress::ffi_name_from_id),
+            );
+        }
 
         SCLogDebug!("Rust http2 parser registered.");
     } else {
