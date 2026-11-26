@@ -17,7 +17,7 @@
 
 use super::parser;
 use crate::applayer::{self, *};
-use crate::conf::conf_get;
+use crate::conf::{conf_get, conf_get_bool};
 use crate::core::{ALPROTO_UNKNOWN, IPPROTO_TCP};
 use crate::direction::Direction;
 use crate::flow::Flow;
@@ -26,7 +26,8 @@ use std;
 use std::ffi::CString;
 use suricata_sys::sys::{
     AppLayerParserState, AppProto, SCAppLayerParserConfParserEnabled,
-    SCAppLayerParserStateIssetFlag, SCAppLayerProtoDetectConfProtoDetectionEnabled,
+    SCAppLayerParserRegisterLogger, SCAppLayerParserStateIssetFlag,
+    SCAppLayerProtoDetectConfProtoDetectionEnabled,
 };
 
 static mut ALPROTO_TELNET: AppProto = ALPROTO_UNKNOWN;
@@ -36,6 +37,9 @@ static mut TELNET_MAX_TX: usize = 32;
 // FTP's max-line-length, shared default: a data line is clipped here
 // and its tail discarded up to the next line end
 static mut TELNET_MAX_LINE_LEN: usize = 4096;
+// app-layer.protocols.telnet.passwords: log the password line in clear
+// text; off by default (mqtt/pgsql convention), the logger redacts it
+pub(crate) static mut TELNET_LOG_PASSWORDS: bool = false;
 
 /// Per-direction tx progress values. A tx is complete when the auth
 /// decision is known; a flow end finalizes whatever is still open.
@@ -44,8 +48,9 @@ const TELNET_PROGRESS_LOGIN: u8 = 1;
 const TELNET_PROGRESS_PASSWORD: u8 = 2;
 const TELNET_PROGRESS_DONE: u8 = 3;
 
-/// Cap for the request/response data stored in a tx.
-const TELNET_MAX_DATA: usize = 512;
+/// Cap for the request/response data stored in a tx: two lines at the
+/// max-line-length cap.
+const TELNET_MAX_DATA: usize = 8192;
 
 #[derive(AppLayerEvent)]
 enum TelnetEvent {
@@ -87,12 +92,17 @@ pub enum TelnetProtocolState {
 pub struct TelnetTransaction {
     tx_id: u64,
     /// client data of the login exchange (login name, password)
-    request: Vec<u8>,
+    pub request: Vec<u8>,
     /// server prompts of the login exchange
-    response: Vec<u8>,
-    truncated: bool,
+    pub response: Vec<u8>,
+    pub truncated: bool,
     /// login name, if seen
     pub login: Option<String>,
+    /// indices of the password lines in the request lines, if seen:
+    /// the logger redacts them unless passwords logging is enabled.
+    /// A line sent before any recognized prompt is a possible
+    /// password and is redacted too.
+    pub redacted: Vec<usize>,
     /// auth result
     pub result: TelnetAuth,
     /// state of this login exchange
@@ -111,6 +121,7 @@ impl TelnetTransaction {
             response: Vec::new(),
             truncated: false,
             login: None,
+            redacted: Vec::new(),
             result: TelnetAuth::Pending,
             state: TelnetProtocolState::LoginPrompt,
             progress_ts: TELNET_PROGRESS_NONE,
@@ -356,6 +367,7 @@ impl TelnetState {
         if let Some(tx) = self.active_tx() {
             tx.tx_data.0.updated_ts = true;
             let st = tx.state;
+            let prev_len = tx.request.len();
             if !matches!(st, TelnetProtocolState::PasswordSent) {
                 // after the password the exchange is done: session
                 // lines are not part of it, frames only
@@ -373,6 +385,11 @@ impl TelnetState {
                 }
                 // the password; it may arrive before the prompt
                 TelnetProtocolState::LoginSent | TelnetProtocolState::PasswordPrompt => {
+                    // the line landed: mark it for the logger
+                    if tx.request.len() > prev_len {
+                        tx.redacted
+                            .push(tx.request.iter().filter(|&&b| b == b'\n').count());
+                    }
                     tx.state = TelnetProtocolState::PasswordSent;
                     tx.progress_ts = TELNET_PROGRESS_PASSWORD;
                 }
@@ -391,6 +408,9 @@ impl TelnetState {
             tx.progress_ts = TELNET_PROGRESS_LOGIN;
             tx.tx_data.0.updated_ts = true;
             tx.add_request(line);
+            // a possible password: the logger redacts it by default
+            tx.redacted
+                .push(tx.request.iter().filter(|&&b| b == b'\n').count());
             if clipped {
                 tx.truncated = true;
             }
@@ -1016,6 +1036,12 @@ pub unsafe extern "C" fn SCRegisterTelnetParser() {
         if SCAppLayerParserConfParserEnabled(ip_proto_str.as_ptr(), parser.name) != 0 {
             let _ = AppLayerRegisterParser(&parser, alproto);
         }
+        SCAppLayerParserRegisterLogger(IPPROTO_TCP, ALPROTO_TELNET);
+        if conf_get_bool("app-layer.protocols.telnet.passwords") {
+            unsafe {
+                TELNET_LOG_PASSWORDS = true;
+            }
+        }
         if let Some(val) = conf_get("app-layer.protocols.telnet.max-tx") {
             if let Ok(v) = val.parse::<usize>() {
                 TELNET_MAX_TX = v;
@@ -1199,6 +1225,21 @@ mod tests {
 
         assert_eq!(s.tx_id, 2);
         assert_eq!(last_tx(&s).login.as_deref(), None);
+    }
+
+    #[test]
+    fn test_unlisted_prompt_redacts_candidate_in_log() {
+        // a line sent before any prompt the parser recognised is a
+        // possible password: the logged request redacts it
+        let mut s = TelnetState::new();
+        s.process_response_line(b"Enter password: ", false);
+
+        s.process_request_line(b"wrong", false);
+
+        let tx = last_tx(&s);
+        let (lines, redacted) = crate::telnet::logger::logged_lines(&tx.request, &tx.redacted);
+        assert_eq!(lines, vec!["******".to_string()]);
+        assert!(redacted);
     }
 
     #[test]

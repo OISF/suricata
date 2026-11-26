@@ -3362,6 +3362,69 @@ Example of POP3 logging:
       }
    }
 
+Event type: TELNET
+------------------
+
+A record is logged per login exchange, when it completes (a login
+result line is seen, or the flow ends while the exchange is open).
+
+Fields
+~~~~~~
+
+- "login" (optional): the login name. A client line becomes the
+  login only when a login prompt preceded it. A line that is
+  answered by a result line is not recorded, and neither is a line
+  sent before any prompt the capture saw: it has no proven identity
+  (it can be a password re-prompted after a wrong password), so it
+  stays out of "login" and is redacted in "request". A
+  password-only exchange (the server asked only for a password) has
+  no login field.
+- "auth_result" (string): the login result, one of "success",
+  "failure" or "pending". "pending" when the flow ended before a
+  result line was seen.
+- "request" (optional, array of strings): the client-side lines of
+  the exchange, line ends stripped. Present when the exchange saw
+  client lines. Password lines are redacted by default (the
+  mqtt/pgsql passwords convention): each is replaced by a marker and
+  the record carries "password_redacted"; set
+  app-layer.protocols.telnet.passwords to log them in clear text. A
+  line sent before any prompt the parser recognised is treated as a
+  possible password and redacted as well.
+- "response" (optional, array of strings): the server-side lines of
+  the exchange (prompts, banner and result lines), line ends
+  stripped. Present when the exchange saw server lines.
+  The line buffers are capped (8 KiB, per direction); when a
+  buffer is cut the record carries "truncated".
+- "password_redacted" (optional, boolean): a password line was seen
+  and redacted from the request lines.
+- "truncated" (optional, boolean): a line buffer reached the size
+  cap, or a line was clipped at
+  app-layer.protocols.telnet.max-line-length (default 4096): the
+  line is cut, and the rest of it is dropped up to the next line end.
+
+Example of TELNET logging:
+
+::
+
+  "telnet": {
+      "login": "root",
+      "auth_result": "success",
+      "password_redacted": true,
+      "request": [
+          "root",
+          "******"
+      ],
+      "response": [
+          "login: ",
+          "Password: ",
+          "Last login: Mon Nov 17 10:00:00 2026"
+      ]
+  }
+
+The ``login:`` entry in ``response`` is the server's prompt for the
+login name, not the login name itself; the client's answer to it
+(here "root") is the ``login`` field.
+
 Event type: Netflow
 -------------------
 
