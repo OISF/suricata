@@ -48,6 +48,7 @@
 #include "app-layer-htp.h"
 #include "app-layer-ssl.h"
 #include "app-layer-ssh.h"
+#include "app-layer-telnet.h"
 #include "app-layer-modbus.h"
 #include "app-layer-dnp3.h"
 #include "app-layer-nfs-tcp.h"
@@ -2057,7 +2058,7 @@ void AppLayerParserRegisterProtocolParsers(void)
     SCRegisterPop3Parser();
     SCRegisterRdpParser();
     RegisterHTTP2Parsers();
-    SCRegisterTelnetParser();
+    TelnetParserRegister();
     SCRegisterLLMNRUdpParser();
     SCRegisterLLMNRTcpParser();
     SCRegisterImapParser();
