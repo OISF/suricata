@@ -68,7 +68,7 @@ pub enum TelnetAuth {
 }
 
 /// State of one login exchange.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 pub enum TelnetProtocolState {
     /// server login prompt seen, waiting for the client login line
     LoginPrompt,
@@ -92,9 +92,9 @@ pub struct TelnetTransaction {
     response: Vec<u8>,
     truncated: bool,
     /// login name, if seen
-    login: Option<String>,
+    pub login: Option<String>,
     /// auth result
-    result: TelnetAuth,
+    pub result: TelnetAuth,
     /// state of this login exchange
     state: TelnetProtocolState,
     progress_ts: u8,
@@ -355,9 +355,14 @@ impl TelnetState {
 
         if let Some(tx) = self.active_tx() {
             tx.tx_data.0.updated_ts = true;
-            tx.add_request(line);
-            if clipped {
-                tx.truncated = true;
+            let st = tx.state;
+            if !matches!(st, TelnetProtocolState::PasswordSent) {
+                // after the password the exchange is done: session
+                // lines are not part of it, frames only
+                tx.add_request(line);
+                if clipped {
+                    tx.truncated = true;
+                }
             }
             match tx.state {
                 // first client line of the exchange: the login name
@@ -377,13 +382,13 @@ impl TelnetState {
             return;
         }
 
-        // client data before a recognized prompt: start the tx with
-        // this line as the login name
+        // client data before a recognized prompt: open the tx on
+        // it. The line has no proven identity (a midstream capture
+        // cannot tell it from a password), so the login stays unset
         if let Some(index) = self.new_tx() {
             let tx = &mut self.transactions[index];
             tx.state = TelnetProtocolState::LoginSent;
             tx.progress_ts = TELNET_PROGRESS_LOGIN;
-            tx.set_login(line);
             tx.tx_data.0.updated_ts = true;
             tx.add_request(line);
             if clipped {
@@ -407,9 +412,27 @@ impl TelnetState {
         // flip the result
         if let Some(tx) = self.active_tx() {
             tx.tx_data.0.updated_tc = true;
-            tx.add_response(line);
-            if clipped {
-                tx.truncated = true;
+            let st = tx.state;
+            // after the password only the result line belongs to the
+            // exchange; session output is frames only
+            if !matches!(st, TelnetProtocolState::PasswordSent)
+                || is_auth_success(line)
+                || is_auth_fail(line)
+            {
+                tx.add_response(line);
+                if clipped {
+                    tx.truncated = true;
+                }
+            }
+            // a login prompt re-presented and no login name captured
+            // yet: the first client line was empty, re-arm the
+            // exchange for the login name
+            if st == TelnetProtocolState::LoginSent
+                && tx.login.is_none()
+                && parser::is_login_prompt(line)
+            {
+                tx.state = TelnetProtocolState::LoginPrompt;
+                return;
             }
             match tx.state {
                 // waiting for the password prompt
@@ -462,6 +485,16 @@ impl TelnetState {
                 let tx = &mut self.transactions[index];
                 tx.state = TelnetProtocolState::LoginPrompt;
                 tx.progress_tc = TELNET_PROGRESS_LOGIN;
+                tx.tx_data.0.updated_tc = true;
+                tx.add_response(line);
+            }
+        } else if self.last_auth != Some(TelnetAuth::Success) && parser::is_password_prompt(line) {
+            // password prompt before any login: password-only exchange,
+            // the next client line is the password, not a login name
+            if let Some(index) = self.new_tx() {
+                let tx = &mut self.transactions[index];
+                tx.state = TelnetProtocolState::PasswordPrompt;
+                tx.progress_tc = TELNET_PROGRESS_PASSWORD;
                 tx.tx_data.0.updated_tc = true;
                 tx.add_response(line);
             }
@@ -1112,6 +1145,124 @@ mod tests {
     }
 
     #[test]
+    fn test_password_only_exchange() {
+        // the server asks only for a password: the password line must
+        // not be stored as the login name
+        let mut s = TelnetState::new();
+        s.process_response_line(b"User Access Verification", false);
+
+        s.process_response_line(b"Password: ", false);
+
+        s.process_request_line(b"wrong", false);
+
+        s.process_response_line(b"Login incorrect", false);
+
+        assert_eq!(s.tx_id, 1);
+        let tx = last_tx(&s);
+        assert!(tx.complete);
+        assert_eq!(tx.result, TelnetAuth::Failure);
+        assert_eq!(tx.login.as_deref(), None);
+
+        // the password-only re-prompt: no login here either
+        s.process_response_line(b"Password: ", false);
+
+        s.process_request_line(b"right", false);
+
+        assert_eq!(s.tx_id, 2);
+        let tx = last_tx(&s);
+        assert!(!tx.complete);
+        assert_eq!(tx.state, TelnetProtocolState::PasswordSent);
+        assert_eq!(tx.login.as_deref(), None);
+    }
+
+    #[test]
+    fn test_unlisted_password_prompt() {
+        // a prompt the parser doesn't list: the client line stays a
+        // candidate, not the login name
+        let mut s = TelnetState::new();
+        s.process_response_line(b"Enter password: ", false);
+
+        s.process_request_line(b"wrong", false);
+
+        assert_eq!(s.tx_id, 1);
+        assert_eq!(last_tx(&s).login.as_deref(), None);
+        s.process_response_line(b"% Bad passwords", false);
+
+        assert!(last_tx(&s).complete);
+        assert_eq!(last_tx(&s).result, TelnetAuth::Failure);
+        assert_eq!(last_tx(&s).login.as_deref(), None);
+
+        // the re-prompt: again no login
+        s.process_response_line(b"Enter password: ", false);
+
+        s.process_request_line(b"right", false);
+
+        assert_eq!(s.tx_id, 2);
+        assert_eq!(last_tx(&s).login.as_deref(), None);
+    }
+
+    #[test]
+    fn test_session_not_captured_after_password() {
+        // success the parser never recognises (no "Last login:"): the
+        // exchange stays pending, and the session must not leak into
+        // the exchange lines - incl. an in-session password prompt
+        let mut s = TelnetState::new();
+        s.process_response_line(b"login: ", false);
+
+        s.process_request_line(b"admin", false);
+
+        s.process_response_line(b"admin\r", false);
+
+        s.process_response_line(b"Password: ", false);
+
+        s.process_request_line(b"pw", false);
+
+        s.process_response_line(b"# ", false);
+
+        s.process_request_line(b"id", false);
+
+        s.process_response_line(b"uid=0(root) gid=0(root)", false);
+
+        s.process_response_line(b"Password: ", false);
+
+        s.process_request_line(b"backup-pw", false);
+
+        let tx = last_tx(&s);
+        assert!(!tx.complete);
+        assert_eq!(tx.state, TelnetProtocolState::PasswordSent);
+        assert_eq!(std::str::from_utf8(&tx.request).unwrap(), "admin\npw");
+        assert_eq!(
+            std::str::from_utf8(&tx.response).unwrap(),
+            "login: \nadmin\r\nPassword: "
+        );
+    }
+
+    #[test]
+    fn test_login_retry_password_only() {
+        // login exchange, then a password-only re-prompt after a failure
+        let mut s = TelnetState::new();
+        s.process_response_line(b"login: ", false);
+
+        s.process_request_line(b"admin", false);
+
+        s.process_response_line(b"Login incorrect", false);
+
+        assert_eq!(last_tx(&s).login.as_deref(), Some("admin"));
+        assert_eq!(last_tx(&s).result, TelnetAuth::Failure);
+
+        s.process_response_line(b"Password: ", false);
+
+        s.process_request_line(b"right", false);
+
+        assert_eq!(s.tx_id, 2);
+        assert_eq!(last_tx(&s).login.as_deref(), None);
+        s.process_response_line(b"Last login: Mon Nov 17 10:00:00 2026", false);
+
+        assert!(last_tx(&s).complete);
+        assert_eq!(last_tx(&s).result, TelnetAuth::Success);
+    }
+
+    #[test]
     fn test_client_before_prompt() {
         // no recognizable prompt: the tx starts on the client data
         let mut s = TelnetState::new();
@@ -1121,11 +1272,14 @@ mod tests {
         let tx = last_tx(&s);
         assert_eq!(tx.state, TelnetProtocolState::LoginSent);
         assert_eq!(tx.progress_ts, TELNET_PROGRESS_LOGIN);
-        assert_eq!(tx.login.as_deref(), Some("root"));
+        // unclassified: no login prompt was seen, so the identity
+        // stays unset even when a password prompt follows
+        assert_eq!(tx.login.as_deref(), None);
 
         s.process_response_line(b"Password: ", false);
 
         assert_eq!(last_tx(&s).state, TelnetProtocolState::PasswordPrompt);
+        assert_eq!(last_tx(&s).login.as_deref(), None);
         s.process_request_line(b"secret", false);
 
         assert_eq!(last_tx(&s).state, TelnetProtocolState::PasswordSent);
@@ -1133,6 +1287,25 @@ mod tests {
 
         assert!(last_tx(&s).complete);
         assert_eq!(last_tx(&s).result, TelnetAuth::Success);
+    }
+
+    #[test]
+    fn test_empty_first_line_rearm() {
+        // an empty first line at the login prompt: the server
+        // re-prompts and the exchange re-arms for the login name
+        let mut s = TelnetState::new();
+        s.process_response_line(b"login: ", false);
+
+        s.process_request_line(b"", false);
+
+        assert_eq!(last_tx(&s).login.as_deref(), None);
+        assert_eq!(last_tx(&s).state, TelnetProtocolState::LoginSent);
+        s.process_response_line(b"login: ", false);
+
+        s.process_request_line(b"admin", false);
+
+        assert_eq!(last_tx(&s).login.as_deref(), Some("admin"));
+        assert_eq!(last_tx(&s).state, TelnetProtocolState::LoginSent);
     }
 
     #[test]
@@ -1218,6 +1391,18 @@ mod tests {
         let mut s = TelnetState::new();
         s.process_request_line(&big, true);
         assert!(last_tx(&s).truncated);
+
+        // a clipped line dropped with the post-password session is
+        // not flagged: the exchange lines were not cut
+        let big = vec![b'C'; 5000];
+        let mut s = TelnetState::new();
+        realistic_login(&mut s);
+        s.process_response_line(b"login: ", false);
+        s.process_request_line(b"root", false);
+        s.process_response_line(b"Password: ", false);
+        s.process_request_line(b"secret", false);
+        s.process_request_line(&big, true);
+        assert!(!last_tx(&s).truncated);
 
         // a clipped response line stored in the exchange is flagged
         let big = vec![b'B'; 5000];
