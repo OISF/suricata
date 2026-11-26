@@ -985,6 +985,7 @@ void OutputRegisterRootLoggers(void)
     RegisterSimpleJsonApplayerLogger(
             ALPROTO_TEMPLATE, (EveJsonSimpleTxLogFunc)SCTemplateLoggerLog, NULL);
     RegisterSimpleJsonApplayerLogger(ALPROTO_RDP, (EveJsonSimpleTxLogFunc)SCRdpToJson, NULL);
+    RegisterSimpleJsonApplayerLogger(ALPROTO_TELNET, (EveJsonSimpleTxLogFunc)SCTelnetLogJson, NULL);
     // special case : http2 is logged in http object
     RegisterSimpleJsonApplayerLogger(ALPROTO_HTTP2, (EveJsonSimpleTxLogFunc)SCHttp2LogJson, "http");
     // underscore instead of dash for bittorrent_dht
@@ -1124,6 +1125,12 @@ void OutputRegisterLoggers(void)
             JsonLogThreadDeinit);
 
     SCLogDebug("modbus json logger registered.");
+
+    /* telnet json logger. */
+    OutputRegisterTxSubModule(LOGGER_JSON_TX, "eve-log", "JsonTelnetLog", "eve-log.telnet",
+            OutputJsonLogInitSub, ALPROTO_TELNET, JsonGenericDirFlowLogger, JsonLogThreadInit,
+            JsonLogThreadDeinit);
+    SCLogDebug("telnet json logger registered.");
     /* tcp streaming data */
     LogTcpDataLogRegister();
     /* log stats */

@@ -345,6 +345,7 @@ outputs:
         - quic
         - ldap
         - pop3
+        - telnet
         - llmnr
         #- modbus
         - imap
@@ -954,6 +955,10 @@ app-layer:
       # flagged with "truncated": true, and the rest of the line is
       # dropped up to the next line end
       # max-line-length: 4096
+      # passwords: yes           # enable output of passwords. Disabled by default
+                                 # If a password line is seen but this setting
+                                 # is disabled, it is redacted and
+                                 # "password_redacted": true is logged
     rfb:
       enabled: yes
       detection-ports:
