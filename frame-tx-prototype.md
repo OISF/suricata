@@ -1144,6 +1144,10 @@ Things found while reading the remaining candidates, plus the two RFB bugs its
 migration had to fix first. None of them is anything the other migrations
 depend on:
 
+The file-transfer ownership question for NFS and SMB - which transaction owns
+the frames of a chunk, the record's or the file's - is large enough to have its
+own note: `file-tx-frame-ownership.md`.
+
 * **RFB's pdu frames used to overlap instead of tiling.** All ten frame sites
   passed a running total as the length (`consumed as i64`, and `consumed +
   request.to_skip` at the ServerInit site) instead of the length of the message
