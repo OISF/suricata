@@ -187,6 +187,7 @@ impl ConnectionParser {
                 let existing_cl = parse_content_length(&h_existing.value, None);
                 let new_cl = parse_content_length(&(header.value), None);
                 if existing_cl.is_none() || new_cl.is_none() || existing_cl != new_cl {
+                    h_existing.flags.set(HtpFlags::FIELD_CL_CONFLICT);
                     // Ambiguous response C-L value.
                     htp_warn!(
                         self.logger,

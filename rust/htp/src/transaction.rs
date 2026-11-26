@@ -746,6 +746,11 @@ impl Transaction {
                 if self.request_protocol_number < HtpProtocol::V1_1 {
                     self.flags.set(HtpFlags::REQUEST_INVALID_T_E);
                     self.flags.set(HtpFlags::REQUEST_SMUGGLING);
+                    htp_warn!(
+                        self.logger,
+                        HtpLogCode::REQUEST_SMUGGLING,
+                        "Chunked T-E with a protocol below HTTP/1.1"
+                    );
                 }
                 // If the T-E header is present we are going to use it.
                 self.request_transfer_coding = HtpTransferCoding::Chunked;
@@ -759,17 +764,32 @@ impl Transaction {
                     //  Transfer-Encoding header field and a Content-Length header field,
                     //  the latter MUST be ignored."
                     //
-                    self.flags.set(HtpFlags::REQUEST_SMUGGLING)
+                    self.flags.set(HtpFlags::REQUEST_SMUGGLING);
+                    htp_warn!(
+                        self.logger,
+                        HtpLogCode::REQUEST_SMUGGLING,
+                        "Both T-E and C-L present in request"
+                    );
                 }
             }
         } else if let Some(cl) = cl_opt {
             // Check for a folded C-L header.
             if cl.flags.is_set(HtpFlags::FIELD_FOLDED) {
-                self.flags.set(HtpFlags::REQUEST_SMUGGLING)
+                self.flags.set(HtpFlags::REQUEST_SMUGGLING);
+                htp_warn!(
+                    self.logger,
+                    HtpLogCode::REQUEST_SMUGGLING,
+                    "Folded C-L header in request"
+                );
             }
-            // Check for multiple C-L headers.
-            if cl.flags.is_set(HtpFlags::FIELD_REPEATED) {
-                self.flags.set(HtpFlags::REQUEST_SMUGGLING)
+            // Check for repeated C-L headers whose values disagree.
+            if cl.flags.is_set(HtpFlags::FIELD_CL_CONFLICT) {
+                self.flags.set(HtpFlags::REQUEST_SMUGGLING);
+                htp_warn!(
+                    self.logger,
+                    HtpLogCode::REQUEST_SMUGGLING,
+                    "Repeated C-L header in request"
+                );
                 // TODO Personality trait to determine which C-L header to parse.
                 //      At the moment we're parsing the combination of all instances,
                 //      which is bound to fail (because it will contain commas).
