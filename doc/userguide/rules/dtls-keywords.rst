@@ -40,6 +40,25 @@ Examples::
   alert dtls any any -> any any (msg:"DTLS SNI"; \
     dtls.sni; content:"dtls.example.com"; sid:3;)
 
+dtls.ja4
+--------
+
+Sticky buffer for the JA4 fingerprint of a DTLS ClientHello, in the
+``JA4_a_b_c`` form. The value is only set on client hellos; other DTLS
+transactions do not populate the buffer.
+
+The version code follows the JA4 reference implementations: when the
+hello carries supported_versions, the numerically highest value is used,
+so a hello offering both DTLS 1.3 and 1.2 gets the DTLS 1.2 code.
+
+JA4 support can be disabled at compile time; rules can use the
+``requires: feature ja4;`` keyword to skip where it is not built in.
+
+Example::
+
+  alert dtls any any -> any any (msg:"DTLS JA4"; \
+    dtls.ja4; content:"dd2d0908de_01c3c29c993b_4047f81a2e58"; sid:4;)
+
 .. _dtls-events:
 
 App-Layer Events
@@ -64,4 +83,4 @@ shipped ``dtls-events.rules``:
 Examples::
 
   alert dtls any any -> any any (msg:"SURICATA DTLS invalid record"; \
-    app-layer-event:dtls.invalid_record; sid:4;)
+    app-layer-event:dtls.invalid_record; sid:5;)

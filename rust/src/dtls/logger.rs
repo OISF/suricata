@@ -59,6 +59,10 @@ fn log_dtls(tx: &DtlsTransaction, js: &mut JsonBuilder) -> Result<(), JsonError>
             js.close()?;
         }
 
+        if let Some(ref ja4) = hello.ja4 {
+            js.set_string("ja4", ja4.as_ref())?;
+        }
+
         if !hello.extv.is_empty() {
             js.open_array("extensions")?;
             let mut alpns: Vec<String> = Vec::new();

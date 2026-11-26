@@ -3436,6 +3436,7 @@ Fields
   hash and a JA3 string
 * "ja3s": The JA3S fingerprint of the ServerHello, consisting of both a JA3S
   hash and a JA3S string
+* "ja4": The JA4 client fingerprint of the ClientHello
 * "extensions": List of the hello extensions, each with a "name", a numeric
   "type" and, when the extension carries data, a "values" array
 * "alpn": Array of ALPN protocol names advertised by the client
@@ -3455,6 +3456,7 @@ Example of DTLS logging for a ClientHello:
           "hash": "f19778a4712a10fac695c1f9eeef6637",
           "string": "65277,49199-49195-49188-49187-159-158-53-47-10,0-10-11-13-16-35-23,29-23-21,0"
       },
+      "ja4": "dd2d0908de_01c3c29c993b_4047f81a2e58",
       "extensions": [
           {
               "name": "server_name",
@@ -3487,6 +3489,8 @@ parsed, so they produce no event.
 The first field of the JA3/JA3s string is the version number of the
 DTLS record layer (65277 for DTLS 1.2, 65279 for DTLS 1.0), so a DTLS
 fingerprint does not match the TLS fingerprint of the same client.
+The JA4 fingerprint is only set on client hellos; the `dtls.ja4` rule
+keyword matches it.
 
 Protocol anomalies are reported as app-layer events on the transaction
 and can be matched with the `app-layer-event` keyword, for example

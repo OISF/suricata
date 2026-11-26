@@ -5,7 +5,7 @@ JA3/JA4 Keywords
 
 Suricata comes with JA3 (https://github.com/salesforce/ja3) and 
 JA4 (https://github.com/FoxIO-LLC/ja4) integration.
-JA3 and JA4 are used to fingerprint TLS and QUIC clients.
+JA3 and JA4 are used to fingerprint TLS, QUIC and DTLS clients.
 
 Support must be enabled in the Suricata config file (set
 ``app-layer.protocols.tls.ja{3,4}-fingerprints`` to ``yes``). If it is not
@@ -95,4 +95,7 @@ Match on JA4 hash (e.g. ``q13d0310h3_55b375c5d22e_cd85d2d88918``).
 ``ja4.hash`` is a 'sticky buffer'.
 
 ``ja4.hash`` can be used as ``fast_pattern``.
+
+``ja4.hash`` matches TLS and QUIC. For DTLS use the ``dtls.ja4``
+sticky buffer.
 

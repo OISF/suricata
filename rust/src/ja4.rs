@@ -57,6 +57,10 @@ impl JA4 {
             Some(TlsVersion::Tls11) => "11",
             Some(TlsVersion::Tls10) => "10",
             Some(TlsVersion::Ssl30) => "s3",
+            // DTLS codes, JA4.md "TLS and DTLS Version"
+            Some(TlsVersion::DTls10) => "d1",
+            Some(TlsVersion::DTls12) => "d2",
+            Some(v) if u16::from(v) == 0xfefc => "d3",
             // the TLS parser does not support SSL 1.0 and 2.0 hence no
             // support for "s1"/"s2"
             _ => "00",
@@ -110,7 +114,13 @@ impl JA4Impl for JA4 {
         // Calculate JA4_a
         let ja4_a = format!(
             "{proto}{version}{sni}{nof_c:02}{nof_e:02}{al1}{al2}",
-            proto = if hs.quic { "q" } else { "t" },
+            proto = if hs.dtls {
+                "d"
+            } else if hs.quic {
+                "q"
+            } else {
+                "t"
+            },
             version = Self::version_to_ja4code(hs.tls_version),
             sni = if hs.domain { "d" } else { "i" },
             nof_c = min(99, hs.ciphersuites.len()),

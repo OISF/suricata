@@ -519,6 +519,7 @@ fn header_to_hello(hdr: DtlsHandshakeHeader) -> DtlsHelloParsed {
         sni: None,
         extv: Vec::new(),
         ja3: None,
+        ja4: None,
     }
 }
 
@@ -820,6 +821,11 @@ mod tests {
             tx.hello.as_ref().unwrap().sni.as_deref(),
             Some(server_name())
         );
+        #[cfg(feature = "ja4")]
+        {
+            let ja4: Option<&str> = tx.hello.as_ref().unwrap().ja4.as_ref().map(|j| j.as_ref());
+            assert_eq!(ja4, Some("dd2d010100_f06271c2b022_d2e2adf7177b"));
+        }
         // A client hello alone must not stop the inspection: the
         // handshake has not been seen in both directions.
         assert_eq!(state.handshake_flags(), 0);
@@ -841,6 +847,11 @@ mod tests {
         // only the supported_versions extension reveals DTLS 1.3.
         assert_eq!(tx.version, Some(DTLS_VERSION_13));
         assert_eq!(tx.version_buf, [0xfe, 0xfc]);
+        #[cfg(feature = "ja4")]
+        {
+            let ja4: Option<&str> = tx.hello.as_ref().unwrap().ja4.as_ref().map(|j| j.as_ref());
+            assert_eq!(ja4, Some("dd2d010200_f06271c2b022_9b00d4eb1ff0"));
+        }
     }
 
     #[test]

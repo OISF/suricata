@@ -20,6 +20,8 @@
 //! TLS one; the handshake header adds a message sequence number.
 
 use super::error::DtlsError;
+use crate::handshake::HandshakeParams;
+use crate::ja4::{JA4Impl, JA4};
 use crate::tls::{tls_client_hello_ja3, tls_server_hello_ja3, ParsedTlsExtension};
 use crate::tls_version::{
     DTLS_VERSION_10, DTLS_VERSION_10_DRAFT, DTLS_VERSION_12, DTLS_VERSION_13,
@@ -27,7 +29,7 @@ use crate::tls_version::{
 use std::collections::VecDeque;
 use tls_parser::{
     parse_dtls_message_handshake, parse_tls_extensions, ClientHello, DTLSMessage,
-    DTLSMessageHandshakeBody, TlsExtension, TlsExtensionType, TlsRecordType,
+    DTLSMessageHandshakeBody, TlsExtension, TlsExtensionType, TlsRecordType, TlsVersion,
 };
 
 /// Length of the DTLS 1.x record header, in bytes (RFC 6347 4.1).
@@ -711,6 +713,9 @@ pub struct DtlsHelloParsed {
     /// JA3 (client hello) or JA3s (server hello) string, built with
     /// the shared TLS helpers.
     pub ja3: Option<String>,
+    /// JA4 fingerprint of a client hello, built with the shared TLS
+    /// helper. `None` for other messages.
+    pub ja4: Option<JA4>,
 }
 
 /// Return the versions listed in the supported_versions extension of a
@@ -754,6 +759,32 @@ fn detect_dtls_version(legacy: u16, ext: Option<&[u8]>) -> Option<u16> {
     }
 }
 
+/// Return the DTLS version JA4 encodes: the numerically largest
+/// supported_versions value, else the legacy version. DTLS values do not
+/// order like TLS ones, so the shared JA4 version tracking is not used.
+fn ja4_dtls_version(legacy: u16, ext: Option<&[u8]>) -> Option<u16> {
+    // The numeric maximum of every non-GREASE value, as the reference
+    // implementations do; with no real value the legacy version decides.
+    supported_versions(ext)
+        .into_iter()
+        .filter(|v| !HandshakeParams::is_grease(*v))
+        .max()
+        .or(Some(legacy))
+}
+
+/// Map a DTLS version to the version the JA4 version code is defined on.
+fn ja4_version(version: Option<u16>) -> Option<TlsVersion> {
+    match version? {
+        DTLS_VERSION_13 => Some(TlsVersion(DTLS_VERSION_13)),
+        DTLS_VERSION_12 => Some(TlsVersion::DTls12),
+        DTLS_VERSION_10 | DTLS_VERSION_10_DRAFT => Some(TlsVersion::DTls10),
+        // Unknown values still use their TLS version code in the JA4
+        // version table, matching the reference implementations; a
+        // value outside the table yields the "00" code.
+        v => Some(TlsVersion(v)),
+    }
+}
+
 /// Get the SNI from a parsed extension list.
 fn sni_from_extensions(extv: &[ParsedTlsExtension]) -> Option<Vec<u8>> {
     extv.iter()
@@ -774,18 +805,41 @@ pub fn parse_dtls_handshake_message(
     let hello = match parse_dtls_message_handshake(msg) {
         Ok((_, DTLSMessage::Handshake(hs))) => match hs.body {
             DTLSMessageHandshakeBody::ClientHello(ch) => {
-                let (ja3, extv) =
-                    tls_client_hello_ja3(u16::from(ch.version()), ch.ciphers(), ch.ext(), None);
+                let legacy_version = u16::from(ch.version());
+                let version = detect_dtls_version(legacy_version, ch.ext());
+                // The JA4 helper reads the same ClientHello fields as the
+                // JA3 helper. Its version is overwritten below: the shared
+                // tracking is not what JA4 encodes for DTLS.
+                let mut hs = HandshakeParams {
+                    dtls: true,
+                    ..Default::default()
+                };
+                let (ja3, extv) = tls_client_hello_ja3(
+                    legacy_version,
+                    ch.ciphers(),
+                    ch.ext(),
+                    if cfg!(feature = "ja4") {
+                        Some(&mut hs)
+                    } else {
+                        None
+                    },
+                );
+                hs.tls_version = ja4_version(ja4_dtls_version(legacy_version, ch.ext()));
                 Some(DtlsHelloParsed {
                     msg_type: header.msg_type,
                     is_retry: false,
                     message_seq: header.message_seq,
-                    version: detect_dtls_version(u16::from(ch.version()), ch.ext()),
+                    version,
                     ciphers: ch.ciphers().to_vec(),
                     sni: sni_from_extensions(&extv),
                     extv,
                     ja3: if cfg!(feature = "ja3") {
                         Some(ja3)
+                    } else {
+                        None
+                    },
+                    ja4: if cfg!(feature = "ja4") {
+                        JA4::try_new(&hs)
                     } else {
                         None
                     },
@@ -809,6 +863,7 @@ pub fn parse_dtls_handshake_message(
                     } else {
                         None
                     },
+                    ja4: None,
                 })
             }
             // Other handshake messages: we keep the header info but don't
@@ -1046,6 +1101,63 @@ mod tests {
         assert_eq!(hello.ciphers.len(), 1);
         assert_eq!(u16::from(hello.ciphers[0]), 0xc02f);
         assert!(hello.sni.is_none());
+        #[cfg(feature = "ja4")]
+        {
+            let ja4: Option<&str> = hello.ja4.as_ref().map(|j| j.as_ref());
+            assert_eq!(ja4, Some("dd2i010000_f06271c2b022_d2e2adf7177b"));
+        }
+    }
+
+    #[test]
+    fn test_client_hello_ja4_dtls13_only() {
+        // A ClientHello that offers only DTLS 1.3: the JA4 version code
+        // is d3. When the hello also offers DTLS 1.2, the numeric
+        // maximum (1.2) is used instead, matching the reference
+        // implementations.
+        let mut body = client_hello_body();
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&43u16.to_be_bytes()); // supported_versions
+        ext.extend_from_slice(&3u16.to_be_bytes());
+        ext.push(2); // vector length, in bytes
+        ext.extend_from_slice(&DTLS_VERSION_13.to_be_bytes());
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+
+        let msg = dtls_handshake_message(DTLS_HS_CLIENT_HELLO, 0, &body);
+        let (_, hello) = parse_dtls_handshake_message(&msg).unwrap();
+        let hello = hello.unwrap();
+        assert_eq!(hello.version, Some(DTLS_VERSION_13));
+        #[cfg(feature = "ja4")]
+        {
+            let ja4: Option<&str> = hello.ja4.as_ref().map(|j| j.as_ref());
+            assert_eq!(ja4, Some("dd3i010100_f06271c2b022_9b00d4eb1ff0"));
+        }
+    }
+
+    #[test]
+    fn test_client_hello_ja4_grease_only() {
+        // A crafted ClientHello whose supported_versions holds only a
+        // GREASE value: GREASE is skipped, so JA4 falls back to the
+        // legacy version (DTLS 1.2) instead of encoding the GREASE
+        // value.
+        let mut body = client_hello_body();
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&43u16.to_be_bytes()); // supported_versions
+        ext.extend_from_slice(&3u16.to_be_bytes());
+        ext.push(2); // vector length, in bytes
+        ext.extend_from_slice(&0x2a2au16.to_be_bytes()); // GREASE
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+
+        let msg = dtls_handshake_message(DTLS_HS_CLIENT_HELLO, 0, &body);
+        let (_, hello) = parse_dtls_handshake_message(&msg).unwrap();
+        let hello = hello.unwrap();
+        assert_eq!(hello.version, Some(DTLS_VERSION_12));
+        #[cfg(feature = "ja4")]
+        {
+            let ja4: Option<&str> = hello.ja4.as_ref().map(|j| j.as_ref());
+            assert_eq!(ja4, Some("dd2i010100_f06271c2b022_9b00d4eb1ff0"));
+        }
     }
 
     #[test]
