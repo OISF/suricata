@@ -103,4 +103,24 @@ alert http any any -> any any (msg:"SURICATA HTTP compression bomb limit reached
 alert http any any -> any any (msg:"SURICATA HTTP request smuggling"; flow:established,to_server; app-layer-event:http.request_smuggling; flowint:http.anomaly.count,+,1; classtype:protocol-command-decode; sid:2221060; rev:1;)
 alert http any any -> any any (msg:"SURICATA HTTP response smuggling"; flow:established,to_client; app-layer-event:http.response_smuggling; flowint:http.anomaly.count,+,1; classtype:protocol-command-decode; sid:2221061; rev:1;)
 
-# next sid 2221062
+# Zero padding is valid (chunk-size = 1*HEXDIG) and proxies emit it: HAProxy's
+# H1 mux pads a chunk size to 8 hex digits when the length is not known up
+# front. So these are off by default, like the whitespace and bare LF cases.
+# alert http any any -> any any (msg:"SURICATA HTTP request chunk size with leading zeros"; flow:established,to_server; app-layer-event:http.request_chunk_leading_zeros; flowint:http.anomaly.count,+,1; classtype:protocol-command-decode; sid:2221062; rev:1;)
+# alert http any any -> any any (msg:"SURICATA HTTP response chunk size with leading zeros"; flow:established,to_client; app-layer-event:http.response_chunk_leading_zeros; flowint:http.anomaly.count,+,1; classtype:protocol-command-decode; sid:2221063; rev:1;)
+
+alert http any any -> any any (msg:"SURICATA HTTP request chunk not terminated by CRLF"; flow:established,to_server; app-layer-event:http.request_chunk_bad_separator; flowint:http.anomaly.count,+,1; classtype:protocol-command-decode; sid:2221064; rev:1;)
+alert http any any -> any any (msg:"SURICATA HTTP response chunk not terminated by CRLF"; flow:established,to_client; app-layer-event:http.response_chunk_bad_separator; flowint:http.anomaly.count,+,1; classtype:protocol-command-decode; sid:2221065; rev:1;)
+
+alert http any any -> any any (msg:"SURICATA HTTP request chunk size followed by data"; flow:established,to_server; app-layer-event:http.request_chunk_trailing; flowint:http.anomaly.count,+,1; classtype:protocol-command-decode; sid:2221066; rev:1;)
+alert http any any -> any any (msg:"SURICATA HTTP response chunk size followed by data"; flow:established,to_client; app-layer-event:http.response_chunk_trailing; flowint:http.anomaly.count,+,1; classtype:protocol-command-decode; sid:2221067; rev:1;)
+
+# Chunk framing with whitespace or a bare LF is also what some implementations
+# emit, so these are off by default. The leading-zero pair above is off for the
+# same reason.
+# alert http any any -> any any (msg:"SURICATA HTTP request chunk size with whitespace"; flow:established,to_server; app-layer-event:http.request_chunk_whitespace; flowint:http.anomaly.count,+,1; classtype:protocol-command-decode; sid:2221068; rev:1;)
+# alert http any any -> any any (msg:"SURICATA HTTP response chunk size with whitespace"; flow:established,to_client; app-layer-event:http.response_chunk_whitespace; flowint:http.anomaly.count,+,1; classtype:protocol-command-decode; sid:2221069; rev:1;)
+# alert http any any -> any any (msg:"SURICATA HTTP request chunk line ends with a bare LF"; flow:established,to_server; app-layer-event:http.request_chunk_bare_lf; flowint:http.anomaly.count,+,1; classtype:protocol-command-decode; sid:2221070; rev:1;)
+# alert http any any -> any any (msg:"SURICATA HTTP response chunk line ends with a bare LF"; flow:established,to_client; app-layer-event:http.response_chunk_bare_lf; flowint:http.anomaly.count,+,1; classtype:protocol-command-decode; sid:2221071; rev:1;)
+
+# next sid 2221072

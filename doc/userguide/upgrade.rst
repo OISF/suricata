@@ -97,6 +97,12 @@ Major Changes
   drop (the reference SNI example in :doc:`firewall/firewall-example`
   keeps the drop by having no certificate-state accept).
 
+- Ambiguous HTTP message framing is now reported, as ``app-layer-event``
+  decoder events and in the ``anomaly`` output. ``http-events.rules`` gains
+  sids 2221060-2221071; the leading-zero, whitespace and bare-LF ones (2221062,
+  2221063, 2221068-2221071) ship commented out because valid traffic does that.
+  Traffic that alerted nothing before can now alert.
+
 Logging Changes
 ~~~~~~~~~~~~~~~
 - The ssh eve record now carries the per-direction fields
