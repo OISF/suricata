@@ -33,6 +33,9 @@ static mut ALPROTO_TELNET: AppProto = ALPROTO_UNKNOWN;
 // one tx per client line, closed by the next one: the live count stays
 // at one or two unless the client pipelines
 static mut TELNET_MAX_TX: usize = 32;
+// FTP's max-line-length, shared default: a data line is clipped here
+// and its tail discarded up to the next line end
+static mut TELNET_MAX_LINE_LEN: usize = 4096;
 
 /// Per-direction tx progress values. A tx is complete when the auth
 /// decision is known; a flow end finalizes whatever is still open.
@@ -201,6 +204,17 @@ pub struct TelnetState {
     last_auth: Option<TelnetAuth>,
     request_gap: bool,
     response_gap: bool,
+    /// a data line over max-line-length with no line end: the tail is
+    /// discarded as it arrives, up to the next line end
+    request_tail_discard: bool,
+    response_tail_discard: bool,
+    /// length accumulated by a still-open tail frame
+    request_tail_len: i64,
+    response_tail_len: i64,
+    /// the last consumed tail byte was a bare CR: a NUL starting the
+    /// next chunk ends the tail (a CR NUL split across chunks)
+    request_tail_prev_cr: bool,
+    response_tail_prev_cr: bool,
 
     request_frame: Option<Frame>,
     response_frame: Option<Frame>,
@@ -227,6 +241,23 @@ impl Default for TelnetState {
     }
 }
 
+/// The record shows decoded data: a doubled IAC on the wire is the
+/// byte 255 (RFC 854); a single IAC never reaches a line (it splits
+/// the message in the parse loop).
+fn decode_ctl_escapes(d: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(d.len());
+    let mut k = 0;
+    while k < d.len() {
+        v.push(d[k]);
+        if d[k] == b'\xff' && d.get(k + 1) == Some(&b'\xff') {
+            k += 2;
+            continue;
+        }
+        k += 1;
+    }
+    v
+}
+
 impl TelnetState {
     pub fn new() -> Self {
         Self {
@@ -236,6 +267,12 @@ impl TelnetState {
             last_auth: None,
             request_gap: false,
             response_gap: false,
+            request_tail_discard: false,
+            response_tail_discard: false,
+            request_tail_len: 0,
+            response_tail_len: 0,
+            request_tail_prev_cr: false,
+            response_tail_prev_cr: false,
             request_frame: None,
             request_specific_frame: None,
             response_frame: None,
@@ -300,8 +337,16 @@ impl TelnetState {
         }
     }
 
-    /// Handle a client data line.
-    fn process_request_line(&mut self, line: &[u8]) {
+    /// Handle a client data line. A clipped line is flagged on the
+    /// tx that stores it.
+    fn process_request_line(&mut self, line: &[u8], clipped: bool) {
+        let decoded;
+        let line = if line.contains(&b'\xff') {
+            decoded = decode_ctl_escapes(line);
+            &decoded[..]
+        } else {
+            line
+        };
         // after a successful login the session is a raw shell: lines
         // are not part of any tx, only matchable via frames
         if self.last_auth == Some(TelnetAuth::Success) {
@@ -311,6 +356,9 @@ impl TelnetState {
         if let Some(tx) = self.active_tx() {
             tx.tx_data.0.updated_ts = true;
             tx.add_request(line);
+            if clipped {
+                tx.truncated = true;
+            }
             match tx.state {
                 // first client line of the exchange: the login name
                 TelnetProtocolState::LoginPrompt => {
@@ -338,17 +386,31 @@ impl TelnetState {
             tx.set_login(line);
             tx.tx_data.0.updated_ts = true;
             tx.add_request(line);
+            if clipped {
+                tx.truncated = true;
+            }
         }
     }
 
-    /// Handle a server data line.
-    fn process_response_line(&mut self, line: &[u8]) {
+    /// Handle a server data line. A clipped line is flagged on the
+    /// tx that stores it.
+    fn process_response_line(&mut self, line: &[u8], clipped: bool) {
+        let decoded;
+        let line = if line.contains(&b'\xff') {
+            decoded = decode_ctl_escapes(line);
+            &decoded[..]
+        } else {
+            line
+        };
         // the auth decision is only looked for while the exchange is
         // waiting for it, so shell output after the login can never
         // flip the result
         if let Some(tx) = self.active_tx() {
             tx.tx_data.0.updated_tc = true;
             tx.add_response(line);
+            if clipped {
+                tx.truncated = true;
+            }
             match tx.state {
                 // waiting for the password prompt
                 TelnetProtocolState::LoginPrompt => {
@@ -419,6 +481,7 @@ impl TelnetState {
         // telnet is a line stream: after a gap any data can start a
         // line, so clear the gap and keep parsing
         self.request_gap = false;
+        let max_line = unsafe { TELNET_MAX_LINE_LEN };
 
         let mut start = input;
         while !start.is_empty() {
@@ -458,30 +521,74 @@ impl TelnetState {
                 }
             }
             // app-layer-frame-documentation tag start: update frame_len
-            match parser::parse_message(start) {
+            match parser::parse_message(
+                start,
+                max_line,
+                self.request_tail_discard,
+                self.request_tail_prev_cr,
+            ) {
                 Ok((rem, request)) => {
                     let consumed = start.len() - rem.len();
                     if rem.len() == start.len() {
                         panic!("lockup");
                     }
+                    let end_cr = consumed > 0 && start[consumed - 1] == b'\r';
                     start = rem;
 
-                    if let Some(frame) = &self.request_frame {
-                        frame.set_len(flow, consumed as i64);
-                        // app-layer-frame-documentation tag end: update frame_len
-                        self.request_frame = None;
-                    }
-                    if let Some(frame) = &self.request_specific_frame {
-                        frame.set_len(flow, consumed as i64);
-                        self.request_specific_frame = None;
+                    let open_tail = matches!(request, parser::TelnetMessageType::TailDiscard(true));
+                    if open_tail {
+                        // a still-open tail: keep the frames open and
+                        // accumulate their length; nothing is held
+                        self.request_tail_len += consumed as i64;
+                        self.request_tail_prev_cr = end_cr;
+                    } else {
+                        let len = if self.request_tail_len > 0 {
+                            self.request_tail_len + consumed as i64
+                        } else {
+                            consumed as i64
+                        };
+                        if let Some(frame) = &self.request_frame {
+                            frame.set_len(flow, len);
+                            // app-layer-frame-documentation tag end: update frame_len
+                            self.request_frame = None;
+                        }
+                        if let Some(frame) = &self.request_specific_frame {
+                            frame.set_len(flow, len);
+                            self.request_specific_frame = None;
+                        }
+                        self.request_tail_len = 0;
+                        self.request_tail_prev_cr = false;
                     }
 
-                    if let parser::TelnetMessageType::Data(d) = request {
-                        if !d.is_empty() {
-                            self.process_request_line(d);
+                    match request {
+                        parser::TelnetMessageType::Data(d) => {
+                            if !d.is_empty() {
+                                self.process_request_line(d, false);
+                            }
                         }
-                    } else if let parser::TelnetMessageType::Control(_c) = request {
-                        SCLogDebug!("request ctl {:?}", _c);
+                        parser::TelnetMessageType::TruncatedData(d, open) => {
+                            if open {
+                                self.request_tail_discard = true;
+                                self.request_tail_prev_cr = end_cr;
+                            }
+                            // the clip truncates the line even below
+                            // the record cap: the flag goes on the tx
+                            // that stores the line
+                            self.process_request_line(d, true);
+                        }
+                        parser::TelnetMessageType::TailDiscard(open) => {
+                            if !open {
+                                self.request_tail_discard = false;
+                            }
+                        }
+                        parser::TelnetMessageType::PartialData(_d) => {
+                            // line bytes before a control sequence:
+                            // the hold machinery that re-joins them
+                            // comes with the command transactions
+                        }
+                        parser::TelnetMessageType::Control(_c) => {
+                            SCLogDebug!("request ctl {:?}", _c);
+                        }
                     }
                 }
                 Err(nom8::Err::Incomplete(_)) => {
@@ -513,6 +620,7 @@ impl TelnetState {
         // telnet is a line stream: after a gap any data can start a
         // line, so clear the gap and keep parsing
         self.response_gap = false;
+        let max_line = unsafe { TELNET_MAX_LINE_LEN };
         let mut start = input;
         while !start.is_empty() {
             if self.response_frame.is_none() {
@@ -549,30 +657,73 @@ impl TelnetState {
                 }
             }
 
-            let r = parser::parse_message(start);
+            let r = parser::parse_message(
+                start,
+                max_line,
+                self.response_tail_discard,
+                self.response_tail_prev_cr,
+            );
             match r {
                 Ok((rem, response)) => {
                     let consumed = start.len() - rem.len();
                     if rem.len() == start.len() {
                         panic!("lockup");
                     }
+                    let end_cr = consumed > 0 && start[consumed - 1] == b'\r';
                     start = rem;
 
-                    if let Some(frame) = &self.response_frame {
-                        frame.set_len(flow, consumed as i64);
-                        self.response_frame = None;
-                    }
-                    if let Some(frame) = &self.response_specific_frame {
-                        frame.set_len(flow, consumed as i64);
-                        self.response_specific_frame = None;
+                    let open_tail =
+                        matches!(response, parser::TelnetMessageType::TailDiscard(true));
+                    if open_tail {
+                        self.response_tail_len += consumed as i64;
+                        self.response_tail_prev_cr = end_cr;
+                    } else {
+                        let len = if self.response_tail_len > 0 {
+                            self.response_tail_len + consumed as i64
+                        } else {
+                            consumed as i64
+                        };
+                        if let Some(frame) = &self.response_frame {
+                            frame.set_len(flow, len);
+                            self.response_frame = None;
+                        }
+                        if let Some(frame) = &self.response_specific_frame {
+                            frame.set_len(flow, len);
+                            self.response_specific_frame = None;
+                        }
+                        self.response_tail_len = 0;
+                        self.response_tail_prev_cr = false;
                     }
 
-                    if let parser::TelnetMessageType::Data(d) = response {
-                        if !d.is_empty() {
-                            self.process_response_line(d);
+                    match response {
+                        parser::TelnetMessageType::Data(d) => {
+                            if !d.is_empty() {
+                                self.process_response_line(d, false);
+                            }
                         }
-                    } else if let parser::TelnetMessageType::Control(_c) = response {
-                        SCLogDebug!("response ctl {:?}", _c);
+                        parser::TelnetMessageType::TruncatedData(d, open) => {
+                            if open {
+                                self.response_tail_discard = true;
+                                self.response_tail_prev_cr = end_cr;
+                            }
+                            // the clip truncates the line even below
+                            // the record cap: the flag goes on the tx
+                            // that stores the line
+                            self.process_response_line(d, true);
+                        }
+                        parser::TelnetMessageType::TailDiscard(open) => {
+                            if !open {
+                                self.response_tail_discard = false;
+                            }
+                        }
+                        parser::TelnetMessageType::PartialData(_d) => {
+                            // line bytes before a control sequence:
+                            // the hold machinery that re-joins them
+                            // comes with the command transactions
+                        }
+                        parser::TelnetMessageType::Control(_c) => {
+                            SCLogDebug!("response ctl {:?}", _c);
+                        }
                     }
                 }
                 Err(nom8::Err::Incomplete(_)) => {
@@ -839,6 +990,17 @@ pub unsafe extern "C" fn SCRegisterTelnetParser() {
                 SCLogError!("Invalid value for telnet.max-tx");
             }
         }
+        if let Some(val) = conf_get("app-layer.protocols.telnet.max-line-length") {
+            if let Ok(v) = val.parse::<usize>() {
+                if v > 0 {
+                    TELNET_MAX_LINE_LEN = v;
+                } else {
+                    SCLogError!("Invalid value for telnet.max-line-length, using the default");
+                }
+            } else {
+                SCLogError!("Invalid value for telnet.max-line-length, using the default");
+            }
+        }
         SCLogDebug!("Rust telnet parser registered.");
     } else {
         SCLogDebug!("Protocol detector and parser disabled for TELNET.");
@@ -857,13 +1019,27 @@ mod tests {
     /// the client answers before the line end arrives; the prompt is
     /// re-presented with the server's echo.
     fn realistic_login(s: &mut TelnetState) {
-        s.process_response_line(b"login: ");
-        s.process_request_line(b"root");
-        s.process_response_line(b"login: root");
-        s.process_response_line(b"Password: ");
-        s.process_request_line(b"secret");
-        s.process_response_line(b"Password: \r");
-        s.process_response_line(b"Last login: Mon Nov 17 10:00:00 2026");
+        s.process_response_line(b"login: ", false);
+
+        s.process_request_line(b"root", false);
+
+        s.process_response_line(b"login: root", false);
+
+        s.process_response_line(b"Password: ", false);
+
+        s.process_request_line(b"secret", false);
+
+        s.process_response_line(b"Password: \r", false);
+
+        s.process_response_line(b"Last login: Mon Nov 17 10:00:00 2026", false);
+    }
+
+    #[test]
+    fn test_decode_ctl_escapes() {
+        // a doubled IAC in line data is the byte 255 (RFC 854)
+        assert_eq!(decode_ctl_escapes(b"AB\xff\xffCD"), b"AB\xffCD");
+        assert_eq!(decode_ctl_escapes(b"plain"), b"plain");
+        assert_eq!(decode_ctl_escapes(b"\xff\xff\xff\xff"), b"\xff\xff");
     }
 
     #[test]
@@ -886,8 +1062,10 @@ mod tests {
         let mut s = TelnetState::new();
         realistic_login(&mut s);
         // shell traffic after the login: no new tx, the result stands
-        s.process_request_line(b"cat /etc/shadow");
-        s.process_response_line(b"cat: /etc/shadow: Permission denied");
+        s.process_request_line(b"cat /etc/shadow", false);
+
+        s.process_response_line(b"cat: /etc/shadow: Permission denied", false);
+
         assert_eq!(s.tx_id, 1);
         assert_eq!(last_tx(&s).result, TelnetAuth::Success);
     }
@@ -895,11 +1073,16 @@ mod tests {
     #[test]
     fn test_login_fail() {
         let mut s = TelnetState::new();
-        s.process_response_line(b"login: ");
-        s.process_request_line(b"root");
-        s.process_response_line(b"Password: ");
-        s.process_request_line(b"wrong");
-        s.process_response_line(b"Login incorrect");
+        s.process_response_line(b"login: ", false);
+
+        s.process_request_line(b"root", false);
+
+        s.process_response_line(b"Password: ", false);
+
+        s.process_request_line(b"wrong", false);
+
+        s.process_response_line(b"Login incorrect", false);
+
         let tx = last_tx(&s);
         assert!(tx.complete);
         assert_eq!(tx.result, TelnetAuth::Failure);
@@ -907,7 +1090,8 @@ mod tests {
         assert_eq!(s.last_auth, Some(TelnetAuth::Failure));
 
         // the server re-prompts: a new exchange starts
-        s.process_response_line(b"login: ");
+        s.process_response_line(b"login: ", false);
+
         assert_eq!(s.tx_id, 2);
         assert_eq!(last_tx(&s).state, TelnetProtocolState::LoginPrompt);
         assert!(!last_tx(&s).complete);
@@ -916,9 +1100,12 @@ mod tests {
     #[test]
     fn test_login_fail_without_password() {
         let mut s = TelnetState::new();
-        s.process_response_line(b"login: ");
-        s.process_request_line(b"root");
-        s.process_response_line(b"Login incorrect");
+        s.process_response_line(b"login: ", false);
+
+        s.process_request_line(b"root", false);
+
+        s.process_response_line(b"Login incorrect", false);
+
         let tx = last_tx(&s);
         assert!(tx.complete);
         assert_eq!(tx.result, TelnetAuth::Failure);
@@ -928,18 +1115,22 @@ mod tests {
     fn test_client_before_prompt() {
         // no recognizable prompt: the tx starts on the client data
         let mut s = TelnetState::new();
-        s.process_request_line(b"root");
+        s.process_request_line(b"root", false);
+
         assert_eq!(s.tx_id, 1);
         let tx = last_tx(&s);
         assert_eq!(tx.state, TelnetProtocolState::LoginSent);
         assert_eq!(tx.progress_ts, TELNET_PROGRESS_LOGIN);
         assert_eq!(tx.login.as_deref(), Some("root"));
 
-        s.process_response_line(b"Password: ");
+        s.process_response_line(b"Password: ", false);
+
         assert_eq!(last_tx(&s).state, TelnetProtocolState::PasswordPrompt);
-        s.process_request_line(b"secret");
+        s.process_request_line(b"secret", false);
+
         assert_eq!(last_tx(&s).state, TelnetProtocolState::PasswordSent);
-        s.process_response_line(b"Last login: Mon Jan 1 00:00:00 UTC 2024");
+        s.process_response_line(b"Last login: Mon Jan 1 00:00:00 UTC 2024", false);
+
         assert!(last_tx(&s).complete);
         assert_eq!(last_tx(&s).result, TelnetAuth::Success);
     }
@@ -950,18 +1141,22 @@ mod tests {
         realistic_login(&mut s);
 
         // shell traffic: no new tx
-        s.process_request_line(b"ls -la");
-        s.process_response_line(b"total 0");
+        s.process_request_line(b"ls -la", false);
+
+        s.process_response_line(b"total 0", false);
+
         assert_eq!(s.tx_id, 1);
 
         // re-login prompt
-        s.process_response_line(b"login: ");
+        s.process_response_line(b"login: ", false);
+
         assert_eq!(s.tx_id, 2);
         let tx = last_tx(&s);
         assert_eq!(tx.state, TelnetProtocolState::LoginPrompt);
         assert!(!tx.complete);
 
-        s.process_request_line(b"bob");
+        s.process_request_line(b"bob", false);
+
         assert_eq!(last_tx(&s).login.as_deref(), Some("bob"));
     }
 
@@ -978,7 +1173,8 @@ mod tests {
         }
         s.tx_id = unsafe { TELNET_MAX_TX } as u64;
         s.last_auth = Some(TelnetAuth::Success);
-        s.process_response_line(b"login: ");
+        s.process_response_line(b"login: ", false);
+
         assert_eq!(s.tx_id, unsafe { TELNET_MAX_TX } as u64);
         assert_eq!(s.transactions.len(), unsafe { TELNET_MAX_TX });
         assert!(s.transactions.iter().all(|tx| tx.complete));
@@ -989,8 +1185,10 @@ mod tests {
     #[test]
     fn test_eof_finalizes_open_tx() {
         let mut s = TelnetState::new();
-        s.process_response_line(b"login: ");
-        s.process_request_line(b"root");
+        s.process_response_line(b"login: ", false);
+
+        s.process_request_line(b"root", false);
+
         // flow ends mid-login
         s.finalize();
         let tx = last_tx(&s);
@@ -1010,5 +1208,28 @@ mod tests {
         assert!(!is_auth_fail(b"Welcome to the system"));
         assert!(is_auth_success(b"Last login: Mon Jan 1 00:00:00 UTC 2024"));
         assert!(!is_auth_success(b"Password: "));
+    }
+
+    #[test]
+    fn test_clipped_flag_follows_the_stored_line() {
+        // a clipped first line without a prompt starts the exchange:
+        // the line is stored, the flag goes with it
+        let big = vec![b'A'; 5000];
+        let mut s = TelnetState::new();
+        s.process_request_line(&big, true);
+        assert!(last_tx(&s).truncated);
+
+        // a clipped response line stored in the exchange is flagged
+        let big = vec![b'B'; 5000];
+        let mut s = TelnetState::new();
+        s.process_request_line(b"root", false);
+        s.process_response_line(&big, true);
+        assert!(last_tx(&s).truncated);
+
+        // a complete line sets no flag
+        let mut s = TelnetState::new();
+        s.process_response_line(b"login: ", false);
+        s.process_request_line(b"root", false);
+        assert!(!last_tx(&s).truncated);
     }
 }

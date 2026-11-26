@@ -950,6 +950,10 @@ app-layer:
       enabled: yes
       # Maximum number of live telnet transactions per flow
       # max-tx: 32
+      # Max line length. A longer line is clipped to this length,
+      # flagged with "truncated": true, and the rest of the line is
+      # dropped up to the next line end
+      # max-line-length: 4096
     rfb:
       enabled: yes
       detection-ports:

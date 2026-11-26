@@ -361,6 +361,127 @@ static int TelnetParserTest07(void)
     PASS;
 }
 
+/** \test RFC 854 line ends: a login exchange whose data lines end
+ *  with CR NUL (not CR LF) completes the same way. The CR NUL bytes
+ *  can't be in a C string, so the lines are explicit arrays. */
+static int TelnetParserTest08(void)
+{
+    Flow f;
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    const uint8_t line_root[] = { 'r', 'o', 'o', 't', '\r', '\0' };
+    const uint8_t line_secret[] = { 's', 'e', 'c', 'r', 'e', 't', '\r', '\0' };
+    TelnetParserTestUtilInit(&f, &ssn);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"login: ", strlen("login: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)line_root, sizeof(line_root)));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Password: ", strlen("Password: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)line_secret, sizeof(line_secret)));
+    /* the C string terminator doubles as the telnet NUL */
+    uint8_t line_last[64];
+    const char *last = "Last login: Mon Nov 17 10:00:00 2026\r";
+    memcpy(line_last, last, strlen(last) + 1);
+    FAIL_IF(AppLayerParserParse(
+            NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT, line_last, strlen(last) + 1));
+
+    void *state = f.alstate;
+    FAIL_IF_NULL(state);
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 0);
+    FAIL_IF_NULL(tx);
+    FAIL_IF(SCTelnetTxGetAuthResult(tx) != TELNET_AUTH_SUCCESS);
+
+    TelnetParserTestUtilCleanup(&f, alp_tctx);
+    PASS;
+}
+
+/** \test max-line-length: a data line over the limit is clipped, the
+ *  tail is discarded up to the next line end, and the exchange still
+ *  completes. */
+static int TelnetParserTest09(void)
+{
+    Flow f;
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    uint8_t big[5000];
+    memset(big, 'A', sizeof(big));
+    TelnetParserTestUtilInit(&f, &ssn);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"login: ", strlen("login: ")));
+    /* 5000 bytes without a line end: clipped at the limit, the tail
+       (including the line end of the next line) is discarded */
+    FAIL_IF(AppLayerParserParse(
+            NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER, big, sizeof(big)));
+    FAIL_IF(AppLayerParserParse(
+            NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER, (uint8_t *)"\r\n", 2));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Password: ", strlen("Password: ")));
+    /* parsing resumed after the tail: this line completes the exchange */
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"secret\r\n", strlen("secret\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Last login: Mon Nov 17 10:00:00 2026\r\n",
+            strlen("Last login: Mon Nov 17 10:00:00 2026\r\n")));
+
+    void *state = f.alstate;
+    FAIL_IF_NULL(state);
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 0);
+    FAIL_IF_NULL(tx);
+    FAIL_IF(SCTelnetTxGetAuthResult(tx) != TELNET_AUTH_SUCCESS);
+
+    TelnetParserTestUtilCleanup(&f, alp_tctx);
+    PASS;
+}
+
+/** \test CR NUL terminator landing right after a full-length line at
+ *  the max-line-length cap: the line ends at the limit, untruncated,
+ *  and the exchange completes. */
+static int TelnetParserTest10(void)
+{
+    Flow f;
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    uint8_t line[4098];
+    memset(line, 'A', 4096);
+    line[4096] = '\r';
+    line[4097] = '\x00';
+    TelnetParserTestUtilInit(&f, &ssn);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"login: ", strlen("login: ")));
+    /* a CR NUL terminator right past the limit: the full line ends
+     * at the cap, it is not a clipped one */
+    FAIL_IF(AppLayerParserParse(
+            NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER, line, sizeof(line)));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Password: ", strlen("Password: ")));
+    /* the password line is not swallowed by the tail */
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"secret\r\n", strlen("secret\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Last login: Mon Nov 17 10:00:00 2026\r\n",
+            strlen("Last login: Mon Nov 17 10:00:00 2026\r\n")));
+
+    void *state = f.alstate;
+    FAIL_IF_NULL(state);
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 0);
+    FAIL_IF_NULL(tx);
+    FAIL_IF(SCTelnetTxGetAuthResult(tx) != TELNET_AUTH_SUCCESS);
+
+    TelnetParserTestUtilCleanup(&f, alp_tctx);
+    PASS;
+}
+
 void TelnetParserRegisterTests(void)
 {
     UtRegisterTest("TelnetParserTest01 - realistic login success", TelnetParserTest01);
@@ -370,6 +491,9 @@ void TelnetParserRegisterTests(void)
     UtRegisterTest("TelnetParserTest05 - abandoned login at flow end", TelnetParserTest05);
     UtRegisterTest("TelnetParserTest06 - auth result line delivered with EOF", TelnetParserTest06);
     UtRegisterTest("TelnetParserTest07 - max-tx overflow event", TelnetParserTest07);
+    UtRegisterTest("TelnetParserTest08 - CR NUL line ends", TelnetParserTest08);
+    UtRegisterTest("TelnetParserTest09 - max-line-length tail discard", TelnetParserTest09);
+    UtRegisterTest("TelnetParserTest10 - CR NUL terminator at the cap", TelnetParserTest10);
 }
 
 #endif /* UNITTESTS */
