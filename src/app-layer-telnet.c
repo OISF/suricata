@@ -105,10 +105,14 @@ static int TelnetParserTest01(void)
     FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
             (uint8_t *)"Last login: Mon Nov 17 10:00:00 2026\r\n",
             strlen("Last login: Mon Nov 17 10:00:00 2026\r\n")));
+    /* the exchange stays open for the post-login banner lines; the
+     * first command line completes it */
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"ls\r\n", strlen("ls\r\n")));
 
     void *state = f.alstate;
     FAIL_IF_NULL(state);
-    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 2);
 
     void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 0);
     FAIL_IF_NULL(tx);
@@ -146,6 +150,7 @@ static int TelnetParserTest02(void)
     FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
             (uint8_t *)"Last login: Mon Nov 17 10:00:00 2026\r\n",
             strlen("Last login: Mon Nov 17 10:00:00 2026\r\n")));
+    /* post-auth shell: one tx per command line */
     FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
             (uint8_t *)"cat /etc/shadow\r\n", strlen("cat /etc/shadow\r\n")));
     FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
@@ -154,11 +159,16 @@ static int TelnetParserTest02(void)
 
     void *state = f.alstate;
     FAIL_IF_NULL(state);
-    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 2);
 
     void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 0);
     FAIL_IF_NULL(tx);
     FAIL_IF(SCTelnetTxGetAuthResult(tx) != TELNET_AUTH_SUCCESS);
+    FAIL_IF(SCTelnetTxIsCommand(tx) != 0);
+
+    void *tx2 = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 1);
+    FAIL_IF_NULL(tx2);
+    FAIL_IF(SCTelnetTxIsCommand(tx2) != 1);
 
     TelnetParserTestUtilCleanup(&f, alp_tctx);
     PASS;
@@ -441,26 +451,27 @@ static int TelnetParserTest09(void)
     PASS;
 }
 
-/** \test CR NUL terminator landing right after a full-length line at
- *  the max-line-length cap: the line ends at the limit, untruncated,
- *  and the exchange completes. */
+/** \test max-line-length with a CR NUL line end split across the clip:
+ *  the clip consumes the trailing CR and remembers it, the NUL alone
+ *  ends the tail, and the exchange completes. */
 static int TelnetParserTest10(void)
 {
     Flow f;
     TcpSession ssn;
     AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
-    uint8_t line[4098];
-    memset(line, 'A', 4096);
-    line[4096] = '\r';
-    line[4097] = '\x00';
+    uint8_t line[4096];
+    memset(line, 'A', 4095);
+    line[4095] = '\r';
+    const uint8_t nul[1] = { 0 };
     TelnetParserTestUtilInit(&f, &ssn);
 
     FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
             (uint8_t *)"login: ", strlen("login: ")));
-    /* a CR NUL terminator right past the limit: the full line ends
-     * at the cap, it is not a clipped one */
+    /* the clip ends on a bare CR: consumed and remembered, the
+     * NUL arrives alone and ends the tail */
     FAIL_IF(AppLayerParserParse(
             NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER, line, sizeof(line)));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER, nul, 1));
     FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
             (uint8_t *)"Password: ", strlen("Password: ")));
     /* the password line is not swallowed by the tail */
@@ -482,6 +493,80 @@ static int TelnetParserTest10(void)
     PASS;
 }
 
+static int TelnetParserTest11(void)
+{
+    Flow f;
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    TelnetParserTestUtilInit(&f, &ssn);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"login: ", strlen("login: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"root\r\n", strlen("root\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Password: ", strlen("Password: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"secret\r\n", strlen("secret\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Last login: Mon Nov 17 10:00:00 2026\r\n",
+            strlen("Last login: Mon Nov 17 10:00:00 2026\r\n")));
+
+    /* post-auth shell: one tx per command line */
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"id\r\n", strlen("id\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"uid=0(root) gid=0(root)\r\n", strlen("uid=0(root) gid=0(root)\r\n")));
+    /* ECHO off: the next client line is a password */
+    uint8_t will_echo[3] = { 255, 251, 1 };
+    uint8_t wont_echo[3] = { 255, 252, 1 };
+    FAIL_IF(AppLayerParserParse(
+            NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT, will_echo, sizeof(will_echo)));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"secret\r\n", strlen("secret\r\n")));
+    FAIL_IF(AppLayerParserParse(
+            NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT, wont_echo, sizeof(wont_echo)));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"done\r\n", strlen("done\r\n")));
+    /* the next command line finalises the previous command tx */
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"ls\r\n", strlen("ls\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"a b c\r\n", strlen("a b c\r\n")));
+
+    void *state = f.alstate;
+    FAIL_IF_NULL(state);
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 4);
+
+    void *tx1 = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 0);
+    FAIL_IF_NULL(tx1);
+    FAIL_IF(SCTelnetTxGetAuthResult(tx1) != TELNET_AUTH_SUCCESS);
+    FAIL_IF(SCTelnetTxIsCommand(tx1) != 0);
+
+    void *tx2 = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 1);
+    FAIL_IF_NULL(tx2);
+    FAIL_IF(SCTelnetTxIsCommand(tx2) != 1);
+    /* the span runs to the next command line: it includes the
+     * WILL ECHO negotiation bytes */
+    FAIL_IF(SCTelnetTxGetResponseLen(tx2) != 28);
+
+    /* the ECHO-redacted password command */
+    void *tx3 = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 2);
+    FAIL_IF_NULL(tx3);
+    FAIL_IF(SCTelnetTxIsCommand(tx3) != 1);
+    /* the response span includes the WONT ECHO ctl bytes */
+    FAIL_IF(SCTelnetTxGetResponseLen(tx3) != 9);
+
+    /* still open: no command line has closed it */
+    void *tx4 = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 3);
+    FAIL_IF_NULL(tx4);
+    FAIL_IF(SCTelnetTxIsCommand(tx4) != 1);
+    FAIL_IF(SCTelnetTxGetResponseLen(tx4) != 7);
+
+    TelnetParserTestUtilCleanup(&f, alp_tctx);
+    PASS;
+}
+
 void TelnetParserRegisterTests(void)
 {
     UtRegisterTest("TelnetParserTest01 - realistic login success", TelnetParserTest01);
@@ -493,7 +578,8 @@ void TelnetParserRegisterTests(void)
     UtRegisterTest("TelnetParserTest07 - max-tx overflow event", TelnetParserTest07);
     UtRegisterTest("TelnetParserTest08 - CR NUL line ends", TelnetParserTest08);
     UtRegisterTest("TelnetParserTest09 - max-line-length tail discard", TelnetParserTest09);
-    UtRegisterTest("TelnetParserTest10 - CR NUL terminator at the cap", TelnetParserTest10);
+    UtRegisterTest("TelnetParserTest10 - max-line-length split CR NUL clip", TelnetParserTest10);
+    UtRegisterTest("TelnetParserTest11 - post-auth command transactions", TelnetParserTest11);
 }
 
 #endif /* UNITTESTS */
