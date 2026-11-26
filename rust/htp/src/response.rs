@@ -514,6 +514,8 @@ impl ConnectionParser {
         }
         // Hack condition to check that we do not assume "no body"
         let mut multipart_byteranges = false;
+        // Response body framing is ambiguous; logged once the borrows below are done.
+        let mut response_smuggling = false;
         if self.response_state != State::Finalize {
             // We have a response body
             let response_tx = self.response_mut().unwrap();
@@ -577,7 +579,8 @@ impl ConnectionParser {
                 // We are still going to check for the presence of C-L
                 if cl_opt.is_some() {
                     // This is a violation of the RFC
-                    response_tx.flags.set(HtpFlags::REQUEST_SMUGGLING)
+                    response_tx.flags.set(HtpFlags::RESPONSE_SMUGGLING);
+                    response_smuggling = true;
                 }
                 response_tx.response_progress = HtpResponseProgress::BODY;
                 self.response_state = State::BodyChunkedLength
@@ -585,9 +588,10 @@ impl ConnectionParser {
                 //   value in bytes represents the length of the message-body.
                 // We know the exact length
                 response_tx.response_transfer_coding = HtpTransferCoding::Identity;
-                // Check for multiple C-L headers
-                if cl.flags.is_set(HtpFlags::FIELD_REPEATED) {
-                    response_tx.flags.set(HtpFlags::REQUEST_SMUGGLING)
+                // Check for multiple C-L headers with values that disagree
+                if cl.flags.is_set(HtpFlags::FIELD_CL_CONFLICT) {
+                    response_tx.flags.set(HtpFlags::RESPONSE_SMUGGLING);
+                    response_smuggling = true;
                 }
                 // Get body length
                 let response_content_length =
@@ -634,6 +638,13 @@ impl ConnectionParser {
                 self.response_state = State::BodyIdentityStreamClose;
                 self.response_body_data_left = None
             }
+        }
+        if response_smuggling {
+            htp_warn!(
+                self.logger,
+                HtpLogCode::RESPONSE_SMUGGLING,
+                "Ambiguous response body framing"
+            );
         }
         // NOTE We do not need to check for short-style HTTP/0.9 requests here because
         //      that is done earlier, before response line parsing begins
@@ -915,6 +926,7 @@ impl ConnectionParser {
                 let existing_cl = parse_content_length(&h_existing.value, None);
                 let new_cl = parse_content_length(&(header.value), None);
                 if existing_cl.is_none() || new_cl.is_none() || existing_cl != new_cl {
+                    h_existing.flags.set(HeaderFlags::FIELD_CL_CONFLICT);
                     // Ambiguous response C-L value.
                     htp_warn!(
                         self.logger,

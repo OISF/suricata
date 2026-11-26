@@ -75,6 +75,9 @@ impl HtpFlags {
     pub const FIELD_FOLDED: u64 = 0x0000_0000_0010;
     /// Field has been seen more than once.
     pub const FIELD_REPEATED: u64 = 0x0000_0000_0020;
+    /// Repeated C-L whose values disagree or do not parse. A repeat of the same
+    /// value is not ambiguous: RFC 9110 8.6 lets a recipient collapse it.
+    pub const FIELD_CL_CONFLICT: u64 = 0x0000_0010_0000_0000;
     // Field is too long.
     //pub const FIELD_LONG: u64 = 0x0000_0000_0040;
     // Field contains raw null byte.
@@ -147,6 +150,9 @@ impl HtpFlags {
     pub const FIELD_REQ_CHUNK_EXTENSION: u64 = 0x0100_0000_0000;
     /// Response chunk extension, log only once.
     pub const FIELD_RESP_CHUNK_EXTENSION: u64 = 0x0200_0000_0000;
+    /// Response body framing is ambiguous. Kept apart from REQUEST_SMUGGLING
+    /// because both directions share these flags.
+    pub const RESPONSE_SMUGGLING: u64 = 0x0010_0000_0000_0000;
 }
 
 #[allow(clippy::upper_case_acronyms)]

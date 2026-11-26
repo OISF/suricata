@@ -168,6 +168,12 @@ pub enum HtpLogCode {
     COMPRESSION_BOMB_DOUBLE_LZMA,
     /// Invalid content-encoding detected.
     INVALID_CONTENT_ENCODING,
+    /// Request body framing is ambiguous, so front end and back end may
+    /// disagree on where the request ends.
+    REQUEST_SMUGGLING,
+    /// Response body framing is ambiguous, so client and server may disagree
+    /// on where the response ends.
+    RESPONSE_SMUGGLING,
     /// Error retrieving a log message's code
     ERROR,
 }

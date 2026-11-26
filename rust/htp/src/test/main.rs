@@ -892,6 +892,16 @@ fn InvalidRequest2() {
 
     assert!(tx.flags.is_set(HtpFlags::REQUEST_SMUGGLING));
 
+    let logs = t.connp.conn.get_logs();
+    assert_eq!(
+        logs.first().unwrap().msg.code,
+        HtpLogCode::REQUEST_SMUGGLING
+    );
+    assert_eq!(
+        logs.first().unwrap().msg.msg,
+        "Both T-E and C-L present in request"
+    );
+
     assert!(tx.request_hostname.is_some());
 }
 
@@ -1559,7 +1569,11 @@ fn ResponseContainsTeAndCl() {
     assert_eq!(HtpRequestProgress::COMPLETE, tx.request_progress);
     assert_eq!(HtpResponseProgress::COMPLETE, tx.response_progress);
 
-    assert!(tx.flags.is_set(HtpFlags::REQUEST_SMUGGLING));
+    assert!(tx.flags.is_set(HtpFlags::RESPONSE_SMUGGLING));
+    let logs = t.connp.conn.get_logs();
+    assert!(logs
+        .iter()
+        .any(|l| l.msg.code == HtpLogCode::RESPONSE_SMUGGLING));
 }
 
 #[test]
@@ -1575,7 +1589,14 @@ fn ResponseMultipleCl() {
     assert_eq!(HtpRequestProgress::COMPLETE, tx.request_progress);
     assert_eq!(HtpResponseProgress::COMPLETE, tx.response_progress);
 
-    assert!(tx.flags.is_set(HtpFlags::REQUEST_SMUGGLING));
+    // The same value twice is not ambiguous, RFC 9110 8.6 lets a recipient
+    // collapse the copies.
+    assert!(!tx.flags.is_set(HtpFlags::RESPONSE_SMUGGLING));
+
+    let logs = t.connp.conn.get_logs();
+    assert!(!logs
+        .iter()
+        .any(|l| l.msg.code == HtpLogCode::RESPONSE_SMUGGLING));
 
     assert_response_header_eq!(tx, "Content-Length", "12");
     assert_response_header_flag_contains!(tx, "Content-Length", HtpFlags::FIELD_REPEATED);
@@ -1593,18 +1614,22 @@ fn ResponseMultipleClMismatch() {
     assert_eq!(HtpRequestProgress::COMPLETE, tx.request_progress);
     assert_eq!(HtpResponseProgress::COMPLETE, tx.response_progress);
 
-    assert!(tx.flags.is_set(HtpFlags::REQUEST_SMUGGLING));
-
+    assert!(tx.flags.is_set(HtpFlags::RESPONSE_SMUGGLING));
     assert_response_header_eq!(tx, "Content-Length", "12");
     assert_response_header_flag_contains!(tx, "Content-Length", HtpFlags::FIELD_REPEATED);
+    assert_response_header_flag_contains!(tx, "Content-Length", HtpFlags::FIELD_CL_CONFLICT);
 
     let logs = t.connp.conn.get_logs();
-    assert_eq!(2, logs.len());
+    assert_eq!(3, logs.len());
     assert_eq!(
         logs.first().unwrap().msg.msg,
         "Ambiguous response C-L value"
     );
     assert_eq!(logs.get(1).unwrap().msg.msg, "Repetition for header");
+    assert_eq!(
+        logs.get(2).unwrap().msg.code,
+        HtpLogCode::RESPONSE_SMUGGLING
+    );
 }
 
 #[test]
@@ -1620,6 +1645,61 @@ fn ResponseInvalidCl() {
     assert_eq!(HtpResponseProgress::COMPLETE, tx.response_progress);
 
     assert!(!tx.flags.is_set(HtpFlags::REQUEST_SMUGGLING));
+    assert!(!tx.flags.is_set(HtpFlags::RESPONSE_SMUGGLING));
+}
+
+/// A folded C-L cannot be read the same by two peers.
+#[test]
+fn RequestFoldedCl() {
+    let mut t = Test::new(TestConfig());
+    assert!(t.run_file("111-request-folded-cl.t").is_ok());
+
+    assert_eq!(1, t.connp.tx_size());
+
+    let tx = t.connp.tx(0).unwrap();
+
+    assert!(tx.flags.is_set(HtpFlags::REQUEST_SMUGGLING));
+
+    let logs = t.connp.conn.get_logs();
+    assert!(logs
+        .iter()
+        .any(|l| l.msg.code == HtpLogCode::REQUEST_SMUGGLING));
+}
+
+/** A repeated C-L with the same value is not ambiguous framing. */
+#[test]
+fn RequestMultipleCl() {
+    let mut t = Test::new(TestConfig());
+    assert!(t.run_file("112-request-multiple-cl.t").is_ok());
+
+    assert_eq!(1, t.connp.tx_size());
+
+    let tx = t.connp.tx(0).unwrap();
+
+    assert!(!tx.flags.is_set(HtpFlags::REQUEST_SMUGGLING));
+
+    let logs = t.connp.conn.get_logs();
+    assert!(!logs
+        .iter()
+        .any(|l| l.msg.code == HtpLogCode::REQUEST_SMUGGLING));
+}
+
+/** A repeated C-L whose values differ is CL.CL smuggling. */
+#[test]
+fn RequestMultipleClMismatch() {
+    let mut t = Test::new(TestConfig());
+    assert!(t.run_file("113-request-multiple-cl-mismatch.t").is_ok());
+
+    assert_eq!(1, t.connp.tx_size());
+
+    let tx = t.connp.tx(0).unwrap();
+
+    assert!(tx.flags.is_set(HtpFlags::REQUEST_SMUGGLING));
+
+    let logs = t.connp.conn.get_logs();
+    assert!(logs
+        .iter()
+        .any(|l| l.msg.code == HtpLogCode::REQUEST_SMUGGLING));
 }
 
 #[test]
