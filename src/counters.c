@@ -161,10 +161,10 @@ static void StatsPublicThreadContextCleanup(StatsPublicThreadContext *t)
 }
 
 /**
- * \brief Adds a value of type uint64_t to the local counter.
+ * \brief Adds a value of type int64_t to the local counter.
  *
+ * \param stats per thread counter structure
  * \param id  ID of the counter as set by the API
- * \param pca Counter array that holds the local counter for this TM
  * \param x   Value to add to this local counter
  */
 void StatsCounterAddI64(StatsThreadContext *stats, StatsCounterId id, int64_t x)
@@ -183,8 +183,8 @@ void StatsCounterAddI64(StatsThreadContext *stats, StatsCounterId id, int64_t x)
 /**
  * \brief Increments the local counter
  *
+ * \param stats per thread counter structure
  * \param id  Index of the counter in the counter array
- * \param pca Counter array that holds the local counters for this TM
  */
 void StatsCounterIncr(StatsThreadContext *stats, StatsCounterId id)
 {
@@ -523,10 +523,10 @@ void StatsSyncCountersIfSignalled(StatsThreadContext *stats)
 }
 
 /**
- * \brief Wake up thread.  This thread wakes up every TTS(time to sleep) seconds
- *        and sets the flag for every ThreadVars' StatsPublicThreadContext
+ * \brief Wake up thread.  This thread wakes up every STATS_WUT_TTS seconds
+ *        and sets the sync flag for every packet and management thread
  *
- * \param arg is NULL always
+ * \param arg thread vars of this thread
  *
  * \retval NULL This is the value that is always returned
  */
@@ -648,7 +648,7 @@ static uint16_t GetIdByName(const StatsPublicThreadContext *pctx, const char *na
  * \brief Registers a counter.
  *
  * \param name    Name of the counter, to be registered
- * \param pctx     StatsPublicThreadContext for this tm-tv instance
+ * \param pctx    StatsPublicThreadContext of the thread registering
  * \param type_q   Qualifier describing the type of counter to be registered
  *
  * \retval the counter id for the newly registered counter, or the already
@@ -1193,7 +1193,7 @@ void StatsSpawnThreads(void)
  * \brief Registers a normal, unqualified counter
  *
  * \param name Name of the counter, to be registered
- * \param tv    Pointer to the ThreadVars instance for which the counter would
+ * \param stats per thread counter structure for which the counter would
  *              be registered
  *
  * \retval id Counter id for the newly registered counter, or the already
@@ -1212,7 +1212,7 @@ StatsCounterId StatsRegisterCounter(const char *name, StatsThreadContext *stats)
  *        assigned to it.
  *
  * \param name Name of the counter, to be registered
- * \param tv    Pointer to the ThreadVars instance for which the counter would
+ * \param stats per thread counter structure for which the counter would
  *              be registered
  *
  * \retval id Counter id for the newly registered counter, or the already
@@ -1231,7 +1231,7 @@ StatsCounterAvgId StatsRegisterAvgCounter(const char *name, StatsThreadContext *
  *        assigned to it.
  *
  * \param name Name of the counter, to be registered
- * \param tv    Pointer to the ThreadVars instance for which the counter would
+ * \param stats per thread counter structure for which the counter would
  *              be registered
  *
  * \retval the counter id for the newly registered counter, or the already
@@ -1432,13 +1432,13 @@ static void StatsThreadStoreUnlink(StatsPublicThreadContext *pctx)
 }
 
 /** \internal
- *  \brief Adds a TM to the clubbed TM table.  Multiple instances of the same TM
- *         are stacked together in a PCTMI container.
+ *  \brief Add a thread store for pctx to the collection list, assigning the
+ *         per thread stats table row for it.
  *
  *  Caller must hold stats_ctx->sts_lock.
  *
- *  \param tm_name Name of the tm to be added to the table
- *  \param pctx    StatsPublicThreadContext associated with the TM tm_name
+ *  \param thread_name Name of the thread, used in the output
+ *  \param pctx    StatsPublicThreadContext of the thread to register
  *
  *  \retval 1 on success, 0 on failure
  */
@@ -1516,13 +1516,14 @@ static int StatsThreadRegister(const char *thread_name, StatsPublicThreadContext
 }
 
 /** \internal
- *  \brief Returns a counter array for all counters registered for this tm
- *         instance
+ *  \brief Allocate the local counter array for the counters registered on
+ *         this thread
  *
- *  \param pctx Pointer to the tv's StatsPublicThreadContext
+ *  \param pctx Pointer to the thread's StatsPublicThreadContext
+ *  \param private Pointer to the private store to fill in
  *
- *  \retval pca Pointer to a counter-array for all counter of this tm instance
- *              on success; NULL on failure
+ *  \retval  0 on success
+ *  \retval -1 on error
  */
 static int StatsGetAllCountersArray(
         StatsPublicThreadContext *pctx, StatsPrivateThreadContext *private)
@@ -1567,10 +1568,10 @@ void StatsThreadInit(StatsThreadContext *stats)
 }
 
 /**
- * \brief the private stats store with the public stats store
+ * \brief publish this thread's local counters in the public stats store
  *
  * \param pca      Pointer to the StatsPrivateThreadContext
- * \param pctx     Pointer the tv's StatsPublicThreadContext
+ * \param pctx     Pointer the thread's StatsPublicThreadContext
  *
  * \retval  1 on success
  * \retval -1 on error
@@ -1598,11 +1599,10 @@ static int StatsUpdateCounterArray(StatsPrivateThreadContext *pca, StatsPublicTh
 /**
  * \brief Get the value of the local copy of the counter that hold this id.
  *
- * \param tv threadvars
+ * \param stats per thread counter structure
  * \param id The counter id.
  *
- * \retval  0 on success.
- * \retval -1 on error.
+ * \retval the current value of this thread's counter
  */
 int64_t StatsCounterGetLocalValue(StatsThreadContext *stats, StatsCounterId id)
 {
