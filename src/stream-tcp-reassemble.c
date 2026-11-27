@@ -2441,15 +2441,24 @@ static int StreamReassembleRawDo(const TcpSession *ssn, const TcpStream *stream,
             }
 
             SCLogDebug("re %" PRIu64 ", raw_progress %" PRIu64, re, progress);
-            SCLogDebug("raw_progress + mydata_len %" PRIu64 ", re %" PRIu64, progress + mydata_len,
-                    re);
+            SCLogDebug("mydata_offset + mydata_len %" PRIu64 ", re %" PRIu64,
+                    mydata_offset + mydata_len, re);
 
-            /* see if the buffer contains unack'd data as well */
-            if (progress + mydata_len > re) {
+            /* beyond the ack'd right edge: the uncaptured part can't fill
+             * anymore, so skip to re instead of stalling (blocks ascend). */
+            if (mydata_offset >= re) {
+                SCLogDebug("block offset %" PRIu64 ">= re %" PRIu64, mydata_offset, re);
+                progress = re;
+                break;
+            }
+
+            /* see if the buffer contains unack'd data as well. the length is
+             * relative to the block's own start offset, not to progress. */
+            if (mydata_offset + mydata_len > re) {
 #ifdef DEBUG_VALIDATION
                 uint32_t check = mydata_len;
 #endif
-                mydata_len = (uint32_t)(re - progress);
+                mydata_len = (uint32_t)(re - mydata_offset);
                 DEBUG_VALIDATE_BUG_ON(check < mydata_len);
                 SCLogDebug("data len adjusted to %u to make sure only ACK'd "
                         "data is considered", mydata_len);
@@ -2469,14 +2478,16 @@ static int StreamReassembleRawDo(const TcpSession *ssn, const TcpStream *stream,
                     progress, mydata_len, progress_in + mydata_len);
 
             progress += mydata_len;
-            SCLogDebug("raw progress now %"PRIu64, progress);
+            SCLogDebug("raw progress now %" PRIu64, progress);
 
-        /* data is beyond the progress we'd like, and before last ack. Gap. */
+            /* data is beyond the progress we'd like, and before last ack. Gap. */
         } else if (mydata_offset > progress && mydata_offset < re) {
-            SCLogDebug("GAP: data is missing from %"PRIu64" (%u bytes), setting to first data we have: %"PRIu64, progress, (uint32_t)(mydata_offset - progress), mydata_offset);
+            SCLogDebug("GAP: data is missing from %" PRIu64
+                       " (%u bytes), skipping to end of block: %" PRIu64,
+                    progress, (uint32_t)(mydata_offset - progress), mydata_offset + mydata_len);
             SCLogDebug("re %" PRIu64, re);
-            progress = mydata_offset;
-            SCLogDebug("raw progress now %"PRIu64, progress);
+            progress = mydata_offset + mydata_len;
+            SCLogDebug("raw progress now %" PRIu64, progress);
 
             /* data is beyond the progress we'd like, and also beyond the last ack:
              * there is a gap and we can't expect it to get filled anymore. */
@@ -4027,6 +4038,131 @@ static int StreamTcpReassembleTest47 (void)
     PASS;
 }
 
+typedef struct {
+    uint32_t calls;
+    uint64_t offset;
+    uint32_t len;
+} StreamRawGapTestData;
+
+static int StreamRawGapTestCb(
+        void *cb_data, const uint8_t *input, const uint32_t input_len, const uint64_t offset)
+{
+    StreamRawGapTestData *d = (StreamRawGapTestData *)cb_data;
+    if (d->calls == 0) {
+        d->offset = offset;
+        d->len = input_len;
+    }
+    d->calls++;
+    return 0;
+}
+
+/**
+ *  \test   Raw inspection must not pass unack'd data to detection, and must not
+ *          stall its progress on a block that starts beyond the last ACK.
+ */
+static int StreamTcpReassembleTest50(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    ThreadVars tv;
+    TcpSession ssn;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.client, 1);
+    TcpStream *stream = &ssn.client;
+
+    /* 4 captured bytes at offset 0, then a capture gap, then a far block */
+    FAIL_IF(StreamTcpUTAddPayload(&tv, ra_ctx, &ssn, stream, 2, (uint8_t *)"ABCD", 4) < 0);
+    uint8_t far_block[3000];
+    memset(far_block, 'X', sizeof(far_block));
+    FAIL_IF(StreamTcpUTAddPayload(&tv, ra_ctx, &ssn, stream, 106, far_block, sizeof(far_block)) <
+            0);
+
+    /* the 4 captured bytes and 46 never captured bytes are ack'd: re=50 */
+    stream->last_ack = stream->base_seq + 50;
+
+    StreamRawGapTestData cb = { 0 };
+    uint64_t progress_out = 0;
+    FAIL_IF(StreamReassembleRawDo(
+                    &ssn, stream, StreamRawGapTestCb, &cb, 0, 50, &progress_out, false) != 0);
+    FAIL_IF(cb.calls != 1);
+    FAIL_IF(cb.offset != 0 || cb.len != 4);
+    FAIL_IF(progress_out != 50);
+
+    /* once the right edge moves past it the block is inspected normally */
+    stream->last_ack = stream->base_seq + 3104;
+    cb = (StreamRawGapTestData){ 0 };
+    progress_out = 0;
+    FAIL_IF(StreamReassembleRawDo(
+                    &ssn, stream, StreamRawGapTestCb, &cb, 50, 3104, &progress_out, false) != 0);
+    FAIL_IF(cb.calls != 1);
+    FAIL_IF(cb.offset != 104 || cb.len != 3000);
+    FAIL_IF(progress_out != 3104);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+typedef struct {
+    uint32_t calls;
+    uint64_t offset[4];
+    uint32_t len[4];
+} StreamRawGapTestCalls;
+
+static int StreamRawGapTestCallsCb(
+        void *cb_data, const uint8_t *input, const uint32_t input_len, const uint64_t offset)
+{
+    StreamRawGapTestCalls *d = (StreamRawGapTestCalls *)cb_data;
+    if (d->calls < 4) {
+        d->offset[d->calls] = offset;
+        d->len[d->calls] = input_len;
+    }
+    d->calls++;
+    return 0;
+}
+
+/**
+ *  \test  Raw inspection of a block that starts after a gap and straddles the
+ *         last ACK must stop at the ACK, measured from the block's own start.
+ */
+static int StreamTcpReassembleTest51(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    ThreadVars tv;
+    TcpSession ssn;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.client, 1);
+    TcpStream *stream = &ssn.client;
+
+    /* 4 captured bytes at offset 0, a gap of 100 bytes, a block at 104 */
+    FAIL_IF(StreamTcpUTAddPayload(&tv, ra_ctx, &ssn, stream, 2, (uint8_t *)"ABCD", 4) < 0);
+    uint8_t far_block[3000];
+    memset(far_block, 'X', sizeof(far_block));
+    FAIL_IF(StreamTcpUTAddPayload(&tv, ra_ctx, &ssn, stream, 106, far_block, sizeof(far_block)) <
+            0);
+
+    /* ack'd up to 1104: the first 1000 bytes of the block */
+    stream->last_ack = stream->base_seq + 1104;
+
+    StreamRawGapTestCalls cb = { 0 };
+    uint64_t progress_out = 0;
+    FAIL_IF(StreamReassembleRawDo(&ssn, stream, StreamRawGapTestCallsCb, &cb, 0, 1104,
+                    &progress_out, false) != 0);
+    FAIL_IF(cb.calls != 2);
+    FAIL_IF(cb.offset[0] != 0 || cb.len[0] != 4);
+    FAIL_IF(cb.offset[1] != 104);
+    FAIL_IF(cb.len[1] != 1000);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
 /** \test 3 in order segments in inline reassembly */
 static void *StreamTcpReassembleUTFailCalloc(size_t n, size_t size)
 {
@@ -4710,6 +4846,10 @@ void StreamTcpReassembleRegisterTests(void)
     UtRegisterTest(
             "StreamTcpReassembleTest48 -- insert ENOMEM marks lossy", StreamTcpReassembleTest48);
     UtRegisterTest("StreamTcpReassembleTest49 -- cap clamps 0 and >cap", StreamTcpReassembleTest49);
+    UtRegisterTest("StreamTcpReassembleTest50 -- raw reassembly gap beyond last ACK",
+            StreamTcpReassembleTest50);
+    UtRegisterTest("StreamTcpReassembleTest51 -- raw reassembly block straddling last ACK",
+            StreamTcpReassembleTest51);
 
     UtRegisterTest("StreamTcpReassembleInlineTest01 -- inline RAW ra",
                    StreamTcpReassembleInlineTest01);
