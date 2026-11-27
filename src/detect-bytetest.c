@@ -87,19 +87,34 @@ void DetectBytetestRegister (void)
     DetectSetupParseRegexes(PARSE_REGEX, &parse_regex);
 }
 
-/* 23 - This is the largest string (octal, with a zero prefix) that
- *      will not overflow uint64_t.  The only way this length
- *      could be over 23 and still not overflow is if it were zero
- *      prefixed and we only support 1 byte of zero prefix for octal.
- *
- * "01777777777777777777777" = 0xffffffffffffffff
- *
- * 8 - Without string, the maximum byte extract count is 8.
- */
+/* Without a base, the conversion auto-detects it, so use the largest
+ * per-base maximum. */
+static inline int DetectBytetestStringMaxNbytes(const DetectBytetestData *data)
+{
+    const int max_chars = ByteExtractStringMaxChars(data->base);
+    return max_chars < 0 ? ByteExtractStringMaxChars(8) : max_chars;
+}
+
+static inline const char *DetectBytetestBaseName(const DetectBytetestData *data)
+{
+    switch (data->base) {
+        case DETECT_BYTETEST_BASE_OCT:
+            return "oct";
+        case DETECT_BYTETEST_BASE_DEC:
+            return "dec";
+        case DETECT_BYTETEST_BASE_HEX:
+            return "hex";
+        default:
+            return "auto";
+    }
+}
+
 static inline bool DetectBytetestValidateNbytesOnly(const DetectBytetestData *data, int32_t nbytes)
 {
-    return nbytes >= 0 &&
-           (((data->flags & DETECT_BYTETEST_STRING) && nbytes <= 23) || (nbytes <= 8));
+    if (data->flags & DETECT_BYTETEST_STRING) {
+        return nbytes >= 0 && nbytes <= DetectBytetestStringMaxNbytes(data);
+    }
+    return nbytes >= 0 && nbytes <= 8;
 }
 
 static bool DetectBytetestValidateNbytes(
@@ -107,15 +122,10 @@ static bool DetectBytetestValidateNbytes(
 {
     if (!DetectBytetestValidateNbytesOnly(data, nbytes)) {
         if (data->flags & DETECT_BYTETEST_STRING) {
-            /* 23 - This is the largest string (octal, with a zero prefix) that
-             *      will not overflow uint64_t.  The only way this length
-             *      could be over 23 and still not overflow is if it were zero
-             *      prefixed and we only support 1 byte of zero prefix for octal.
-             *
-             * "01777777777777777777777" = 0xffffffffffffffff
-             */
-            if (nbytes > 23) {
-                SCLogError("Cannot test more than 23 bytes with \"string\": %s", optstr);
+            const int max_chars = DetectBytetestStringMaxNbytes(data);
+            if (nbytes > max_chars) {
+                SCLogError("Cannot test more than %d bytes with \"string\", base %s: %s", max_chars,
+                        DetectBytetestBaseName(data), optstr);
             }
         } else {
             if (nbytes > 8) {
@@ -1315,6 +1325,58 @@ static int DetectBytetestTestParse24(void)
 }
 
 /**
+ * \test DetectBytetestTestParse25 is a test for the decimal string maximum
+ */
+static int DetectBytetestTestParse25(void)
+{
+    DetectBytetestData *data = DetectBytetestParse("20, =, 1, 0, string, dec", NULL, NULL, NULL);
+    FAIL_IF_NULL(data);
+    FAIL_IF_NOT(data->nbytes == 20);
+    FAIL_IF_NOT(data->base == DETECT_BYTETEST_BASE_DEC);
+    FAIL_IF_NOT(data->flags == DETECT_BYTETEST_STRING);
+
+    DetectBytetestFree(NULL, data);
+    PASS;
+}
+
+/**
+ * \test DetectBytetestTestParse26 is a test for one byte over the decimal
+ *       string maximum
+ */
+static int DetectBytetestTestParse26(void)
+{
+    DetectBytetestData *data = DetectBytetestParse("21, =, 1, 0, string, dec", NULL, NULL, NULL);
+    FAIL_IF_NOT_NULL(data);
+    PASS;
+}
+
+/**
+ * \test DetectBytetestTestParse27 is a test for the hexadecimal string maximum
+ */
+static int DetectBytetestTestParse27(void)
+{
+    DetectBytetestData *data = DetectBytetestParse("16, =, 1, 0, string, hex", NULL, NULL, NULL);
+    FAIL_IF_NULL(data);
+    FAIL_IF_NOT(data->nbytes == 16);
+    FAIL_IF_NOT(data->base == DETECT_BYTETEST_BASE_HEX);
+    FAIL_IF_NOT(data->flags == DETECT_BYTETEST_STRING);
+
+    DetectBytetestFree(NULL, data);
+    PASS;
+}
+
+/**
+ * \test DetectBytetestTestParse28 is a test for one byte over the hexadecimal
+ *       string maximum
+ */
+static int DetectBytetestTestParse28(void)
+{
+    DetectBytetestData *data = DetectBytetestParse("17, =, 1, 0, string, hex", NULL, NULL, NULL);
+    FAIL_IF_NOT_NULL(data);
+    PASS;
+}
+
+/**
  * \brief this function registers unit tests for DetectBytetest
  */
 static void DetectBytetestRegisterTests(void)
@@ -1346,5 +1408,9 @@ static void DetectBytetestRegisterTests(void)
     UtRegisterTest("DetectBytetestTestParse22", DetectBytetestTestParse22);
     UtRegisterTest("DetectBytetestTestParse23", DetectBytetestTestParse23);
     UtRegisterTest("DetectBytetestTestParse24", DetectBytetestTestParse24);
+    UtRegisterTest("DetectBytetestTestParse25", DetectBytetestTestParse25);
+    UtRegisterTest("DetectBytetestTestParse26", DetectBytetestTestParse26);
+    UtRegisterTest("DetectBytetestTestParse27", DetectBytetestTestParse27);
+    UtRegisterTest("DetectBytetestTestParse28", DetectBytetestTestParse28);
 }
 #endif /* UNITTESTS */

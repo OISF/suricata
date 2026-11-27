@@ -179,6 +179,16 @@ int WARN_UNUSED ByteExtractStringUint64Bounded(
         uint64_t *res, int base, size_t len, size_t avail, const char *str);
 
 /**
+ * Longest string in the given base that still fits in a uint64_t.
+ *
+ * \param base Base of the number: 8, 10 or 16
+ *
+ * \return 23 for octal, 20 for decimal, 16 for hexadecimal
+ * \return -1 for any other base
+ */
+int ByteExtractStringMaxChars(int base);
+
+/**
  * Extract unsigned integer value from a string as uint32_t.
  *
  * \param res Stores result
