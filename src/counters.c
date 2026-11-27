@@ -77,9 +77,12 @@ typedef struct StatsThreadStore_ {
  * \brief Holds the output interface context for the counter api
  */
 typedef struct StatsGlobalContext_ {
-    /** list of thread stores: one per thread plus one global */
+    /** list of thread stores: one per thread plus one global.
+     *  Walked by the collection under sts_lock. */
     StatsThreadStore *sts;
     SCMutex sts_lock;
+    /** high water mark of registered stores; an unlink does not lower it,
+     *  so sts_cnt doubles as the next store's row index */
     int sts_cnt;
 
     HashTable *counters_id_hash;
@@ -120,20 +123,31 @@ bool StatsEnabled(void)
     return stats_enabled;
 }
 
+static void StatsThreadStoreUnlink(StatsPublicThreadContext *pctx);
+static StatsThreadStore *StatsThreadStoreFind(const StatsPublicThreadContext *pctx);
+
 static void StatsPublicThreadContextInit(StatsPublicThreadContext *t)
 {
+    SC_ATOMIC_INIT(t->sync_now);
     SCSpinInit(&t->lock, 0);
 }
 
 static void StatsPublicThreadContextCleanup(StatsPublicThreadContext *t)
 {
+    /* drop out of the collection list first: the walk holds sts_lock, so
+     * after this no collection can reach the buffers freed below */
+    StatsThreadStoreUnlink(t);
+
     SCSpinLock(&t->lock);
     SCFree(t->copy_of_private);
+    t->copy_of_private = NULL;
     SCFree(t->pc_array);
+    t->pc_array = NULL;
     StatsReleaseCounters(t->head);
     t->head = NULL;
     SC_ATOMIC_SET(t->sync_now, false);
     t->curr_id = 0;
+    t->derive_id = 0;
     SCSpinUnlock(&t->lock);
     SCSpinDestroy(&t->lock);
 }
@@ -360,12 +374,14 @@ static void StatsReleaseCtx(void)
         return;
     }
 
-    StatsThreadStore *sts = NULL;
-    StatsThreadStore *temp = NULL;
-    sts = stats_ctx->sts;
+    /* detach the whole list under the lock, then free it outside of it */
+    SCMutexLock(&stats_ctx->sts_lock);
+    StatsThreadStore *sts = stats_ctx->sts;
+    stats_ctx->sts = NULL;
+    SCMutexUnlock(&stats_ctx->sts_lock);
 
     while (sts != NULL) {
-        temp = sts->next;
+        StatsThreadStore *temp = sts->next;
         SCFree(sts);
         sts = temp;
     }
@@ -715,7 +731,11 @@ static int StatsOutput(ThreadVars *tv)
     }
 
     if (stats_table.nstats == 0) {
-        StatsThreadRegisterLocked("Global", &stats_ctx->global_counter_ctx);
+        /* the global counters get a store of their own; registering twice
+         * would rebuild the context arrays under it. */
+        if (StatsThreadStoreFind(&stats_ctx->global_counter_ctx) == NULL) {
+            StatsThreadRegisterLocked("Global", &stats_ctx->global_counter_ctx);
+        }
 
         uint32_t nstats = counters_global_id;
 
@@ -1223,6 +1243,59 @@ static int StatsThreadSetupPublic(StatsPublicThreadContext *pctx)
     return 0;
 }
 
+/** \internal Find the store publishing pctx, NULL if it is not registered.
+ *  Callers must hold sts_lock. */
+static StatsThreadStore *StatsThreadStoreFind(const StatsPublicThreadContext *pctx)
+{
+    for (StatsThreadStore *sts = stats_ctx->sts; sts != NULL; sts = sts->next) {
+        if (sts->ctx == pctx) {
+            return sts;
+        }
+    }
+    return NULL;
+}
+
+/** \internal
+ *  \brief Remove the store publishing pctx from the collection list.
+ *
+ *  The collection walks the list under sts_lock, so unlinking under it
+ *  means no collection can still reference the store or its context.
+ *  Silently does nothing if pctx is not registered, which is the case for
+ *  the unit test contexts.
+ */
+static void StatsThreadStoreUnlink(StatsPublicThreadContext *pctx)
+{
+    if (stats_ctx == NULL) {
+        return;
+    }
+
+    /* StatsMgmtThread holds stats_table_mutex across StatsOutput(), which
+     * takes sts_lock inside it: take the table lock first, or a teardown
+     * during a collection waits for a lock the collection waits to get. */
+    SCMutexLock(&stats_table_mutex);
+    SCMutexLock(&stats_ctx->sts_lock);
+    StatsThreadStore **p = &stats_ctx->sts;
+    while (*p != NULL) {
+        if ((*p)->ctx == pctx) {
+            StatsThreadStore *next = (*p)->next;
+            const int idx = (*p)->idx;
+            /* Retire the row as well: it keeps a pointer to the thread name,
+             * which belongs to the thread that is going away. Both locks are
+             * held here, in the order a collection takes them. */
+            if (idx < (int)stats_table.ntstats) {
+                memset(&stats_table.tstats[(size_t)idx * stats_table.nstats], 0x00,
+                        (size_t)stats_table.nstats * sizeof(StatsRecord));
+            }
+            SCFree(*p);
+            *p = next;
+            break;
+        }
+        p = &(*p)->next;
+    }
+    SCMutexUnlock(&stats_ctx->sts_lock);
+    SCMutexUnlock(&stats_table_mutex);
+}
+
 /** \internal
  *  \brief Adds a TM to the clubbed TM table.  Multiple instances of the same TM
  *         are stacked together in a PCTMI container.
@@ -1350,7 +1423,7 @@ int StatsSetupPrivate(StatsThreadContext *stats, const char *thread_name)
 static void StatsThreadInitPublic(StatsPublicThreadContext *pctx)
 {
     memset(pctx, 0x00, sizeof(*pctx));
-    SCSpinInit(&pctx->lock, 0);
+    StatsPublicThreadContextInit(pctx);
 }
 
 void StatsThreadInit(StatsThreadContext *stats)
@@ -1752,6 +1825,175 @@ static int StatsTestLateThreadSameNames12(void)
     StatsTestEnd(&s);
     PASS;
 }
+
+static int StatsTestStoreRow(const StatsPublicThreadContext *pctx, int *row)
+{
+    SCMutexLock(&stats_ctx->sts_lock);
+    StatsThreadStore *sts = StatsThreadStoreFind(pctx);
+    const int idx = sts != NULL ? sts->idx : -1;
+    SCMutexUnlock(&stats_ctx->sts_lock);
+    if (idx < 0) {
+        return -1;
+    }
+    *row = idx;
+    return 0;
+}
+
+/** a thread is torn down while the collection keeps running */
+static int StatsTestTeardownCollect15(void)
+{
+    StatsTestSaved s;
+    StatsTestBegin(&s);
+    ThreadVars tv1, tv2;
+    memset(&tv1, 0, sizeof(tv1));
+    memset(&tv2, 0, sizeof(tv2));
+
+    StatsThreadInit(&tv1.stats);
+    StatsCounterId a1 = StatsRegisterCounter("t.a", &tv1.stats);
+    FAIL_IF(StatsSetupPrivate(&tv1.stats, "T1") != 0);
+    StatsThreadInit(&tv2.stats);
+    StatsCounterId a2 = StatsRegisterCounter("t.a", &tv2.stats);
+    FAIL_IF(StatsSetupPrivate(&tv2.stats, "T2") != 0);
+    StatsCounterIncr(&tv1.stats, a1);
+    StatsCounterIncr(&tv2.stats, a2);
+    StatsSyncCounters(&tv1.stats);
+    StatsSyncCounters(&tv2.stats);
+    FAIL_IF(StatsOutput(&tv2) != 1);
+
+    StatsThreadCleanup(&tv1.stats);  /* as TmThreadFree does */
+    FAIL_IF(StatsOutput(&tv2) != 1); /* unlinked first: nothing reads the freed arrays */
+    FAIL_IF(StatsTestTotal("t.a") != 1);
+
+    StatsThreadCleanup(&tv2.stats);
+    StatsTestEnd(&s);
+    PASS;
+}
+
+/** the per thread row of a torn down thread stays in the table, naming the
+ *  thread through a pointer TmThreadFree frees right after the cleanup */
+static int StatsTestTeardownRow16(void)
+{
+    StatsTestSaved s;
+    StatsTestBegin(&s);
+    ThreadVars tv1;
+    memset(&tv1, 0, sizeof(tv1));
+    char *name = SCStrdup("T1"); /* tv->printable_name */
+    FAIL_IF_NULL(name);
+
+    StatsThreadInit(&tv1.stats);
+    StatsCounterId a1 = StatsRegisterCounter("t.a", &tv1.stats);
+    FAIL_IF(StatsSetupPrivate(&tv1.stats, name) != 0);
+    StatsCounterIncr(&tv1.stats, a1);
+    StatsSyncCounters(&tv1.stats);
+    FAIL_IF(StatsOutput(&tv1) != 1);
+
+    StatsThreadCleanup(&tv1.stats); /* TmThreadFree: cleanup ... */
+    SCFree(name);                   /* ... then SCFree(tv->printable_name) */
+
+    /* what the next stats.log / eve stats / dump-counters reads */
+    SCMutexLock(&stats_table_mutex);
+    json_t *js = StatsToJSON(&stats_table, JSON_STATS_THREADS);
+    SCMutexUnlock(&stats_table_mutex);
+    FAIL_IF_NULL(js);
+    json_decref(js);
+
+    StatsTestEnd(&s);
+    PASS;
+}
+
+/** a torn down thread must also stop reporting counters through its row, not
+ *  only stop naming a thread that is gone */
+static int StatsTestUnlinkRetiresRow19(void)
+{
+    StatsTestSaved s;
+    StatsTestBegin(&s);
+    ThreadVars tva, tvb;
+    memset(&tva, 0, sizeof(tva));
+    memset(&tvb, 0, sizeof(tvb));
+    StatsThreadInit(&tva.stats);
+    StatsThreadInit(&tvb.stats);
+
+    StatsCounterId a = StatsRegisterCounter("row.retire.a", &tva.stats);
+    StatsRegisterCounter("row.retire.b", &tva.stats);
+    StatsCounterId c = StatsRegisterCounter("row.retire.c", &tvb.stats);
+
+    FAIL_IF(StatsSetupPrivate(&tva.stats, "RowA") != 0);
+    FAIL_IF(StatsSetupPrivate(&tvb.stats, "RowB") != 0);
+    StatsCounterIncr(&tva.stats, a);
+    StatsCounterIncr(&tvb.stats, c);
+    StatsSyncCounters(&tva.stats);
+    StatsSyncCounters(&tvb.stats);
+
+    int row_a = 0, row_b = 0;
+    FAIL_IF(StatsTestStoreRow(&tva.stats.pub, &row_a) != 0);
+    FAIL_IF(StatsTestStoreRow(&tvb.stats.pub, &row_b) != 0);
+    const uint16_t gid_a = tva.stats.pub.pc_array[a.id]->gid;
+    const uint16_t gid_c = tvb.stats.pub.pc_array[c.id]->gid;
+
+    FAIL_IF(StatsOutput(&tva) != 1);
+    StatsRecord *row = &stats_table.tstats[(size_t)row_b * stats_table.nstats];
+    FAIL_IF(row[gid_c].value != 1 || row[gid_c].tm_name == NULL);
+
+    StatsThreadCleanup(&tvb.stats);
+
+    FAIL_IF(StatsOutput(&tva) != 1);
+    row = &stats_table.tstats[(size_t)row_b * stats_table.nstats];
+    FAIL_IF(row[gid_c].value != 0 || row[gid_c].pvalue != 0);
+    FAIL_IF(row[gid_c].tm_name != NULL);
+    row = &stats_table.tstats[(size_t)row_a * stats_table.nstats];
+    FAIL_IF(row[gid_a].value != 1);
+
+    StatsThreadCleanup(&tva.stats);
+    StatsTestEnd(&s);
+    PASS;
+}
+
+static volatile int stats_test_collector_ready = 0;
+
+static void *StatsTestCollector(void *arg)
+{
+    ThreadVars *tv = arg;
+    /* what StatsMgmtThread does around every pass */
+    SCMutexLock(&stats_table_mutex);
+    stats_test_collector_ready = 1;
+    SleepUsec(300 * 1000);
+    StatsOutput(tv);
+    SCMutexUnlock(&stats_table_mutex);
+    return NULL;
+}
+
+/** a thread is torn down while the stats thread is collecting. StatsMgmtThread
+ *  holds stats_table_mutex across StatsOutput(), which takes sts_lock inside
+ *  it, so the unlink has to take the two in that order too or both wait for
+ *  a lock the other holds. The pass it races with parks for 300 ms. */
+static int StatsTestUnlinkDuringCollection20(void)
+{
+    StatsTestSaved s;
+    StatsTestBegin(&s);
+    ThreadVars tv1, tv2;
+    memset(&tv1, 0, sizeof(tv1));
+    memset(&tv2, 0, sizeof(tv2));
+    StatsThreadInit(&tv1.stats);
+    (void)StatsRegisterCounter("t.a", &tv1.stats);
+    FAIL_IF(StatsSetupPrivate(&tv1.stats, "T1") != 0);
+    StatsThreadInit(&tv2.stats);
+    (void)StatsRegisterCounter("t.a", &tv2.stats);
+    FAIL_IF(StatsSetupPrivate(&tv2.stats, "T2") != 0);
+    FAIL_IF(StatsOutput(&tv2) != 1);
+
+    stats_test_collector_ready = 0;
+    pthread_t t;
+    FAIL_IF(pthread_create(&t, NULL, StatsTestCollector, &tv2) != 0);
+    while (!stats_test_collector_ready)
+        SleepUsec(1000);
+    /* TmThreadFree of T1 while that pass is under way */
+    StatsThreadCleanup(&tv1.stats);
+    pthread_join(t, NULL);
+
+    StatsThreadCleanup(&tv2.stats);
+    StatsTestEnd(&s);
+    PASS;
+}
 #endif
 
 void StatsRegisterTests(void)
@@ -1768,6 +2010,10 @@ void StatsRegisterTests(void)
     UtRegisterTest("StatsTestUpdateGlobalCounter10",
                    StatsTestUpdateGlobalCounter10);
     UtRegisterTest("StatsTestCounterValues11", StatsTestCounterValues11);
+    UtRegisterTest("StatsTestTeardownCollect15", StatsTestTeardownCollect15);
+    UtRegisterTest("StatsTestTeardownRow16", StatsTestTeardownRow16);
+    UtRegisterTest("StatsTestUnlinkRetiresRow19", StatsTestUnlinkRetiresRow19);
+    UtRegisterTest("StatsTestUnlinkDuringCollection20", StatsTestUnlinkDuringCollection20);
     UtRegisterTest("StatsTestLateThreadSameNames12", StatsTestLateThreadSameNames12);
 #endif
 }
