@@ -58,6 +58,13 @@ enum StatsType {
     STATS_TYPE_DERIVE_DIV = 5,
 };
 
+/** merge scratch: one entry per global counter id */
+struct CountersMergeTable {
+    enum StatsType type;
+    int64_t value;
+    uint64_t updates;
+};
+
 /**
  * \brief per thread store of counters
  */
@@ -764,6 +771,14 @@ static void StatsTableTooSmallWarnOnce(enum StatsTableWarn w, uint32_t have, uin
     }
 }
 
+static void StatsFreeScratch(struct CountersMergeTable *merge_table,
+        struct CountersMergeTable *thread_table, StatsLocalCounter *from_private)
+{
+    SCFree(merge_table);
+    SCFree(thread_table);
+    SCFree(from_private);
+}
+
 /**
  * \brief The output interface for the Stats API
  */
@@ -819,22 +834,28 @@ static int StatsOutput(ThreadVars *tv)
         return -1;
     }
 
-    /** temporary local table to merge the per thread counters,
-     *  especially needed for the average counters */
-    struct CountersMergeTable {
-        enum StatsType type;
-        int64_t value;
-        uint64_t updates;
-    } merge_table[max_id];
-    memset(&merge_table, 0x00,
-           max_id * sizeof(struct CountersMergeTable));
-
-    /* The output tables are sized once, at the first collection, so an id
-     * that only shows up later cannot be represented in them. Bound the gid
-     * based accesses by the smaller of the two dimensions. */
+    /* The output tables are sized once, at the first collection, so ids
+     * beyond that cannot be represented. Bound every gid based access by the
+     * smaller of the two to stay inside the allocations. */
     const uint16_t id_bound = MIN(max_id, (uint16_t)stats_table.nstats);
     if (max_id > stats_table.nstats) {
         StatsTableTooSmallWarnOnce(STATS_WARN_ID, stats_table.nstats, max_id);
+    }
+
+    /** temporary local table to merge the per thread counters,
+     *  especially needed for the average counters. The id space can be in
+     *  the thousands, so keep this off the stack: a collection runs at most
+     *  once per interval. */
+    struct CountersMergeTable *merge_table = SCCalloc(id_bound, sizeof(*merge_table));
+    struct CountersMergeTable *thread_table = SCCalloc(id_bound, sizeof(*thread_table));
+    StatsLocalCounter *thread_table_from_private =
+            SCCalloc(MAX(max_id, 1), sizeof(*thread_table_from_private));
+    size_t scratch_size = MAX(max_id, 1);
+    if (merge_table == NULL || thread_table == NULL || thread_table_from_private == NULL) {
+        SCLogError("could not alloc memory for stats");
+        StatsFreeScratch(merge_table, thread_table, thread_table_from_private);
+        SCMutexUnlock(&stats_ctx->sts_lock);
+        return -1;
     }
 
     StatsRecord *table = stats_table.stats;
@@ -846,15 +867,10 @@ static int StatsOutput(ThreadVars *tv)
     while (sts != NULL) {
         SCLogDebug("Thread %d %s ctx %p", sts->idx, sts->name, sts->ctx);
 
-        /* temporary table for quickly storing the counters for this
+        /* table for quickly storing the counters for this
          * thread store, so that we can post process them outside
          * of the thread store lock */
-        struct CountersMergeTable thread_table[max_id];
-        memset(&thread_table, 0x00,
-                max_id * sizeof(struct CountersMergeTable));
-
-        StatsLocalCounter thread_table_from_private[max_id];
-        memset(&thread_table_from_private, 0x00, max_id * sizeof(StatsLocalCounter));
+        memset(thread_table, 0x00, id_bound * sizeof(*thread_table));
 
         /* copy private table to a local variable to loop it w/o lock */
         bool skip = false;
@@ -872,15 +888,23 @@ static int StatsOutput(ThreadVars *tv)
              * after StatsThreadSetupPublic() succeeded */
             skip = true;
         } else {
-            /* the local slot count and the global id space are not the same
-             * thing: slot 0 is reserved, and an AVG counter takes a slot for
-             * its value and one for its updates. The scratch is as large as
-             * the id space, so copy what fits instead of losing the store. */
-            copy_size = MIN(table_size, max_id);
-            if (copy_size < table_size) {
-                StatsTableTooSmallWarnOnce(STATS_WARN_COPY, max_id, table_size);
+            /* the local slot count and the global id count are not the same
+             * thing: slot 0 is reserved and an AVG counter takes a slot for
+             * its value and one for its updates. Grow the scratch rather than
+             * losing the counters at the tail. */
+            if (table_size > scratch_size) {
+                StatsLocalCounter *tmp = SCRealloc(thread_table_from_private,
+                        (size_t)table_size * sizeof(*thread_table_from_private));
+                if (tmp == NULL) {
+                    StatsTableTooSmallWarnOnce(STATS_WARN_COPY, (uint32_t)scratch_size, table_size);
+                } else {
+                    thread_table_from_private = tmp;
+                    scratch_size = table_size;
+                }
             }
-            memcpy(&thread_table_from_private, sts->ctx->copy_of_private,
+            copy_size = MIN(table_size, (uint16_t)scratch_size);
+            memset(thread_table_from_private, 0x00, copy_size * sizeof(*thread_table_from_private));
+            memcpy(thread_table_from_private, sts->ctx->copy_of_private,
                     copy_size * sizeof(StatsLocalCounter));
         }
         SCSpinUnlock(&sts->ctx->lock);
@@ -1026,9 +1050,12 @@ static int StatsOutput(ThreadVars *tv)
         }
     }
 
+    StatsFreeScratch(merge_table, thread_table, thread_table_from_private);
+
     SCMutexUnlock(&stats_ctx->sts_lock);
 
-    /* invoke logger(s) outside the store list lock */
+    /* invoke logger(s) outside the store list lock: logging can block for a
+     * long time and registration must not wait behind it */
     if (stats_loggers_active) {
         OutputStatsLog(tv, td, &stats_table);
     }
@@ -2159,6 +2186,76 @@ static int StatsTestLateCounterOnThread14(void)
     StatsTestEnd(&s);
     PASS;
 }
+
+/** one thread holding every counter name, and so no global counters: its
+ *  local slot count, 1 based, is one more than the global id count. This one
+ *  sets the state up itself, as StatsTestBegin would add a global id. */
+static int StatsTestOneThreadAllNames17(void)
+{
+    StatsGlobalContext *saved_ctx = stats_ctx;
+    uint16_t saved_gid = counters_global_id;
+    StatsTable saved_table = stats_table;
+    int saved_loggers = stats_loggers_active;
+    stats_ctx = NULL;
+    counters_global_id = 0;
+    memset(&stats_table, 0, sizeof(stats_table));
+    stats_loggers_active = 0;
+    StatsInit();
+    SCMutexInit(&stats_ctx->sts_lock, NULL);
+
+    ThreadVars tv1;
+    memset(&tv1, 0, sizeof(tv1));
+    StatsThreadInit(&tv1.stats);
+    StatsCounterId a1 = StatsRegisterCounter("t.a", &tv1.stats);
+    FAIL_IF(StatsSetupPrivate(&tv1.stats, "T1") != 0);
+    StatsCounterIncr(&tv1.stats, a1);
+    StatsSyncCounters(&tv1.stats);
+    FAIL_IF(StatsOutput(&tv1) != 1);
+    uint64_t total = StatsTestTotal("t.a");
+
+    StatsThreadCleanup(&tv1.stats);
+    StatsReleaseCtx();
+    stats_ctx = saved_ctx;
+    counters_global_id = saved_gid;
+    stats_table = saved_table;
+    stats_loggers_active = saved_loggers;
+    FAIL_IF(total != 1);
+    PASS;
+}
+
+/** a thread of mostly averages has far more local slots than the id space has
+ *  ids: what it registered last must still come out */
+static int StatsTestAvgCounterTail18(void)
+{
+    StatsTestSaved s;
+    StatsTestBegin(&s);
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+    StatsThreadInit(&tv.stats);
+
+    StatsCounterId n = StatsRegisterCounter("avg.tail.normal", &tv.stats);
+    StatsCounterAvgId last = { .id = 0 };
+    /* the API keeps the name pointer, so these have to outlive registration */
+    static char aname[24][64];
+    for (int i = 0; i < 24; i++) {
+        snprintf(aname[i], sizeof(aname[i]), "avg.tail.avg%02d", i);
+        last = StatsRegisterAvgCounter(aname[i], &tv.stats);
+    }
+    FAIL_IF(StatsSetupPrivate(&tv.stats, "AvgTail") != 0);
+
+    StatsCounterAddI64(&tv.stats, n, 11);
+    /* an AVG counter keeps value and updates in two slots, both at the tail */
+    StatsCounterAvgAddI64(&tv.stats, last, 5);
+    StatsSyncCounters(&tv.stats);
+
+    FAIL_IF(StatsOutput(&tv) != 1);
+    FAIL_IF(StatsTestTotal("avg.tail.normal") != 11);
+    FAIL_IF(StatsTestTotal("avg.tail.avg23") != 5);
+
+    StatsThreadCleanup(&tv.stats);
+    StatsTestEnd(&s);
+    PASS;
+}
 #endif
 
 void StatsRegisterTests(void)
@@ -2175,6 +2272,8 @@ void StatsRegisterTests(void)
     UtRegisterTest("StatsTestUpdateGlobalCounter10",
                    StatsTestUpdateGlobalCounter10);
     UtRegisterTest("StatsTestCounterValues11", StatsTestCounterValues11);
+    UtRegisterTest("StatsTestOneThreadAllNames17", StatsTestOneThreadAllNames17);
+    UtRegisterTest("StatsTestAvgCounterTail18", StatsTestAvgCounterTail18);
     UtRegisterTest("StatsTestLateThreadNewName13", StatsTestLateThreadNewName13);
     UtRegisterTest("StatsTestLateCounterOnThread14", StatsTestLateCounterOnThread14);
     UtRegisterTest("StatsTestTeardownCollect15", StatsTestTeardownCollect15);
