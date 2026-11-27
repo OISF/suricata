@@ -85,6 +85,12 @@ Major Changes
   relied on a policy at a later state to drop packets in an earlier
   state need to move that policy to the state the packet actually
   reaches.
+- The string mode byte count of ``byte_test``, ``byte_jump`` and
+  ``byte_extract`` is now limited per base to 16 hex, 20 decimal and 23
+  octal characters, and ``byte_math`` without ``string`` now rejects a
+  literal ``bytes`` value above 4 at load time; such rules were previously
+  accepted but could never match. A count taken from a variable is
+  still only checked at match time.
 - A ClientHello that carries no SNI extension is decided at the
   certificate state (the state the hello-completing record reaches)
   instead of at the hello-completion milestone: it matches no

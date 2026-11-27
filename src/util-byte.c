@@ -191,6 +191,23 @@ int ByteExtractStringUint64(uint64_t *res, int base, size_t len, const char *str
     return ByteExtractString(res, base, len, str, false);
 }
 
+int ByteExtractStringMaxChars(int base)
+{
+    switch (base) {
+        case 8:
+            /* 01777777777777777777777 = 0xffffffffffffffff */
+            return 23;
+        case 10:
+            /* 18446744073709551615 = 0xffffffffffffffff */
+            return 20;
+        case 16:
+            /* 16 hex digits = 0xffffffffffffffff */
+            return 16;
+        default:
+            return -1;
+    }
+}
+
 /* Base 0 is resolved before this function runs. Any base other than 8,
  * 10 and 16 is read as base 10 here. A combined base (dec and hex is 26)
  * therefore uses base 10 digits when the count is 0. */
