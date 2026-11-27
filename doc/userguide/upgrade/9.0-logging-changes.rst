@@ -284,9 +284,11 @@ without one: ``non_existing_version``, ``read_queue_size_exceeded``,
 ``read_response_too_large`` and ``truncated_file_data``. A configuration that
 loads this file sees alerts for them after the upgrade.
 
-Alerts for ``record_overflow`` and the direction events have no ``nfs`` or
-``rpc`` block. These transactions stand for an event, not a call, so there
-is no procedure, status or valid transaction id to report.
+Alerts for ``record_overflow``, the direction events and ``malformed_data``
+have no ``nfs`` or ``rpc`` block. These transactions stand for an event, not a
+call: there is no procedure and no status to report. A malformed record keeps
+its xid, but the record around it could not be read, so only the event itself
+is reported.
 
 Overlapping file data
 =====================
