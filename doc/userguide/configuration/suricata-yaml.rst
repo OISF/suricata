@@ -1477,8 +1477,9 @@ Several options are provided to control how to deal with the urgent pointer.
 If the urgent policy is set to `oob`, there is an additional setting. Since OOB data does
 advance the TCP sequence number, the stream engine tracks the number of bytes to make sure
 no GAPs in the non-OOB data are seen by the app-layer parsers and detection engine. This
-is currently limited to 64k per direction. If the number of OOB bytes exceeds that 64k, an
-additional policy is triggered: `stream.reassembly.urgent.oob-limit-policy`.
+is currently limited to 64k per direction. If the number of OOB bytes exceeds that 64k, or
+an OOB byte arrives out of order below more than 256 OOB bytes the stream has not yet
+moved past, an additional policy is triggered: `stream.reassembly.urgent.oob-limit-policy`.
 
 `stream.reassembly.urgent.oob-limit-policy`:
 - `drop`: drop URG packets before they affect the stream engine

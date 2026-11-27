@@ -286,12 +286,321 @@ static int StreamTcpReassembleUrgentTest02(void)
     PASS;
 }
 
+/** \test an octet held back at the limit that is out of band already
+ *
+ *  With the budget spent and oob-limit-policy gap, what is held back is the last
+ *  octet of the range. When that one was taken aside by an earlier mark there is
+ *  nothing left to hold, and counting it again loses an in band octet.
+ */
+static int StreamTcpReassembleUrgentTest03(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_LAST;
+    stream_config.reassembly_toserver_chunk_size = 9;
+    stream_config.reassembly_toclient_chunk_size = 9;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    stream_config.urgent_oob_limit_policy = TCP_STREAM_URGENT_GAP;
+    StreamTcpUTSetupStream(&ssn.client, 2);
+    TcpStream *stream = &ssn.client;
+
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+
+    /* 'X' at sequence 6 goes out of band, so the stream holds "ABC" */
+    Packet *p =
+            UTHBuildPacketReal((uint8_t *)"ABCX", 4, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(3);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(4);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl != 3 || memcmp(d, "ABC", 3) != 0);
+
+    /* the budget is spent, and a resend of the same range marks its first octet
+     * urgent: the tail it would hold back is sequence 6, already out of band */
+    ssn.urg_offset_ts = UINT16_MAX;
+    p = UTHBuildPacketReal((uint8_t *)"ABCD", 4, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(3);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(1);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl != 3 || memcmp(d, "ABC", 3) != 0);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/** \brief one-octet urgent segment at \param seq, its octet out of band */
+static Packet *UrgTestOobOctet(uint32_t seq)
+{
+    Packet *p = UTHBuildPacketReal((uint8_t *)"U", 1, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    if (p == NULL)
+        return NULL;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(seq);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(1);
+    return p;
+}
+
+/** \test an insert that would move too many holes is refused
+ *
+ *  Descending octets all insert at the front of the sorted list, the costly
+ *  order. Past the bound the limit policy applies; appends move nothing.
+ */
+static int StreamTcpReassembleUrgentInsertBoundTest(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_LAST;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    stream_config.urgent_oob_limit_policy = TCP_STREAM_URGENT_DROP;
+    TcpStream *stream = &ssn.client;
+
+    const uint32_t n = TCP_STREAM_URGENT_HOLES_MOVE_MAX + 1;
+    const uint32_t top = 1000 + n;
+    for (uint32_t i = 0; i < n; i++) {
+        Packet *p = UrgTestOobOctet(top - i);
+        FAIL_IF_NULL(p);
+        FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+        FAIL_IF(PacketCheckAction(p, ACTION_DROP));
+        FAIL_IF(ENGINE_ISSET_EVENT(p, STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED));
+        UTHFreePacket(p);
+    }
+    TcpUrgHoles *h = StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false);
+    FAIL_IF_NULL(h);
+    FAIL_IF(h->holes != n);
+    FAIL_IF(ssn.urg_offset_ts != n);
+
+    /* below all of them: the limit policy, not another entry */
+    Packet *p = UrgTestOobOctet(top - n);
+    FAIL_IF_NULL(p);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    FAIL_IF_NOT(PacketCheckAction(p, ACTION_DROP));
+    FAIL_IF_NOT(ENGINE_ISSET_EVENT(p, STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED));
+    FAIL_IF(h->holes != n);
+    FAIL_IF(ssn.urg_offset_ts != n);
+    UTHFreePacket(p);
+
+    /* above all of them: an append moves nothing */
+    p = UrgTestOobOctet(top + 1);
+    FAIL_IF_NULL(p);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    FAIL_IF(PacketCheckAction(p, ACTION_DROP));
+    FAIL_IF(h->holes != n + 1);
+    FAIL_IF(ssn.urg_offset_ts != n + 1);
+    UTHFreePacket(p);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/** \test urgent state and list growth stay within stream.memcap
+ *
+ *  Room for the state, the first array and one more step of growth: the growth
+ *  is checked for what it adds, so the list doubles once and then stops.
+ */
+static int StreamTcpReassembleUrgentMemcapTest(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_LAST;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    stream_config.urgent_oob_limit_policy = TCP_STREAM_URGENT_DROP;
+    TcpStream *stream = &ssn.client;
+    const uint64_t memcap = StreamTcpGetMemcap();
+
+    /* no room for the state: the octet stays in band */
+    FAIL_IF(StreamTcpSetMemcap(StreamTcpMemuseCounter() + 1) != 1);
+    Packet *p = UrgTestOobOctet(1000);
+    FAIL_IF_NULL(p);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    FAIL_IF_NOT(ENGINE_ISSET_EVENT(p, STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED));
+    FAIL_IF_NOT_NULL(StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false));
+    FAIL_IF(ssn.urg_offset_ts != 0);
+    UTHFreePacket(p);
+
+    const uint64_t step = TCP_STREAM_URGENT_HOLES_STEP * sizeof(uint32_t);
+    FAIL_IF(StreamTcpSetMemcap(StreamTcpMemuseCounter() + sizeof(TcpExceptionState) +
+                               sizeof(TcpUrgHoles) + 2 * step) != 1);
+    for (uint32_t i = 0; i < 2 * TCP_STREAM_URGENT_HOLES_STEP + 1; i++) {
+        p = UrgTestOobOctet(2000 + i);
+        FAIL_IF_NULL(p);
+        FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+        const bool over = i == 2 * TCP_STREAM_URGENT_HOLES_STEP;
+        FAIL_IF(ENGINE_ISSET_EVENT(p, STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED) != over);
+        UTHFreePacket(p);
+    }
+    TcpUrgHoles *h = StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false);
+    FAIL_IF_NULL(h);
+    FAIL_IF(h->holes != 2 * TCP_STREAM_URGENT_HOLES_STEP);
+    FAIL_IF(ssn.urg_offset_ts != 2 * TCP_STREAM_URGENT_HOLES_STEP);
+
+    StreamTcpUTClearSession(&ssn);
+    FAIL_IF(StreamTcpSetMemcap(memcap) != 1);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/** \test the holes of a range are inside it and ascending, or there are none */
+static int StreamTcpReassembleUrgentHoleWindowTest(void)
+{
+    const uint32_t b = 0x10000000;
+    uint32_t seq[2] = { b + 4, b + 0x40000002 };
+    TcpUrgHoles h = { .holes = 2, .alloc = 2, .seq = seq };
+    uint16_t n = 99;
+
+    const uint32_t *w = StreamTcpUrgHoleWindow(&h, b, 8, &n);
+    FAIL_IF_NULL(w);
+    FAIL_IF_NOT(n == 1 && w[0] == b + 4);
+    /* half the space away the bisect ends the range before its start */
+    FAIL_IF_NOT_NULL(StreamTcpUrgHoleWindow(&h, b + 0xbffffff8, 1325, &n));
+    FAIL_IF_NOT(n == 0);
+
+    uint32_t unsorted[2] = { b + 5, b + 3 };
+    h.seq = unsorted;
+    n = 99;
+    FAIL_IF_NOT_NULL(StreamTcpUrgHoleWindow(&h, b, 10, &n));
+    FAIL_IF_NOT(n == 0);
+    PASS;
+}
+
+/** \brief urgent hole state next to a 3WHS candidate in the same session
+ *
+ *  Both kinds of rare state share one list now, so this is the shape a union
+ *  would have broken: the holes must keep mapping while a handshake candidate
+ *  is queued, and the transition that drops the candidate must keep the holes.
+ */
+static int StreamTcpReassembleUrgentTest04(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 2);
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    stream_config.urgent_oob_limit_policy = TCP_STREAM_URGENT_GAP;
+    stream_config.reassembly_toserver_chunk_size = 9;
+    TcpStream *stream = &ssn.client;
+
+    /* a SYN/ACK candidate, as the 3WHS code would leave it */
+    TcpExceptionState *hs = SCCalloc(1, sizeof(*hs));
+    FAIL_IF_NULL(hs);
+    hs->type = TCP_EXCEPTION_HANDSHAKE;
+    hs->seq = 1000;
+    hs->ack = 2000;
+    ssn.exception = hs;
+    ssn.hs_count = 1;
+    StreamTcpIncrMemuse((uint64_t)sizeof(*hs)); /* what the queueing code would have done */
+
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+
+    /* 'X' at sequence 6 goes out of band, so the stream holds "ABC" */
+    Packet *p =
+            UTHBuildPacketReal((uint8_t *)"ABCX", 4, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(3);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(4);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl != 3 || memcmp(d, "ABC", 3) != 0);
+
+    /* the hole state joined the list behind the candidate, and is not counted
+     * against the handshake limit */
+    FAIL_IF(ssn.exception != hs);
+    FAIL_IF(hs->next == NULL);
+    FAIL_IF(hs->next->type != TCP_EXCEPTION_URGENT);
+    FAIL_IF(ssn.hs_count != 1);
+
+    /* a resend that covers the hole still maps around it, candidate and all */
+    p = UTHBuildPacketReal((uint8_t *)"ABCD", 4, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(3);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl != 3 || memcmp(d, "ABC", 3) != 0);
+    FAIL_IF(hs->next == NULL || hs->next->type != TCP_EXCEPTION_URGENT);
+
+    /* the transition out of the handshake drops the candidate, not the holes */
+    StreamTcp3whsFreeCandidates(&ssn);
+    FAIL_IF(ssn.exception == NULL);
+    FAIL_IF(ssn.exception->type != TCP_EXCEPTION_URGENT);
+    FAIL_IF(ssn.hs_count != 0);
+    FAIL_IF_NULL(StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false));
+    FAIL_IF(StreamTcpUrgStateGet(&ssn, STREAM_TOCLIENT, false) != NULL);
+
+    /* and the data behind the hole still lands where the endpoint has it */
+    p = UTHBuildPacketReal((uint8_t *)"DEFG", 4, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(7);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl != 7 || memcmp(d, "ABCDEFG", 7) != 0);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
 static void StreamTcpReassembleUrgentRegisterTests(void)
 {
     UtRegisterTest("StreamTcpReassembleUrgentTest01 -- urgent oob drops the pointed octet",
             StreamTcpReassembleUrgentTest01);
     UtRegisterTest("StreamTcpReassembleUrgentTest02 -- urgent oob on the last octet",
             StreamTcpReassembleUrgentTest02);
+    UtRegisterTest("StreamTcpReassembleUrgentTest03 -- held octet already out of band",
+            StreamTcpReassembleUrgentTest03);
+    UtRegisterTest("StreamTcpReassembleUrgentInsertBoundTest -- holes an insert moves are bounded",
+            StreamTcpReassembleUrgentInsertBoundTest);
+    UtRegisterTest("StreamTcpReassembleUrgentHoleWindowTest -- holes in range and ascending",
+            StreamTcpReassembleUrgentHoleWindowTest);
+    UtRegisterTest("StreamTcpReassembleUrgentMemcapTest -- urgent state within the memcap",
+            StreamTcpReassembleUrgentMemcapTest);
+    UtRegisterTest("StreamTcpReassembleUrgentTest04 -- hole state beside a 3WHS candidate",
+            StreamTcpReassembleUrgentTest04);
 }
 
 static void StreamTcpReassembleRawRegisterTests(void)

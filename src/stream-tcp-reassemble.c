@@ -738,6 +738,207 @@ uint32_t StreamDataAvailableForProtoDetect(TcpStream *stream)
     return stream->sb.sbb_size;
 }
 
+/** \brief does this packet hold an octet out of band, and which one
+ *
+ *  The policies that take an octet aside remove it from what the packet
+ *  contributes to the stream, so both the sequence arithmetic and the length
+ *  have to know about it. One answer for both, so the reassembly insert and the
+ *  raw detection window cannot disagree.
+ */
+static bool StreamTcpUrgHasHole(const Packet *p, const TCPHdr *tcph, uint16_t *idx)
+{
+    if (!(tcph->th_flags & TH_URG))
+        return false;
+    const uint16_t urg_ptr = SCNtohs(tcph->th_urp);
+    if (urg_ptr == 0 || urg_ptr > p->payload_len)
+        return false;
+    if (stream_config.urgent_policy != TCP_STREAM_URGENT_OOB &&
+            stream_config.urgent_policy != TCP_STREAM_URGENT_GAP)
+        return false;
+    *idx = urg_ptr - 1; /* RFC 6093 3.1: the endpoint drops this one, not the tail */
+    return true;
+}
+
+/** \brief the live out of band octet seqs of a direction, ascending
+ *
+ *  An accepted out of band octet consumes a sequence number and contributes no
+ *  stream octet, so everything behind it sits one lower per hole. Which holes are
+ *  below which sequence is what the mapping has to answer, and the answer is exact
+ *  from a list of the holes still in the window: a hole the stream has moved past
+ *  shifts everything that can still be placed, so it folds into the total and needs
+ *  no entry. The list is capped and nothing an endpoint sees grows it beyond the
+ *  urgent data limit.
+ */
+/** \brief first entry at or above a sequence, in serial number order
+ *
+ *  The live holes are all inside one window of the key, so the signed difference
+ *  the sequence macros use is monotone over the list and bisecting it is sound
+ *  even where the window straddles the wrap.
+ */
+/** \brief first entry at or above a sequence, in serial number order
+ *
+ *  The live holes are all inside one window of the key, so the signed difference
+ *  the sequence macros use is monotone over the list and bisecting it is sound
+ *  even where the window straddles the wrap.
+ */
+static uint32_t StreamTcpUrgHoleAtOrAfter(const TcpUrgHoles *h, uint32_t seq)
+{
+    if (h == NULL)
+        return 0;
+    uint32_t lo = 0, hi = h->holes;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2;
+        if (SEQ_LT(h->seq[mid], seq))
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static void StreamTcpUrgFold(TcpSession *ssn, uint8_t direction, TcpStream *stream)
+{
+    TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, direction, false);
+    if (h == NULL)
+        return;
+    const uint32_t i = StreamTcpUrgHoleAtOrAfter(h, stream->base_seq);
+    if (i == 0)
+        return;
+    h->holes -= i;
+    if (h->holes == 0) {
+        if (h->alloc > TCP_STREAM_URGENT_HOLES_STEP) {
+            /* a direction with no hole left in the window should not hold
+             * megabytes: give the growth back, keep node and small block */
+            StreamTcpDecrMemuse((uint64_t)h->alloc * sizeof(uint32_t));
+            SCFree(h->seq);
+            h->seq = NULL;
+            h->alloc = 0;
+        }
+        return;
+    }
+    memmove(h->seq, h->seq + i, h->holes * sizeof(uint32_t));
+}
+
+static bool StreamTcpUrgHoleSeen(const TcpUrgHoles *h, uint32_t seq)
+{
+    const uint32_t i = StreamTcpUrgHoleAtOrAfter(h, seq);
+    return h != NULL && i < h->holes && SEQ_EQ(h->seq[i], seq);
+}
+
+/* holes an insert may move. Inserts keep the list sorted, so this bounds their
+ * cost; data in order appends and moves none. */
+#define TCP_STREAM_URGENT_HOLES_MOVE_MAX 256
+
+/** \brief note a newly accepted hole
+ *
+ *  \retval false if the state could not be created, the insert would move too
+ *          many holes or the list could not be grown, in which case nothing is
+ *          noted.
+ */
+static bool StreamTcpUrgHoleAdd(TcpSession *ssn, uint8_t direction, uint32_t seq)
+{
+    TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, direction, true);
+    if (h == NULL)
+        return false;
+    const uint32_t at = StreamTcpUrgHoleAtOrAfter(h, seq);
+    if (h->holes - at > TCP_STREAM_URGENT_HOLES_MOVE_MAX)
+        return false;
+    if (h->holes == h->alloc) {
+        uint32_t want = h->alloc ? h->alloc * 2 : TCP_STREAM_URGENT_HOLES_STEP;
+        if (want > UINT16_MAX + 1U)
+            want = UINT16_MAX + 1U; /* the budget cannot spend more holes than this */
+        const uint64_t grow = (uint64_t)(want - h->alloc) * sizeof(uint32_t);
+        if (StreamTcpCheckMemcap(grow) == 0)
+            return false;
+        uint32_t *grown = SCRealloc(h->seq, want * sizeof(uint32_t));
+        if (grown == NULL)
+            return false;
+        h->seq = grown;
+        StreamTcpIncrMemuse(grow);
+        h->alloc = want;
+    }
+    if (at < h->holes) {
+        memmove(h->seq + at + 1, h->seq + at, (h->holes - at) * sizeof(uint32_t));
+    }
+    h->seq[at] = seq;
+    h->holes++;
+    return true;
+}
+
+/** \brief is the budget spent, or would a hole at \param seq move too many:
+ *         then the limit policy decides */
+static bool StreamTcpUrgAtLimit(const TcpUrgHoles *h, uint16_t total, uint32_t seq)
+{
+    return total == UINT16_MAX || (h != NULL && h->holes - StreamTcpUrgHoleAtOrAfter(h, seq) >
+                                                        TCP_STREAM_URGENT_HOLES_MOVE_MAX);
+}
+
+/** \brief the stream sequence of a wire sequence
+ *
+ *  A hole at or above `seq` does not move it, one below does, so the shift is the
+ *  total minus the live holes at or above it. Adding a hole this packet names
+ *  raises the total and the at-or-above count together, so the answer does not
+ *  depend on whether the hole was noted yet. A hole that folded out of the list
+ *  is below base_seq, so it is below anything still being placed.
+ */
+static uint32_t StreamTcpUrgSeq(const TcpUrgHoles *h, uint16_t total, uint32_t seq)
+{
+    if (total == 0)
+        return seq;
+    const uint32_t at_or_above = (h != NULL ? h->holes : 0) - StreamTcpUrgHoleAtOrAfter(h, seq);
+    return seq - (uint32_t)(total - at_or_above);
+}
+
+/** \brief the live holes of a packet range
+ *
+ *  \param seq the packet's raw seq, \param len its payload length
+ *  \param n how many holes the range holds
+ *  \return the first of them, \param n entries ascending, or NULL
+ */
+static const uint32_t *StreamTcpUrgHoleWindow(
+        const TcpUrgHoles *h, uint32_t seq, uint16_t len, uint16_t *n)
+{
+    *n = 0;
+    if (h == NULL || h->holes == 0)
+        return NULL;
+    const uint32_t from = StreamTcpUrgHoleAtOrAfter(h, seq);
+    const uint32_t to = StreamTcpUrgHoleAtOrAfter(h, seq + len);
+    if (to <= from || to - from > len)
+        return NULL;
+    /* callers index the payload with these offsets. The bisect orders holes only
+     * within half the sequence space of the range, so check each one. */
+    for (uint32_t i = from; i < to; i++) {
+        const uint32_t off = h->seq[i] - seq;
+        if (off >= len || (i > from && off <= h->seq[i - 1] - seq))
+            return NULL;
+    }
+    *n = (uint16_t)(to - from);
+    return h->seq + from;
+}
+
+/** \brief does this packet hold an octet back without taking it out of band
+ *
+ *  The gap policy keeps the octet the pointer aims at out of the stream while it
+ *  keeps its sequence number, and out of band data at the limit can be set to do
+ *  the same. The insert and the raw window both need the width of the in band
+ *  data, so one answer serves them.
+ */
+static bool StreamTcpUrgGapHold(
+        const TcpUrgHoles *h, uint16_t total, const Packet *p, const TCPHdr *tcph)
+{
+    uint16_t idx = 0;
+    if (!StreamTcpUrgHasHole(p, tcph, &idx))
+        return false;
+    if (stream_config.urgent_policy == TCP_STREAM_URGENT_GAP)
+        return true;
+    /* at the limit the limit policy decides. The octet that reached it was
+     * taken out of band and is in the list, so it is a hole and not a hold. */
+    const uint32_t seq = TCP_GET_RAW_SEQ(tcph) + idx;
+    return StreamTcpUrgAtLimit(h, total, seq) &&
+           stream_config.urgent_oob_limit_policy == TCP_STREAM_URGENT_GAP &&
+           !StreamTcpUrgHoleSeen(h, seq);
+}
+
 /**
  *  \brief Insert a TCP packet data into the stream reassembly engine.
  *
@@ -780,59 +981,74 @@ int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThre
     }
 
     const TCPHdr *tcph = PacketGetTCP(p);
-    /* segment sequence number, offset by previously accepted
-     * URG OOB data. */
-    uint32_t seg_seq = TCP_GET_RAW_SEQ(tcph) - (*urg_offset);
-    uint8_t urg_data = 0;
-    uint16_t urg_idx = 0;      /* in-payload offset of the out of band octet */
-    bool urg_consumed = false; /* the octet also leaves the sequence space */
+    const uint32_t raw_seq = TCP_GET_RAW_SEQ(tcph);
+    /* keyed by the direction of the data, same as the totals beside it */
+    const uint8_t dir = PKT_IS_TOSERVER(p) ? STREAM_TOSERVER : STREAM_TOCLIENT;
+    StreamTcpUrgFold(ssn, dir, stream);
+
+    /* segment sequence number, in the space the stored segments live in: the wire
+     * sequence minus the urgent octets taken out of band below it. */
+    uint16_t urg_total = *urg_offset;
+    TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, dir, false);
+    const uint32_t seg_seq = StreamTcpUrgSeq(h, urg_total, raw_seq);
+
+    /* octets of this range that are out of band already, whatever the pointer in
+     * this packet says: a retransmission covers them as data otherwise */
+    /* an octet the gap policy keeps back is the last one of the range, so it is
+     * out of what the stream sees before the holes are counted. The same answer
+     * the raw window uses, so the two cannot drift apart. */
+    const bool gap_hold = StreamTcpUrgGapHold(h, urg_total, p, tcph);
+    const uint16_t kept = p->payload_len - (gap_hold ? 1 : 0);
+    uint16_t nhole = 0;
+    const uint32_t *hwin = StreamTcpUrgHoleWindow(h, raw_seq, kept, &nhole);
 
     /* if stream_config.urgent_policy == TCP_STREAM_URGENT_DROP, we won't get here */
-    if (tcph->th_flags & TH_URG) {
-        const uint16_t urg_ptr = SCNtohs(tcph->th_urp);
-        if (urg_ptr > 0 && urg_ptr <= p->payload_len &&
-                (stream_config.urgent_policy == TCP_STREAM_URGENT_OOB ||
-                        stream_config.urgent_policy == TCP_STREAM_URGENT_GAP)) {
-            /* track up to 64k out of band URG bytes. Fall back to inline
-             * when that budget is exceeded. */
-            if ((*urg_offset) < UINT16_MAX) {
-                if (stream_config.urgent_policy == TCP_STREAM_URGENT_OOB) {
-                    (*urg_offset)++;
-                    urg_consumed = true;
-                }
-
-                if ((*urg_offset) == UINT16_MAX) {
+    uint16_t hole_idx = 0;
+    if (StreamTcpUrgHasHole(p, tcph, &hole_idx)) {
+        if (stream_config.urgent_policy != TCP_STREAM_URGENT_GAP) {
+            const uint32_t hole_seq = raw_seq + hole_idx;
+            if (StreamTcpUrgHoleSeen(h, hole_seq)) {
+                /* a pointer aimed at data taken aside before names the same
+                 * octet; it is already in nhole */
+            } else if (StreamTcpUrgAtLimit(h, urg_total, hole_seq)) {
+                /* the budget was reported when it ran out, an insert that moves
+                 * too many is reported here; only the limit policy applies */
+                if (urg_total != UINT16_MAX)
                     StreamTcpSetEvent(p, STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED);
-                }
-            } else {
-                /* OOB limit DROP is handled here */
                 if (stream_config.urgent_oob_limit_policy == TCP_STREAM_URGENT_DROP) {
                     PacketDrop(p, ACTION_DROP, PKT_DROP_REASON_STREAM_URG);
                     SCReturnInt(0);
                 }
-            }
-            urg_data = 1;          /* RFC 6093 3.1: exactly one octet is out of band. */
-            urg_idx = urg_ptr - 1; /* the endpoint drops this one, not the tail */
-            if (stream_config.urgent_policy == TCP_STREAM_URGENT_OOB) {
-                StatsIncr(tv, ra_ctx->counter_tcp_urgent_oob);
-            }
-
-            /* depending on hitting the OOB limit, update urg_data or not */
-            if (stream_config.urgent_policy == TCP_STREAM_URGENT_OOB &&
-                    (*urg_offset) == UINT16_MAX &&
-                    stream_config.urgent_oob_limit_policy == TCP_STREAM_URGENT_INLINE) {
-                urg_data = 0;
-                urg_consumed = false;
-            } else {
-                if (urg_ptr == 1 && p->payload_len == 1) {
-                    SCLogDebug("no non-URG data");
-                    SCReturnInt(0);
+            } else if (StreamTcpUrgHoleAdd(ssn, dir, hole_seq)) {
+                /* an octet taken aside consumes a sequence number, so the shift of
+                 * everything behind it changes with it. The start does not move:
+                 * the new hole counts in the total and in the window at once. */
+                urg_total++;
+                *urg_offset = urg_total;
+                h = StreamTcpUrgStateGet(ssn, dir, false);
+                hwin = StreamTcpUrgHoleWindow(h, raw_seq, kept, &nhole);
+                if (urg_total == UINT16_MAX) {
+                    StreamTcpSetEvent(p, STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED);
                 }
+            } else {
+                /* no memory for the list, so this octet cannot be taken aside: it
+                 * goes in as data and the event says the stream may differ */
+                StreamTcpSetEvent(p, STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED);
             }
+            StatsIncr(tv, ra_ctx->counter_tcp_urgent_oob);
         }
     }
 
-    const uint16_t payload_len = p->payload_len - urg_data;
+    if (nhole > p->payload_len) {
+        /* cannot happen: a hole is inside the range by construction */
+        nhole = p->payload_len;
+    }
+    if (nhole == kept && !gap_hold) {
+        SCLogDebug("no non-URG data");
+        SCReturnInt(0);
+    }
+
+    const uint16_t payload_len = kept - nhole;
 
     /* If we have reached the defined depth for either of the stream, then stop
        reassembling the TCP session */
@@ -879,20 +1095,40 @@ int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThre
                 APPLAYER_PROTO_DETECTION_SKIPPED);
     }
 
+    /* What the packet contributes to the stream, in stream sequence space: an
+     * octet taken out of band is on the wire but has no place in the stream, so
+     * the inline paths must neither match against it nor write back to it.
+     * Compacting it out leaves every later octet at its stream position, because
+     * a hole consumes exactly one sequence number. */
+    PktStreamMap map = {
+        .data = p->payload,
+        .seq = seg->seq,
+        .len = payload_len,
+        .holes = hwin,
+        .hole_base = raw_seq,
+        .nhole = nhole,
+    };
     int r;
-    if (urg_consumed && urg_idx < payload_len) {
-        /* A receiver with SO_OOBINLINE off keeps the segment tail and drops the
-         * octet the urgent pointer aims at, so aiming the pointer away from the
-         * tail must not make us reassemble a stream the endpoint never sees.
-         * The excised octet also leaves the sequence space, which is what the
-         * urg_offset bookkeeping above assumes; where a byte is only held back
-         * as a gap, its hole stays at the tail as before. */
-        uint8_t buf[payload_len];
-        memcpy(buf, p->payload, urg_idx);
-        memcpy(buf + urg_idx, p->payload + urg_idx + 1, payload_len - urg_idx);
-        r = StreamTcpReassembleInsertSegment(tv, ra_ctx, stream, seg, p, buf, payload_len);
+    if (nhole > 0 || gap_hold) {
+        uint8_t buf[p->payload_len];
+        uint16_t out = 0, from = 0;
+        for (uint16_t i = 0; i < nhole; i++) {
+            const uint16_t off = (uint16_t)(hwin[i] - raw_seq);
+            if (off > from) {
+                memcpy(buf + out, p->payload + from, off - from);
+                out += off - from;
+            }
+            from = off + 1;
+        }
+        if (from < kept) {
+            memcpy(buf + out, p->payload + from, kept - from);
+            out += kept - from;
+        }
+        DEBUG_VALIDATE_BUG_ON(out != map.len);
+        map.data = buf;
+        r = StreamTcpReassembleInsertSegment(tv, ra_ctx, stream, seg, p, &map);
     } else {
-        r = StreamTcpReassembleInsertSegment(tv, ra_ctx, stream, seg, p, p->payload, payload_len);
+        r = StreamTcpReassembleInsertSegment(tv, ra_ctx, stream, seg, p, &map);
     }
     if (r < 0) {
         if (r == -SC_ENOMEM) {
@@ -1669,11 +1905,29 @@ static int StreamReassembleRawInline(TcpSession *ssn, const Packet *p,
     }
 
     const TCPHdr *tcph = PacketGetTCP(p);
-    /* use packet SEQ, but account for TFO needing a + 1 */
+    /* the segments this is matched against live in stream sequence space, so
+     * the packet has to join them there: subtract the urgent octets below it,
+     * but TFO needs a + 1. An urgent octet this packet holds out of band itself
+     * is not below it, so it does not shift its own window. */
     const uint32_t tfo_add = (TCP_HAS_TFO(p));
-    const uint32_t pkt_seq = TCP_GET_RAW_SEQ(tcph) + tfo_add;
+    const uint16_t urg_total = PKT_IS_TOSERVER(p) ? ssn->urg_offset_ts : ssn->urg_offset_tc;
+    /* keyed by the direction of the data, same as the totals beside it */
+    const uint8_t dir = PKT_IS_TOSERVER(p) ? STREAM_TOSERVER : STREAM_TOCLIENT;
+    StreamTcpUrgFold(ssn, dir, stream);
+    /* fold can release the state, so look it up after it */
+    TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, dir, false);
+    /* the window has to sit where the insert put the data: the same rule answers
+     * both, and a hole this packet names counts in the total and in the live list
+     * alike, so it never shifts its own start. The octets taken aside are on the
+     * wire but not in the stream, so the window is as wide as the in band data. */
+    const bool gap_hold = StreamTcpUrgGapHold(h, urg_total, p, tcph);
+    const uint16_t kept = p->payload_len - (gap_hold ? 1 : 0);
+    uint16_t nhole = 0;
+    (void)StreamTcpUrgHoleWindow(h, TCP_GET_RAW_SEQ(tcph), kept, &nhole);
+    const uint32_t pkt_seq = StreamTcpUrgSeq(h, urg_total, TCP_GET_RAW_SEQ(tcph)) + tfo_add;
+    const uint32_t inband = kept - nhole;
     uint64_t packet_leftedge_abs = STREAM_BASE_OFFSET(stream) + (pkt_seq - stream->base_seq);
-    uint64_t packet_rightedge_abs = packet_leftedge_abs + p->payload_len;
+    uint64_t packet_rightedge_abs = packet_leftedge_abs + inband;
     SCLogDebug("packet_leftedge_abs %"PRIu64", rightedge %"PRIu64,
             packet_leftedge_abs, packet_rightedge_abs);
 
@@ -1691,7 +1945,7 @@ static int StreamReassembleRawInline(TcpSession *ssn, const Packet *p,
     } else {
         SCLogDebug("finding our SBB from offset %"PRIu64, packet_leftedge_abs);
         /* find our block */
-        StreamingBufferBlock key = { .offset = packet_leftedge_abs, .len = p->payload_len };
+        StreamingBufferBlock key = { .offset = packet_leftedge_abs, .len = inband };
         StreamingBufferBlock *sbb = SBB_RB_FIND_INCLUSIVE(&stream->sb.sbb_tree, &key);
         if (sbb) {
             SCLogDebug("found %p offset %"PRIu64" len %u", sbb, sbb->offset, sbb->len);

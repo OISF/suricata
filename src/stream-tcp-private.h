@@ -31,8 +31,26 @@
 #define STREAMTCP_QUEUE_FLAG_WS     0x02
 #define STREAMTCP_QUEUE_FLAG_SACK   0x04
 
-/** Tracking SYNs and SYN/ACKs */
-typedef struct TcpStateQueue_ {
+/** Tracking per-session state for cases that are rare enough not to belong in
+ *  the hot structures. Two kinds share the list; the tag says which a node is
+ *  and no reader may touch a member of the other kind. */
+#define TCP_EXCEPTION_HANDSHAKE 0 /**< queued SYN or SYN/ACK candidate */
+#define TCP_EXCEPTION_URGENT    1 /**< live urgent holes of one direction */
+
+/** \brief live out of band octets of one direction, by wire sequence, ascending
+ *
+ *  A hole the stream moved past folds out of the list and into the total in
+ *  TcpSession::urg_offset_*, since it shifts everything that can still be
+ *  placed. Only live holes are kept, so the list stays short: it would take as
+ *  many urgent segments as the reassembly window has octets to make it long. */
+typedef struct TcpUrgHoles_ {
+    uint32_t holes; /**< entries in use in seq, bounded by the urgent data budget */
+    uint32_t alloc; /**< capacity of seq */
+    uint32_t *seq;  /**< wire sequence of each live hole */
+} TcpUrgHoles;
+
+typedef struct TcpExceptionState_ {
+    /* the members below belong to a handshake node */
     uint8_t flags;
     uint8_t wscale;
     uint16_t win;
@@ -40,8 +58,14 @@ typedef struct TcpStateQueue_ {
     uint32_t ack;
     uint32_t ts;
     uint32_t pkt_ts;
-    struct TcpStateQueue_ *next;
-} TcpStateQueue;
+
+    uint8_t type;      /**< TCP_EXCEPTION_* */
+    uint8_t direction; /**< an urgent node: STREAM_TOSERVER or STREAM_TOCLIENT */
+    uint8_t pad[2];
+    TcpUrgHoles *urg; /**< set for an urgent node, NULL for a handshake one */
+
+    struct TcpExceptionState_ *next;
+} TcpExceptionState;
 
 typedef struct StreamTcpSackRecord {
     uint32_t le;    /**< left edge, host order */
@@ -77,6 +101,24 @@ typedef struct TcpSegment {
     StreamingBufferSegment sbseg;
     TcpSegmentPcapHdrStorage *pcap_hdr_storage;
 } __attribute__((__packed__)) TcpSegment;
+
+/** \brief how a packet payload maps into the stream
+ *
+ *  Segments and streaming buffer offsets are in stream sequence space: the raw
+ *  sequence minus the urgent out of band octets below it. A packet brings the
+ *  wire sequence and the wire payload, so anything matching a packet against a
+ *  segment has to take that shift and skip the octets this packet itself holds
+ *  out of band, which have no stream position.
+ */
+#define TCP_STREAM_URGENT_HOLES_STEP 8
+typedef struct PktStreamMap {
+    const uint8_t *data;   /**< the octets that go into the stream, holes removed */
+    uint32_t seq;          /**< stream sequence of data[0] */
+    uint16_t len;          /**< length of data */
+    const uint32_t *holes; /**< wire seqs of this packet's holes, ascending, NULL if none */
+    uint32_t hole_base;    /**< raw seq the packet starts at, holes are relative to it */
+    uint16_t nhole;        /**< entries at holes, that is payload octets with no stream position */
+} PktStreamMap;
 
 /** \brief compare function for the Segment tree
  *
@@ -293,7 +335,7 @@ typedef struct TcpSession_ {
     PoolThreadId pool_id;
     uint8_t state:4;                        /**< tcp state from state enum */
     uint8_t pstate:4;                       /**< previous state */
-    uint8_t queue_len;                      /**< length of queue list below */
+    uint8_t hs_count;                       /**< handshake nodes in the exception list below */
     int8_t data_first_seen_dir;
     /** track all the tcp flags we've seen */
     uint8_t tcp_packet_flags;
@@ -304,8 +346,16 @@ typedef struct TcpSession_ {
     uint32_t reassembly_depth; /**< reassembly depth for the stream */
     TcpStream server;
     TcpStream client;
-    TcpStateQueue *queue; /**< list of SYN or SYN/ACK candidates */
+    TcpExceptionState *exception; /**< list of rare-case state: SYN or SYN/ACK
+                                   *   candidates and urgent hole blocks */
 } TcpSession;
+
+/* drop the 3WHS candidates a state transition makes stale, keeping any urgent
+ * state that is still needed to place data */
+void StreamTcp3whsFreeCandidates(TcpSession *ssn);
+/* the exception list holds at most one urgent node per direction; create is
+ * only asked for when a hole is actually being noted */
+TcpUrgHoles *StreamTcpUrgStateGet(TcpSession *ssn, uint8_t direction, bool create);
 
 #define StreamTcpSetStreamFlagAppProtoDetectionCompleted(stream) \
     ((stream)->flags |= STREAMTCP_STREAM_FLAG_APPPROTO_DETECTION_COMPLETED)

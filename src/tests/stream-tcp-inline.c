@@ -172,6 +172,236 @@ static int StreamTcpInlineTest07(void)
     INLINE_END;
 }
 
+/** \internal build a segment that carries urgent data
+ *  The macros above take the payload as it goes on the wire, so they cannot set
+ *  the urgent flag and pointer.
+ */
+#define INLINE_URG(rseq, seg, seglen, urp)                                                         \
+    p = UTHBuildPacketReal(                                                                        \
+            (uint8_t *)(seg), (seglen), IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);              \
+    FAIL_IF(p == NULL);                                                                            \
+    p->l4.hdrs.tcph->th_seq = htonl(stream->isn + (rseq));                                         \
+    p->l4.hdrs.tcph->th_ack = htonl(31);                                                           \
+    p->flowflags = FLOW_PKT_TOSERVER;                                                              \
+    p->l4.hdrs.tcph->th_flags |= TH_URG;                                                           \
+    p->l4.hdrs.tcph->th_urp = htons(urp);                                                          \
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) < 0);
+
+#define INLINE_ADD(rseq, seg, seglen)                                                              \
+    p = UTHBuildPacketReal(                                                                        \
+            (uint8_t *)(seg), (seglen), IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);              \
+    FAIL_IF(p == NULL);                                                                            \
+    p->l4.hdrs.tcph->th_seq = htonl(stream->isn + (rseq));                                         \
+    p->l4.hdrs.tcph->th_ack = htonl(31);                                                           \
+    p->flowflags = FLOW_PKT_TOSERVER;                                                              \
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) < 0);
+
+/** \test inline overlap rewrite has to use the stream sequence of the data
+ *  The urgent octets accepted before this packet are subtracted from its
+ *  sequence, so an accepted segment is held at a lower sequence than the
+ *  retransmission of it on the wire. Matching on the wire sequence rewrites the
+ *  packet at the wrong offset, which sends the endpoint bytes the sensor never
+ *  inspected.
+ */
+static int StreamTcpInlineTest12(void)
+{
+    INLINE_START(0);
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+
+    /* four octets taken out of band, so four sequence numbers the stream never
+     * sees */
+    INLINE_URG(1, "U", 1, 1);
+    UTHFreePacket(p);
+    INLINE_URG(2, "V", 1, 1);
+    UTHFreePacket(p);
+    INLINE_URG(3, "W", 1, 1);
+    UTHFreePacket(p);
+    INLINE_URG(4, "Y", 1, 1);
+    UTHFreePacket(p);
+    FAIL_IF(ssn.urg_offset_ts != 4);
+
+    /* on the wire the next octet is 5, in the stream it is 1 */
+    INLINE_ADD(5, "ABCDEFGH", 8);
+    FAIL_IF(!VALIDATE(stream, (uint8_t *)"ABCDEFGH", 8));
+    UTHFreePacket(p);
+
+    /* the retransmission is at the same wire sequence, so it is the same stream
+     * data: it has to come out as what was accepted */
+    INLINE_ADD(5, "XXXXXXXX", 8);
+    FAIL_IF(memcmp(p->payload, "ABCDEFGH", 8) != 0);
+    UTHFreePacket(p);
+
+    INLINE_END;
+}
+
+/** \test an accepted out of band octet shifts the retransmission it overlaps
+ */
+static int StreamTcpInlineTest13(void)
+{
+    INLINE_START(0);
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+
+    /* 'X' at index 2 is out of band, so "ABDE" is what the stream holds */
+    INLINE_URG(1, "ABXDE", 5, 3);
+    UTHFreePacket(p);
+    FAIL_IF(ssn.urg_offset_ts != 1);
+    INLINE_ADD(6, "FG", 2);
+    FAIL_IF(!VALIDATE(stream, (uint8_t *)"ABDEFG", 6));
+    UTHFreePacket(p);
+
+    /* a retransmission that covers the octet taken out of band: that one has no
+     * stream position, so it stays on the wire exactly as it came in, while the
+     * octets in front of it keep their own position and the ones behind it take
+     * the shift. */
+    INLINE_ADD(2, "ZQWE", 4);
+    FAIL_IF(memcmp(p->payload, "BQDE", 4) != 0);
+    UTHFreePacket(p);
+
+    INLINE_END;
+}
+
+/** \test the out of band octet of the packet itself is not a stream position
+ *  Patching around it must not slide the octets behind it by one.
+ */
+static int StreamTcpInlineTest14(void)
+{
+    INLINE_START(0);
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+
+    INLINE_ADD(1, "ABCDEFGH", 8);
+    FAIL_IF(!VALIDATE(stream, (uint8_t *)"ABCDEFGH", 8));
+    UTHFreePacket(p);
+
+    /* urgent pointer on the 'Y' at index 2: the in band octets are the two in
+     * front of it and the three behind it */
+    INLINE_URG(3, "XXYXXX", 6, 3);
+    FAIL_IF(memcmp(p->payload, "CDYEFG", 6) != 0);
+    FAIL_IF(!VALIDATE(stream, (uint8_t *)"ABCDEFGH", 8));
+    UTHFreePacket(p);
+
+    INLINE_END;
+}
+
+/** \test a retransmission of data accepted before an urgent octet sits at its
+ *  own stream position: the urgent octets that came after it do not shift it,
+ *  so an identical retransmission is not rewritten
+ */
+static int StreamTcpInlineTest15(void)
+{
+    INLINE_START(0);
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+
+    INLINE_ADD(1, "ABCDEFGH", 8);
+    FAIL_IF(!VALIDATE(stream, (uint8_t *)"ABCDEFGH", 8));
+    UTHFreePacket(p);
+
+    /* one octet taken out of band after the accepted data */
+    INLINE_URG(9, "u", 1, 1);
+    UTHFreePacket(p);
+    FAIL_IF(ssn.urg_offset_ts != 1);
+
+    /* the original got lost behind the sensor and is sent again: the host must
+     * get the same octets */
+    INLINE_ADD(1, "ABCDEFGH", 8);
+    FAIL_IF(memcmp(p->payload, "ABCDEFGH", 8) != 0);
+    FAIL_IF(p->flags & PKT_STREAM_MODIFIED);
+    UTHFreePacket(p);
+
+    INLINE_END;
+}
+
+/** \test a range between two out of band octets is placed exactly
+ *  The live holes of a direction are tracked, so a segment that starts between
+ *  two of them knows how many sit below it. Nothing here has to be guessed and
+ *  nothing has to be left out.
+ */
+static int StreamTcpInlineTest16(void)
+{
+    INLINE_START(0);
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+
+    INLINE_URG(1, "U", 1, 1);
+    UTHFreePacket(p);
+    INLINE_ADD(2, "ABCD", 4);
+    FAIL_IF(!VALIDATE(stream, (uint8_t *)"ABCD", 4));
+    UTHFreePacket(p);
+    INLINE_URG(6, "V", 1, 1);
+    UTHFreePacket(p);
+    FAIL_IF(ssn.urg_offset_ts != 2);
+
+    /* a late copy of the data between the two holes: the accepted octets win and
+     * the packet is rewritten where the stream holds them */
+    INLINE_ADD(2, "ZZZZ", 4);
+    FAIL_IF(memcmp(p->payload, "ABCD", 4) != 0);
+    FAIL_IF(!(p->flags & PKT_STREAM_MODIFIED));
+    FAIL_IF(!VALIDATE(stream, (uint8_t *)"ABCD", 4));
+    UTHFreePacket(p);
+
+    /* data behind the last hole takes the full shift and stays contiguous */
+    INLINE_ADD(7, "EF", 2);
+    FAIL_IF(!VALIDATE(stream, (uint8_t *)"ABCDEF", 6));
+    UTHFreePacket(p);
+
+    INLINE_END;
+}
+
+/** \test a collapsed retransmission over two out of band octets
+ *  A sender that sends the whole range again sets URG again and points at the
+ *  last mark, so only one of the two holes is named. Both are octets the
+ *  endpoint took out of band, so neither of them is data here.
+ */
+static int StreamTcpInlineTest17(void)
+{
+    INLINE_START(0);
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+
+    INLINE_ADD(1, "ABCDEFGH", 8);
+    UTHFreePacket(p);
+    INLINE_URG(9, "u", 1, 1);
+    UTHFreePacket(p);
+    INLINE_ADD(10, "IJKL", 4);
+    UTHFreePacket(p);
+    INLINE_URG(14, "v", 1, 1);
+    UTHFreePacket(p);
+    FAIL_IF(ssn.urg_offset_ts != 2);
+    FAIL_IF(!VALIDATE(stream, (uint8_t *)"ABCDEFGHIJKL", 12));
+
+    INLINE_URG(1, "ABCDEFGHuIJKLv", 14, 14);
+    FAIL_IF(p->flags & PKT_STREAM_MODIFIED);
+    FAIL_IF(!VALIDATE(stream, (uint8_t *)"ABCDEFGHIJKL", 12));
+    FAIL_IF(ssn.urg_offset_ts != 2);
+    UTHFreePacket(p);
+
+    INLINE_END;
+}
+
+/** \test other octets between two holes are rewritten, not passed on
+ *  The #9203 class for a range sitting between two holes: the accepted data wins
+ *  and goes on to the host, with an overlap event.
+ */
+static int StreamTcpInlineTest18(void)
+{
+    INLINE_START(0);
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+
+    INLINE_ADD(1, "GOOD", 4);
+    UTHFreePacket(p);
+    INLINE_URG(5, "u", 1, 1);
+    UTHFreePacket(p);
+    INLINE_ADD(6, "DATA", 4);
+    UTHFreePacket(p);
+    INLINE_URG(10, "v", 1, 1);
+    UTHFreePacket(p);
+    FAIL_IF(!VALIDATE(stream, (uint8_t *)"GOODDATA", 8));
+
+    INLINE_ADD(6, "EVIL", 4);
+    FAIL_IF(memcmp(p->payload, "DATA", 4) != 0);
+    FAIL_IF(!(p->flags & PKT_STREAM_MODIFIED));
+    UTHFreePacket(p);
+
+    INLINE_END;
+}
+
 static int StreamTcpInlineTest08(void)
 {
     INLINE_START(0);
@@ -204,8 +434,9 @@ static int StreamTcpInlineTest09(void)
     FAIL_IF(p == NULL);
     p->l4.hdrs.tcph->th_seq = htonl(stream->isn + 4);
     p->l4.hdrs.tcph->th_ack = htonl(31);
-    FAIL_IF(StreamTcpInlineSegmentCompare(stream, p, seg) != 1);
-    StreamTcpInlineSegmentReplacePacket(stream, p, seg);
+    PktStreamMap map1 = { .data = p->payload, .seq = stream->isn + 4, .len = 2 };
+    FAIL_IF(StreamTcpInlineSegmentCompare(stream, seg, &map1) != 1);
+    StreamTcpInlineSegmentReplacePacket(stream, p, seg, &map1);
     FAIL_IF(memcmp(p->payload, "DE", 2) != 0);
     FAIL_IF(!(p->flags & PKT_STREAM_MODIFIED));
     UTHFreePacket(p);
@@ -218,8 +449,9 @@ static int StreamTcpInlineTest09(void)
     FAIL_IF(p == NULL);
     p->l4.hdrs.tcph->th_seq = htonl(stream->isn + 2);
     p->l4.hdrs.tcph->th_ack = htonl(31);
-    FAIL_IF(StreamTcpInlineSegmentCompare(stream, p, seg) != 1);
-    StreamTcpInlineSegmentReplacePacket(stream, p, seg);
+    PktStreamMap map2 = { .data = p->payload, .seq = stream->isn + 2, .len = 4 };
+    FAIL_IF(StreamTcpInlineSegmentCompare(stream, seg, &map2) != 1);
+    StreamTcpInlineSegmentReplacePacket(stream, p, seg, &map2);
     FAIL_IF(memcmp(p->payload, "XCDE", 4) != 0);
     FAIL_IF(!(p->flags & PKT_STREAM_MODIFIED));
     UTHFreePacket(p);
@@ -230,8 +462,9 @@ static int StreamTcpInlineTest09(void)
     FAIL_IF(p == NULL);
     p->l4.hdrs.tcph->th_seq = htonl(stream->isn + 1);
     p->l4.hdrs.tcph->th_ack = htonl(31);
-    FAIL_IF(StreamTcpInlineSegmentCompare(stream, p, seg) != 1);
-    StreamTcpInlineSegmentReplacePacket(stream, p, seg);
+    PktStreamMap map3 = { .data = p->payload, .seq = stream->isn + 1, .len = 3 };
+    FAIL_IF(StreamTcpInlineSegmentCompare(stream, seg, &map3) != 1);
+    StreamTcpInlineSegmentReplacePacket(stream, p, seg, &map3);
     FAIL_IF(memcmp(p->payload, "ZZC", 3) != 0);
     UTHFreePacket(p);
 
@@ -261,8 +494,9 @@ static int StreamTcpInlineTest10(void)
     FAIL_IF(p == NULL);
     p->l4.hdrs.tcph->th_seq = htonl(stream->isn + 1);
     p->l4.hdrs.tcph->th_ack = htonl(31);
-    FAIL_IF(StreamTcpInlineSegmentCompare(stream, p, seg) != 0);
-    StreamTcpInlineSegmentReplacePacket(stream, p, seg);
+    PktStreamMap map1 = { .data = p->payload, .seq = stream->isn + 1, .len = 1 };
+    FAIL_IF(StreamTcpInlineSegmentCompare(stream, seg, &map1) != 0);
+    StreamTcpInlineSegmentReplacePacket(stream, p, seg, &map1);
     FAIL_IF(memcmp(p->payload, "Z", 1) != 0);
     FAIL_IF(p->flags & PKT_STREAM_MODIFIED);
     UTHFreePacket(p);
@@ -291,8 +525,9 @@ static int StreamTcpInlineTest11(void)
     FAIL_IF(p == NULL);
     p->l4.hdrs.tcph->th_seq = htonl(stream->isn + 10);
     p->l4.hdrs.tcph->th_ack = htonl(31);
-    FAIL_IF(StreamTcpInlineSegmentCompare(stream, p, seg) != 1);
-    StreamTcpInlineSegmentReplacePacket(stream, p, seg);
+    PktStreamMap map1 = { .data = p->payload, .seq = stream->isn + 10, .len = 2 };
+    FAIL_IF(StreamTcpInlineSegmentCompare(stream, seg, &map1) != 1);
+    StreamTcpInlineSegmentReplacePacket(stream, p, seg, &map1);
     FAIL_IF(memcmp(p->payload, "Jz", 2) != 0);
     FAIL_IF(!(p->flags & PKT_STREAM_MODIFIED));
     UTHFreePacket(p);
@@ -313,4 +548,18 @@ void StreamTcpInlineRegisterTests(void)
     UtRegisterTest("StreamTcpInlineTest09", StreamTcpInlineTest09);
     UtRegisterTest("StreamTcpInlineTest10", StreamTcpInlineTest10);
     UtRegisterTest("StreamTcpInlineTest11", StreamTcpInlineTest11);
+    UtRegisterTest(
+            "StreamTcpInlineTest12 -- inline overlap with urgent data", StreamTcpInlineTest12);
+    UtRegisterTest("StreamTcpInlineTest13 -- inline overlap shifted by urgent data",
+            StreamTcpInlineTest13);
+    UtRegisterTest("StreamTcpInlineTest14 -- inline overlap around the urgent octet",
+            StreamTcpInlineTest14);
+    UtRegisterTest("StreamTcpInlineTest15 -- inline retransmission before the urgent octet",
+            StreamTcpInlineTest15);
+    UtRegisterTest("StreamTcpInlineTest16 -- inline range between two urgent octets",
+            StreamTcpInlineTest16);
+    UtRegisterTest("StreamTcpInlineTest17 -- inline retransmission over two urgent octets",
+            StreamTcpInlineTest17);
+    UtRegisterTest("StreamTcpInlineTest18 -- inline rewrite between two urgent octets",
+            StreamTcpInlineTest18);
 }
