@@ -112,6 +112,11 @@ Other Changes
   sender continues: its data resumes the session and raises
   ``stream.suspected_rst_inject``.
 
+- The ``linux`` ``host-os-policy`` validates RSTs like Linux 3.6 and later do:
+  only a RST at exactly the next expected sequence number, or the one before it
+  after the sender's FIN, closes a session. Use ``old-linux`` for hosts running
+  an older kernel. See :ref:`host-os-policy`.
+
 Changes for Plugin Developers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

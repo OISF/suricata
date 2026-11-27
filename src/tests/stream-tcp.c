@@ -3986,6 +3986,453 @@ static int StreamTcpTest51(void)
     PASS;
 }
 
+/** \brief test session: 3WHS, linux policy on both streams */
+static TcpSession *StreamTcpTest53Ssn(
+        Packet *p, ThreadVars *tv, StreamTcpThread *stt, PacketQueueNoLock *pq, TCPHdr *tcph)
+{
+    tcph->th_win = htons(5480);
+    tcph->th_flags = TH_SYN;
+    UTHSetTCPHdr(p, tcph);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    if (StreamTcpPacket(tv, p, stt, pq) == -1)
+        return NULL;
+
+    tcph->th_ack = htonl(1);
+    tcph->th_flags = TH_SYN | TH_ACK;
+    UTHSetTCPHdr(p, tcph);
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    if (StreamTcpPacket(tv, p, stt, pq) == -1)
+        return NULL;
+
+    tcph->th_ack = htonl(1);
+    tcph->th_seq = htonl(1);
+    tcph->th_flags = TH_ACK;
+    UTHSetTCPHdr(p, tcph);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    if (StreamTcpPacket(tv, p, stt, pq) == -1)
+        return NULL;
+
+    TcpSession *ssn = (TcpSession *)p->flow->protoctx;
+    if (ssn == NULL || ssn->state != TCP_ESTABLISHED || ssn->client.next_seq != 1 ||
+            ssn->server.next_seq != 1) {
+        return NULL;
+    }
+    ssn->client.os_policy = OS_POLICY_LINUX;
+    ssn->server.os_policy = OS_POLICY_LINUX;
+    return ssn;
+}
+
+/** \brief linux policy: a FIN from \a toserver's side, then RSTs from that side
+ *         around it; \retval 1 if only the ones next to the FIN close the session */
+static int StreamTcpTest53FinDirection(bool toserver)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    TcpSession *ssn = StreamTcpTest53Ssn(p, &tv, &stt, &pq, &tcph);
+    FAIL_IF_NULL(ssn);
+    const uint8_t flowflags = toserver ? FLOW_PKT_TOSERVER : FLOW_PKT_TOCLIENT;
+
+    /* before a FIN, rcv_nxt - 1 is no RST a Linux host acts on */
+    tcph.th_seq = htonl(0);
+    tcph.th_ack = 0;
+    tcph.th_flags = TH_RST;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = flowflags;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) != -1);
+    FAIL_IF(ssn->state != TCP_ESTABLISHED);
+
+    /* the FIN at 1: the receiver's rcv_nxt becomes 2 */
+    tcph.th_seq = htonl(1);
+    tcph.th_ack = htonl(1);
+    tcph.th_flags = TH_FIN | TH_ACK;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = flowflags;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->state != (toserver ? TCP_CLOSE_WAIT : TCP_FIN_WAIT1));
+
+    /* rcv_nxt + 1 still challenged */
+    tcph.th_seq = htonl(3);
+    tcph.th_ack = 0;
+    tcph.th_flags = TH_RST;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = flowflags;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) != -1);
+    FAIL_IF(ssn->state == TCP_CLOSED);
+
+    /* a client FIN is not in next_seq until acked, a server FIN is: the RST at
+     * rcv_nxt is one past next_seq for the client, at rcv_nxt - 1 one below for
+     * the server */
+    tcph.th_seq = htonl(toserver ? 2 : 1);
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = flowflags;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) < 0);
+    FAIL_IF(ssn->state != TCP_CLOSED);
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/** \test Linux takes a RST at rcv_nxt and, once it holds the sender's FIN, at
+ *        rcv_nxt - 1 (tcp_reset_check()) */
+static int StreamTcpTest53Fin(void)
+{
+    FAIL_IF_NOT(StreamTcpTest53FinDirection(true));
+    FAIL_IF_NOT(StreamTcpTest53FinDirection(false));
+    PASS;
+}
+
+/** \test once the server acks the client's FIN, next_seq counts it: a client RST
+ *        at the FIN's own sequence number still resets, one past rcv_nxt does not */
+static int StreamTcpTest53FinAcked(void)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    TcpSession *ssn = StreamTcpTest53Ssn(p, &tv, &stt, &pq, &tcph);
+    FAIL_IF_NULL(ssn);
+
+    tcph.th_seq = htonl(1);
+    tcph.th_ack = htonl(1);
+    tcph.th_flags = TH_FIN | TH_ACK;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->state != TCP_CLOSE_WAIT);
+
+    /* the server acks the FIN */
+    tcph.th_seq = htonl(1);
+    tcph.th_ack = htonl(2);
+    tcph.th_flags = TH_ACK;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF(ssn->client.next_seq != 2);
+
+    tcph.th_seq = htonl(3);
+    tcph.th_ack = 0;
+    tcph.th_flags = TH_RST;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) != -1);
+    FAIL_IF(ssn->state == TCP_CLOSED);
+
+    tcph.th_seq = htonl(1);
+    UTHSetTCPHdr(p, &tcph);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) < 0);
+    FAIL_IF(ssn->state != TCP_CLOSED);
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/** \test a midstream pickup on a client FIN starts in FIN_WAIT1: no server FIN
+ *        there, so a server RST one below its next_seq stays challenged */
+static int StreamTcpTest53FinMidstream(void)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    uint8_t payload[4] = { 'a', 'b', 'c', 'd' };
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    StreamTcpUTInit(&stt.ra_ctx);
+    stream_config.midstream = true;
+
+    tcph.th_win = htons(5480);
+    tcph.th_seq = htonl(10);
+    tcph.th_ack = htonl(20);
+    tcph.th_flags = TH_FIN | TH_ACK;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->payload = payload;
+    p->payload_len = sizeof(payload);
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    TcpSession *ssn = (TcpSession *)p->flow->protoctx;
+    FAIL_IF_NULL(ssn);
+    FAIL_IF(ssn->state != TCP_FIN_WAIT1);
+    FAIL_IF(ssn->server.next_seq != 20);
+    ssn->client.os_policy = OS_POLICY_LINUX;
+    ssn->server.os_policy = OS_POLICY_LINUX;
+
+    p->payload = NULL;
+    p->payload_len = 0;
+    tcph.th_seq = htonl(19);
+    tcph.th_ack = 0;
+    tcph.th_flags = TH_RST;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) != -1);
+    FAIL_IF(ssn->state == TCP_CLOSED);
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+typedef struct StreamTcpTest53Pkt_ {
+    uint8_t flowflags;
+    uint8_t th_flags;
+    uint32_t seq;
+    uint32_t ack;
+    uint8_t state; /**< state the packet leads to */
+} StreamTcpTest53Pkt;
+
+/** \brief linux policy: run \a pkts after the 3WHS, then a RST at \a seq from the
+ *         \a flowflags side; \retval 1 if it closes the session exactly if \a valid */
+static int StreamTcpTest53Close(const StreamTcpTest53Pkt *pkts, const size_t n,
+        const uint8_t flowflags, const uint32_t seq, const bool valid)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    TcpSession *ssn = StreamTcpTest53Ssn(p, &tv, &stt, &pq, &tcph);
+    FAIL_IF_NULL(ssn);
+    for (size_t i = 0; i < n; i++) {
+        tcph.th_seq = htonl(pkts[i].seq);
+        tcph.th_ack = htonl(pkts[i].ack);
+        tcph.th_flags = pkts[i].th_flags;
+        UTHSetTCPHdr(p, &tcph);
+        p->flowflags = pkts[i].flowflags;
+        FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+        FAIL_IF(ssn->state != pkts[i].state);
+    }
+
+    tcph.th_seq = htonl(seq);
+    tcph.th_ack = 0;
+    tcph.th_flags = TH_RST;
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = flowflags;
+    const int r = StreamTcpPacket(&tv, p, &stt, &pq);
+    FAIL_IF(valid != (r == 0 && ssn->state == TCP_CLOSED));
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/** \test a server FIN+ACK in FIN_WAIT1 that acks a client FIN never seen leads to
+ *        TIME_WAIT: the client gets the exact check only */
+static int StreamTcpTest53FinInferred(void)
+{
+    const StreamTcpTest53Pkt pkts[] = {
+        { FLOW_PKT_TOCLIENT, TH_FIN | TH_ACK, 1, 1, TCP_FIN_WAIT1 },
+        { FLOW_PKT_TOCLIENT, TH_FIN | TH_ACK, 1, 2, TCP_TIME_WAIT },
+    };
+    const size_t n = ARRAY_SIZE(pkts);
+    FAIL_IF_NOT(StreamTcpTest53Close(pkts, n, FLOW_PKT_TOSERVER, 1, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(pkts, n, FLOW_PKT_TOSERVER, 3, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(pkts, n, FLOW_PKT_TOSERVER, 2, true));
+    PASS;
+}
+
+/** \test both sides sent a FIN at 1: Linux resets at 2, and at 1 only while the
+ *        receiver's own FIN is not acked (LAST_ACK, CLOSING) */
+static int StreamTcpTest53FinBoth(void)
+{
+    /* server first: the client is in LAST_ACK, the server in TIME_WAIT */
+    const StreamTcpTest53Pkt srv[] = {
+        { FLOW_PKT_TOCLIENT, TH_FIN | TH_ACK, 1, 1, TCP_FIN_WAIT1 },
+        { FLOW_PKT_TOSERVER, TH_ACK, 1, 2, TCP_FIN_WAIT2 },
+        { FLOW_PKT_TOSERVER, TH_FIN | TH_ACK, 1, 2, TCP_TIME_WAIT },
+    };
+    const size_t ns = ARRAY_SIZE(srv);
+    FAIL_IF_NOT(StreamTcpTest53Close(srv, ns, FLOW_PKT_TOSERVER, 0, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(srv, ns, FLOW_PKT_TOSERVER, 1, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(srv, ns, FLOW_PKT_TOSERVER, 2, true));
+    FAIL_IF_NOT(StreamTcpTest53Close(srv, ns, FLOW_PKT_TOCLIENT, 0, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(srv, ns, FLOW_PKT_TOCLIENT, 1, true));
+    FAIL_IF_NOT(StreamTcpTest53Close(srv, ns, FLOW_PKT_TOCLIENT, 2, true));
+    FAIL_IF_NOT(StreamTcpTest53Close(srv, ns, FLOW_PKT_TOCLIENT, 3, false));
+
+    /* client first: the server is in LAST_ACK, the client in TIME_WAIT */
+    const StreamTcpTest53Pkt cli[] = {
+        { FLOW_PKT_TOSERVER, TH_FIN | TH_ACK, 1, 1, TCP_CLOSE_WAIT },
+        { FLOW_PKT_TOCLIENT, TH_FIN | TH_ACK, 1, 2, TCP_LAST_ACK },
+    };
+    const size_t nc = ARRAY_SIZE(cli);
+    FAIL_IF_NOT(StreamTcpTest53Close(cli, nc, FLOW_PKT_TOSERVER, 0, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(cli, nc, FLOW_PKT_TOSERVER, 1, true));
+    FAIL_IF_NOT(StreamTcpTest53Close(cli, nc, FLOW_PKT_TOSERVER, 2, true));
+    FAIL_IF_NOT(StreamTcpTest53Close(cli, nc, FLOW_PKT_TOSERVER, 3, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(cli, nc, FLOW_PKT_TOCLIENT, 1, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(cli, nc, FLOW_PKT_TOCLIENT, 2, true));
+    FAIL_IF_NOT(StreamTcpTest53Close(cli, nc, FLOW_PKT_TOCLIENT, 3, false));
+    PASS;
+}
+
+/** \test a FIN behind a hole is held, not consumed: the receiver's rcv_nxt stays at
+ *        the hole, so a RST one past the FIN does not reset */
+static int StreamTcpTest53FinHole(void)
+{
+    /* server FIN first, then a client FIN at 5 with 1-4 missing */
+    const StreamTcpTest53Pkt fw1[] = {
+        { FLOW_PKT_TOCLIENT, TH_FIN | TH_ACK, 1, 1, TCP_FIN_WAIT1 },
+        { FLOW_PKT_TOSERVER, TH_FIN | TH_ACK, 5, 2, TCP_TIME_WAIT },
+    };
+    FAIL_IF_NOT(StreamTcpTest53Close(fw1, ARRAY_SIZE(fw1), FLOW_PKT_TOSERVER, 6, false));
+    FAIL_IF_NOT(StreamTcpTest53Close(fw1, ARRAY_SIZE(fw1), FLOW_PKT_TOSERVER, 1, true));
+
+    /* client FIN first, at 5 with 1-4 missing */
+    const StreamTcpTest53Pkt cw[] = {
+        { FLOW_PKT_TOSERVER, TH_FIN | TH_ACK, 5, 1, TCP_CLOSE_WAIT },
+    };
+    FAIL_IF_NOT(StreamTcpTest53Close(cw, ARRAY_SIZE(cw), FLOW_PKT_TOSERVER, 6, false));
+    PASS;
+}
+
+/** \brief RST at rcv_nxt + 1 rejected in both directions, rcv_nxt closes */
+static int StreamTcpTest53Direction(bool toserver)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    int ret = 0;
+
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+
+    StreamTcpUTInit(&stt.ra_ctx);
+
+    TcpSession *ssn = StreamTcpTest53Ssn(p, &tv, &stt, &pq, &tcph);
+    if (ssn == NULL) {
+        printf("failed to set up the session\n");
+        goto end;
+    }
+
+    /* one seq past rcv_nxt is not a RST a Linux host acts on */
+    for (int dir = 0; dir < 2; dir++) {
+        tcph.th_seq = htonl(2);
+        tcph.th_flags = TH_RST;
+        UTHSetTCPHdr(p, &tcph);
+        p->flowflags = dir == 0 ? FLOW_PKT_TOSERVER : FLOW_PKT_TOCLIENT;
+        if (StreamTcpPacket(&tv, p, &stt, &pq) != -1) {
+            printf("RST at rcv_nxt + 1 was not rejected (dir %d)\n", dir);
+            goto end;
+        }
+        if (ssn->state != TCP_ESTABLISHED) {
+            printf("session closed by a RST at rcv_nxt + 1 (dir %d)\n", dir);
+            goto end;
+        }
+    }
+
+    /* an exact rcv_nxt is a valid RST */
+    tcph.th_seq = htonl(1);
+    UTHSetTCPHdr(p, &tcph);
+    p->flowflags = toserver ? FLOW_PKT_TOSERVER : FLOW_PKT_TOCLIENT;
+    if (StreamTcpPacket(&tv, p, &stt, &pq) < 0) {
+        printf("failed in processing a RST at rcv_nxt\n");
+        goto end;
+    }
+    if (ssn->state != TCP_CLOSED) {
+        printf("session not closed by a RST at rcv_nxt\n");
+        goto end;
+    }
+
+    ret = 1;
+end:
+    if (p->flow != NULL && p->flow->protoctx != NULL) {
+        StreamTcpSessionClear(p->flow->protoctx);
+    }
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    return ret;
+}
+
+/**
+ * \test   Linux >= 3.6 only resets a connection for a RST that carries
+ *          exactly rcv_nxt (RFC 5961 3.2). A RST inside the window but one
+ *          seq past rcv_nxt is answered with a challenge ACK by the host and
+ *          must not close the session here either, as that would stop
+ *          reassembly for a connection the host still has open.
+ */
+static int StreamTcpTest53(void)
+{
+    if (!StreamTcpTest53Direction(true)) {
+        printf("toserver direction failed\n");
+        return 0;
+    }
+    if (!StreamTcpTest53Direction(false)) {
+        printf("toclient direction failed\n");
+        return 0;
+    }
+    return 1;
+}
+
 void StreamTcpRegisterTests(void)
 {
     UtRegisterTest("StreamTcpTest01 -- TCP session allocation", StreamTcpTest01);
@@ -4060,6 +4507,19 @@ void StreamTcpRegisterTests(void)
             StreamTcpTest50);
     UtRegisterTest(
             "StreamTcpTest51 -- resuming after a RST restores the flow state", StreamTcpTest51);
+    UtRegisterTest(
+            "StreamTcpTest53Fin -- linux policy RST next to the sender's FIN", StreamTcpTest53Fin);
+    UtRegisterTest("StreamTcpTest53FinInferred -- linux policy RST after an inferred client FIN",
+            StreamTcpTest53FinInferred);
+    UtRegisterTest("StreamTcpTest53FinBoth -- linux policy RST once both sides sent a FIN",
+            StreamTcpTest53FinBoth);
+    UtRegisterTest("StreamTcpTest53FinHole -- linux policy RST after a FIN behind a hole",
+            StreamTcpTest53FinHole);
+    UtRegisterTest("StreamTcpTest53FinAcked -- linux policy RST at an acked client FIN",
+            StreamTcpTest53FinAcked);
+    UtRegisterTest("StreamTcpTest53FinMidstream -- linux policy RST after a FIN pickup",
+            StreamTcpTest53FinMidstream);
+    UtRegisterTest("StreamTcpTest53 -- linux policy RST seq validation", StreamTcpTest53);
 
     /* set up the reassembly tests as well */
     StreamTcpReassembleRegisterTests();

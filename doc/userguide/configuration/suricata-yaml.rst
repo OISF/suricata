@@ -3101,6 +3101,14 @@ use of.
     vista: []
     windows2k3: []
 
+The ``linux`` and ``old-linux`` policies pick the TCP stack's RST
+validation. ``linux`` follows Linux 3.6 and later (RFC 5961), where only a
+RST that carries exactly the next expected sequence number resets a
+connection, or the one before it after the sender's FIN until the host's own
+FIN is acked, plus the window check a request socket uses in SYN_RECV.
+``old-linux`` keeps the window based check of older kernels; use it for hosts
+running a kernel older than 3.6.
+
 Suricata as a Firewall options
 ------------------------------
 
