@@ -788,6 +788,8 @@ int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThre
      * URG OOB data. */
     uint32_t seg_seq = TCP_GET_RAW_SEQ(tcph) - (*urg_offset);
     uint8_t urg_data = 0;
+    uint16_t urg_idx = 0;      /* in-payload offset of the out of band octet */
+    bool urg_consumed = false; /* the octet also leaves the sequence space */
 
     /* if stream_config.urgent_policy == TCP_STREAM_URGENT_DROP, we won't get here */
     if (tcph->th_flags & TH_URG) {
@@ -798,8 +800,10 @@ int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThre
             /* track up to 64k out of band URG bytes. Fall back to inline
              * when that budget is exceeded. */
             if ((*urg_offset) < UINT16_MAX) {
-                if (stream_config.urgent_policy == TCP_STREAM_URGENT_OOB)
+                if (stream_config.urgent_policy == TCP_STREAM_URGENT_OOB) {
                     (*urg_offset)++;
+                    urg_consumed = true;
+                }
 
                 if ((*urg_offset) == UINT16_MAX) {
                     StreamTcpSetEvent(p, STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED);
@@ -811,7 +815,8 @@ int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThre
                     SCReturnInt(0);
                 }
             }
-            urg_data = 1; /* only treat last 1 byte as out of band. */
+            urg_data = 1;          /* RFC 6093 3.1: exactly one octet is out of band. */
+            urg_idx = urg_ptr - 1; /* the endpoint drops this one, not the tail */
             if (stream_config.urgent_policy == TCP_STREAM_URGENT_OOB) {
                 StatsCounterIncr(&tv->stats, ra_ctx->counter_tcp_urgent_oob);
             }
@@ -821,6 +826,7 @@ int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThre
                     (*urg_offset) == UINT16_MAX &&
                     stream_config.urgent_oob_limit_policy == TCP_STREAM_URGENT_INLINE) {
                 urg_data = 0;
+                urg_consumed = false;
             } else {
                 if (urg_ptr == 1 && p->payload_len == 1) {
                     SCLogDebug("no non-URG data");
@@ -876,7 +882,21 @@ int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThre
         SCAppLayerDecoderEventsSetEventRaw(&p->app_layer_events, APPLAYER_PROTO_DETECTION_SKIPPED);
     }
 
-    int r = StreamTcpReassembleInsertSegment(tv, ra_ctx, stream, seg, p, p->payload, payload_len);
+    int r;
+    if (urg_consumed && urg_idx < payload_len) {
+        /* A receiver with SO_OOBINLINE off keeps the segment tail and drops the
+         * octet the urgent pointer aims at, so aiming the pointer away from the
+         * tail must not make us reassemble a stream the endpoint never sees.
+         * The excised octet also leaves the sequence space, which is what the
+         * urg_offset bookkeeping above assumes; where a byte is only held back
+         * as a gap, its hole stays at the tail as before. */
+        uint8_t buf[payload_len];
+        memcpy(buf, p->payload, urg_idx);
+        memcpy(buf + urg_idx, p->payload + urg_idx + 1, payload_len - urg_idx);
+        r = StreamTcpReassembleInsertSegment(tv, ra_ctx, stream, seg, p, buf, payload_len);
+    } else {
+        r = StreamTcpReassembleInsertSegment(tv, ra_ctx, stream, seg, p, p->payload, payload_len);
+    }
     if (r < 0) {
         if (r == -SC_ENOMEM) {
             ssn->flags |= STREAMTCP_FLAG_LOSSY_BE_LIBERAL;
@@ -3905,6 +3925,7 @@ void StreamTcpReassembleRegisterTests(void)
     StreamTcpInlineRegisterTests();
     StreamTcpUtilRegisterTests();
     StreamTcpListRegisterTests();
+    StreamTcpReassembleUrgentRegisterTests();
     StreamTcpReassembleRawRegisterTests();
 #endif /* UNITTESTS */
 }

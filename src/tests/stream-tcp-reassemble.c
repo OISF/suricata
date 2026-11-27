@@ -189,6 +189,111 @@ static int StreamTcpReassembleRawTest08 (void)
     RAWREASSEMBLY_END;
 }
 
+/** \test urgent oob must drop the octet the urgent pointer aims at, not the
+ *        segment tail
+ */
+static int StreamTcpReassembleUrgentTest01(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_LAST;
+    stream_config.reassembly_toserver_chunk_size = 9;
+    stream_config.reassembly_toclient_chunk_size = 9;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    TcpStream *stream = &ssn.client;
+
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+
+    /* pointer on 'X', the third octet: a receiver hands "ABDE" up, so that is
+     * what must come out of reassembly. */
+    Packet *p =
+            UTHBuildPacketReal((uint8_t *)"ABXDE", 5, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(3);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl < 4 || memcmp(d, "ABDE", 4) != 0);
+    UTHFreePacket(p);
+
+    /* the octets behind the out of band one stay in band, so the next segment
+     * lands right after them */
+    p = UTHBuildPacketReal((uint8_t *)"FG", 2, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(6);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 4);
+    FAIL_IF(dl != 2 || memcmp(d, "FG", 2) != 0);
+    /* one octet left the sequence space: that is the mapping of the wire */
+    FAIL_IF(ssn.urg_offset_ts != 1);
+    UTHFreePacket(p);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/** \test an urgent pointer on the last octet must keep dropping that octet
+ */
+static int StreamTcpReassembleUrgentTest02(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_LAST;
+    stream_config.reassembly_toserver_chunk_size = 9;
+    stream_config.reassembly_toclient_chunk_size = 9;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    TcpStream *stream = &ssn.client;
+
+    /* pointer on 'E', the last octet: the tail truncation is already the right
+     * emulation here, so it must stay. */
+    Packet *p =
+            UTHBuildPacketReal((uint8_t *)"ABXDE", 5, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(5);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl != 4 || memcmp(d, "ABXD", 4) != 0);
+    FAIL_IF(ssn.urg_offset_ts != 1);
+    UTHFreePacket(p);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+static void StreamTcpReassembleUrgentRegisterTests(void)
+{
+    UtRegisterTest("StreamTcpReassembleUrgentTest01 -- urgent oob drops the pointed octet",
+            StreamTcpReassembleUrgentTest01);
+    UtRegisterTest("StreamTcpReassembleUrgentTest02 -- urgent oob on the last octet",
+            StreamTcpReassembleUrgentTest02);
+}
+
 static void StreamTcpReassembleRawRegisterTests(void)
 {
     UtRegisterTest("StreamTcpReassembleRawTest01",

@@ -212,19 +212,22 @@ static int DoInsertSegment (TcpStream *stream, TcpSegment *seg, TcpSegment **dup
  *  so when the policy states 'old' data has to be used, 'buf' is
  *  updated to contain the 'old' data here.
  *
- *  \param buf stack allocated buffer sized p->payload_len that will be
+ *  \param buf stack allocated buffer sized data_len that will be
  *             inserted into the stream buffer
+ *  \param data_len length of the data to insert, which is not necessarily
+ *             p->payload_len: the caller may have set data aside, as the
+ *             urgent oob policy does
  *
  *  \retval 1 if data was different
  *  \retval 0 data was the same or we didn't check for differences
  */
-static int DoHandleDataOverlap(TcpStream *stream, const TcpSegment *list,
-        const TcpSegment *seg, uint8_t *buf, Packet *p)
+static int DoHandleDataOverlap(TcpStream *stream, const TcpSegment *list, const TcpSegment *seg,
+        uint8_t *buf, Packet *p, uint16_t data_len)
 {
     SCLogDebug("handle overlap for segment %p seq %u len %u re %u, "
-            "list segment %p seq %u len %u re %u", seg, seg->seq,
-            p->payload_len, SEG_SEQ_RIGHT_EDGE(seg),
-            list, list->seq, TCP_SEG_LEN(list), SEG_SEQ_RIGHT_EDGE(list));
+               "list segment %p seq %u len %u re %u",
+            seg, seg->seq, data_len, SEG_SEQ_RIGHT_EDGE(seg), list, list->seq, TCP_SEG_LEN(list),
+            SEG_SEQ_RIGHT_EDGE(list));
 
     int data_is_different = 0;
     int use_new_data = 0;
@@ -367,7 +370,7 @@ static int DoHandleDataOverlap(TcpStream *stream, const TcpSegment *list,
         uint32_t list_offset = 0;
         uint32_t seg_offset = 0;
         uint32_t list_len;
-        uint16_t seg_len = p->payload_len;
+        uint16_t seg_len = data_len;
         uint32_t list_seq = list->seq;
 
         const uint8_t *list_data;
@@ -413,8 +416,8 @@ static int DoHandleDataOverlap(TcpStream *stream, const TcpSegment *list,
  *  Walk back from the current segment which is already in the tree.
  *  We walk until we can't possibly overlap anymore.
  */
-static int DoHandleDataCheckBackwards(
-        TcpStream *stream, TcpSegment *seg, uint8_t *buf, Packet *p, bool *to_remove)
+static int DoHandleDataCheckBackwards(TcpStream *stream, TcpSegment *seg, uint8_t *buf, Packet *p,
+        uint16_t data_len, bool *to_remove)
 {
     int retval = 0;
 
@@ -443,7 +446,7 @@ static int DoHandleDataCheckBackwards(
                 SEG_SEQ_RIGHT_EDGE(tree_seg), overlap ? "yes" : "no");
 
         if (overlap) {
-            retval |= DoHandleDataOverlap(stream, tree_seg, seg, buf, p);
+            retval |= DoHandleDataOverlap(stream, tree_seg, seg, buf, p, data_len);
             if (SEQ_GT(SEG_SEQ_RIGHT_EDGE(tree_seg), SEG_SEQ_RIGHT_EDGE(seg))) {
                 // if the new segment starts after, but stops before, remove it,
                 // so that the red and black tree is always sorted for both left and right edges
@@ -463,7 +466,8 @@ static int DoHandleDataCheckBackwards(
  *  \retval 1 data was different
  *  \retval 0 data was the same
  */
-static int DoHandleDataCheckForward(TcpStream *stream, TcpSegment *seg, uint8_t *buf, Packet *p)
+static int DoHandleDataCheckForward(
+        TcpStream *stream, TcpSegment *seg, uint8_t *buf, Packet *p, uint16_t data_len)
 {
     int retval = 0;
 
@@ -491,7 +495,7 @@ static int DoHandleDataCheckForward(TcpStream *stream, TcpSegment *seg, uint8_t 
                 SEG_SEQ_RIGHT_EDGE(tree_seg), overlap ? "yes" : "no");
 
         if (overlap) {
-            retval |= DoHandleDataOverlap(stream, tree_seg, seg, buf, p);
+            retval |= DoHandleDataOverlap(stream, tree_seg, seg, buf, p, data_len);
             if (SEQ_GT(seg_re, SEG_SEQ_RIGHT_EDGE(tree_seg))) {
                 // if the new segment covers completely one (or more) tree segments,
                 // remove these tree segments
@@ -507,8 +511,8 @@ static int DoHandleDataCheckForward(TcpStream *stream, TcpSegment *seg, uint8_t 
  *  \param tree_seg in-tree duplicate of `seg`
  *  \retval res 0 ok, -1 insertion error due to memcap
  */
-static int DoHandleData(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx,
-        TcpStream *stream, TcpSegment *seg, TcpSegment *tree_seg, Packet *p)
+static int DoHandleData(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx, TcpStream *stream,
+        TcpSegment *seg, TcpSegment *tree_seg, Packet *p, const uint8_t *data, uint16_t data_len)
 {
     int result = 0;
     TcpSegment *handle = seg;
@@ -519,12 +523,12 @@ static int DoHandleData(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx,
     /* create temporary buffer to contain the data we will insert. Overlap
      * handling may update it. By using this we don't have to track whether
      * parts of the data are already inserted or not. */
-    uint8_t buf[p->payload_len];
-    memcpy(buf, p->payload, p->payload_len);
+    uint8_t buf[data_len];
+    memcpy(buf, data, data_len);
 
     /* if tree_seg is set, we have an exact duplicate that we need to check */
     if (tree_seg) {
-        DoHandleDataOverlap(stream, tree_seg, seg, buf, p);
+        DoHandleDataOverlap(stream, tree_seg, seg, buf, p, data_len);
         handle = tree_seg;
     }
 
@@ -534,16 +538,16 @@ static int DoHandleData(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx,
 
     /* new list head  */
     if (is_head && !is_tail) {
-        result = DoHandleDataCheckForward(stream, handle, buf, p);
+        result = DoHandleDataCheckForward(stream, handle, buf, p, data_len);
 
         /* new list tail */
     } else if (!is_head && is_tail) {
-        result = DoHandleDataCheckBackwards(stream, handle, buf, p, &to_remove);
+        result = DoHandleDataCheckBackwards(stream, handle, buf, p, data_len, &to_remove);
 
         /* middle of the list */
     } else if (!is_head && !is_tail) {
-        result = DoHandleDataCheckBackwards(stream, handle, buf, p, &to_remove);
-        result |= DoHandleDataCheckForward(stream, handle, buf, p);
+        result = DoHandleDataCheckBackwards(stream, handle, buf, p, data_len, &to_remove);
+        result |= DoHandleDataCheckForward(stream, handle, buf, p, data_len);
     }
 
     /* we had an overlap with different data */
@@ -554,7 +558,7 @@ static int DoHandleData(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx,
 
     /* insert the temp buffer now that we've (possibly) updated
      * it to account for the overlap policies */
-    int res = InsertSegmentDataCustom(stream, handle, buf, p->payload_len);
+    int res = InsertSegmentDataCustom(stream, handle, buf, data_len);
     if (res != SC_OK) {
         if (res == SC_ENOMEM) {
             StatsCounterIncr(&tv->stats, ra_ctx->counter_tcp_segment_memcap);
@@ -685,7 +689,7 @@ int StreamTcpReassembleInsertSegment(ThreadVars *tv, TcpReassemblyThreadCtx *ra_
         StatsCounterIncr(&tv->stats, ra_ctx->counter_tcp_reass_overlap);
 
         /* now let's consider the data in the overlap case */
-        int res = DoHandleData(tv, ra_ctx, stream, seg, dup_seg, p);
+        int res = DoHandleData(tv, ra_ctx, stream, seg, dup_seg, p, pkt_data, pkt_datalen);
         if (res < 0) {
             StatsCounterIncr(&tv->stats, ra_ctx->counter_tcp_reass_data_overlap_fail);
 

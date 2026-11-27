@@ -1416,6 +1416,8 @@ network inspection.
 .. image:: suricata-yaml/IDS_chunk_size.png
 
 
+.. _tcp-urgent-handling:
+
 TCP Urgent Handling
 ^^^^^^^^^^^^^^^^^^^
 
@@ -1432,15 +1434,19 @@ Several options are provided to control how to deal with the urgent pointer.
     stream:
       reassembly:
       urgent:
-        policy: oob              # drop, inline, oob (1 byte, see RFC 6093, 3.1), gap
+        policy: oob              # drop, inline, oob (the octet the urgent pointer
+                                 # aims at is out of band, RFC 6093 3.1), gap
         oob-limit-policy: drop
 
 `stream.reassembly.urgent.policy`:
  - `drop`: drop URG packets before they affect the stream engine
  - `inline`: ignore the urgent pointer and process all data inline
- - `oob` (out of band): treat the last byte as out of band
+ - `oob` (out of band): treat the byte the urgent pointer aims at, at sequence number
+          `SEQ + URG_PTR - 1` (RFC 6093, 3.1), as out of band and drop it from the stream
  - `gap`: skip the last byte, but do no adjust sequence offsets, leading to
-          gaps in the data
+          gaps in the data. Unlike `oob` this is not derived from the urgent
+          pointer, so a pointer aimed away from the tail still holds back the
+          last byte of the segment
 
 If the urgent policy is set to `oob`, there is an additional setting. Since OOB data does
 advance the TCP sequence number, the stream engine tracks the number of bytes to make sure

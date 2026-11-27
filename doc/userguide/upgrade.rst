@@ -108,6 +108,9 @@ Major Changes
   explicit rule that catches the SNI-less case if you want to keep the
   drop (the reference SNI example in :doc:`firewall/firewall-example`
   keeps the drop by having no certificate-state accept).
+- With ``stream.reassembly.urgent.policy: oob`` the octet taken out of band is the one
+  the urgent pointer aims at instead of the last octet of the segment. See
+  :ref:`tcp-urgent-handling`.
 
 Logging Changes
 ~~~~~~~~~~~~~~~
