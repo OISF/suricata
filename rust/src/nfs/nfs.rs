@@ -1963,7 +1963,7 @@ impl NFSState {
         &mut self, flow: *mut Flow, r: &RpcReplyPacket, xidmap: &NFSRequestXidMap,
     ) {
         if r.prog_data_size > 0 {
-            self.set_event(NFSEvent::MalformedData);
+            self.set_event_new_tx(r.hdr.xid, NFSEvent::MalformedData);
         }
 
         let v = xidmap.progver;
@@ -2894,7 +2894,7 @@ impl NFSState {
                                 return AppLayerResult::ok();
                             }
                             Err(Err::Error(_e)) | Err(Err::Failure(_e)) => {
-                                self.set_event(NFSEvent::MalformedData);
+                                self.set_event_new_tx(hdr.hdr.xid, NFSEvent::MalformedData);
                                 SCLogDebug!("Parsing failed: {:?}", _e);
                                 return self.skip_partial_record(
                                     Direction::ToServer,
@@ -2913,7 +2913,7 @@ impl NFSState {
                         SCLogDebug!("TS data incomplete");
                     }
                     Err(Err::Error(_e)) | Err(Err::Failure(_e)) => {
-                        self.set_event(NFSEvent::MalformedData);
+                        self.set_event_new_tx(phdr.hdr.xid, NFSEvent::MalformedData);
                         SCLogDebug!("Parsing failed: {:?}", _e);
                         return self.skip_partial_record(Direction::ToServer, cur_i, rec_size);
                     }
@@ -2978,7 +2978,7 @@ impl NFSState {
                             SCLogDebug!("TS v4 data incomplete");
                         }
                         Err(Err::Error(_e)) | Err(Err::Failure(_e)) => {
-                            self.set_event(NFSEvent::MalformedData);
+                            self.set_event_new_tx(phdr.hdr.xid, NFSEvent::MalformedData);
                             SCLogDebug!("Parsing failed: {:?}", _e);
                             return self.skip_partial_record(Direction::ToServer, cur_i, rec_size);
                         }
@@ -3127,10 +3127,10 @@ impl NFSState {
                             self.process_request_record(flow, stream_slice, rpc_record);
                         }
                         Err(Err::Incomplete(_)) => {
-                            self.set_event(NFSEvent::MalformedData);
+                            self.set_event_new_tx(rpc_phdr.hdr.xid, NFSEvent::MalformedData);
                         }
                         Err(Err::Error(_e)) | Err(Err::Failure(_e)) => {
-                            self.set_event(NFSEvent::MalformedData);
+                            self.set_event_new_tx(rpc_phdr.hdr.xid, NFSEvent::MalformedData);
                             SCLogDebug!("Parsing failed: {:?}", _e);
                         }
                     }
@@ -3185,7 +3185,7 @@ impl NFSState {
                 if let Some(xm) = self.requestmap.pop(&hdr.hdr.xid) {
                     self.process_reply_without_body(flow, hdr, &xm);
                 } else {
-                    self.set_event(NFSEvent::MalformedData);
+                    self.set_event_new_tx(hdr.hdr.xid, NFSEvent::MalformedData);
                 }
                 return self.skip_partial_record(Direction::ToClient, cur_i, rec_size);
             }
@@ -3233,7 +3233,7 @@ impl NFSState {
                 // the incomplete handling
             }
             Err(Err::Error(_e)) | Err(Err::Failure(_e)) => {
-                self.set_event(NFSEvent::MalformedData);
+                self.set_event_new_tx(phdr.xid, NFSEvent::MalformedData);
                 SCLogDebug!("Parsing failed: {:?}", _e);
                 return self.skip_partial_record(Direction::ToClient, cur_i, rec_size);
             }
@@ -3266,7 +3266,7 @@ impl NFSState {
                                 return AppLayerResult::ok();
                             }
                             Err(Err::Error(_e)) | Err(Err::Failure(_e)) => {
-                                self.set_event(NFSEvent::MalformedData);
+                                self.set_event_new_tx(hdr.hdr.xid, NFSEvent::MalformedData);
                                 SCLogDebug!("Parsing failed: {:?}", _e);
                                 // done with the request, as for a complete record
                                 self.requestmap.pop(&hdr.hdr.xid);
@@ -3287,7 +3287,7 @@ impl NFSState {
                         SCLogDebug!("TC data incomplete");
                     }
                     Err(Err::Error(_e)) | Err(Err::Failure(_e)) => {
-                        self.set_event(NFSEvent::MalformedData);
+                        self.set_event_new_tx(phdr.xid, NFSEvent::MalformedData);
                         SCLogDebug!("Parsing failed: {:?}", _e);
                         return self.skip_partial_record(Direction::ToClient, cur_i, rec_size);
                     }
@@ -3505,10 +3505,10 @@ impl NFSState {
                             // we shouldn't get incomplete as we have the full data
                             // so if we got incomplete anyway it's the data that is
                             // bad.
-                            self.set_event(NFSEvent::MalformedData);
+                            self.set_event_new_tx(rpc_phdr.xid, NFSEvent::MalformedData);
                         }
                         Err(Err::Error(_e)) | Err(Err::Failure(_e)) => {
-                            self.set_event(NFSEvent::MalformedData);
+                            self.set_event_new_tx(rpc_phdr.xid, NFSEvent::MalformedData);
                             SCLogDebug!("Parsing failed: {:?}", _e);
                         }
                     }
@@ -3588,6 +3588,7 @@ impl NFSState {
                         tx.request_done = true;
                         tx.response_done = true;
                         tx.is_file_closed = true;
+                        tx.is_event_only = true;
                         tx.tx_data.set_event(NFSEvent::MalformedData as u8);
                         tx.tx_data.0.updated_ts = true;
                         tx.tx_data.0.updated_tc = true;
@@ -3623,6 +3624,7 @@ impl NFSState {
                         tx.request_done = true;
                         tx.response_done = true;
                         tx.is_file_closed = true;
+                        tx.is_event_only = true;
                         tx.tx_data.set_event(NFSEvent::MalformedData as u8);
                         tx.tx_data.0.updated_ts = true;
                         tx.tx_data.0.updated_tc = true;
