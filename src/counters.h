@@ -103,6 +103,10 @@ typedef struct StatsPublicThreadContext_ {
      * the StatsLocalCounter array as they are not updated in the thread directly. */
     uint16_t derive_id;
 
+    /* slots allocated for pc_array and copy_of_private, when the thread
+     * registered. Counters registered later are not in those arrays. */
+    uint16_t array_size;
+
     /* array of pointers to the StatsCounters in `head` above, indexed by the per
      * thread counter id.
      * Size is `curr_id + 1` after all counters have been registered.
