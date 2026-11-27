@@ -522,6 +522,13 @@ Format::
 | [bitmask]	 | Applies the AND operator on the bytes converted				|
 +----------------+------------------------------------------------------------------------------+
 
+When ``string`` is used, ``<num of bytes>`` may not exceed the maximum
+number of characters that fits in a 64-bit unsigned integer for the selected
+number type: 16 for ``hex``, 20 for ``dec`` and 23 for ``oct``. The limit
+applies to the count in the rule, not to the value in the packet: a rule
+asking for more characters fails to load, even if the packet data would
+have fit because of leading zeros or blanks.
+
 
 .. container:: example-rule
 
@@ -621,6 +628,10 @@ Format::
 |                       | number of trailing zeros in the mask                                  |
 +-----------------------+-----------------------------------------------------------------------+
 
+The ``byte_math`` keyword limits ``<num of bytes>`` to 10 when ``string`` is
+used and to 4 otherwise; larger literal values are rejected at load. The
+per-base string limits of the other byte keywords do not apply here.
+
 
 .. container:: example-rule
 
@@ -690,6 +701,13 @@ Format::
 |			| converted bytes, then jump operation is performed			|
 +-----------------------+-----------------------------------------------------------------------+
 
+When ``string`` is used, ``<num of bytes>`` may not exceed the maximum
+number of characters that fits in a 64-bit unsigned integer for the selected
+number type: 16 for ``hex``, 20 for ``dec`` and 23 for ``oct``. The limit
+applies to the count in the rule, not to the value in the packet: a rule
+asking for more characters fails to load, even if the packet data would
+have fit because of leading zeros or blanks.
+
 
 .. container:: example-rule
 
@@ -748,6 +766,13 @@ Format::
 |                    | <align-value> byte boundary post-multiplication (if any)                 |
 |                    | ; <align-value> may be 2 or 4                                            |
 +--------------------+--------------------------------------------------------------------------+
+
+When ``string`` is used, ``<num of bytes>`` may not exceed the maximum
+number of characters that fits in a 64-bit unsigned integer for the selected
+number type: 16 for ``hex``, 20 for ``dec`` and 23 for ``oct``. The limit
+applies to the count in the rule, not to the value in the packet: a rule
+asking for more characters fails to load, even if the packet data would
+have fit because of leading zeros or blanks.
 
 
 ==============	==================================

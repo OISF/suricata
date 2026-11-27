@@ -85,34 +85,44 @@ void DetectBytejumpRegister (void)
     DetectSetupParseRegexes(PARSE_REGEX, &parse_regex);
 }
 
-/* 23 - This is the largest string (octal, with a zero prefix) that
- *      will not overflow uint64_t.  The only way this length
- *      could be over 23 and still not overflow is if it were zero
- *      prefixed and we only support 1 byte of zero prefix for octal.
- *
- * "01777777777777777777777" = 0xffffffffffffffff
- *
- * 8 - Without string, the maximum byte extract count is 8.
- */
+/* Without a base, the conversion auto-detects it, so use the largest
+ * per-base maximum. */
+static inline int DetectBytejumpStringMaxNbytes(const DetectBytejumpData *data)
+{
+    const int max_chars = ByteExtractStringMaxChars(data->base);
+    return max_chars < 0 ? ByteExtractStringMaxChars(8) : max_chars;
+}
+
+static inline const char *DetectBytejumpBaseName(const DetectBytejumpData *data)
+{
+    switch (data->base) {
+        case DETECT_BYTEJUMP_BASE_OCT:
+            return "oct";
+        case DETECT_BYTEJUMP_BASE_DEC:
+            return "dec";
+        case DETECT_BYTEJUMP_BASE_HEX:
+            return "hex";
+        default:
+            return "auto";
+    }
+}
+
 static inline bool DetectBytejumpValidateNbytesOnly(const DetectBytejumpData *data, int32_t nbytes)
 {
-    return nbytes >= 0 && ((data->flags & DETECT_BYTEJUMP_STRING && nbytes <= 23) || (nbytes <= 8));
+    if (data->flags & DETECT_BYTEJUMP_STRING) {
+        return nbytes >= 0 && nbytes <= DetectBytejumpStringMaxNbytes(data);
+    }
+    return nbytes >= 0 && nbytes <= 8;
 }
 
 static bool DetectBytejumpValidateNbytes(const DetectBytejumpData *data, int32_t nbytes)
 {
     if (!DetectBytejumpValidateNbytesOnly(data, nbytes)) {
         if (data->flags & DETECT_BYTEJUMP_STRING) {
-            /* 23 - This is the largest string (octal, with a zero prefix) that
-             *      will not overflow uint64_t.  The only way this length
-             *      could be over 23 and still not overflow is if it were zero
-             *      prefixed and we only support 1 byte of zero prefix for octal.
-             *
-             * "01777777777777777777777" = 0xffffffffffffffff
-             */
-            if (nbytes > 23) {
-                SCLogError("Cannot test more than 23 bytes "
-                           "with \"string\"");
+            const int max_chars = DetectBytejumpStringMaxNbytes(data);
+            if (nbytes > max_chars) {
+                SCLogError("Cannot test more than %d bytes with \"string\", base %s", max_chars,
+                        DetectBytejumpBaseName(data));
             }
         } else {
             if (nbytes > 8) {
@@ -1113,6 +1123,58 @@ static int DetectBytejumpTestParse16(void)
 }
 
 /**
+ * \test DetectBytejumpTestParse17 is a test for the decimal string maximum
+ */
+static int DetectBytejumpTestParse17(void)
+{
+    DetectBytejumpData *data = DetectBytejumpParse(NULL, "20, 0, string, dec", NULL, NULL);
+    FAIL_IF_NULL(data);
+    FAIL_IF_NOT(data->nbytes == 20);
+    FAIL_IF_NOT(data->base == DETECT_BYTEJUMP_BASE_DEC);
+    FAIL_IF_NOT(data->flags & DETECT_BYTEJUMP_STRING);
+
+    DetectBytejumpFree(NULL, data);
+    PASS;
+}
+
+/**
+ * \test DetectBytejumpTestParse18 is a test for one byte over the decimal
+ *       string maximum
+ */
+static int DetectBytejumpTestParse18(void)
+{
+    DetectBytejumpData *data = DetectBytejumpParse(NULL, "21, 0, string, dec", NULL, NULL);
+    FAIL_IF_NOT_NULL(data);
+    PASS;
+}
+
+/**
+ * \test DetectBytejumpTestParse19 is a test for the hexadecimal string maximum
+ */
+static int DetectBytejumpTestParse19(void)
+{
+    DetectBytejumpData *data = DetectBytejumpParse(NULL, "16, 0, string, hex", NULL, NULL);
+    FAIL_IF_NULL(data);
+    FAIL_IF_NOT(data->nbytes == 16);
+    FAIL_IF_NOT(data->base == DETECT_BYTEJUMP_BASE_HEX);
+    FAIL_IF_NOT(data->flags & DETECT_BYTEJUMP_STRING);
+
+    DetectBytejumpFree(NULL, data);
+    PASS;
+}
+
+/**
+ * \test DetectBytejumpTestParse20 is a test for one byte over the hexadecimal
+ *       string maximum
+ */
+static int DetectBytejumpTestParse20(void)
+{
+    DetectBytejumpData *data = DetectBytejumpParse(NULL, "17, 0, string, hex", NULL, NULL);
+    FAIL_IF_NOT_NULL(data);
+    PASS;
+}
+
+/**
  * \test DetectByteJumpTestPacket01 is a test to check matches of
  * byte_jump and byte_jump relative works if the previous keyword is pcre
  * (bug 142)
@@ -1325,6 +1387,10 @@ static void DetectBytejumpRegisterTests(void)
     UtRegisterTest("DetectBytejumpTestParse14", DetectBytejumpTestParse14);
     UtRegisterTest("DetectBytejumpTestParse15", DetectBytejumpTestParse15);
     UtRegisterTest("DetectBytejumpTestParse16", DetectBytejumpTestParse16);
+    UtRegisterTest("DetectBytejumpTestParse17", DetectBytejumpTestParse17);
+    UtRegisterTest("DetectBytejumpTestParse18", DetectBytejumpTestParse18);
+    UtRegisterTest("DetectBytejumpTestParse19", DetectBytejumpTestParse19);
+    UtRegisterTest("DetectBytejumpTestParse20", DetectBytejumpTestParse20);
 
     UtRegisterTest("DetectByteJumpTestPacket01", DetectByteJumpTestPacket01);
     UtRegisterTest("DetectByteJumpTestPacket02", DetectByteJumpTestPacket02);
