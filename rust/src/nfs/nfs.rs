@@ -838,7 +838,7 @@ impl NFSState {
         return self
             .transactions
             .iter_mut()
-            .find(|tx| !tx.is_file_tx && tx.xid == tx_xid);
+            .find(|tx| !tx.is_file_tx && !tx.is_event_only && tx.xid == tx_xid);
     }
 
     /// Set an event. The event is set on the most recent transaction.
@@ -857,7 +857,12 @@ impl NFSState {
     /// very first record of the stream. The tx is complete and carries no
     /// file, so it only exists to make the event reachable by detection
     /// and by the anomaly logger.
-    pub fn set_event_new_tx(&mut self, xid: u32, event: NFSEvent) {
+    ///
+    /// It is marked updated for the record's own direction only: a tx visible
+    /// in both makes a direction-less event rule alert twice, once per
+    /// direction, and lets the direction-bound rules see a record they did not
+    /// come from.
+    pub fn set_event_new_tx(&mut self, xid: u32, direction: Direction, event: NFSEvent) {
         let mut tx = self.new_tx();
         tx.xid = xid;
         tx.nfs_version = self.nfs_version;
@@ -865,9 +870,10 @@ impl NFSState {
         tx.response_done = true;
         tx.is_file_closed = true;
         tx.is_event_only = true;
+        // for_direction also sets the skip-inspect flag for the other
+        // direction; updated_ts/tc alone does not keep detection off it
+        tx.tx_data = AppLayerTxData::for_direction(direction);
         tx.tx_data.set_event(event as u8);
-        tx.tx_data.0.updated_ts = true;
-        tx.tx_data.0.updated_tc = true;
         self.transactions.push(tx);
     }
 
@@ -1971,7 +1977,7 @@ impl NFSState {
         &mut self, flow: *mut Flow, r: &RpcReplyPacket, xidmap: &NFSRequestXidMap,
     ) {
         if r.prog_data_size > 0 {
-            self.set_event(NFSEvent::MalformedData);
+            self.set_event_new_tx(r.hdr.xid, Direction::ToClient, NFSEvent::MalformedData);
         }
 
         let v = xidmap.progver;
@@ -2883,7 +2889,11 @@ impl NFSState {
                                 return AppLayerResult::ok();
                             }
                             Err(Err::Error(_e)) | Err(Err::Failure(_e)) => {
-                                self.set_event(NFSEvent::MalformedData);
+                                self.set_event_new_tx(
+                                    hdr.hdr.xid,
+                                    Direction::ToServer,
+                                    NFSEvent::MalformedData,
+                                );
                                 SCLogDebug!("Parsing failed: {:?}", _e);
                                 return self.skip_partial_record(
                                     Direction::ToServer,
@@ -2902,7 +2912,11 @@ impl NFSState {
                         SCLogDebug!("TS data incomplete");
                     }
                     Err(Err::Error(_e)) | Err(Err::Failure(_e)) => {
-                        self.set_event(NFSEvent::MalformedData);
+                        self.set_event_new_tx(
+                            phdr.hdr.xid,
+                            Direction::ToServer,
+                            NFSEvent::MalformedData,
+                        );
                         SCLogDebug!("Parsing failed: {:?}", _e);
                         return self.skip_partial_record(Direction::ToServer, cur_i, rec_size);
                     }
@@ -2967,7 +2981,11 @@ impl NFSState {
                             SCLogDebug!("TS v4 data incomplete");
                         }
                         Err(Err::Error(_e)) | Err(Err::Failure(_e)) => {
-                            self.set_event(NFSEvent::MalformedData);
+                            self.set_event_new_tx(
+                                phdr.hdr.xid,
+                                Direction::ToServer,
+                                NFSEvent::MalformedData,
+                            );
                             SCLogDebug!("Parsing failed: {:?}", _e);
                             return self.skip_partial_record(Direction::ToServer, cur_i, rec_size);
                         }
@@ -3073,7 +3091,11 @@ impl NFSState {
                             continue;
                         }
                         SCLogDebug!("REPLY seen in the to-server direction");
-                        self.set_event_new_tx(rpc_phdr.hdr.xid, NFSEvent::ResponseToServer);
+                        self.set_event_new_tx(
+                            rpc_phdr.hdr.xid,
+                            Direction::ToServer,
+                            NFSEvent::ResponseToServer,
+                        );
                     }
 
                     // A claim above the sanity cap is forged (legitimate marks
@@ -3086,7 +3108,11 @@ impl NFSState {
                             "RPC record mark claims {} byte record; failing flow",
                             rec_size
                         );
-                        self.set_event_new_tx(rpc_phdr.hdr.xid, NFSEvent::RecordOverflow);
+                        self.set_event_new_tx(
+                            rpc_phdr.hdr.xid,
+                            Direction::ToServer,
+                            NFSEvent::RecordOverflow,
+                        );
                         return AppLayerResult::err();
                     }
 
@@ -3116,10 +3142,18 @@ impl NFSState {
                             self.process_request_record(flow, stream_slice, rpc_record);
                         }
                         Err(Err::Incomplete(_)) => {
-                            self.set_event(NFSEvent::MalformedData);
+                            self.set_event_new_tx(
+                                rpc_phdr.hdr.xid,
+                                Direction::ToServer,
+                                NFSEvent::MalformedData,
+                            );
                         }
                         Err(Err::Error(_e)) | Err(Err::Failure(_e)) => {
-                            self.set_event(NFSEvent::MalformedData);
+                            self.set_event_new_tx(
+                                rpc_phdr.hdr.xid,
+                                Direction::ToServer,
+                                NFSEvent::MalformedData,
+                            );
                             SCLogDebug!("Parsing failed: {:?}", _e);
                         }
                     }
@@ -3174,7 +3208,11 @@ impl NFSState {
                 if let Some(xm) = self.requestmap.pop(&hdr.hdr.xid) {
                     self.process_reply_without_body(flow, hdr, &xm);
                 } else {
-                    self.set_event(NFSEvent::MalformedData);
+                    self.set_event_new_tx(
+                        hdr.hdr.xid,
+                        Direction::ToClient,
+                        NFSEvent::MalformedData,
+                    );
                 }
                 return self.skip_partial_record(Direction::ToClient, cur_i, rec_size);
             }
@@ -3222,7 +3260,7 @@ impl NFSState {
                 // the incomplete handling
             }
             Err(Err::Error(_e)) | Err(Err::Failure(_e)) => {
-                self.set_event(NFSEvent::MalformedData);
+                self.set_event_new_tx(phdr.xid, Direction::ToClient, NFSEvent::MalformedData);
                 SCLogDebug!("Parsing failed: {:?}", _e);
                 return self.skip_partial_record(Direction::ToClient, cur_i, rec_size);
             }
@@ -3255,7 +3293,11 @@ impl NFSState {
                                 return AppLayerResult::ok();
                             }
                             Err(Err::Error(_e)) | Err(Err::Failure(_e)) => {
-                                self.set_event(NFSEvent::MalformedData);
+                                self.set_event_new_tx(
+                                    hdr.hdr.xid,
+                                    Direction::ToClient,
+                                    NFSEvent::MalformedData,
+                                );
                                 SCLogDebug!("Parsing failed: {:?}", _e);
                                 // done with the request, as for a complete record
                                 self.requestmap.pop(&hdr.hdr.xid);
@@ -3276,7 +3318,11 @@ impl NFSState {
                         SCLogDebug!("TC data incomplete");
                     }
                     Err(Err::Error(_e)) | Err(Err::Failure(_e)) => {
-                        self.set_event(NFSEvent::MalformedData);
+                        self.set_event_new_tx(
+                            phdr.xid,
+                            Direction::ToClient,
+                            NFSEvent::MalformedData,
+                        );
                         SCLogDebug!("Parsing failed: {:?}", _e);
                         return self.skip_partial_record(Direction::ToClient, cur_i, rec_size);
                     }
@@ -3348,7 +3394,13 @@ impl NFSState {
                             SCLogDebug!("TC v4 data incomplete");
                         }
                         Err(Err::Error(_e)) | Err(Err::Failure(_e)) => {
-                            self.set_event(NFSEvent::MalformedData);
+                            // the record header was parsed to size this partial
+                            // record, so its xid is the one to report on
+                            self.set_event_new_tx(
+                                phdr.xid,
+                                Direction::ToClient,
+                                NFSEvent::MalformedData,
+                            );
                             SCLogDebug!("Parsing failed: {:?}", _e);
                             return self.skip_partial_record(Direction::ToClient, cur_i, rec_size);
                         }
@@ -3448,7 +3500,11 @@ impl NFSState {
                         // instead of parsing it as a reply (which would raise
                         // a bogus malformed_data).
                         if self.nfs_version < 4 {
-                            self.set_event_new_tx(rpc_phdr.xid, NFSEvent::RequestToClient);
+                            self.set_event_new_tx(
+                                rpc_phdr.xid,
+                                Direction::ToClient,
+                                NFSEvent::RequestToClient,
+                            );
                         }
                         let take = cmp::min(rec_size, cur_i.len());
                         if take < rec_size {
@@ -3465,7 +3521,11 @@ impl NFSState {
                             "RPC record mark claims {} byte record; failing flow",
                             rec_size
                         );
-                        self.set_event_new_tx(rpc_phdr.xid, NFSEvent::RecordOverflow);
+                        self.set_event_new_tx(
+                            rpc_phdr.xid,
+                            Direction::ToClient,
+                            NFSEvent::RecordOverflow,
+                        );
                         return AppLayerResult::err();
                     }
                     // see if we have all data available
@@ -3494,10 +3554,18 @@ impl NFSState {
                             // we shouldn't get incomplete as we have the full data
                             // so if we got incomplete anyway it's the data that is
                             // bad.
-                            self.set_event(NFSEvent::MalformedData);
+                            self.set_event_new_tx(
+                                rpc_phdr.xid,
+                                Direction::ToClient,
+                                NFSEvent::MalformedData,
+                            );
                         }
                         Err(Err::Error(_e)) | Err(Err::Failure(_e)) => {
-                            self.set_event(NFSEvent::MalformedData);
+                            self.set_event_new_tx(
+                                rpc_phdr.xid,
+                                Direction::ToClient,
+                                NFSEvent::MalformedData,
+                            );
                             SCLogDebug!("Parsing failed: {:?}", _e);
                         }
                     }
@@ -3577,9 +3645,12 @@ impl NFSState {
                         tx.request_done = true;
                         tx.response_done = true;
                         tx.is_file_closed = true;
+                        tx.is_event_only = true;
+                        // for_direction also sets the skip-inspect flag for the
+                        // other direction; updated_ts/tc alone does not, so the
+                        // event must not alert the reply-direction rule too
+                        tx.tx_data = AppLayerTxData::for_direction(Direction::ToServer);
                         tx.tx_data.set_event(NFSEvent::MalformedData as u8);
-                        tx.tx_data.0.updated_ts = true;
-                        tx.tx_data.0.updated_tc = true;
                         self.transactions.push(tx);
                         return AppLayerResult::ok();
                     }
@@ -3612,9 +3683,12 @@ impl NFSState {
                         tx.request_done = true;
                         tx.response_done = true;
                         tx.is_file_closed = true;
+                        tx.is_event_only = true;
+                        // for_direction also sets the skip-inspect flag for the
+                        // other direction; updated_ts/tc alone does not, so the
+                        // event must not alert the request-direction rule too
+                        tx.tx_data = AppLayerTxData::for_direction(Direction::ToClient);
                         tx.tx_data.set_event(NFSEvent::MalformedData as u8);
-                        tx.tx_data.0.updated_ts = true;
-                        tx.tx_data.0.updated_tc = true;
                         self.transactions.push(tx);
                         return AppLayerResult::ok();
                     }
