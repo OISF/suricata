@@ -3497,6 +3497,49 @@ static int StreamTcpTest48(void)
     PASS;
 }
 
+/** \test a second queued SYN must not cut the urgent hole state off the list
+ *
+ *  StreamTcp3whsStoreSyn appends behind the last handshake node it found; the
+ *  urgent nodes hang behind that node, so the append has to keep them attached.
+ *  Shape: TFO SYN with URG noted a hole in SYN_SENT, then two SYN resends that
+ *  differ from the session (a new TSval is enough), so the second one appends.
+ */
+static int StreamTcpTest52(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    ssn.state = TCP_SYN_SENT;
+    ssn.client.isn = 100;
+
+    const uint64_t memuse0 = SC_ATOMIC_GET(st_memuse);
+    TcpUrgHoles *h = StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, true);
+    FAIL_IF_NULL(h);
+
+    Packet *p = UTHBuildPacket(NULL, 0, IPPROTO_TCP);
+    FAIL_IF_NULL(p);
+
+    /* first resend: no handshake node yet, so the old SYN is prepended */
+    FAIL_IF(StreamTcp3whsStoreSyn(&ssn, p) != 0);
+    FAIL_IF(ssn.hs_count != 1);
+    FAIL_IF(StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false) != h);
+
+    /* second resend: a different SYN, appended behind the first candidate */
+    ssn.client.isn = 200;
+    FAIL_IF(StreamTcp3whsStoreSyn(&ssn, p) != 0);
+    FAIL_IF(ssn.hs_count != 2);
+    /* the urgent node must still be reachable from the session */
+    FAIL_IF(StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false) != h);
+
+    UTHFreePacket(p);
+    StreamTcpUTClearSession(&ssn);
+    /* and everything charged must have come back */
+    FAIL_IF(SC_ATOMIC_GET(st_memuse) != memuse0);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
 void StreamTcpRegisterTests(void)
 {
     UtRegisterTest("StreamTcpTest01 -- TCP session allocation", StreamTcpTest01);
@@ -3558,6 +3601,7 @@ void StreamTcpRegisterTests(void)
     UtRegisterTest("StreamTcpTest46 -- ACK tracking past a stale reassembly base", StreamTcpTest46);
     UtRegisterTest("StreamTcpTest47 -- ACK bound by base_seq while reassembling", StreamTcpTest47);
     UtRegisterTest("StreamTcpTest48 -- #6865 ack shape on a stopped direction", StreamTcpTest48);
+    UtRegisterTest("StreamTcpTest52 -- queued SYN keeps urgent state", StreamTcpTest52);
 
     /* set up the reassembly tests as well */
     StreamTcpReassembleRegisterTests();

@@ -126,7 +126,8 @@ int StreamTcpUTAddSegmentWithPayload(ThreadVars *tv, TcpReassemblyThreadCtx *ra_
     }
     p->l4.hdrs.tcph->th_seq = htonl(seq);
 
-    if (StreamTcpReassembleInsertSegment(tv, ra_ctx, stream, s, p, p->payload, p->payload_len) < 0)
+    const PktStreamMap map = { .data = p->payload, .seq = seq, .len = len };
+    if (StreamTcpReassembleInsertSegment(tv, ra_ctx, stream, s, p, &map) < 0)
         return -1;
 
     UTHFreePacket(p);
@@ -151,7 +152,8 @@ int StreamTcpUTAddSegmentWithByte(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx
     }
     p->l4.hdrs.tcph->th_seq = htonl(seq);
 
-    if (StreamTcpReassembleInsertSegment(tv, ra_ctx, stream, s, p, p->payload, p->payload_len) < 0)
+    const PktStreamMap map = { .data = p->payload, .seq = seq, .len = len };
+    if (StreamTcpReassembleInsertSegment(tv, ra_ctx, stream, s, p, &map) < 0)
         return -1;
     UTHFreePacket(p);
     return 0;

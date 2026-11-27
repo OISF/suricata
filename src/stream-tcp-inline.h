@@ -26,10 +26,10 @@
 
 #include "stream-tcp-private.h"
 
-int StreamTcpInlineSegmentCompare(const TcpStream *,
-        const Packet *, const TcpSegment *);
-void StreamTcpInlineSegmentReplacePacket(const TcpStream *,
-        Packet *, const TcpSegment *);
+int StreamTcpInlineSegmentCompare(
+        const TcpStream *stream, const TcpSegment *seg, const PktStreamMap *map);
+void StreamTcpInlineSegmentReplacePacket(
+        const TcpStream *stream, Packet *p, const TcpSegment *seg, const PktStreamMap *map);
 
 void StreamTcpInlineRegisterTests(void);
 
