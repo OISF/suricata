@@ -94,6 +94,10 @@ Other Changes
 
 - ``http2`` now limits headers per transaction for each direction (1024 by default).
 
+- With ``stream.reassembly.urgent.policy: oob`` the octet taken out of band is the one
+  the urgent pointer aims at instead of the last octet of the segment. See
+  :ref:`tcp-urgent-handling`.
+
 Changes for Plugin Developers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

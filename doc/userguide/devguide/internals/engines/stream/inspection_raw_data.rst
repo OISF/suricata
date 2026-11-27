@@ -96,7 +96,8 @@ Stream Engine related settings:
     inline: auto                  # auto will use inline mode in IPS mode, yes#
     reassembly:
       urgent:
-        policy: oob              # drop, inline, oob (1 byte, see RFC 6093, 3.#
+        policy: oob              # drop, inline, oob (the octet the urgent pointer
+                                 # aims at is out of band, RFC 6093 3.1), gap
         oob-limit-policy: drop
       memcap: 256 MiB
       #memcap-policy: ignore
