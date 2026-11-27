@@ -2152,14 +2152,22 @@ typedef struct Thread_ {
     SCSpinlock spin;
 } __attribute__((aligned(CLS))) Thread;
 
+/* Slots are allocated once and never freed, and the tables that hold the
+ * pointers are never freed either. Readers other than the registration code
+ * walk this store without thread_store_lock: the offline clock and
+ * TmThreadsSetThreadTimestamp(), which runs once per packet. Freeing a slot
+ * would turn any of those into a use after free, so a slot that is no longer
+ * used is only marked free in Thread::in_use and handed to the next thread.
+ * Growth appends a bigger table and leaves the old one reachable, so a reader
+ * that loaded it keeps a valid view. */
 typedef struct Threads_ {
-    Thread *threads;
-    size_t threads_size;
-    int threads_cnt;
+    size_t size;           /**< slots in this table, never changes */
+    struct Threads_ *prev; /**< superseded tables, kept for lock-free readers */
+    Thread *slots[];       /**< slot pointers, set before the table is published */
 } Threads;
 
 static bool thread_store_sealed = false;
-static Threads thread_store = { NULL, 0, 0 };
+static SC_ATOMIC_DECLARE(Threads *, thread_store);
 static SCMutex thread_store_lock = SCMUTEX_INITIALIZER;
 /* Last clock handed out by TmThreadsGetMinimalTimestamp(). Used when no packet
  * thread is left to read, see the comment there. Zero until the first stamp. */
@@ -2184,8 +2192,9 @@ void TmThreadsUnsealThreads(void)
 void TmThreadsListThreads(void)
 {
     SCMutexLock(&thread_store_lock);
-    for (size_t s = 0; s < thread_store.threads_size; s++) {
-        Thread *t = &thread_store.threads[s];
+    Threads *store = SC_ATOMIC_GET(thread_store);
+    for (size_t s = 0; store != NULL && s < store->size; s++) {
+        Thread *t = store->slots[s];
         if (t == NULL || t->in_use == 0)
             continue;
 
@@ -2202,6 +2211,43 @@ void TmThreadsListThreads(void)
 }
 
 #define STEP 32
+
+/**
+ * \brief Append STEP slots to the store and publish it.
+ *
+ * The table is published with the slot pointer for the thread that triggered
+ * the growth already set, so a lock-free reader never sees a slot pointer
+ * change. Readers that loaded the previous table keep it: it stays allocated.
+ */
+static Threads *ThreadStoreGrow(void)
+{
+    Threads *old = SC_ATOMIC_GET(thread_store);
+    const size_t old_size = old != NULL ? old->size : 0;
+    const size_t new_size = old_size + STEP;
+
+    Threads *nt = SCCalloc(1, sizeof(*nt) + (new_size * sizeof(Thread *)));
+    BUG_ON(nt == NULL);
+    nt->size = new_size;
+    nt->prev = old;
+    if (old != NULL) {
+        memcpy(nt->slots, old->slots, old_size * sizeof(Thread *));
+    }
+    for (size_t s = old_size; s < new_size; s++) {
+        /* the type asks for CLS alignment, and the per-packet stamps of
+         * neighbouring workers must not share a cache line */
+        Thread *t = SCMallocAligned(sizeof(*t), CLS);
+        BUG_ON(t == NULL);
+        memset(t, 0, sizeof(*t));
+        /* the lock lives as long as the slot: a lock-free reader can hold it
+         * while the slot changes owner, so registration must not re-init it */
+        SCSpinInit(&t->spin, 0);
+        nt->slots[s] = t;
+    }
+
+    SC_ATOMIC_SET(thread_store, nt);
+    return nt;
+}
+
 /**
  *  \retval id thread id, or 0 if not found
  */
@@ -2210,57 +2256,40 @@ int TmThreadsRegisterThread(ThreadVars *tv, const int type)
     static SCTime_t nullts = SCTIME_INITIALIZER;
     SCMutexLock(&thread_store_lock);
     DEBUG_VALIDATE_BUG_ON(thread_store_sealed);
-    if (thread_store.threads == NULL) {
-        thread_store.threads = SCCalloc(STEP, sizeof(Thread));
-        BUG_ON(thread_store.threads == NULL);
-        thread_store.threads_size = STEP;
-    }
 
-    size_t s;
-    for (s = 0; s < thread_store.threads_size; s++) {
-        if (thread_store.threads[s].in_use == 0) {
-            Thread *t = &thread_store.threads[s];
-            SCSpinInit(&t->spin, 0);
-            SCSpinLock(&t->spin);
-            t->name = tv->name;
-            t->type = type;
-            t->tv = tv;
-            /* unregister only clears in_use, so drop the state of a previous
-             * owner of this slot: else the new thread looks like one that has
-             * already run packets in this file, and, worse, like one whose clock
-             * is already known. The clock fields are what TimeModeIsReady() and
-             * the offline minimum read. */
-            t->npkts = 0;
-            SC_ATOMIC_SET(t->pktts, nullts);
-            t->sys_sec_stamp = nullts;
-            t->in_use = 1;
-            SCSpinUnlock(&t->spin);
-
-            SCMutexUnlock(&thread_store_lock);
-            return (int)(s+1);
+    Threads *store = SC_ATOMIC_GET(thread_store);
+    size_t s = 0;
+    Thread *t = NULL;
+    for (; store != NULL && s < store->size; s++) {
+        Thread *cand = store->slots[s];
+        if (cand != NULL && cand->in_use == 0) {
+            t = cand;
+            break;
         }
     }
+    if (t == NULL) {
+        store = ThreadStoreGrow();
+        s = store->size - STEP;
+        t = store->slots[s];
+    }
 
-    /* if we get here the array is completely filled */
-    void *newmem = SCRealloc(thread_store.threads, ((thread_store.threads_size + STEP) * sizeof(Thread)));
-    BUG_ON(newmem == NULL);
-    thread_store.threads = newmem;
-    memset((uint8_t *)thread_store.threads + (thread_store.threads_size * sizeof(Thread)), 0x00, STEP * sizeof(Thread));
-
-    Thread *t = &thread_store.threads[thread_store.threads_size];
-    SCSpinInit(&t->spin, 0);
     SCSpinLock(&t->spin);
     t->name = tv->name;
     t->type = type;
     t->tv = tv;
+    /* unregister only clears in_use, so drop the state of a previous
+     * owner of this slot: else the new thread looks like one that has
+     * already run packets in this file, and, worse, like one whose clock
+     * is already known. The clock fields are what TimeModeIsReady() and
+     * the offline minimum read. */
+    t->npkts = 0;
+    SC_ATOMIC_SET(t->pktts, nullts);
+    t->sys_sec_stamp = nullts;
     t->in_use = 1;
     SCSpinUnlock(&t->spin);
 
-    s = thread_store.threads_size;
-    thread_store.threads_size += STEP;
-
     SCMutexUnlock(&thread_store_lock);
-    return (int)(s+1);
+    return (int)(s + 1);
 }
 #undef STEP
 
@@ -2268,41 +2297,36 @@ void TmThreadsUnregisterThread(const int id)
 {
     SCMutexLock(&thread_store_lock);
     DEBUG_VALIDATE_BUG_ON(thread_store_sealed);
-    if (id <= 0 || id > (int)thread_store.threads_size) {
+    Threads *store = SC_ATOMIC_GET(thread_store);
+    if (store == NULL || id <= 0 || (size_t)id > store->size) {
         SCMutexUnlock(&thread_store_lock);
         return;
     }
 
     /* id is one higher than index */
-    int idx = id - 1;
-
-    /* reset thread_id, which serves as clearing the record */
-    thread_store.threads[idx].in_use = 0;
-
-    /* check if we have at least one registered thread left */
-    size_t s;
-    for (s = 0; s < thread_store.threads_size; s++) {
-        Thread *t = &thread_store.threads[s];
-        if (t->in_use == 1) {
-            goto end;
-        }
+    Thread *t = store->slots[id - 1];
+    if (t != NULL) {
+        /* injectors stop before packet threads are freed, so this does not
+         * close a race: it makes a late injection trip the BUG_ON in
+         * TmThreadsInjectFlowById() instead of using freed memory */
+        t->tv = NULL;
+        t->in_use = 0;
     }
 
-    /* if we get here no threads are registered */
-    SCFree(thread_store.threads);
-    thread_store.threads = NULL;
-    thread_store.threads_size = 0;
-    thread_store.threads_cnt = 0;
-
-end:
     SCMutexUnlock(&thread_store_lock);
 }
 
 void TmThreadsSetThreadTimestamp(const int id, const SCTime_t ts)
 {
     SCTime_t now = SCTimeGetTime();
-    int idx = id - 1;
-    Thread *t = &thread_store.threads[idx];
+    Threads *store = SC_ATOMIC_GET(thread_store);
+    if (store == NULL || id <= 0 || (size_t)id > store->size) {
+        return;
+    }
+    Thread *t = store->slots[id - 1];
+    if (t == NULL) {
+        return;
+    }
     SCSpinLock(&t->spin);
     SC_ATOMIC_SET(t->pktts, ts);
     t->npkts++;
@@ -2324,11 +2348,12 @@ bool TmThreadsTimeSubsysIsReady(void)
 {
     static SCTime_t nullts = SCTIME_INITIALIZER;
     bool ready = true;
-    for (size_t s = 0; s < thread_store.threads_size; s++) {
-        Thread *t = &thread_store.threads[s];
-        /* a slot freed by an unregistering thread says nothing about the
-         * entries after it */
-        if (!t->in_use) {
+    Threads *store = SC_ATOMIC_GET(thread_store);
+    for (size_t s = 0; store != NULL && s < store->size; s++) {
+        Thread *t = store->slots[s];
+        /* an unregistering thread leaves its slot behind, so a free slot says
+         * nothing about the entries after it */
+        if (t == NULL || !t->in_use) {
             continue;
         }
         SCSpinLock(&t->spin);
@@ -2352,9 +2377,10 @@ void TmThreadsInitThreadsTimestamp(const SCTime_t ts)
     /* re-anchor per file, so a new pcap cannot inherit the tail of the last one
      * through the remembered clock */
     SC_ATOMIC_SET(last_min_ts, ts);
-    for (size_t s = 0; s < thread_store.threads_size; s++) {
-        Thread *t = &thread_store.threads[s];
-        if (!t->in_use) {
+    Threads *store = SC_ATOMIC_GET(thread_store);
+    for (size_t s = 0; store != NULL && s < store->size; s++) {
+        Thread *t = store->slots[s];
+        if (t == NULL || !t->in_use) {
             continue;
         }
         SCSpinLock(&t->spin);
@@ -2374,8 +2400,14 @@ void TmThreadsInitThreadsTimestamp(const SCTime_t ts)
 SCTime_t TmThreadsGetThreadTime(const int idx)
 {
     DEBUG_VALIDATE_BUG_ON(idx == 0);
-    const int i = idx - 1;
-    Thread *t = &thread_store.threads[i];
+    Threads *store = SC_ATOMIC_GET(thread_store);
+    if (store == NULL || idx <= 0 || (size_t)idx > store->size) {
+        return SCTIME_INITIALIZER;
+    }
+    Thread *t = store->slots[idx - 1];
+    if (t == NULL) {
+        return SCTIME_INITIALIZER;
+    }
     return SC_ATOMIC_GET(t->pktts);
 }
 
@@ -2402,19 +2434,20 @@ void TmThreadsGetMinimalTimestamp(struct timeval *ts)
     SCTime_t fallback = nullts;
     bool fallback_set = false;
     SCTime_t now = SCTimeGetTime();
+    /* one snapshot for both passes, so the two see the same slots */
+    Threads *store = SC_ATOMIC_GET(thread_store);
 
-    /* Newest packet time of any packet thread. No locking: pktts is only
-     * written atomically, in_use and type are set once at registration. A
-     * thread read mid-update can only make this pass see a newer max. */
+    /* Newest packet time of any thread. No locking: only the stamp is read
+     * here, and it is written atomically. No type check either: only packet
+     * threads are ever given a stamp, so a management thread cannot raise the
+     * maximum and its slot type needs no lock-free read. A stamp read
+     * mid-update can only make this pass see a newer max. */
     SCTime_t maxts = nullts;
-    for (size_t s = 0; s < thread_store.threads_size; s++) {
-        Thread *t = &thread_store.threads[s];
+    for (size_t s = 0; store != NULL && s < store->size; s++) {
+        Thread *t = store->slots[s];
         /* unregistering clears a slot in place, so a hole tells us nothing
          * about the entries after it */
-        if (t->in_use == 0) {
-            continue;
-        }
-        if (t->type != TVT_PPT) {
+        if (t == NULL || t->in_use == 0) {
             continue;
         }
         SCTime_t pktts = SC_ATOMIC_GET(t->pktts);
@@ -2423,9 +2456,9 @@ void TmThreadsGetMinimalTimestamp(struct timeval *ts)
         }
     }
 
-    for (size_t s = 0; s < thread_store.threads_size; s++) {
-        Thread *t = &thread_store.threads[s];
-        if (t->in_use == 0) {
+    for (size_t s = 0; store != NULL && s < store->size; s++) {
+        Thread *t = store->slots[s];
+        if (t == NULL || t->in_use == 0) {
             continue;
         }
         SCSpinLock(&t->spin);
@@ -2529,10 +2562,10 @@ uint16_t TmThreadsGetWorkerThreadMax(void)
  */
 void TmThreadsInjectFlowById(Flow *f, const int id)
 {
-    if (id > 0 && id <= (int)thread_store.threads_size) {
-        int idx = id - 1;
-        Thread *t = &thread_store.threads[idx];
-        ThreadVars *tv = t->tv;
+    Threads *store = SC_ATOMIC_GET(thread_store);
+    if (store != NULL && id > 0 && (size_t)id <= store->size) {
+        Thread *t = store->slots[id - 1];
+        ThreadVars *tv = t != NULL ? t->tv : NULL;
         if (tv != NULL && tv->flow_queue != NULL) {
             FlowEnqueue(tv->flow_queue, f);
 
@@ -2776,7 +2809,10 @@ static int TmThreadsTestMinimalTimestamp06(void)
     TmThreadsSetThreadTimestamp(ids[1], SCTIME_ADD_SECS(base, 30));
 
     /* the one thread that ran packets has not touched one for a whole window */
-    Thread *t = &thread_store.threads[ids[1] - 1];
+    Threads *store = SC_ATOMIC_GET(thread_store);
+    FAIL_IF(store == NULL || (size_t)ids[1] > store->size);
+    Thread *t = store->slots[ids[1] - 1];
+    FAIL_IF(t == NULL);
     SCSpinLock(&t->spin);
     t->sys_sec_stamp.secs = SCTIME_SECS(SCTimeGetTime()) - (TIME_STALE_THRESHOLD_SECS + 1);
     SCSpinUnlock(&t->spin);
@@ -2880,6 +2916,186 @@ static int TmThreadsTestMinimalTimestamp08(void)
     PASS;
 }
 
+static void *TmThreadsTestClockReader(void *arg)
+{
+    const int iters = *(const int *)arg;
+    for (int i = 0; i < iters; i++) {
+        struct timeval ts;
+        TmThreadsGetMinimalTimestamp(&ts);
+    }
+    return NULL;
+}
+
+/** The clock and the per-packet stamp walk the store without thread_store_lock,
+ *  so the store has to outlive its readers: a slot that is unregistered is kept
+ *  and handed to the next thread instead of being freed. Freeing it (as the
+ *  store did while a run was still winding down) makes the reader below read
+ *  freed memory. */
+static int TmThreadsTestMinimalTimestamp09(void)
+{
+    ThreadVars th_v;
+    SCTime_t nullts = SCTIME_INITIALIZER;
+    const int reader_iters = 200000;
+    int first_id;
+
+    memset(&th_v, 0, sizeof(th_v));
+    th_v.type = TVT_PPT;
+    strlcpy(th_v.name, "W#0t", sizeof(th_v.name));
+
+    first_id = TmThreadsRegisterThread(&th_v, TVT_PPT);
+    FAIL_IF(first_id <= 0);
+    TmThreadsUnregisterThread(first_id);
+
+    pthread_t reader;
+    if (pthread_create(&reader, NULL, TmThreadsTestClockReader, (void *)&reader_iters) != 0) {
+        printf("reader thread failed to start\n");
+        return 0;
+    }
+    for (int i = 0; i < 20000; i++) {
+        const int id = TmThreadsRegisterThread(&th_v, TVT_PPT);
+        if (id <= 0) {
+            printf("register failed at iteration %d\n", i);
+            pthread_join(reader, NULL);
+            return 0;
+        }
+        TmThreadsSetThreadTimestamp(id, SCTIME_FROM_SECS(1000 + i));
+        TmThreadsUnregisterThread(id);
+    }
+    pthread_join(reader, NULL);
+
+    /* all slots are free again, so the next thread takes the first one over */
+    const int reused = TmThreadsRegisterThread(&th_v, TVT_PPT);
+    FAIL_IF(reused != first_id);
+    TmThreadsUnregisterThread(reused);
+    TmThreadsInitThreadsTimestamp(nullts);
+    PASS;
+}
+
+typedef struct TmThreadsTestGrowCtx_ {
+    SC_ATOMIC_DECLARE(int, started);
+    SC_ATOMIC_DECLARE(int, stop);
+} TmThreadsTestGrowCtx;
+
+static void *TmThreadsTestGrowReader(void *arg)
+{
+    TmThreadsTestGrowCtx *ctx = arg;
+    SC_ATOMIC_SET(ctx->started, 1);
+    while (SC_ATOMIC_GET(ctx->stop) == 0) {
+        struct timeval ts;
+        TmThreadsGetMinimalTimestamp(&ts);
+        (void)TmThreadsTimeSubsysIsReady();
+    }
+    return NULL;
+}
+
+/** Growth must not move the store under a lock-free reader either: the flow
+ *  manager asks TmThreadsTimeSubsysIsReady() while the main thread is still
+ *  registering threads at startup. One thread stays registered for the whole
+ *  test so the store never empties: only growth can move it. */
+static int TmThreadsTestMinimalTimestamp10(void)
+{
+    ThreadVars th_v;
+    SCTime_t nullts = SCTIME_INITIALIZER;
+    static int ids[32 * 12 + 1];
+    const int nthreads = (int)ARRAY_SIZE(ids);
+    TmThreadsTestGrowCtx ctx;
+    bool reg_failed = false;
+
+    memset(&th_v, 0, sizeof(th_v));
+    th_v.type = TVT_PPT;
+    strlcpy(th_v.name, "W#0g", sizeof(th_v.name));
+    memset(ids, 0, sizeof(ids));
+    SC_ATOMIC_INIT(ctx.started);
+    SC_ATOMIC_INIT(ctx.stop);
+
+    const int anchor = TmThreadsRegisterThread(&th_v, TVT_PPT);
+    FAIL_IF(anchor <= 0);
+    TmThreadsSetThreadTimestamp(anchor, SCTIME_FROM_SECS(1000));
+
+    pthread_t reader;
+    if (pthread_create(&reader, NULL, TmThreadsTestGrowReader, &ctx) != 0) {
+        TmThreadsUnregisterThread(anchor);
+        FAIL;
+    }
+    while (SC_ATOMIC_GET(ctx.started) == 0) {
+    }
+    for (int i = 0; i < nthreads; i++) {
+        ids[i] = TmThreadsRegisterThread(&th_v, TVT_PPT);
+        if (ids[i] <= 0) {
+            reg_failed = true;
+            break;
+        }
+        TmThreadsSetThreadTimestamp(ids[i], SCTIME_FROM_SECS(1000 + i));
+    }
+    SC_ATOMIC_SET(ctx.stop, 1);
+    pthread_join(reader, NULL);
+
+    for (int i = 0; i < nthreads; i++) {
+        if (ids[i] > 0)
+            TmThreadsUnregisterThread(ids[i]);
+    }
+    TmThreadsUnregisterThread(anchor);
+    TmThreadsInitThreadsTimestamp(nullts);
+    FAIL_IF(reg_failed);
+    PASS;
+}
+
+typedef struct TmThreadsTestHoldCtx_ {
+    Thread *t;
+    SC_ATOMIC_DECLARE(int, held);
+    SC_ATOMIC_DECLARE(int, released);
+} TmThreadsTestHoldCtx;
+
+static void *TmThreadsTestSlotHolder(void *arg)
+{
+    TmThreadsTestHoldCtx *ctx = arg;
+    /* what the second pass of TmThreadsGetMinimalTimestamp() does with a slot
+     * it saw in use */
+    SCSpinLock(&ctx->t->spin);
+    SC_ATOMIC_SET(ctx->held, 1);
+    SleepUsec(200 * 1000);
+    SC_ATOMIC_SET(ctx->released, 1);
+    SCSpinUnlock(&ctx->t->spin);
+    return NULL;
+}
+
+/** A lock-free reader can hold a slot's lock while the slot changes owner, so
+ *  registration must wait for it instead of re-initialising the lock. */
+static int TmThreadsTestMinimalTimestamp11(void)
+{
+    ThreadVars th_v;
+    TmThreadsTestHoldCtx ctx;
+
+    memset(&th_v, 0, sizeof(th_v));
+    th_v.type = TVT_PPT;
+    strlcpy(th_v.name, "W#0h", sizeof(th_v.name));
+    memset(&ctx, 0, sizeof(ctx));
+    SC_ATOMIC_INIT(ctx.held);
+    SC_ATOMIC_INIT(ctx.released);
+
+    const int id = TmThreadsRegisterThread(&th_v, TVT_PPT);
+    FAIL_IF(id <= 0);
+    Threads *store = SC_ATOMIC_GET(thread_store);
+    FAIL_IF(store == NULL || (size_t)id > store->size);
+    ctx.t = store->slots[id - 1];
+
+    pthread_t holder;
+    FAIL_IF(pthread_create(&holder, NULL, TmThreadsTestSlotHolder, &ctx) != 0);
+    while (SC_ATOMIC_GET(ctx.held) == 0) {
+    }
+    /* the slot changes owner while the reader still holds its lock */
+    TmThreadsUnregisterThread(id);
+    const int reused = TmThreadsRegisterThread(&th_v, TVT_PPT);
+    /* registration takes the slot lock, so it can only return once the
+     * reader has let go of it */
+    const int released = SC_ATOMIC_GET(ctx.released);
+    pthread_join(holder, NULL);
+    TmThreadsUnregisterThread(reused);
+    FAIL_IF(reused != id);
+    FAIL_IF(released == 0);
+    PASS;
+}
+
 void TmThreadsRegisterTests(void)
 {
     UtRegisterTest("TmThreadsTestWaitForUnpause01", TmThreadsTestWaitForUnpause01);
@@ -2892,6 +3108,9 @@ void TmThreadsRegisterTests(void)
     UtRegisterTest("TmThreadsTestMinimalTimestamp06", TmThreadsTestMinimalTimestamp06);
     UtRegisterTest("TmThreadsTestMinimalTimestamp07", TmThreadsTestMinimalTimestamp07);
     UtRegisterTest("TmThreadsTestMinimalTimestamp08", TmThreadsTestMinimalTimestamp08);
+    UtRegisterTest("TmThreadsTestMinimalTimestamp09", TmThreadsTestMinimalTimestamp09);
+    UtRegisterTest("TmThreadsTestMinimalTimestamp10", TmThreadsTestMinimalTimestamp10);
+    UtRegisterTest("TmThreadsTestMinimalTimestamp11", TmThreadsTestMinimalTimestamp11);
 }
 
 #endif /* UNITTESTS */
