@@ -276,12 +276,12 @@ void StatsCounterAvgAddI64(StatsThreadContext *stats, StatsCounterAvgId id, int6
     pca->head[id.id + 1].v++;
 }
 
-static SCConfNode *GetConfig(void)
+/** \internal
+ *  \brief Stats used to be configured through the stats output under
+ *         `outputs`, which is still accepted.
+ */
+static SCConfNode *GetLegacyConfig(void)
 {
-    SCConfNode *stats = SCConfGetNode("stats");
-    if (stats != NULL)
-        return stats;
-
     SCConfNode *root = SCConfGetNode("outputs");
     SCConfNode *node = NULL;
     if (root != NULL) {
@@ -300,7 +300,16 @@ static SCConfNode *GetConfig(void)
 static void StatsInitCtxPreOutput(void)
 {
     SCEnter();
-    SCConfNode *stats = GetConfig();
+    SCConfNode *stats = SCConfGetNode("stats");
+    if (stats == NULL) {
+        stats = GetLegacyConfig();
+        if (stats != NULL) {
+            SCLogWarning("global stats config is missing. "
+                         "Stats enabled through legacy stats.log. "
+                         "See %s/configuration/suricata-yaml.html#stats",
+                    GetDocURL());
+        }
+    }
     if (stats != NULL) {
         const char *enabled = SCConfNodeLookupChildValue(stats, "enabled");
         if (enabled != NULL && SCConfValIsFalse(enabled)) {
@@ -308,23 +317,23 @@ static void StatsInitCtxPreOutput(void)
             SCLogDebug("Stats module has been disabled");
             SCReturn;
         }
-        /* warn if we are using legacy config to enable stats */
-        SCConfNode *gstats = SCConfGetNode("stats");
-        if (gstats == NULL) {
-            SCLogWarning("global stats config is missing. "
-                         "Stats enabled through legacy stats.log. "
-                         "See %s/configuration/suricata-yaml.html#stats",
-                    GetDocURL());
-        }
 
         const char *interval = SCConfNodeLookupChildValue(stats, "interval");
-        if (interval != NULL)
-            if (StringParseUint32(&stats_tts, 10, 0, interval) < 0) {
-                SCLogWarning("Invalid value for "
-                             "interval: \"%s\". Resetting to %d.",
+        if (interval != NULL) {
+            uint32_t tts;
+            if (StringParseUint32(&tts, 10, 0, interval) < 0) {
+                SCLogWarning("invalid value for stats.interval: \"%s\". "
+                             "Using %d.",
                         interval, STATS_MGMTT_TTS);
-                stats_tts = STATS_MGMTT_TTS;
+                tts = STATS_MGMTT_TTS;
             }
+            /* a zero interval would spin the collection thread */
+            if (tts < 1) {
+                SCLogWarning("stats.interval must be at least 1 second. Using 1.");
+                tts = 1;
+            }
+            stats_tts = tts;
+        }
 
         int b;
         int ret = SCConfGetChildValueBool(stats, "decoder-events", &b);
