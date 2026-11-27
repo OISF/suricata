@@ -57,6 +57,8 @@ const HTTP2_MAX_HANDLED_FRAME_SIZE: usize = 65536;
 const HTTP2_MIN_HANDLED_FRAME_SIZE: usize = 256;
 const HTTP2_MAX_REPEATED_HEADERS_SIZE: usize = 4096;
 const HTTP2_MAX_REPEATED_HEADER_NAME_LEN: usize = 32;
+/// Fields the trailer buffers hold before they truncate.
+pub(super) const HTTP2_MAX_TRAILER_BUFFER_SIZE: usize = 65536;
 
 pub static mut SURICATA_HTTP2_FILE_CONFIG: Option<&'static SuricataFileContext> = None;
 
@@ -316,10 +318,18 @@ pub struct HTTP2Transaction {
     // whether the header block currently open in each direction is a trailer block
     open_block_trailer_ts: Option<bool>,
     open_block_trailer_tc: Option<bool>,
+    /// bytes of trailer-section fields seen per direction, the way the buffers
+    /// serialize them, so the truncation point can be flagged where it happens
+    trailer_size_ts: usize,
+    trailer_size_tc: usize,
     /// one forbidden-field event per transaction and direction, however many
     /// frames of the trailer section carry such a field
     trailer_forbidden_logged_ts: bool,
     trailer_forbidden_logged_tc: bool,
+    /// same once semantics for the size cap: several complete trailer HEADERS
+    /// blocks on one stream can cross 64 KiB each; the anomaly is not per block
+    trailer_truncated_logged_ts: bool,
+    trailer_truncated_logged_tc: bool,
 
     decoder: decompression::HTTP2Decoder,
     pub file_range: *mut HttpRangeContainerBlock,
@@ -362,8 +372,12 @@ impl HTTP2Transaction {
             final_status_tc: false,
             open_block_trailer_ts: None,
             open_block_trailer_tc: None,
+            trailer_size_ts: 0,
+            trailer_size_tc: 0,
             trailer_forbidden_logged_ts: false,
             trailer_forbidden_logged_tc: false,
+            trailer_truncated_logged_ts: false,
+            trailer_truncated_logged_tc: false,
             decoder: decompression::HTTP2Decoder::new(),
             file_range: std::ptr::null_mut(),
             tx_data: AppLayerTxData::new(),
@@ -658,6 +672,98 @@ impl HTTP2Transaction {
             .any(|b| b.name() == b":status" && b.value().first() != Some(&b'1'))
     }
 
+    /// Account the trailer fields the frame retains the way the buffers serialize
+    /// them, and raise the event once the section no longer fits in them. The cap
+    /// is reachable with distinct entries alone, so it needs its own signal. Run
+    /// this after the header-count limit has pruned the blocks: a field the count
+    /// limit dropped never reaches the buffers, so it must not count toward a
+    /// "buffer truncated" verdict. Classification stays independent of retention.
+    fn note_trailer_section_size(
+        &mut self, blocks: &[parser::HTTP2FrameHeaderBlock], dir: Direction,
+    ) {
+        let mut size = 0;
+        for block in blocks.iter() {
+            if !matches!(block, parser::HTTP2FrameHeaderBlock::Value(_)) {
+                continue;
+            }
+            size += block.name().len() + block.value().len() + 4; // ": " and CRLF
+        }
+        let total = if dir == Direction::ToServer {
+            &mut self.trailer_size_ts
+        } else {
+            &mut self.trailer_size_tc
+        };
+        *total += size;
+        let over = *total > HTTP2_MAX_TRAILER_BUFFER_SIZE;
+        if over && self.trailer_truncated_event_gate(dir) {
+            self.set_event(HTTP2Event::TrailerSectionTruncated);
+        }
+    }
+
+    /// True the first time per direction: guards the truncation event so a
+    /// stream with repeated trailer blocks over the cap reports once.
+    fn trailer_truncated_event_gate(&mut self, dir: Direction) -> bool {
+        let logged = if dir == Direction::ToServer {
+            &mut self.trailer_truncated_logged_ts
+        } else {
+            &mut self.trailer_truncated_logged_tc
+        };
+        if *logged {
+            return false;
+        }
+        *logged = true;
+        true
+    }
+
+    /// True the first time per direction: guards the forbidden-field event so
+    /// repeated trailer HEADERS blocks on one stream report once, like HTTP/1
+    /// does.
+    fn trailer_forbidden_event_gate(&mut self, dir: Direction) -> bool {
+        let logged = if dir == Direction::ToServer {
+            &mut self.trailer_forbidden_logged_ts
+        } else {
+            &mut self.trailer_forbidden_logged_tc
+        };
+        if *logged {
+            return false;
+        }
+        *logged = true;
+        true
+    }
+
+    /// Keep the frame while the transaction has room for it. Trailer fields are
+    /// accounted here, after header-count pruning and only for a kept frame: a
+    /// refused frame never reaches the trailer buffers.
+    fn store_frame(
+        &mut self, header: parser::HTTP2FrameHeader, data: HTTP2FrameTypeData, dir: Direction,
+        is_trailer: bool,
+    ) {
+        let kept = if dir == Direction::ToServer {
+            self.frames_ts.len()
+        } else {
+            self.frames_tc.len()
+        };
+        if kept >= unsafe { HTTP2_MAX_FRAMES } {
+            self.tx_data.set_event(HTTP2Event::TooManyFrames as u8);
+            return;
+        }
+        if is_trailer {
+            if let Some(blocks) = trailer_blocks_of(&data) {
+                self.note_trailer_section_size(blocks, dir);
+            }
+        }
+        let frame = HTTP2Frame {
+            header,
+            data,
+            is_trailer,
+        };
+        if dir == Direction::ToServer {
+            self.frames_ts.push(frame);
+        } else {
+            self.frames_tc.push(frame);
+        }
+    }
+
     fn handle_frame(
         &mut self, header: &parser::HTTP2FrameHeader, data: &mut HTTP2FrameTypeData,
         dir: Direction, is_trailer: bool,
@@ -897,23 +1003,8 @@ impl HTTP2Transaction {
             None => panic!("no SURICATA_HTTP2_FILE_CONFIG"),
         }
     }
-
-    /// True the first time per direction: guards the forbidden-field event so
-    /// repeated trailer HEADERS blocks on one stream report once, like HTTP/1
-    /// does.
-    fn trailer_forbidden_event_gate(&mut self, dir: Direction) -> bool {
-        let logged = if dir == Direction::ToServer {
-            &mut self.trailer_forbidden_logged_ts
-        } else {
-            &mut self.trailer_forbidden_logged_tc
-        };
-        if *logged {
-            return false;
-        }
-        *logged = true;
-        true
-    }
 }
+
 impl Drop for HTTP2Transaction {
     fn drop(&mut self) {
         if let Some(sfcm) = unsafe { SURICATA_HTTP2_FILE_CONFIG } {
@@ -973,6 +1064,7 @@ pub enum HTTP2Event {
     DifferentAuthorities,
     TooManyHeaders,
     TrailerForbiddenField,
+    TrailerSectionTruncated,
 }
 
 pub struct HTTP2DynTable {
@@ -1876,20 +1968,7 @@ impl HTTP2State {
                     let ftype = head.ftype;
                     let sid = head.stream_id;
                     let padded = head.flags & parser::HTTP2_FLAG_HEADER_PADDED != 0;
-                    let h2frames = if dir == Direction::ToServer {
-                        &mut tx.frames_ts
-                    } else {
-                        &mut tx.frames_tc
-                    };
-                    if h2frames.len() < unsafe { HTTP2_MAX_FRAMES } {
-                        h2frames.push(HTTP2Frame {
-                            header: head,
-                            data: txdata,
-                            is_trailer,
-                        });
-                    } else {
-                        tx.tx_data.set_event(HTTP2Event::TooManyFrames as u8);
-                    }
+                    tx.store_frame(head, txdata, dir, is_trailer);
                     if ftype == parser::HTTP2FrameType::Data as u8 && sid > 0 {
                         tx.handle_data_frame(rem, hlsafe, dir, flow, padded, over);
                         let (il, ol) = if dir == Direction::ToClient {
@@ -2121,6 +2200,17 @@ unsafe extern "C" fn http2_state_get_tx_count(state: *mut std::os::raw::c_void) 
 // so flows with trailers are not dropped on upgrade, until a policy is configured explicitly
 const HTTP2_TRAILERS_POLICY: &[u8] = b"accept:hook\0";
 
+/// The header blocks a frame contributes to the trailer buffers, if the frame
+/// is a header-section frame at all (a trailer section may close with either a
+/// HEADERS or a CONTINUATION frame).
+fn trailer_blocks_of(data: &HTTP2FrameTypeData) -> Option<&Vec<parser::HTTP2FrameHeaderBlock>> {
+    match data {
+        HTTP2FrameTypeData::HEADERS(hs) => Some(&hs.blocks),
+        HTTP2FrameTypeData::CONTINUATION(hs) => Some(&hs.blocks),
+        _ => None,
+    }
+}
+
 unsafe extern "C" fn http2_tx_state_get_policy(
     state: std::os::raw::c_int, _direction: u8,
 ) -> *const std::os::raw::c_char {
@@ -2338,6 +2428,107 @@ mod tests {
     }
 
     #[test]
+    fn test_trailer_section_size_accounting() {
+        // set_event is a no-op under cfg(test), so this pins the accounting that
+        // decides the truncation event; SV http2-trailer-amp pins the event.
+        let block = |len: usize| {
+            parser::HTTP2FrameHeaderBlock::Value(parser::HTTP2NameValue {
+                name: parser::HTTP2HeaderValue::DynamicIndexed(std::rc::Rc::new(b"x-amp".to_vec())),
+                value: parser::HTTP2HeaderValue::DynamicIndexed(std::rc::Rc::new(vec![b'A'; len])),
+            })
+        };
+        let blocks = vec![block(4000), block(4000)];
+        let mut tx = HTTP2Transaction::new();
+        // two 4000 byte fields with ": " and CRLF each
+        tx.note_trailer_section_size(&blocks, Direction::ToServer);
+        assert_eq!(tx.trailer_size_ts, 2 * 4009);
+        assert_eq!(tx.trailer_size_tc, 0);
+        // eight more frames of that size cross the 64 KiB the buffers hold
+        for _ in 0..8 {
+            tx.note_trailer_section_size(&blocks, Direction::ToServer);
+        }
+        assert!(tx.trailer_size_ts > HTTP2_MAX_TRAILER_BUFFER_SIZE);
+        // non-field entries do not count
+        let size_update = vec![parser::HTTP2FrameHeaderBlock::SizeUpdate(0)];
+        let before = tx.trailer_size_tc;
+        tx.note_trailer_section_size(&size_update, Direction::ToClient);
+        assert_eq!(tx.trailer_size_tc, before);
+    }
+
+    #[test]
+    fn trailer_accounting_follows_frame_admission() {
+        // The byte cap input is what the frame list stores: both header-section
+        // frame kinds feed it, and a frame without blocks feeds nothing. Admission
+        // itself (the max-frames refuse branch) lives in the stream loop; these are
+        // the pieces it consults.
+        let mut tx = HTTP2Transaction::new();
+        let big = || {
+            parser::HTTP2FrameHeaderBlock::Value(parser::HTTP2NameValue {
+                name: parser::HTTP2HeaderValue::DynamicIndexed(std::rc::Rc::new(b"x-amp".to_vec())),
+                value: parser::HTTP2HeaderValue::DynamicIndexed(std::rc::Rc::new(vec![b'A'; 4000])),
+            })
+        };
+        let c = HTTP2FrameTypeData::CONTINUATION(parser::HTTP2FrameContinuation {
+            blocks: vec![big()],
+            end_stream: false,
+        });
+        let blocks = trailer_blocks_of(&c).expect("continuation carries blocks");
+        assert_eq!(blocks.len(), 1);
+        tx.note_trailer_section_size(blocks, Direction::ToClient);
+        assert_eq!(tx.trailer_size_tc, 4009);
+        let h = HTTP2FrameTypeData::HEADERS(parser::HTTP2FrameHeaders {
+            padlength: None,
+            priority: None,
+            blocks: vec![big()],
+        });
+        assert_eq!(trailer_blocks_of(&h).map(Vec::len), Some(1));
+        assert!(trailer_blocks_of(&HTTP2FrameTypeData::DATA).is_none());
+    }
+
+    fn amp_trailer() -> HTTP2FrameTypeData {
+        headers(&[(&b"x-amp"[..], &[b'A'; 4000][..])])
+    }
+
+    #[test]
+    fn trailer_frame_refused_by_frame_limit_is_not_accounted() {
+        // a frame the transaction does not keep never reaches the trailer buffers
+        let mut tx = HTTP2Transaction::new();
+        let limit = unsafe { HTTP2_MAX_FRAMES };
+        for _ in 0..limit {
+            tx.store_frame(
+                hdr(parser::HTTP2FrameType::Data as u8, 0),
+                HTTP2FrameTypeData::DATA,
+                Direction::ToClient,
+                false,
+            );
+        }
+        let head = hdr(
+            parser::HTTP2FrameType::Headers as u8,
+            parser::HTTP2_FLAG_HEADER_END_HEADERS,
+        );
+        let mut tr = amp_trailer();
+        tx.handle_frame(&head, &mut tr, Direction::ToClient, true);
+        tx.store_frame(head, tr, Direction::ToClient, true);
+        assert_eq!(tx.frames_tc.len(), limit);
+        assert_eq!(tx.trailer_size_tc, 0);
+    }
+
+    #[test]
+    fn trailer_fields_past_header_count_are_not_accounted() {
+        // the count limit prunes before the frame is kept and accounted
+        let mut tx = HTTP2Transaction::new();
+        tx.nb_headers_tc = unsafe { HTTP2_MAX_HEADER_COUNT };
+        let head = hdr(
+            parser::HTTP2FrameType::Headers as u8,
+            parser::HTTP2_FLAG_HEADER_END_HEADERS,
+        );
+        let mut tr = amp_trailer();
+        tx.handle_frame(&head, &mut tr, Direction::ToClient, true);
+        tx.store_frame(head, tr, Direction::ToClient, true);
+        assert_eq!(tx.frames_tc.len(), 1);
+        assert_eq!(tx.trailer_size_tc, 0);
+    }
+    #[test]
     fn test_trailer_forbidden_field() {
         // RFC 9110 section 6.5.1 names
         assert!(http2_trailer_has_forbidden_field(&headers(&[(
@@ -2375,6 +2566,35 @@ mod tests {
         assert!(tx.trailer_forbidden_event_gate(Direction::ToClient));
         assert!(tx.trailer_forbidden_logged_ts);
         assert!(tx.trailer_forbidden_logged_tc);
+    }
+
+    /// The 64 KiB crossing may happen on any frame of a long section; the gate
+    /// fires only the first time, and the other direction keeps its own flag.
+    #[test]
+    fn trailer_truncation_event_fires_once_per_direction() {
+        let mut tx = HTTP2Transaction::new();
+        let block = |len: usize| {
+            parser::HTTP2FrameHeaderBlock::Value(parser::HTTP2NameValue {
+                name: parser::HTTP2HeaderValue::DynamicIndexed(std::rc::Rc::new(b"x-amp".to_vec())),
+                value: parser::HTTP2HeaderValue::DynamicIndexed(std::rc::Rc::new(vec![b'A'; len])),
+            })
+        };
+        let blocks = vec![block(8000), block(8000)];
+        // below the cap: no gate call
+        tx.note_trailer_section_size(&blocks, Direction::ToServer);
+        assert!(!tx.trailer_truncated_logged_ts);
+        // keep feeding frames of the same size; the first crossing opens the gate
+        let mut crossed = false;
+        for _ in 0..16 {
+            let was = tx.trailer_truncated_logged_ts;
+            tx.note_trailer_section_size(&blocks, Direction::ToServer);
+            if !was && tx.trailer_truncated_logged_ts {
+                assert!(!crossed, "gate opened twice");
+                crossed = true;
+            }
+        }
+        assert!(crossed);
+        assert!(!tx.trailer_truncated_logged_tc);
     }
 
     fn headers(pairs: &[(&[u8], &[u8])]) -> HTTP2FrameTypeData {
