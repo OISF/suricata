@@ -27,10 +27,14 @@
 
 #define IPFW_MAX_QUEUE 16
 
-/* per packet IPFW vars (Not used) */
+/* per packet IPFW vars */
 typedef struct IPFWPacketVars_
 {
     int ipfw_index;
+    /* divert sockaddr the packet was received with. The packet is reinjected
+     * with it: it tells the kernel the direction, the interface and where in
+     * the ruleset to resume. */
+    struct sockaddr_in ipfw_sin;
 } IPFWPacketVars;
 
 typedef struct IPFWQueueVars_
@@ -42,8 +46,6 @@ typedef struct IPFWQueueVars_
     uint16_t port_num;
     /* position into the ipfw queue var array */
     uint16_t ipfw_index;
-    struct sockaddr_in ipfw_sin;
-    socklen_t ipfw_sinlen;
 
 #ifdef DBG_PERF
     int dbg_maxreadsize;
