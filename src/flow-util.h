@@ -147,6 +147,7 @@ typedef struct FlowEndCounters_ {
     StatsCounterId flow_state[FLOW_STATE_SIZE];
     StatsCounterId flow_tcp_state[TCP_CLOSED + 1];
     StatsCounterId flow_tcp_liberal;
+    StatsCounterId flow_tcp_asymmetric;
 } FlowEndCounters;
 
 static inline void FlowEndCountersUpdate(ThreadVars *tv, FlowEndCounters *fec, Flow *f)
@@ -156,6 +157,9 @@ static inline void FlowEndCountersUpdate(ThreadVars *tv, FlowEndCounters *fec, F
         StatsCounterIncr(&tv->stats, fec->flow_tcp_state[ssn->state]);
         if (ssn->flags & STREAMTCP_FLAG_LOSSY_BE_LIBERAL) {
             StatsCounterIncr(&tv->stats, fec->flow_tcp_liberal);
+        }
+        if (ssn->flags & STREAMTCP_FLAG_ASYMMETRIC) {
+            StatsCounterIncr(&tv->stats, fec->flow_tcp_asymmetric);
         }
     }
     StatsCounterIncr(&tv->stats, fec->flow_state[f->flow_state]);

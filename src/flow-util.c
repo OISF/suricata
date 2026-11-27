@@ -307,4 +307,5 @@ void FlowEndCountersRegister(ThreadVars *t, FlowEndCounters *fec)
         fec->flow_tcp_state[i] = StatsRegisterCounter(name, &t->stats);
     }
     fec->flow_tcp_liberal = StatsRegisterCounter("flow.end.tcp_liberal", &t->stats);
+    fec->flow_tcp_asymmetric = StatsRegisterCounter("flow.end.tcp_asymmetric", &t->stats);
 }

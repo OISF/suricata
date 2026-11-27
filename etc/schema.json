@@ -8329,6 +8329,10 @@
                                         }
                                     }
                                 },
+                                "tcp_asymmetric": {
+                                    "type": "integer",
+                                    "description": "Number of TCP flows with a single direction at the time of flow end"
+                                },
                                 "tcp_liberal": {
                                     "type": "integer",
                                     "description": "Number of TCP flows ended that had liberal state"
