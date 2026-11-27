@@ -1131,6 +1131,17 @@ static void StreamTcpPacketSetState(Packet *p, TcpSession *ssn, uint8_t state)
     StreamTcpFlowStateUpdate(p, ssn);
 }
 
+/** \brief record the FIN \a p carries for \a stream: the linux RST check uses it */
+static void StreamTcpStreamSetFin(TcpStream *stream, const Packet *p)
+{
+    const uint32_t seq = TCP_GET_RAW_SEQ(PacketGetTCP(p));
+    /* a FIN behind a hole is held by the receiver, not consumed */
+    if (stream->fin_seen || SEQ_GT(seq, stream->next_seq))
+        return;
+    stream->fin_seq = seq + p->payload_len;
+    stream->fin_seen = true;
+}
+
 /**
  *  \brief  Function to set the OS policy for the given stream based on the
  *          destination of the received packet.
@@ -3869,6 +3880,7 @@ static int StreamTcpHandleFin(ThreadVars *tv, StreamTcpThread *stt, TcpSession *
             return -1;
         }
         StreamTcpPacketSetState(p, ssn, TCP_CLOSE_WAIT);
+        StreamTcpStreamSetFin(&ssn->client, p);
         SCLogDebug("ssn %p: state changed to TCP_CLOSE_WAIT", ssn);
 
         /* if we accept the FIN, next_seq needs to reflect the FIN */
@@ -3922,6 +3934,7 @@ static int StreamTcpHandleFin(ThreadVars *tv, StreamTcpThread *stt, TcpSession *
         }
 
         StreamTcpPacketSetState(p, ssn, TCP_FIN_WAIT1);
+        StreamTcpStreamSetFin(&ssn->server, p);
         SCLogDebug("ssn %p: state changed to TCP_FIN_WAIT1", ssn);
 
         /* if we accept the FIN, next_seq needs to reflect the FIN */
@@ -4038,6 +4051,7 @@ static int StreamTcpPacketStateFinWait1(
 
             if (!retransmission) {
                 StreamTcpPacketSetState(p, ssn, TCP_TIME_WAIT);
+                StreamTcpStreamSetFin(&ssn->client, p);
                 SCLogDebug("ssn %p: state changed to TCP_TIME_WAIT", ssn);
 
                 ssn->server.window = window << ssn->server.wscale;
@@ -4100,6 +4114,7 @@ static int StreamTcpPacketStateFinWait1(
 
             if (!retransmission) {
                 StreamTcpPacketSetState(p, ssn, TCP_TIME_WAIT);
+                StreamTcpStreamSetFin(&ssn->server, p);
                 SCLogDebug("ssn %p: state changed to TCP_TIME_WAIT", ssn);
 
                 ssn->client.window = window << ssn->client.wscale;
@@ -4157,6 +4172,7 @@ static int StreamTcpPacketStateFinWait1(
 
             if (!retransmission) {
                 StreamTcpPacketSetState(p, ssn, TCP_CLOSING);
+                StreamTcpStreamSetFin(&ssn->client, p);
                 SCLogDebug("ssn %p: state changed to TCP_CLOSING", ssn);
 
                 ssn->server.window = window << ssn->server.wscale;
@@ -4213,6 +4229,7 @@ static int StreamTcpPacketStateFinWait1(
 
             if (!retransmission) {
                 StreamTcpPacketSetState(p, ssn, TCP_CLOSING);
+                StreamTcpStreamSetFin(&ssn->server, p);
                 SCLogDebug("ssn %p: state changed to TCP_CLOSING", ssn);
 
                 ssn->client.window = window << ssn->client.wscale;
@@ -4486,6 +4503,7 @@ static int StreamTcpPacketStateFinWait2(
 
             if (!retransmission) {
                 StreamTcpPacketSetState(p, ssn, TCP_TIME_WAIT);
+                StreamTcpStreamSetFin(&ssn->client, p);
                 SCLogDebug("ssn %p: state changed to TCP_TIME_WAIT", ssn);
 
                 if (SEQ_EQ(ssn->client.next_seq, seq)) {
@@ -4545,6 +4563,7 @@ static int StreamTcpPacketStateFinWait2(
 
             if (!retransmission) {
                 StreamTcpPacketSetState(p, ssn, TCP_TIME_WAIT);
+                StreamTcpStreamSetFin(&ssn->server, p);
                 SCLogDebug("ssn %p: state changed to TCP_TIME_WAIT", ssn);
 
                 ssn->client.window = window << ssn->client.wscale;
@@ -5009,6 +5028,7 @@ static int StreamTcpPacketStateCloseWait(
 
             if (!retransmission) {
                 StreamTcpPacketSetState(p, ssn, TCP_LAST_ACK);
+                StreamTcpStreamSetFin(&ssn->server, p);
                 SCLogDebug("ssn %p: state changed to TCP_LAST_ACK", ssn);
 
                 ssn->client.window = window << ssn->client.wscale;
@@ -6512,6 +6532,23 @@ TmEcode StreamTcpThreadDeinit(ThreadVars *tv, void *data)
     SCReturnInt(TM_ECODE_OK);
 }
 
+/** \brief Linux resets at rcv_nxt; once it holds the sender's FIN that is the FIN's
+ *         seq + 1, and in CLOSE_WAIT, LAST_ACK or CLOSING the FIN's seq too
+ *         (tcp_reset_check()) */
+static bool StreamTcpRstLinuxSeq(const TcpSession *ssn, const Packet *p, uint32_t seq)
+{
+    const TcpStream *sender = PKT_IS_TOSERVER(p) ? &ssn->client : &ssn->server;
+    const TcpStream *receiver = PKT_IS_TOSERVER(p) ? &ssn->server : &ssn->client;
+    if (!sender->fin_seen)
+        return SEQ_EQ(seq, sender->next_seq);
+    /* rcv_nxt once the FIN arrived, whether next_seq counts it or not */
+    if (SEQ_EQ(seq, sender->fin_seq + 1))
+        return true;
+    /* the receiver leaves LAST_ACK and CLOSING once its own FIN is acked */
+    return SEQ_EQ(seq, sender->fin_seq) &&
+           !(receiver->fin_seen && SEQ_GT(receiver->last_ack, receiver->fin_seq));
+}
+
 /**
  *  \brief   Function to check the validity of the RST packets based on the
  *           target OS of the given packet.
@@ -6644,7 +6681,6 @@ static int StreamTcpValidateRst(TcpSession *ssn, Packet *p)
             }
             break;
         case OS_POLICY_OLD_LINUX:
-        case OS_POLICY_LINUX:
         case OS_POLICY_SOLARIS:
             if(PKT_IS_TOSERVER(p)){
                 if (SEQ_GEQ((seq + p->payload_len),
@@ -6672,6 +6708,42 @@ static int StreamTcpValidateRst(TcpSession *ssn, Packet *p)
                             seq, ssn->server.next_seq);
                     return 0;
                 }
+            }
+            break;
+        /* Linux >= 3.6 follows RFC 5961 3.2: only an exact rcv_nxt match
+         * resets the connection, anything else is answered with a challenge
+         * ACK. next_seq is the highest sequence number seen, not rcv_nxt,
+         * so the SYN_RECV request socket case is handled explicitly. */
+        case OS_POLICY_LINUX:
+            if (PKT_IS_TOSERVER(p)) {
+                /* SYN_RECV: a request socket validates the RST against the
+                 * window (tcp_check_req) and requires the ACK to confirm the
+                 * SYN/ACK, if it has one. */
+                if (ssn->state == TCP_SYN_RECV &&
+                        (!(tcph->th_flags & TH_ACK) ||
+                                SEQ_EQ(TCP_GET_RAW_ACK(tcph), ssn->server.isn + 1)) &&
+                        SEQ_GEQ(seq + p->payload_len, ssn->client.last_ack) &&
+                        SEQ_LT(seq, ssn->client.next_seq + ssn->client.window)) {
+                    SCLogDebug("reset is valid (SYN_RECV window) Packet SEQ: %" PRIu32 "", seq);
+                    return 1;
+                }
+                if (StreamTcpRstLinuxSeq(ssn, p, seq)) {
+                    SCLogDebug("reset is Valid! Packet SEQ: %" PRIu32 "", seq);
+                    return 1;
+                }
+                SCLogDebug("reset is not valid! Packet SEQ: %" PRIu32 " and "
+                           "server SEQ: %" PRIu32 "",
+                        seq, ssn->client.next_seq);
+                return 0;
+            } else { /* implied to client */
+                if (StreamTcpRstLinuxSeq(ssn, p, seq)) {
+                    SCLogDebug("reset is valid! Packet SEQ: %" PRIu32 "", seq);
+                    return 1;
+                }
+                SCLogDebug("reset is not valid! Packet SEQ: %" PRIu32 " and "
+                           "client SEQ: %" PRIu32 "",
+                        seq, ssn->server.next_seq);
+                return 0;
             }
             break;
         default:
