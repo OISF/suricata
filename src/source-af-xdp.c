@@ -34,6 +34,7 @@
 #include "suricata.h"
 #include "decode.h"
 #include "packet-queue.h"
+#include "packet.h"
 #include "threads.h"
 #include "threadvars.h"
 #include "tm-queuehandlers.h"
@@ -56,6 +57,7 @@
 #include "runmodes.h"
 #include "flow-storage.h"
 #include "util-validate.h"
+#include "action-globals.h"
 
 #ifdef HAVE_AF_XDP
 #include <net/if.h>
@@ -112,6 +114,11 @@ TmEcode NoAFXDPSupportExit(ThreadVars *tv, const void *initdata, void **data)
 #else /* We have AF_XDP support */
 
 #define POLL_TIMEOUT      100
+/* tx descriptors batched before a ring submit. The UMEM geometry is no longer
+ * compile-time: umem-frames/frame-size are config, mirrored per thread into
+ * ptv->{frame_size,num_frames_rx,num_frames_tx,tx_max_len}. For IPS the upper
+ * half of the UMEM is the verdict pool, the lower half stays in the fill ring. */
+#define TX_BATCH          16
 #define RECONNECT_TIMEOUT 500000
 
 /* Interface state */
@@ -136,8 +143,21 @@ struct QueueAssignment {
     bool assigned;
 };
 
+/* UMEM frame index free list; guarded by ptv->lock */
+typedef struct AFXDPFreeList_ {
+    uint32_t *idx;
+    uint32_t head;
+    uint32_t tail;
+    uint32_t cap_mask; /* power of two - 1 */
+} AFXDPFreeList;
+
+static bool AFXDPFreeListPop(AFXDPFreeList *fl, uint32_t *i);
+
 struct XskSockInfo {
     struct xsk_ring_cons rx;
+    /* verdict tx ring: created and used only in IPS copy-mode; capture-only
+     * sockets bind with a NULL tx ring (af-xdp needs no tx path in IDS) */
+    struct xsk_ring_prod tx;
     struct xsk_socket *xsk;
 
     /* Queue assignment structure */
@@ -192,7 +212,64 @@ typedef struct AFXDPThreadVars_ {
     StatsCounterId capture_afxdp_rx_invalid_descs;
     StatsCounterId capture_afxdp_rx_ring_full;
     StatsCounterId capture_afxdp_fill_ring_empty;
+
+    /* UMEM geometry, per thread: the config's frame counts/size replace the
+     * old compile-time NUM_FRAMES/FRAME_SIZE macros, so every user of the
+     * split pools reads these instead. */
+    uint32_t frame_size;
+    uint32_t frame_headroom;
+    /* IPS: the upper half of the UMEM is the verdict (tx) pool */
+    uint32_t num_frames_rx;
+    uint32_t num_frames_tx;
+    /* max payload a tx frame can carry: frame minus headroom */
+    uint32_t tx_max_len;
+
+    /* IPS verdict state */
+    enum AFXDPCopyMode copy_mode;
+    StatsCounterId capture_afxdp_tx_published;
+    StatsCounterId capture_afxdp_tx_completions;
+    StatsCounterId capture_afxdp_tx_dropped;
+    StatsCounterId capture_afxdp_fill_short;
+    StatsCounterId capture_afxdp_tx_peer_published;
+    StatsCounterId capture_afxdp_tx_peer_dropped;
+    /* guards tx ring, cq reclaim and both free lists */
+    SCMutex lock;
+    AFXDPFreeList rx_free;
+    AFXDPFreeList tx_free;
+    uint32_t tx_pending; /* reserved but unsubmitted tx descriptors */
+    /* byte offset of data within a umem frame (aligned headroom vs 0) */
+    uint32_t tx_data_off;
+    /* cross-port verdict egress: peer thread vars (same queue number),
+     * resolved from the global registry */
+    char copy_iface[AFXDP_IFACE_NAME_LENGTH];
+    struct AFXDPThreadVars_ *peer_ptv;
+    bool peer_warned;
+    /* this thread counted in the registry pending counter */
+    bool peer_pending;
+    /* time-gated peer resolution: ~1 attempt/s for 10 s */
+    time_t peer_last_try;
+    uint8_t peer_tries;
 } AFXDPThreadVars;
+
+#define AFXDP_PEER_REG_MAX 256
+
+/* cross-port verdict tx: (device, queue) -> thread vars registry, used to
+ * resolve the copy-iface peer of a thread. Sized from the configured
+ * thread counts; pending counts copy-iface threads without a resolved peer. */
+struct AFXDPPeerReg {
+    SCMutex protect;
+    struct {
+        char dev[AFXDP_IFACE_NAME_LENGTH];
+        uint32_t queue;
+        AFXDPThreadVars *ptv;
+    } reg[AFXDP_PEER_REG_MAX];
+    uint32_t reg_count;
+    uint32_t capacity;
+    uint32_t pending;
+};
+static struct AFXDPPeerReg afxdp_peer_reg;
+
+static void AFXDPIPSSetupAllFrames(AFXDPThreadVars *ptv);
 
 static TmEcode ReceiveAFXDPThreadInit(ThreadVars *, const void *, void **);
 static void ReceiveAFXDPThreadExitStats(ThreadVars *, void *);
@@ -292,7 +369,32 @@ TmEcode AFXDPQueueProtectionInit(void)
     SCEnter();
 
     SCMutexInit(&xsk_protect.queue_protect, NULL);
+    SCMutexInit(&afxdp_peer_reg.protect, NULL);
+    afxdp_peer_reg.reg_count = 0;
+    afxdp_peer_reg.capacity = 0;
+    afxdp_peer_reg.pending = 0;
     SCReturnInt(TM_ECODE_OK);
+}
+
+void AFXDPCrossPortRegistrySize(uint32_t capacity)
+{
+    SCMutexLock(&afxdp_peer_reg.protect);
+    if (capacity > AFXDP_PEER_REG_MAX) {
+        capacity = AFXDP_PEER_REG_MAX;
+    }
+    if (capacity > afxdp_peer_reg.capacity) {
+        afxdp_peer_reg.capacity = capacity;
+    }
+    SCMutexUnlock(&afxdp_peer_reg.protect);
+}
+
+bool AFXDPCrossPortPeersPending(void)
+{
+    bool pending;
+    SCMutexLock(&afxdp_peer_reg.protect);
+    pending = afxdp_peer_reg.pending > 0;
+    SCMutexUnlock(&afxdp_peer_reg.protect);
+    return pending;
 }
 
 static void AFXDPAllThreadsRunning(AFXDPThreadVars *ptv)
@@ -339,7 +441,18 @@ static TmEcode InitFillRing(AFXDPThreadVars *ptv, const uint32_t cnt)
     }
 
     for (uint32_t i = 0; i < cnt; i++) {
-        *xsk_ring_prod__fill_addr(&ptv->umem.fq, idx_fq++) = (uint64_t)i * ptv->umem.cfg.frame_size;
+        if (ptv->copy_mode == AFXDP_COPY_MODE_IPS) {
+            /* IPS: post only rx-pool frames, and post the ones the free list
+             * owns, so the tx half never reaches the kernel */
+            uint32_t fidx = 0;
+            if (!AFXDPFreeListPop(&ptv->rx_free, &fidx)) {
+                SCLogError("IPS: not enough umem frames to initialise the fill ring");
+                SCReturnInt(TM_ECODE_FAILED);
+            }
+            *xsk_ring_prod__fill_addr(&ptv->umem.fq, idx_fq + i) = (uint64_t)fidx * ptv->frame_size;
+        } else {
+            *xsk_ring_prod__fill_addr(&ptv->umem.fq, idx_fq++) = (uint64_t)i * ptv->frame_size;
+        }
     }
 
     xsk_ring_prod__submit(&ptv->umem.fq, cnt);
@@ -440,7 +553,8 @@ static TmEcode OpenXSKSocket(AFXDPThreadVars *ptv)
     SCMutexLock(&xsk_protect.queue_protect);
 
     if ((ret = xsk_socket__create(&ptv->xsk.xsk, ptv->livedev->dev, ptv->xsk.queue.queue_num,
-                 ptv->umem.umem, &ptv->xsk.rx, NULL, &ptv->xsk.cfg))) {
+                 ptv->umem.umem, &ptv->xsk.rx,
+                 ptv->copy_mode == AFXDP_COPY_MODE_IPS ? &ptv->xsk.tx : NULL, &ptv->xsk.cfg))) {
         SCLogError("Failed to create socket: %s", strerror(-ret));
         SCMutexUnlock(&xsk_protect.queue_protect);
         SCReturnInt(TM_ECODE_FAILED);
@@ -450,9 +564,6 @@ static TmEcode OpenXSKSocket(AFXDPThreadVars *ptv)
     /* For polling and socket options */
     ptv->xsk.fd.fd = xsk_socket__fd(ptv->xsk.xsk);
     ptv->xsk.fd.events = POLLIN;
-
-    /* Set state */
-    AFXDPSwitchState(ptv, AFXDP_STATE_UP);
 
     SCMutexUnlock(&xsk_protect.queue_protect);
     SCReturnInt(TM_ECODE_OK);
@@ -472,6 +583,7 @@ static void AFXDPCloseSocket(AFXDPThreadVars *ptv)
 
     memset(&ptv->umem.fq, 0, sizeof(struct xsk_ring_prod));
     memset(&ptv->umem.cq, 0, sizeof(struct xsk_ring_cons));
+    memset(&ptv->xsk.tx, 0, sizeof(struct xsk_ring_prod));
 }
 
 static TmEcode AFXDPSocketCreation(AFXDPThreadVars *ptv)
@@ -480,7 +592,11 @@ static TmEcode AFXDPSocketCreation(AFXDPThreadVars *ptv)
         SCReturnInt(TM_ECODE_FAILED);
     }
 
-    if (InitFillRing(ptv, ptv->umem.cfg.fill_size) != TM_ECODE_OK) {
+    /* IPS keeps the upper half of the UMEM for verdict frames, so only the rx
+     * pool goes into the fill ring; capture-only posts the whole UMEM. */
+    if (InitFillRing(ptv, ptv->copy_mode == AFXDP_COPY_MODE_IPS
+                                  ? ptv->num_frames_rx
+                                  : ptv->umem.cfg.fill_size) != TM_ECODE_OK) {
         SCReturnInt(TM_ECODE_FAILED);
     }
 
@@ -490,6 +606,13 @@ static TmEcode AFXDPSocketCreation(AFXDPThreadVars *ptv)
     }
 
     if (ConfigureBusyPolling(ptv) != TM_ECODE_OK) {
+        if (ptv->copy_mode == AFXDP_COPY_MODE_IPS) {
+            /* the verdict path wakes the socket through the busy-poll recv; on
+             * kernels without it the empty-read wakeup fails and the loop
+             * reopens the socket in a spin */
+            SCLogError("%s: copy-mode ips requires busy polling (kernel 5.11+)", ptv->iface);
+            SCReturnInt(TM_ECODE_FAILED);
+        }
         SCLogWarning("Failed to configure busy polling"
                      " performance may be reduced.");
     }
@@ -507,6 +630,13 @@ static TmEcode AFXDPSocketCreation(AFXDPThreadVars *ptv)
     }
 #endif
 
+    /* Publish the new rings before flipping the state, under ptv->lock:
+     * cross-port publishers read afxdp_state and the tx ring under that
+     * lock, so the ring pointers must be visible before the state change. */
+    SCMutexLock(&ptv->lock);
+    AFXDPSwitchState(ptv, AFXDP_STATE_UP);
+    SCMutexUnlock(&ptv->lock);
+
     SCReturnInt(TM_ECODE_OK);
 }
 
@@ -518,7 +648,18 @@ static TmEcode AFXDPSocketCreation(AFXDPThreadVars *ptv)
  */
 static TmEcode AFXDPTryReopen(AFXDPThreadVars *ptv)
 {
+    /* close + pool rebuild under ptv->lock: cross-port publishers take the
+     * same lock and check afxdp_state, so they never reserve on a ring
+     * that is being torn down or use a half-rebuilt pool. */
+    SCMutexLock(&ptv->lock);
     AFXDPCloseSocket(ptv);
+    if (ptv->copy_mode == AFXDP_COPY_MODE_IPS) {
+        /* The umem is recreated: every frame is free again and the old
+         * tx ring's pending descriptors are gone. */
+        ptv->tx_pending = 0;
+        AFXDPIPSSetupAllFrames(ptv);
+    }
+    SCMutexUnlock(&ptv->lock);
     usleep(RECONNECT_TIMEOUT);
 
     int if_flags = GetIfaceFlags(ptv->iface);
@@ -542,6 +683,183 @@ sock_err:
 }
 
 /**
+ * \brief IPS verdict state helpers.
+ * The release hook runs in worker threads while the capture thread owns
+ * the fill ring, so tx ring, completion reclaim and free lists share one
+ * spinlock. Critical sections are a handful of ring word writes.
+ */
+static inline void AFXDPFreeListSetup(AFXDPFreeList *fl, uint32_t *idx, uint32_t cap_mask)
+{
+    fl->idx = idx;
+    fl->head = 0;
+    fl->tail = 0;
+    fl->cap_mask = cap_mask;
+}
+
+static inline bool AFXDPFreeListPush(AFXDPFreeList *fl, uint32_t i)
+{
+    if ((fl->tail - fl->head) > fl->cap_mask) {
+        return false;
+    }
+    fl->idx[fl->tail++ & fl->cap_mask] = i;
+    return true;
+}
+
+static inline bool AFXDPFreeListPop(AFXDPFreeList *fl, uint32_t *i)
+{
+    if (fl->head == fl->tail) {
+        return false;
+    }
+    *i = fl->idx[fl->head++ & fl->cap_mask];
+    return true;
+}
+
+/**
+ * \brief reset both free lists and make every frame free again.
+ * Called at init and after a socket reopen (the umem is recreated, so
+ * in-flight frames are gone). Caller holds ptv->lock.
+ */
+static void AFXDPIPSSetupAllFrames(AFXDPThreadVars *ptv)
+{
+    AFXDPFreeListSetup(&ptv->rx_free, ptv->rx_free.idx, ptv->num_frames_rx * 2 - 1);
+    AFXDPFreeListSetup(&ptv->tx_free, ptv->tx_free.idx, ptv->num_frames_tx * 2 - 1);
+    for (uint32_t i = 0; i < ptv->num_frames_rx; i++) {
+        AFXDPFreeListPush(&ptv->rx_free, i);
+    }
+    for (uint32_t i = 0; i < ptv->num_frames_tx; i++) {
+        AFXDPFreeListPush(&ptv->tx_free, i);
+    }
+}
+
+/**
+ * \brief return completed tx frames to the free lists.
+ * Caller holds ptv->lock.
+ */
+static uint32_t AFXDPReclaimCompletions(AFXDPThreadVars *ptv)
+{
+    uint32_t idx_cq = 0;
+    /* nb=0 would peek zero entries; request the full ring */
+    const uint32_t rcvd = xsk_ring_cons__peek(&ptv->umem.cq, ptv->umem.cfg.comp_size, &idx_cq);
+
+    if (rcvd == 0) {
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < rcvd; i++) {
+        const uint64_t addr = *xsk_ring_cons__comp_addr(&ptv->umem.cq, idx_cq + i);
+        const uint32_t fidx = (uint32_t)(xsk_umem__extract_addr(addr) / ptv->frame_size);
+        if (fidx < ptv->num_frames_rx) {
+            AFXDPFreeListPush(&ptv->rx_free, fidx);
+        } else {
+            AFXDPFreeListPush(&ptv->tx_free, fidx - ptv->num_frames_rx);
+        }
+    }
+
+    xsk_ring_cons__release(&ptv->umem.cq, rcvd);
+    StatsCounterAddI64(&ptv->tv->stats, ptv->capture_afxdp_tx_completions, rcvd);
+    return rcvd;
+}
+
+/**
+ * \brief post every free rx-pool frame to the fill ring.
+ * A refill capped at the batch size makes a short refill permanent: frames
+ * that come back late would never be posted again, and the fill depth can
+ * only fall. The fill ring is sized for the whole UMEM, so the rx pool
+ * always fits. Caller holds ptv->lock; returns how many were posted.
+ */
+static uint32_t AFXDPRefillFillRing(AFXDPThreadVars *ptv)
+{
+    const uint32_t avail = ptv->rx_free.tail - ptv->rx_free.head;
+    if (avail == 0) {
+        return 0;
+    }
+    uint32_t base = 0;
+    const uint32_t posted = xsk_ring_prod__reserve(&ptv->umem.fq, avail, &base);
+    for (uint32_t i = 0; i < posted; i++) {
+        uint32_t fidx = 0;
+        /* avail is the free-list depth under this lock and reserve() is
+         * all-or-nothing, so the pop cannot fail; the submit below has to
+         * cover the whole reservation, libxdp publishes from its producer
+         * and does not give an unfilled tail back */
+        const bool popped = AFXDPFreeListPop(&ptv->rx_free, &fidx);
+        DEBUG_VALIDATE_BUG_ON(!popped);
+        (void)popped;
+        *xsk_ring_prod__fill_addr(&ptv->umem.fq, base + i) = (uint64_t)fidx * ptv->frame_size;
+    }
+    xsk_ring_prod__submit(&ptv->umem.fq, posted);
+    return posted;
+}
+
+/**
+ * \brief notify the kernel of published tx descriptors.
+ * AF_XDP tx is application driven: without this the descriptors are only
+ * drained when the xsk NAPI happens to run for another reason.
+ * Caller holds ptv->lock.
+ */
+static inline void AFXDPKickTx(AFXDPThreadVars *ptv)
+{
+    if (xsk_ring_prod__needs_wakeup(&ptv->xsk.tx)) {
+        (void)sendto(xsk_socket__fd(ptv->xsk.xsk), NULL, 0, MSG_DONTWAIT, NULL, 0);
+    }
+}
+
+/**
+ * \brief submit pending tx descriptors and kick.
+ * Called after verdict publishes and at the end of receive batches / on
+ * the idle path so a lone verdict is not held for a full TX_BATCH.
+ * Caller holds ptv->lock.
+ */
+static inline void AFXDPFlushTxBatch(AFXDPThreadVars *ptv)
+{
+    if (ptv->tx_pending > 0) {
+        xsk_ring_prod__submit(&ptv->xsk.tx, ptv->tx_pending);
+        ptv->tx_pending = 0;
+        AFXDPKickTx(ptv);
+    }
+}
+
+/**
+ * \brief reserve one tx descriptor; a batch of TX_BATCH triggers submit.
+ * cross: publishing on a peer thread's socket from this thread (peer
+ * lock held); no stats bump and no completion reclaim here, the peer's
+ * own idle path reclaims and counts its completions. Owner-thread
+ * publishes reclaim on ring full and bump tx_published.
+ * Returns false when the tx ring stays full.
+ */
+static bool AFXDPTxPublish(AFXDPThreadVars *ptv, uint64_t raw_addr, uint32_t len, bool cross)
+{
+    uint32_t idx_tx = 0;
+
+    if (xsk_ring_prod__reserve(&ptv->xsk.tx, 1, &idx_tx) != 1) {
+        if (ptv->tx_pending > 0) {
+            xsk_ring_prod__submit(&ptv->xsk.tx, ptv->tx_pending);
+            ptv->tx_pending = 0;
+            AFXDPKickTx(ptv);
+        }
+        if (!cross) {
+            AFXDPReclaimCompletions(ptv);
+        }
+        if (xsk_ring_prod__reserve(&ptv->xsk.tx, 1, &idx_tx) != 1) {
+            return false;
+        }
+    }
+
+    xsk_ring_prod__tx_desc(&ptv->xsk.tx, idx_tx)->addr = raw_addr;
+    xsk_ring_prod__tx_desc(&ptv->xsk.tx, idx_tx)->len = len;
+    if (!cross) {
+        StatsCounterIncr(&ptv->tv->stats, ptv->capture_afxdp_tx_published);
+    }
+    ptv->tx_pending++;
+
+    if (ptv->tx_pending >= TX_BATCH) {
+        xsk_ring_prod__submit(&ptv->xsk.tx, ptv->tx_pending);
+        ptv->tx_pending = 0;
+        AFXDPKickTx(ptv);
+    }
+    return true;
+}
+
+/**
  * \brief Write packet entry to the fill ring, freeing
  * this slot for re/fill with inbound packet descriptor
  * \param pointer to Packet
@@ -549,6 +867,136 @@ sock_err:
  */
 static void AFXDPReleasePacket(Packet *p)
 {
+    AFXDPThreadVars *ptv = (AFXDPThreadVars *)p->afxdp_v.ptv;
+
+    if (ptv->copy_mode == AFXDP_COPY_MODE_IPS) {
+        const uint32_t fidx = (uint32_t)(p->afxdp_v.orig / ptv->frame_size);
+
+        if (PacketCheckAction(p, ACTION_DROP)) {
+            /* drop: return the frame for rx reuse */
+            SCMutexLock(&ptv->lock);
+            AFXDPFreeListPush(&ptv->rx_free, fidx);
+            SCMutexUnlock(&ptv->lock);
+            PacketFreeOrRelease(p);
+            return;
+        }
+
+        if (ptv->copy_iface[0] != '\0' && ptv->peer_ptv == NULL) {
+            /* configured for cross-port egress but no peer resolved:
+             * drop the verdict, never reflect it back out the ingress
+             * port. Misconfigurations are caught at startup. */
+            SCMutexLock(&ptv->lock);
+            AFXDPFreeListPush(&ptv->rx_free, fidx);
+            SCMutexUnlock(&ptv->lock);
+            StatsCounterIncr(&ptv->tv->stats, ptv->capture_afxdp_tx_peer_dropped);
+            PacketFreeOrRelease(p);
+            return;
+        }
+
+        if (ptv->peer_ptv != NULL) {
+            /* cross-port: a descriptor address is only valid inside the
+             * socket's own umem, so the verdict is copied into the peer's
+             * tx pool and published on the peer's socket; the local rx
+             * frame is returned for reuse either way. */
+            const uint32_t len = GET_PKT_LEN(p);
+            bool sent = false;
+            SCMutexLock(&ptv->lock);
+            AFXDPFreeListPush(&ptv->rx_free, fidx);
+            SCMutexUnlock(&ptv->lock);
+            /* peer-> is used before the declaration inside the block, so the
+             * bound test goes through ptv->peer_ptv */
+            if (len <= ptv->peer_ptv->tx_max_len) {
+                AFXDPThreadVars *peer = ptv->peer_ptv;
+                /* peer lock only, never nested with the local one */
+                SCMutexLock(&peer->lock);
+                /* DOWN: the peer is closing or reopening its socket, the
+                 * rings are being torn down */
+                if (peer->afxdp_state != AFXDP_STATE_UP) {
+                    sent = false;
+                } else {
+                    uint32_t tidx = 0;
+                    if (AFXDPFreeListPop(&peer->tx_free, &tidx)) {
+                        const uint32_t xfidx = peer->num_frames_rx + tidx;
+                        memcpy(((uint8_t *)peer->umem.buf) + (uint64_t)xfidx * peer->frame_size +
+                                        peer->tx_data_off,
+                                GET_PKT_DATA(p), len);
+                        sent = AFXDPTxPublish(peer,
+                                (uint64_t)xfidx * peer->frame_size + peer->tx_data_off, len, true);
+                        if (!sent) {
+                            AFXDPFreeListPush(&peer->tx_free, tidx);
+                        }
+                    }
+                }
+                SCMutexUnlock(&peer->lock);
+            }
+            if (sent) {
+                StatsCounterIncr(&ptv->tv->stats, ptv->capture_afxdp_tx_peer_published);
+            } else {
+                StatsCounterIncr(&ptv->tv->stats, ptv->capture_afxdp_tx_peer_dropped);
+            }
+            PacketFreeOrRelease(p);
+            return;
+        }
+
+        if (GET_PKT_DATA(p) == p->afxdp_v.orig_ptr && GET_PKT_LEN(p) == p->afxdp_v.orig_len) {
+            /* unmodified (or edited in place within the umem frame):
+             * zero-copy tx of the rx frame; held until the completion
+             * arrives on the cq ring */
+            bool sent;
+            SCMutexLock(&ptv->lock);
+            /* raw_addr is the driver's handle: it already points at the
+             * packet data (xp_get_handle), so no headroom offset here */
+            sent = AFXDPTxPublish(ptv, p->afxdp_v.raw_addr, p->afxdp_v.orig_len, false);
+            if (!sent) {
+                AFXDPFreeListPush(&ptv->rx_free, fidx);
+            }
+            SCMutexUnlock(&ptv->lock);
+            if (!sent) {
+                StatsCounterIncr(&ptv->tv->stats, ptv->capture_afxdp_tx_dropped);
+            }
+        } else {
+            /* rewritten: copy into a tx frame, rx frame is free either way */
+            const uint32_t len = GET_PKT_LEN(p);
+            bool sent = false;
+            if (len > ptv->tx_max_len) {
+                /* no tx frame can carry it: the rx frame goes back to the pool here,
+                 * or the pool leaks one frame per oversized verdict */
+                SCMutexLock(&ptv->lock);
+                AFXDPFreeListPush(&ptv->rx_free, fidx);
+                SCMutexUnlock(&ptv->lock);
+                StatsCounterIncr(&ptv->tv->stats, ptv->capture_afxdp_tx_dropped);
+                PacketFreeOrRelease(p);
+                return;
+            }
+            SCMutexLock(&ptv->lock);
+            uint32_t tidx = 0;
+            bool have_tx = AFXDPFreeListPop(&ptv->tx_free, &tidx);
+            if (!have_tx) {
+                AFXDPReclaimCompletions(ptv);
+                have_tx = AFXDPFreeListPop(&ptv->tx_free, &tidx);
+            }
+            if (have_tx) {
+                const uint32_t xfidx = ptv->num_frames_rx + tidx;
+                memcpy(((uint8_t *)ptv->umem.buf) + (uint64_t)xfidx * ptv->frame_size +
+                                ptv->tx_data_off,
+                        GET_PKT_DATA(p), len);
+                sent = AFXDPTxPublish(
+                        ptv, (uint64_t)xfidx * ptv->frame_size + ptv->tx_data_off, len, false);
+                if (!sent) {
+                    AFXDPFreeListPush(&ptv->tx_free, tidx);
+                }
+            }
+            AFXDPFreeListPush(&ptv->rx_free, fidx);
+            SCMutexUnlock(&ptv->lock);
+            if (!sent) {
+                StatsCounterIncr(&ptv->tv->stats, ptv->capture_afxdp_tx_dropped);
+            }
+        }
+
+        PacketFreeOrRelease(p);
+        return;
+    }
+
     *xsk_ring_prod__fill_addr((struct xsk_ring_prod *)p->afxdp_v.fq, p->afxdp_v.fq_idx) =
             p->afxdp_v.orig;
 
@@ -637,17 +1085,31 @@ static TmEcode ReceiveAFXDPThreadInit(ThreadVars *tv, const void *initdata, void
 
     ptv->threads = afxdpconfig->threads;
 
-    /* Socket configuration. No TX ring is created, AF_XDP capture is receive
-     * only, so tx_size is left at 0 and a NULL TX ring is passed at bind. */
+    /* Socket configuration. Capture is receive only, so it binds with a NULL TX
+     * ring and tx_size stays 0; only copy-mode: ips creates one. */
     ptv->xsk.cfg.rx_size = afxdpconfig->rx_ring_size;
     ptv->xsk.cfg.xdp_flags = afxdpconfig->mode;
     ptv->xsk.cfg.bind_flags = afxdpconfig->bind_flags;
+    if (afxdpconfig->copy_mode == AFXDP_COPY_MODE_IPS) {
+        /* app-driven tx: makes xsk_ring_prod__needs_wakeup() meaningful */
+        ptv->xsk.cfg.bind_flags |= XDP_USE_NEED_WAKEUP;
+        /* capture never transmits, so only the IPS socket gets a tx ring -
+         * deep enough to hold every verdict frame in flight at once */
+        ptv->xsk.cfg.tx_size = afxdpconfig->umem_frames / 2;
+    }
 
     /* UMEM configuration, the fill ring is sized to hold the whole UMEM so
      * every frame can be handed to the kernel at once. */
     ptv->umem.mem_bytes = (uint64_t)afxdpconfig->umem_frames * afxdpconfig->frame_size;
     ptv->umem.cfg.fill_size = afxdpconfig->umem_frames;
     ptv->umem.cfg.comp_size = XSK_RING_CONS__DEFAULT_NUM_DESCS;
+    if (afxdpconfig->copy_mode == AFXDP_COPY_MODE_IPS &&
+            afxdpconfig->umem_frames / 2 > ptv->umem.cfg.comp_size) {
+        /* the kernel reserves one cq entry per tx descriptor, so a cq smaller than the
+         * verdict ring caps how many frames can be in flight - the knob would then
+         * measure the cq, not the UMEM */
+        ptv->umem.cfg.comp_size = afxdpconfig->umem_frames / 2;
+    }
     ptv->umem.cfg.frame_size = afxdpconfig->frame_size;
     ptv->umem.cfg.frame_headroom = XSK_UMEM__DEFAULT_FRAME_HEADROOM;
     ptv->umem.cfg.flags = afxdpconfig->mem_alignment;
@@ -667,6 +1129,42 @@ static TmEcode ReceiveAFXDPThreadInit(ThreadVars *tv, const void *initdata, void
     /* threads of an interface init in parallel, claim a queue index atomically */
     ptv->xsk.queue.queue_num = SC_ATOMIC_ADD(afxdpconfig->queue_idx, 1);
     ptv->xsk.queue.assigned = true;
+
+    /* UMEM geometry for this thread, from the (now configurable) UMEM size */
+    ptv->frame_size = afxdpconfig->frame_size;
+    ptv->frame_headroom = XSK_UMEM__DEFAULT_FRAME_HEADROOM;
+    ptv->num_frames_rx = afxdpconfig->umem_frames / 2;
+    ptv->num_frames_tx = afxdpconfig->umem_frames / 2;
+    ptv->tx_max_len = ptv->frame_size - ptv->frame_headroom;
+
+    /* IPS verdict state */
+    ptv->copy_mode = afxdpconfig->copy_mode;
+    ptv->tx_data_off =
+            (afxdpconfig->mem_alignment == XDP_UMEM_UNALIGNED_CHUNK_FLAG) ? 0 : ptv->frame_headroom;
+    if (ptv->copy_mode == AFXDP_COPY_MODE_IPS && afxdpconfig->umem_frames < 4) {
+        SCLogError("%s: af-xdp IPS copy-mode needs at least 4 umem frames", ptv->iface);
+        SCFree(ptv);
+        SCReturnInt(TM_ECODE_FAILED);
+    }
+    /* socket reopen and the UP-state publish lock this in every mode */
+    SCMutexInit(&ptv->lock, NULL);
+    if (ptv->copy_mode == AFXDP_COPY_MODE_IPS) {
+        ptv->rx_free.idx = SCMalloc((ptv->num_frames_rx * 2 + 1) * sizeof(uint32_t));
+        if (unlikely(ptv->rx_free.idx == NULL)) {
+            SCMutexDestroy(&ptv->lock);
+            SCFree(ptv);
+            SCReturnInt(TM_ECODE_FAILED);
+        }
+        ptv->tx_free.idx = SCMalloc((ptv->num_frames_tx * 2 + 1) * sizeof(uint32_t));
+        if (unlikely(ptv->tx_free.idx == NULL)) {
+            SCFree(ptv->rx_free.idx);
+            SCMutexDestroy(&ptv->lock);
+            SCFree(ptv);
+            SCReturnInt(TM_ECODE_FAILED);
+        }
+        AFXDPIPSSetupAllFrames(ptv);
+        strlcpy(ptv->copy_iface, afxdpconfig->copy_iface, AFXDP_IFACE_NAME_LENGTH);
+    }
 
     /* Stats registration */
     ptv->capture_afxdp_packets = StatsRegisterCounter("capture.afxdp_packets", &ptv->tv->stats);
@@ -690,14 +1188,36 @@ static TmEcode ReceiveAFXDPThreadInit(ThreadVars *tv, const void *initdata, void
             StatsRegisterCounter("capture.afxdp.rx_ring_full", &ptv->tv->stats);
     ptv->capture_afxdp_fill_ring_empty =
             StatsRegisterCounter("capture.afxdp.fill_ring_empty", &ptv->tv->stats);
+    ptv->capture_afxdp_tx_published =
+            StatsRegisterCounter("capture.afxdp.tx_published", &ptv->tv->stats);
+    ptv->capture_afxdp_tx_completions =
+            StatsRegisterCounter("capture.afxdp.tx_completions", &ptv->tv->stats);
+    ptv->capture_afxdp_tx_dropped =
+            StatsRegisterCounter("capture.afxdp.tx_dropped", &ptv->tv->stats);
+    ptv->capture_afxdp_fill_short =
+            StatsRegisterCounter("capture.afxdp.fill_short", &ptv->tv->stats);
+    ptv->capture_afxdp_tx_peer_published =
+            StatsRegisterCounter("capture.afxdp.tx_peer_published", &ptv->tv->stats);
+    ptv->capture_afxdp_tx_peer_dropped =
+            StatsRegisterCounter("capture.afxdp.tx_peer_dropped", &ptv->tv->stats);
 
     SCLogPerf("%s: (%s) umem params: frame_size=%u frame_nr=%u rx_ring=%u (mem: %" PRIu64
               ", %.1f MiB)",
             ptv->iface, tv->name, ptv->umem.cfg.frame_size, ptv->umem.cfg.fill_size,
             ptv->xsk.cfg.rx_size, ptv->umem.mem_bytes, (double)ptv->umem.mem_bytes / (1024 * 1024));
+    if (ptv->copy_mode == AFXDP_COPY_MODE_IPS) {
+        /* capture mode puts the whole UMEM on the fill ring, so the split is IPS only */
+        SCLogPerf("%s: (%s) umem split: rx pool %u frames, tx pool %u frames", ptv->iface, tv->name,
+                ptv->num_frames_rx, ptv->num_frames_tx);
+    }
 
     /* Reserve memory for umem  */
     if (AcquireBuffer(ptv) != TM_ECODE_OK) {
+        if (ptv->copy_mode == AFXDP_COPY_MODE_IPS) {
+            SCFree(ptv->rx_free.idx);
+            SCFree(ptv->tx_free.idx);
+        }
+        SCMutexDestroy(&ptv->lock);
         SCFree(ptv);
         SCReturnInt(TM_ECODE_FAILED);
     }
@@ -705,6 +1225,59 @@ static TmEcode ReceiveAFXDPThreadInit(ThreadVars *tv, const void *initdata, void
     if (AFXDPSocketCreation(ptv) != TM_ECODE_OK) {
         ReceiveAFXDPThreadDeinit(tv, ptv);
         SCReturnInt(TM_ECODE_FAILED);
+    }
+
+    /* cross-port verdict egress: every IPS thread registers in the
+     * (dev, queue) table after the queue id is assigned (AF_PACKET
+     * registers every IPS thread); a copy-iface thread resolves its peer
+     * here and counts as pending until resolved */
+    if (ptv->copy_mode == AFXDP_COPY_MODE_IPS) {
+        SCMutexLock(&afxdp_peer_reg.protect);
+        if (ptv->copy_iface[0] != '\0') {
+            for (uint32_t i = 0; i < afxdp_peer_reg.reg_count; i++) {
+                if (!strcmp(afxdp_peer_reg.reg[i].dev, ptv->copy_iface) &&
+                        afxdp_peer_reg.reg[i].queue == ptv->xsk.queue.queue_num) {
+                    ptv->peer_ptv = afxdp_peer_reg.reg[i].ptv;
+                    break;
+                }
+            }
+            if (ptv->peer_ptv == NULL) {
+                ptv->peer_pending = true;
+                afxdp_peer_reg.pending++;
+            }
+        }
+        if (afxdp_peer_reg.reg_count < afxdp_peer_reg.capacity) {
+            strlcpy(afxdp_peer_reg.reg[afxdp_peer_reg.reg_count].dev, ptv->livedev->dev,
+                    AFXDP_IFACE_NAME_LENGTH);
+            afxdp_peer_reg.reg[afxdp_peer_reg.reg_count].queue = ptv->xsk.queue.queue_num;
+            afxdp_peer_reg.reg[afxdp_peer_reg.reg_count].ptv = ptv;
+            afxdp_peer_reg.reg_count++;
+        } else {
+            SCLogError(
+                    "af-xdp: cross-port peer registry full (%u entries)", afxdp_peer_reg.capacity);
+        }
+        /* AF_PACKET parity: the later registration completes both sides,
+         * backfilling an earlier thread that was waiting for this peer. */
+        for (uint32_t i = 0; i < afxdp_peer_reg.reg_count; i++) {
+            AFXDPThreadVars *other = afxdp_peer_reg.reg[i].ptv;
+            if (other == NULL || other == ptv) {
+                continue;
+            }
+            if (other->copy_mode != AFXDP_COPY_MODE_IPS || other->copy_iface[0] == '\0' ||
+                    other->peer_ptv != NULL) {
+                continue;
+            }
+            if (strcmp(other->copy_iface, ptv->livedev->dev) != 0 ||
+                    other->xsk.queue.queue_num != ptv->xsk.queue.queue_num) {
+                continue;
+            }
+            other->peer_ptv = ptv;
+            if (other->peer_pending) {
+                other->peer_pending = false;
+                afxdp_peer_reg.pending--;
+            }
+        }
+        SCMutexUnlock(&afxdp_peer_reg.protect);
     }
 
     *data = (void *)ptv;
@@ -754,6 +1327,41 @@ static TmEcode ReceiveAFXDPLoop(ThreadVars *tv, void *data, void *slot)
             break;
         }
 
+        /* cross-port: resolve the copy-iface peer once the peer thread has
+         * registered (it may start later); must run on every iteration
+         * (including empty reads) so pairing completes without traffic;
+         * time-gated ~1/s for 10 s, persistent misconfiguration is caught
+         * by the startup check */
+        if (ptv->copy_mode == AFXDP_COPY_MODE_IPS && ptv->copy_iface[0] != '\0' &&
+                ptv->peer_ptv == NULL && ptv->peer_tries < 10) {
+            const time_t now = time(NULL);
+            if (now != ptv->peer_last_try) {
+                ptv->peer_last_try = now;
+                ptv->peer_tries++;
+                SCMutexLock(&afxdp_peer_reg.protect);
+                for (uint32_t i = 0; i < afxdp_peer_reg.reg_count; i++) {
+                    if (!strcmp(afxdp_peer_reg.reg[i].dev, ptv->copy_iface) &&
+                            afxdp_peer_reg.reg[i].queue == ptv->xsk.queue.queue_num &&
+                            afxdp_peer_reg.reg[i].ptv != NULL) {
+                        ptv->peer_ptv = afxdp_peer_reg.reg[i].ptv;
+                        break;
+                    }
+                }
+                if (ptv->peer_ptv != NULL && ptv->peer_pending) {
+                    ptv->peer_pending = false;
+                    afxdp_peer_reg.pending--;
+                }
+                SCMutexUnlock(&afxdp_peer_reg.protect);
+            }
+        }
+        if (ptv->copy_mode == AFXDP_COPY_MODE_IPS && ptv->copy_iface[0] != '\0' &&
+                ptv->peer_ptv == NULL && ptv->peer_tries >= 10 && !ptv->peer_warned) {
+            SCLogWarning("af-xdp: %s: copy-iface %s has no thread on queue %u; "
+                         "verdicts will be dropped",
+                    ptv->livedev->dev, ptv->copy_iface, ptv->xsk.queue.queue_num);
+            ptv->peer_warned = true;
+        }
+
         /* Busy polling is not set, using poll() to maintain (relatively) decent
          * performance. xdp_busy_poll must be disabled for kernels < 5.11
          */
@@ -785,36 +1393,53 @@ static TmEcode ReceiveAFXDPLoop(ThreadVars *tv, void *data, void *slot)
                 SCLogWarning("recv failed with retval %ld", ret);
                 AFXDPSwitchState(ptv, AFXDP_STATE_DOWN);
             }
+            if (ptv->copy_mode == AFXDP_COPY_MODE_IPS) {
+                SCMutexLock(&ptv->lock);
+                AFXDPReclaimCompletions(ptv);
+                (void)AFXDPRefillFillRing(ptv);
+                AFXDPFlushTxBatch(ptv);
+                AFXDPKickTx(ptv);
+                SCMutexUnlock(&ptv->lock);
+            }
             DumpStatsEverySecond(ptv, &last_dump);
             continue;
         }
 
-        uint32_t res = xsk_ring_prod__reserve(&ptv->umem.fq, rcvd, &idx_fq);
-        while (res != rcvd) {
-            StatsCounterIncr(&ptv->tv->stats, ptv->capture_afxdp_failed_reads);
-            ssize_t ret = WakeupSocket(ptv);
-            if (ret < 0) {
-                SCLogWarning("recv failed with retval %ld", ret);
-                AFXDPSwitchState(ptv, AFXDP_STATE_DOWN);
-                continue;
+        if (ptv->copy_mode != AFXDP_COPY_MODE_IPS) {
+            uint32_t res = xsk_ring_prod__reserve(&ptv->umem.fq, rcvd, &idx_fq);
+            while (res != rcvd) {
+                StatsCounterIncr(&ptv->tv->stats, ptv->capture_afxdp_failed_reads);
+                ssize_t ret = WakeupSocket(ptv);
+                if (ret < 0) {
+                    SCLogWarning("recv failed with retval %ld", ret);
+                    AFXDPSwitchState(ptv, AFXDP_STATE_DOWN);
+                    continue;
+                }
+                res = xsk_ring_prod__reserve(&ptv->umem.fq, rcvd, &idx_fq);
             }
-            res = xsk_ring_prod__reserve(&ptv->umem.fq, rcvd, &idx_fq);
         }
 
         gettimeofday(&ts, NULL);
         ptv->pkts += rcvd;
         for (uint32_t i = 0; i < rcvd; i++) {
-            /* the descriptor is read before the packet: on a failed allocation the
-             * slot still has to be re-posted, or the frame is lost and the reserved
-             * fill slot goes out with a stale address */
-            const uint64_t raw_addr = xsk_ring_cons__rx_desc(&ptv->xsk.rx, idx_rx)->addr;
+            uint64_t raw_addr = xsk_ring_cons__rx_desc(&ptv->xsk.rx, idx_rx)->addr;
             uint32_t len = xsk_ring_cons__rx_desc(&ptv->xsk.rx, idx_rx++)->len;
+            uint64_t orig = xsk_umem__extract_addr(raw_addr);
+            uint64_t addr = xsk_umem__add_offset_to_addr(raw_addr);
+
+            uint8_t *pkt_data = xsk_umem__get_data(ptv->umem.buf, addr);
 
             p = PacketGetFromQueueOrAlloc();
             if (unlikely(p == NULL)) {
                 StatsCounterIncr(&ptv->tv->stats, ptv->capture_afxdp_acquire_pkt_failed);
-                *xsk_ring_prod__fill_addr(&ptv->umem.fq, idx_fq++) =
-                        xsk_umem__extract_addr(raw_addr);
+                /* return the frame, the fill ring must not starve */
+                if (ptv->copy_mode == AFXDP_COPY_MODE_IPS) {
+                    SCMutexLock(&ptv->lock);
+                    AFXDPFreeListPush(&ptv->rx_free, (uint32_t)(orig / ptv->frame_size));
+                    SCMutexUnlock(&ptv->lock);
+                } else {
+                    *xsk_ring_prod__fill_addr(&ptv->umem.fq, idx_fq + i) = orig;
+                }
                 continue;
             }
 
@@ -826,16 +1451,17 @@ static TmEcode ReceiveAFXDPLoop(ThreadVars *tv, void *data, void *slot)
 
             p->ts = SCTIME_FROM_TIMEVAL(&ts);
 
-            uint64_t orig = xsk_umem__extract_addr(raw_addr);
-            uint64_t addr = xsk_umem__add_offset_to_addr(raw_addr);
-
-            uint8_t *pkt_data = xsk_umem__get_data(ptv->umem.buf, addr);
-
             ptv->bytes += len;
 
-            p->afxdp_v.fq_idx = idx_fq++;
+            if (ptv->copy_mode != AFXDP_COPY_MODE_IPS) {
+                p->afxdp_v.fq_idx = idx_fq + i;
+            }
             p->afxdp_v.orig = orig;
             p->afxdp_v.fq = &ptv->umem.fq;
+            p->afxdp_v.ptv = ptv;
+            p->afxdp_v.orig_ptr = pkt_data;
+            p->afxdp_v.orig_len = len;
+            p->afxdp_v.raw_addr = raw_addr;
 
             PacketSetData(p, pkt_data, len);
 
@@ -845,7 +1471,18 @@ static TmEcode ReceiveAFXDPLoop(ThreadVars *tv, void *data, void *slot)
             }
         }
 
-        xsk_ring_prod__submit(&ptv->umem.fq, rcvd);
+        if (ptv->copy_mode == AFXDP_COPY_MODE_IPS) {
+            SCMutexLock(&ptv->lock);
+            /* reclaim first: a verdict held from this batch is refilled by it */
+            AFXDPReclaimCompletions(ptv);
+            if (AFXDPRefillFillRing(ptv) < rcvd) {
+                StatsCounterIncr(&ptv->tv->stats, ptv->capture_afxdp_fill_short);
+            }
+            AFXDPFlushTxBatch(ptv);
+            SCMutexUnlock(&ptv->lock);
+        } else {
+            xsk_ring_prod__submit(&ptv->umem.fq, rcvd);
+        }
         xsk_ring_cons__release(&ptv->xsk.rx, rcvd);
 
         /* Trigger one dump of stats every second */
@@ -900,6 +1537,15 @@ static TmEcode ReceiveAFXDPThreadDeinit(ThreadVars *tv, void *data)
 {
     AFXDPThreadVars *ptv = (AFXDPThreadVars *)data;
 
+    if (ptv->copy_mode == AFXDP_COPY_MODE_IPS && ptv->tx_pending > 0) {
+        /* flush pending verdict descriptors before the socket goes away */
+        SCMutexLock(&ptv->lock);
+        xsk_ring_prod__submit(&ptv->xsk.tx, ptv->tx_pending);
+        ptv->tx_pending = 0;
+        AFXDPKickTx(ptv);
+        SCMutexUnlock(&ptv->lock);
+    }
+
     /*
      * If AF_XDP is enabled, the program must be detached before the AF_XDP sockets
      * are closed to mitigate a bug that causes an IO_PAGEFAULT in linux kernel
@@ -919,9 +1565,40 @@ static TmEcode ReceiveAFXDPThreadDeinit(ThreadVars *tv, void *data)
         ptv->umem.umem = NULL;
     }
     munmap(ptv->umem.buf, ptv->umem.mem_bytes);
-
+    SCMutexDestroy(&ptv->lock);
+    if (ptv->copy_mode == AFXDP_COPY_MODE_IPS) {
+        SCFree(ptv->rx_free.idx);
+        SCFree(ptv->tx_free.idx);
+        /* un-register from the peer resolution table: every IPS thread
+         * registers, so every IPS thread must clear its entry */
+        SCMutexLock(&afxdp_peer_reg.protect);
+        for (uint32_t r = 0; r < afxdp_peer_reg.reg_count; r++) {
+            if (afxdp_peer_reg.reg[r].ptv == ptv) {
+                afxdp_peer_reg.reg[r].ptv = NULL;
+                break;
+            }
+        }
+        SCMutexUnlock(&afxdp_peer_reg.protect);
+    }
     SCFree(ptv);
     SCReturnInt(TM_ECODE_OK);
+}
+
+/**
+ * \brief detach the XDP program from every live device.
+ * Used on a startup failure after the capture threads created their sockets:
+ * without it the dispatcher stays attached to the device after the exit.
+ */
+void AFXDPDetachPrograms(void)
+{
+    SCMutexLock(&sync_deinit);
+    for (int ldev = 0; ldev < LiveGetDeviceCount(); ldev++) {
+        const char *dev = LiveGetDeviceName(ldev);
+        if (dev != NULL) {
+            RunModeAFXDPRemoveProg((char *)dev);
+        }
+    }
+    SCMutexUnlock(&sync_deinit);
 }
 
 /**
