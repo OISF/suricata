@@ -29,7 +29,7 @@
  * AF_XDP socket acquisition support
  *
  */
-#define SC_PCAP_DONT_INCLUDE_PCAP_H  1
+#define SC_PCAP_DONT_INCLUDE_PCAP_H 1
 #include "suricata-common.h"
 #include "suricata.h"
 #include "decode.h"
@@ -804,9 +804,17 @@ static TmEcode ReceiveAFXDPLoop(ThreadVars *tv, void *data, void *slot)
         gettimeofday(&ts, NULL);
         ptv->pkts += rcvd;
         for (uint32_t i = 0; i < rcvd; i++) {
+            /* the descriptor is read before the packet: on a failed allocation the
+             * slot still has to be re-posted, or the frame is lost and the reserved
+             * fill slot goes out with a stale address */
+            const uint64_t raw_addr = xsk_ring_cons__rx_desc(&ptv->xsk.rx, idx_rx)->addr;
+            uint32_t len = xsk_ring_cons__rx_desc(&ptv->xsk.rx, idx_rx++)->len;
+
             p = PacketGetFromQueueOrAlloc();
             if (unlikely(p == NULL)) {
                 StatsCounterIncr(&ptv->tv->stats, ptv->capture_afxdp_acquire_pkt_failed);
+                *xsk_ring_prod__fill_addr(&ptv->umem.fq, idx_fq++) =
+                        xsk_umem__extract_addr(raw_addr);
                 continue;
             }
 
@@ -818,10 +826,8 @@ static TmEcode ReceiveAFXDPLoop(ThreadVars *tv, void *data, void *slot)
 
             p->ts = SCTIME_FROM_TIMEVAL(&ts);
 
-            uint64_t addr = xsk_ring_cons__rx_desc(&ptv->xsk.rx, idx_rx)->addr;
-            uint32_t len = xsk_ring_cons__rx_desc(&ptv->xsk.rx, idx_rx++)->len;
-            uint64_t orig = xsk_umem__extract_addr(addr);
-            addr = xsk_umem__add_offset_to_addr(addr);
+            uint64_t orig = xsk_umem__extract_addr(raw_addr);
+            uint64_t addr = xsk_umem__add_offset_to_addr(raw_addr);
 
             uint8_t *pkt_data = xsk_umem__get_data(ptv->umem.buf, addr);
 
