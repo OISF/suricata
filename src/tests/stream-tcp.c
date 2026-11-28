@@ -4433,6 +4433,116 @@ static int StreamTcpTest53(void)
     return 1;
 }
 
+/**
+ *  \brief  Redmine #9266: next_win must slide in CLOSE_WAIT
+ *
+ *  The client half-closes, the server keeps streaming. Each client ACK
+ *  carries the window to apply along with the ack value, so the ACK bound has
+ *  to be refreshed here as it is in ESTABLISHED and FIN_WAIT2. Without it
+ *  next_win stays at the value the last pre-CLOSE_WAIT packet set, and once
+ *  the server has sent beyond that edge the ACKs of data we did send are
+ *  rejected as stream.closewait_invalid_ack.
+ */
+static int StreamTcpTest54(void)
+{
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    static uint8_t payload[4000];
+    TCPHdr tcph;
+    TcpSession *ssn;
+    int ret = 0;
+    PacketQueueNoLock pq;
+
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+    memset(&pq, 0, sizeof(pq));
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    StreamTcpUTInit(&stt.ra_ctx);
+    UTHSetTCPHdr(p, &tcph);
+
+#define TCPPKT(flags, s, a, w, dir)                                                                \
+    do {                                                                                           \
+        tcph.th_flags = (flags);                                                                   \
+        tcph.th_seq = htonl(s);                                                                    \
+        tcph.th_ack = htonl(a);                                                                    \
+        tcph.th_win = htons(w);                                                                    \
+        p->flowflags = (dir);                                                                      \
+        if (StreamTcpPacket(&tv, p, &stt, &pq) == -1) {                                            \
+            printf("packet rejected: flags %u seq %u ack %u\n", (unsigned)(flags), (unsigned)(s),  \
+                    (unsigned)(a));                                                                \
+            goto end;                                                                              \
+        }                                                                                          \
+    } while (0)
+
+    TCPPKT(TH_SYN, 0, 0, 5480, FLOW_PKT_TOSERVER);
+    TCPPKT(TH_SYN | TH_ACK, 0, 1, 5480, FLOW_PKT_TOCLIENT);
+    TCPPKT(TH_ACK, 1, 1, 5480, FLOW_PKT_TOSERVER);
+
+    ssn = (TcpSession *)p->flow->protoctx;
+    if (ssn == NULL || ssn->state != TCP_ESTABLISHED) {
+        printf("state should be TCP_ESTABLISHED\n");
+        goto end;
+    }
+
+    /* request, then the server acks it */
+    p->payload = payload;
+    p->payload_len = 3;
+    TCPPKT(TH_PUSH | TH_ACK, 1, 1, 5480, FLOW_PKT_TOSERVER);
+    p->payload_len = 0;
+    TCPPKT(TH_ACK, 1, 4, 5480, FLOW_PKT_TOCLIENT);
+
+    /* client half closes and shrinks the window for server data to 4096 */
+    TCPPKT(TH_FIN | TH_ACK, 4, 1, 4096, FLOW_PKT_TOSERVER);
+    if (ssn->state != TCP_CLOSE_WAIT) {
+        printf("state should be TCP_CLOSE_WAIT\n");
+        goto end;
+    }
+    if (ssn->server.last_ack != 1) {
+        printf("server last_ack should be 1\n");
+        goto end;
+    }
+
+    /* response in bursts, one client ACK per burst */
+    p->payload_len = 4000;
+    TCPPKT(TH_PUSH | TH_ACK, 1, 4, 5480, FLOW_PKT_TOCLIENT);
+    p->payload_len = 0;
+    TCPPKT(TH_ACK, 4, 4001, 4096, FLOW_PKT_TOSERVER);
+    if (ssn->server.last_ack != 4001 || ssn->server.next_win != 4001 + 4096) {
+        printf("next_win not slid: last_ack %u next_win %u\n", ssn->server.last_ack,
+                ssn->server.next_win);
+        goto end;
+    }
+
+    p->payload_len = 4000;
+    TCPPKT(TH_PUSH | TH_ACK, 4001, 4, 5480, FLOW_PKT_TOCLIENT);
+    p->payload_len = 0;
+    /* 8001 sits past the bound a non-updated next_win leaves behind */
+    TCPPKT(TH_ACK, 4, 8001, 4096, FLOW_PKT_TOSERVER);
+    if (ssn->server.last_ack != 8001 || p->events.cnt != 0) {
+        printf("ack of sent data rejected: last_ack %u events %u\n", ssn->server.last_ack,
+                p->events.cnt);
+        goto end;
+    }
+
+#undef TCPPKT
+
+    ret = 1;
+end:
+    if (p->flow->protoctx != NULL) {
+        StreamTcpSessionClear(p->flow->protoctx);
+    }
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    return ret;
+}
+
 void StreamTcpRegisterTests(void)
 {
     UtRegisterTest("StreamTcpTest01 -- TCP session allocation", StreamTcpTest01);
@@ -4520,6 +4630,7 @@ void StreamTcpRegisterTests(void)
     UtRegisterTest("StreamTcpTest53FinMidstream -- linux policy RST after a FIN pickup",
             StreamTcpTest53FinMidstream);
     UtRegisterTest("StreamTcpTest53 -- linux policy RST seq validation", StreamTcpTest53);
+    UtRegisterTest("StreamTcpTest54 -- next_win slides in CLOSE_WAIT", StreamTcpTest54);
 
     /* set up the reassembly tests as well */
     StreamTcpReassembleRegisterTests();

@@ -3903,6 +3903,9 @@ static int StreamTcpHandleFin(ThreadVars *tv, StreamTcpThread *stt, TcpSession *
         if (tcph->th_flags & TH_ACK)
             StreamTcpUpdateLastAck(ssn, &ssn->server, ack);
 
+        /* keep the tracked right edge in sync with the window just read */
+        StreamTcpUpdateNextWin(ssn, &ssn->server, (ssn->server.last_ack + ssn->server.window));
+
         StreamTcpReassembleHandleSegment(tv, stt->ra_ctx, ssn, &ssn->client, p);
 
         SCLogDebug("ssn %p: =+ next SEQ %" PRIu32 ", last ACK %" PRIu32 "",
@@ -4993,6 +4996,9 @@ static int StreamTcpPacketStateCloseWait(
             if (tcph->th_flags & TH_ACK)
                 StreamTcpUpdateLastAck(ssn, &ssn->server, ack);
 
+            /* keep the tracked right edge in sync with the window just read */
+            StreamTcpUpdateNextWin(ssn, &ssn->server, (ssn->server.last_ack + ssn->server.window));
+
             StreamTcpReassembleHandleSegment(tv, stt->ra_ctx, ssn, &ssn->client, p);
             SCLogDebug("ssn %p: =+ next SEQ %" PRIu32 ", last ACK "
                     "%" PRIu32 "", ssn, ssn->client.next_seq,
@@ -5046,6 +5052,9 @@ static int StreamTcpPacketStateCloseWait(
 
             if (tcph->th_flags & TH_ACK)
                 StreamTcpUpdateLastAck(ssn, &ssn->client, ack);
+
+            /* keep the tracked right edge in sync with the window just read */
+            StreamTcpUpdateNextWin(ssn, &ssn->client, (ssn->client.last_ack + ssn->client.window));
 
             StreamTcpReassembleHandleSegment(tv, stt->ra_ctx, ssn, &ssn->server, p);
             SCLogDebug("ssn %p: =+ next SEQ %" PRIu32 ", last ACK "
@@ -5113,6 +5122,9 @@ static int StreamTcpPacketStateCloseWait(
 
             StreamTcpUpdateLastAck(ssn, &ssn->server, ack);
 
+            /* keep the tracked right edge in sync with the window just read */
+            StreamTcpUpdateNextWin(ssn, &ssn->server, (ssn->server.last_ack + ssn->server.window));
+
             StreamTcpReassembleHandleSegment(tv, stt->ra_ctx, ssn, &ssn->client, p);
             SCLogDebug("ssn %p: =+ next SEQ %" PRIu32 ", last ACK "
                     "%" PRIu32 "", ssn, ssn->client.next_seq,
@@ -5164,6 +5176,9 @@ static int StreamTcpPacketStateCloseWait(
                 StreamTcpUpdateNextSeq(ssn, &ssn->server, (ssn->server.next_seq + p->payload_len));
 
             StreamTcpUpdateLastAck(ssn, &ssn->client, ack);
+
+            /* keep the tracked right edge in sync with the window just read */
+            StreamTcpUpdateNextWin(ssn, &ssn->client, (ssn->client.last_ack + ssn->client.window));
 
             StreamTcpReassembleHandleSegment(tv, stt->ra_ctx, ssn, &ssn->server, p);
             SCLogDebug("ssn %p: =+ next SEQ %" PRIu32 ", last ACK "
