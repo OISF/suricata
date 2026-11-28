@@ -4543,6 +4543,109 @@ end:
     return ret;
 }
 
+/* Mirror of Test49: the server half closes, so the FIN carries the ack
+ * advance for the uploading direction and is the only chance to slide
+ * client.next_win before the next segment is judged. */
+static int StreamTcpTest55(void)
+{
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    static uint8_t payload[1000];
+    TCPHdr tcph;
+    TcpSession *ssn;
+    int ret = 0;
+    PacketQueueNoLock pq;
+
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+    memset(&pq, 0, sizeof(pq));
+    FLOW_INITIALIZE(&f);
+    p->flow = &f;
+    StreamTcpUTInit(&stt.ra_ctx);
+    UTHSetTCPHdr(p, &tcph);
+
+#define TCPPKT(flags, s, a, w, dir)                                                                \
+    do {                                                                                           \
+        tcph.th_flags = (flags);                                                                   \
+        tcph.th_seq = htonl(s);                                                                    \
+        tcph.th_ack = htonl(a);                                                                    \
+        tcph.th_win = htons(w);                                                                    \
+        p->flowflags = (dir);                                                                      \
+        if (StreamTcpPacket(&tv, p, &stt, &pq) == -1) {                                            \
+            printf("packet rejected: flags %u seq %u ack %u\n", (unsigned)(flags), (unsigned)(s),  \
+                    (unsigned)(a));                                                                \
+            goto end;                                                                              \
+        }                                                                                          \
+    } while (0)
+
+    TCPPKT(TH_SYN, 0, 0, 5480, FLOW_PKT_TOSERVER);
+    TCPPKT(TH_SYN | TH_ACK, 0, 1, 4096, FLOW_PKT_TOCLIENT);
+    TCPPKT(TH_ACK, 1, 1, 5480, FLOW_PKT_TOSERVER);
+
+    ssn = (TcpSession *)p->flow->protoctx;
+    if (ssn == NULL || ssn->state != TCP_ESTABLISHED) {
+        printf("state should be TCP_ESTABLISHED\n");
+        goto end;
+    }
+    if (ssn->client.next_win != 1 + 4096) {
+        printf("client next_win after handshake: %u\n", ssn->client.next_win);
+        goto end;
+    }
+
+    /* upload 4000 bytes, left unacked */
+    for (uint8_t i = 0; i < 4; i++) {
+        p->payload = payload;
+        p->payload_len = 1000;
+        TCPPKT(TH_PUSH | TH_ACK, 1 + i * 1000, 1, 5480, FLOW_PKT_TOSERVER);
+    }
+    p->payload_len = 0;
+
+    /* server acks the whole burst and half closes; seq is past its SYN/ACK */
+    TCPPKT(TH_FIN | TH_ACK, 1, 4001, 4096, FLOW_PKT_TOCLIENT);
+    if (ssn->state != TCP_FIN_WAIT1) {
+        printf("state should be TCP_FIN_WAIT1\n");
+        goto end;
+    }
+    if (ssn->client.last_ack != 4001) {
+        printf("client last_ack should be 4001, is %u\n", ssn->client.last_ack);
+        goto end;
+    }
+    if (ssn->client.next_win != 4001 + 4096) {
+        printf("next_win not slid by the FIN: last_ack %u next_win %u\n", ssn->client.last_ack,
+                ssn->client.next_win);
+        goto end;
+    }
+
+    /* client keeps uploading and acks the FIN */
+    p->payload = payload;
+    p->payload_len = 1000;
+    TCPPKT(TH_PUSH | TH_ACK, 4001, 1, 5480, FLOW_PKT_TOSERVER);
+    p->payload_len = 0;
+    TCPPKT(TH_ACK, 2, 5001, 4096, FLOW_PKT_TOCLIENT);
+    if (ssn->client.last_ack != 5001 || p->events.cnt != 0) {
+        printf("ack of uploaded data rejected: last_ack %u events %u\n", ssn->client.last_ack,
+                p->events.cnt);
+        goto end;
+    }
+
+#undef TCPPKT
+
+    ret = 1;
+end:
+    if (p->flow->protoctx != NULL) {
+        StreamTcpSessionClear(p->flow->protoctx);
+    }
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    return ret;
+}
+
 void StreamTcpRegisterTests(void)
 {
     UtRegisterTest("StreamTcpTest01 -- TCP session allocation", StreamTcpTest01);
@@ -4631,6 +4734,7 @@ void StreamTcpRegisterTests(void)
             StreamTcpTest53FinMidstream);
     UtRegisterTest("StreamTcpTest53 -- linux policy RST seq validation", StreamTcpTest53);
     UtRegisterTest("StreamTcpTest54 -- next_win slides in CLOSE_WAIT", StreamTcpTest54);
+    UtRegisterTest("StreamTcpTest55 -- next_win slides on a FIN into FIN_WAIT1", StreamTcpTest55);
 
     /* set up the reassembly tests as well */
     StreamTcpReassembleRegisterTests();
