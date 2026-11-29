@@ -53,6 +53,7 @@
 #include "util-log-redis.h"
 #include "util-device-private.h"
 #include "util-validate.h"
+#include "util-landlock.h"
 
 #include "flow-var.h"
 #include "flow-bit.h"
@@ -77,9 +78,52 @@ static size_t traffic_label_prefix_len = 0;
 
 const JsonAddrInfo json_addr_info_zero;
 
+static void EveLandlockEnableInstance(void *ruleset, SCConfNode *conf)
+{
+    const char *filetype = SCConfNodeLookupChildValue(conf, "filetype");
+    if (filetype != NULL && strcmp(filetype, "redis") == 0) {
+        /* Same defaults as SCConfLogOpenRedis() */
+        const char *server = "127.0.0.1";
+        const char *port_str = "6379";
+        SCConfNode *redis_node = SCConfNodeLookupChild(conf, "redis");
+        if (redis_node != NULL) {
+            const char *val = SCConfNodeLookupChildValue(redis_node, "server");
+            if (val != NULL)
+                server = val;
+            val = SCConfNodeLookupChildValue(redis_node, "port");
+            if (val != NULL)
+                port_str = val;
+        }
+        if (strchr(server, '/') != NULL) {
+            SCLandlockGrantOutputUnixSocket(ruleset, server);
+        } else {
+            uint16_t port;
+            if (StringParseUint16(&port, 10, 0, port_str) < 0) {
+                SCLogWarning("Invalid redis port '%s': not granting landlock permission", port_str);
+                return;
+            }
+            SCLandlockGrantNetConnectTCP(ruleset, port);
+        }
+        return;
+    }
+    /* Regular files and Unix sockets. Syslog connects during output setup,
+     * before the sandbox is in place, and filetypes provided by plugins
+     * declare their needs through the plugin LandlockEnable callback. */
+    SCLandlockGrantLogFile(ruleset, conf, DEFAULT_LOG_FILENAME);
+}
+
+static void OutputJsonLandlockEnable(void *ruleset)
+{
+    SCLandlockForEachOutput(ruleset, "eve-log", EveLandlockEnableInstance);
+}
+
 void OutputJsonRegister (void)
 {
     OutputRegisterModule(MODULE_NAME, "eve-log", OutputJsonInitCtx);
+    OutputModule *module = OutputGetModuleByConfName("eve-log");
+    if (module != NULL) {
+        module->LandlockEnable = OutputJsonLandlockEnable;
+    }
 
     traffic_id_prefix_len = strlen(TRAFFIC_ID_PREFIX);
     traffic_label_prefix_len = strlen(TRAFFIC_LABEL_PREFIX);
