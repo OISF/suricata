@@ -41,6 +41,7 @@
 #include "util-buffer.h"
 
 #include "util-logopenfile.h"
+#include "util-landlock.h"
 
 #define DEFAULT_LOG_FILENAME "stats.log"
 #define MODULE_NAME "LogStatsLog"
@@ -280,8 +281,22 @@ static void LogStatsLogDeInitCtx(OutputCtx *output_ctx)
     SCFree(output_ctx);
 }
 
+static void LogStatsLogLandlockEnableInstance(void *ruleset, SCConfNode *conf)
+{
+    SCLandlockGrantLogFile(ruleset, conf, DEFAULT_LOG_FILENAME);
+}
+
+static void LogStatsLogLandlockEnable(void *ruleset)
+{
+    SCLandlockForEachOutput(ruleset, "stats", LogStatsLogLandlockEnableInstance);
+}
+
 void LogStatsLogRegister (void)
 {
     OutputRegisterStatsModule(LOGGER_STATS, MODULE_NAME, "stats", LogStatsLogInitCtx,
             LogStatsLogger, LogStatsLogThreadInit, LogStatsLogThreadDeinit);
+    OutputModule *module = OutputGetModuleByConfName("stats");
+    if (module != NULL) {
+        module->LandlockEnable = LogStatsLogLandlockEnable;
+    }
 }
