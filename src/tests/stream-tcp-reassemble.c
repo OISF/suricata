@@ -585,6 +585,83 @@ static int StreamTcpReassembleUrgentTest04(void)
     PASS;
 }
 
+/** \brief urgent state follows a flow direction reversal
+ *
+ *  FlowSwap() swaps the contents of ssn->server and ssn->client, so the data of a
+ *  direction moves. The hole list and the totals are keyed by that direction, so
+ *  they have to move with it, or a resend after the swap maps with the wrong
+ *  number of holes. Midstream detection is what triggers this in the engine.
+ */
+static int StreamTcpReassembleUrgentTest05(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    Flow f;
+    memset(&tv, 0, sizeof(tv));
+    memset(&f, 0, sizeof(f));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 2);
+    StreamTcpUTSetupStream(&ssn.client, 2);
+    f.proto = IPPROTO_TCP;
+    f.protoctx = &ssn;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    stream_config.urgent_oob_limit_policy = TCP_STREAM_URGENT_GAP;
+    stream_config.reassembly_toclient_chunk_size = 9;
+
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+
+    /* 'X' at sequence 6 goes out of band, so the stream holds "ABC" */
+    Packet *p =
+            UTHBuildPacketReal((uint8_t *)"ABCX", 4, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->flow = &f;
+    p->l4.hdrs.tcph->th_seq = htonl(3);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(4);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, &ssn.client, p) != 0);
+    UTHFreePacket(p);
+    FAIL_IF(ssn.urg_offset_ts != 1);
+
+    /* the flow turns out to be reversed: the data moves to the other stream, and
+     * so must the total and the node that records the hole */
+    FlowSwap(&f);
+    FAIL_IF(ssn.urg_offset_ts != 0 || ssn.urg_offset_tc != 1);
+    FAIL_IF(StreamTcpUrgStateGet(&ssn, STREAM_TOCLIENT, false) == NULL);
+    FAIL_IF(StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false) != NULL);
+
+    /* the same host's next segment reads as toclient now, and lands where the
+     * endpoint has it, one lower than the wire says */
+    p = UTHBuildPacketReal((uint8_t *)"DEFG", 4, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    p->flow = &f;
+    p->l4.hdrs.tcph->th_seq = htonl(7);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, &ssn.server, p) != 0);
+    UTHFreePacket(p);
+    StreamingBufferGetDataAtOffset(&ssn.server.sb, &d, &dl, 0);
+    FAIL_IF(dl != 7 || memcmp(d, "ABCDEFG", 7) != 0);
+
+    /* and a resend that covers the hole still finds it */
+    p = UTHBuildPacketReal((uint8_t *)"ABCD", 4, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    p->flow = &f;
+    p->l4.hdrs.tcph->th_seq = htonl(3);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, &ssn.server, p) != 0);
+    UTHFreePacket(p);
+    StreamingBufferGetDataAtOffset(&ssn.server.sb, &d, &dl, 0);
+    FAIL_IF(dl != 7 || memcmp(d, "ABCDEFG", 7) != 0);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
 static void StreamTcpReassembleUrgentRegisterTests(void)
 {
     UtRegisterTest("StreamTcpReassembleUrgentTest01 -- urgent oob drops the pointed octet",
@@ -601,6 +678,8 @@ static void StreamTcpReassembleUrgentRegisterTests(void)
             StreamTcpReassembleUrgentMemcapTest);
     UtRegisterTest("StreamTcpReassembleUrgentTest04 -- hole state beside a 3WHS candidate",
             StreamTcpReassembleUrgentTest04);
+    UtRegisterTest("StreamTcpReassembleUrgentTest05 -- hole state follows a flow swap",
+            StreamTcpReassembleUrgentTest05);
 }
 
 static void StreamTcpReassembleRawRegisterTests(void)

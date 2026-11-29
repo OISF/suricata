@@ -355,6 +355,20 @@ static void StreamTcpExceptionFreeAll(TcpSession *ssn)
     ssn->hs_count = 0;
 }
 
+/* A flow whose direction gets reversed swaps the contents of ssn->server and
+ * ssn->client, and with them the data each direction carries. The urgent totals
+ * and the hole nodes are keyed by that direction, so they have to follow. */
+void StreamTcpUrgSessionSwapped(TcpSession *ssn)
+{
+    SWAP_VARS(uint16_t, ssn->urg_offset_ts, ssn->urg_offset_tc);
+
+    for (TcpExceptionState *q = ssn->exception; q != NULL; q = q->next) {
+        if (q->type != TCP_EXCEPTION_URGENT)
+            continue;
+        q->direction = q->direction == STREAM_TOSERVER ? STREAM_TOCLIENT : STREAM_TOSERVER;
+    }
+}
+
 /* A stream moved to another ISN: its urgent holes and shift are in the old
  * sequence space and would misplace the data that follows. */
 static void StreamTcpUrgRebase(TcpSession *ssn, uint8_t direction)

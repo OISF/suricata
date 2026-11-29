@@ -353,6 +353,9 @@ typedef struct TcpSession_ {
 /* drop the 3WHS candidates a state transition makes stale, keeping any urgent
  * state that is still needed to place data */
 void StreamTcp3whsFreeCandidates(TcpSession *ssn);
+
+/* keep the urgent state in step when a flow's direction is reversed */
+void StreamTcpUrgSessionSwapped(TcpSession *ssn);
 /* the exception list holds at most one urgent node per direction; create is
  * only asked for when a hole is actually being noted */
 TcpUrgHoles *StreamTcpUrgStateGet(TcpSession *ssn, uint8_t direction, bool create);
