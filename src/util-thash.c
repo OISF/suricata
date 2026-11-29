@@ -345,7 +345,8 @@ THashTableContext *THashInit(const char *cnf_prefix, uint32_t data_size,
  *  no memcap was given, so that a file of any size can be loaded. In that
  *  case use the default memcap, or the memory in use if the load went
  *  over it. Adding the default on top of the memory in use would let a
- *  set saved with 'state' grow by 16 MiB each time it is loaded.
+ *  set saved with 'state' grow by the default memcap each time it is
+ *  loaded.
  *  Otherwise raise the memcap to the memory in use if the load went
  *  over it.
  */
