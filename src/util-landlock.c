@@ -64,6 +64,89 @@ void SCLandlockForEachOutput(void *ruleset, const char *name, SCLandlockOutputFu
     }
 }
 
+/**
+ * \brief Grant the access needed by a file output after sandboxing
+ *
+ * For outputs opened with SCConfLogOpenGeneric(), using the same "filename"
+ * and "filetype" keys and resolving a relative filename against the log
+ * directory:
+ *
+ * - a regular file in the log directory needs nothing, the log directory
+ *   being already granted.
+ * - a file elsewhere is created again on rotation, so write access is given
+ *   on its directory, see SCLandlockGrantOutputFile(). The same is needed
+ *   when the output is threaded or the filename holds a time pattern.
+ * - a file that is not a regular one, such as /dev/null, gets write access
+ *   on the file only, threaded or not.
+ * - a Unix socket is reconnected to after sandboxing, so connect access is
+ *   given on the socket.
+ *
+ * \param ruleset opaque landlock ruleset
+ * \param conf configuration node of the output
+ * \param default_filename filename used when the "filename" key is not set
+ */
+void SCLandlockGrantLogFile(void *ruleset, SCConfNode *conf, const char *default_filename)
+{
+    if (conf == NULL)
+        return;
+    const char *filename = SCConfNodeLookupChildValue(conf, "filename");
+    if (filename == NULL)
+        filename = default_filename;
+    if (filename == NULL)
+        return;
+    const char *filetype = SCConfNodeLookupChildValue(conf, "filetype");
+
+    char path[PATH_MAX];
+    if (PathIsAbsolute(filename)) {
+        strlcpy(path, filename, sizeof(path));
+    } else if (PathMerge(path, sizeof(path), SCConfigGetLogDirectory(), filename) < 0) {
+        return;
+    }
+
+    if (filetype != NULL &&
+            (strcasecmp(filetype, "unix_stream") == 0 || strcasecmp(filetype, "unix_dgram") == 0)) {
+        SCLandlockGrantOutputUnixSocket(ruleset, path);
+        return;
+    }
+    if (filetype != NULL && strcasecmp(filetype, "regular") != 0 &&
+            strcasecmp(filetype, "file") != 0)
+        return;
+
+    /* in the log directory */
+    if (!PathIsAbsolute(filename) && !SCPathContainsTraversal(filename))
+        return;
+
+    int threaded = 0;
+    (void)SCConfGetChildValueBool(conf, "threaded", &threaded);
+    struct stat sb;
+    if (stat(path, &sb) == 0 && !S_ISREG(sb.st_mode)) {
+        /* such as /dev/null, also used as is by a threaded output */
+        SCLandlockGrantFile(ruleset, path, SC_LANDLOCK_FILE_WRITE);
+    } else if (threaded || strchr(filename, '%') != NULL) {
+        /* The time pattern is expanded on the whole path and the missing
+         * directories are created when the file is opened: grant on the
+         * directory above the first pattern. It must exist for the rule. */
+        char dir[PATH_MAX];
+        strlcpy(dir, path, sizeof(dir));
+        char *pattern = strchr(dir, '%');
+        if (pattern != NULL)
+            *pattern = '\0';
+        char *slash = strrchr(dir, '/');
+        if (slash == NULL)
+            return;
+        if (slash == dir)
+            slash++;
+        *slash = '\0';
+        if (!SCPathExists(dir) && SCCreateDirectoryTree(dir, true) != 0) {
+            SCLogWarning("Can't create output directory %s: %s", dir, strerror(errno));
+            return;
+        }
+        SCLandlockGrantOutputDirectory(ruleset, dir, false);
+    } else {
+        SCLandlockGrantOutputFile(ruleset, path);
+    }
+}
+
 #ifndef HAVE_LINUX_LANDLOCK_H
 
 void LandlockSandboxing(SCInstance *suri)
@@ -80,6 +163,19 @@ void SCLandlockGrantWritePath(void *ruleset, const char *path)
 
 void SCLandlockGrantUnixSocket(void *ruleset, const char *path)
 {
+}
+
+void SCLandlockGrantOutputUnixSocket(void *ruleset, const char *path)
+{
+}
+
+void SCLandlockGrantOutputFile(void *ruleset, const char *path)
+{
+}
+
+bool SCLandlockGrantOutputDirectory(void *ruleset, const char *directory, bool refer)
+{
+    return false;
 }
 
 void SCLandlockGrantWriteReferPath(void *ruleset, const char *path)
@@ -542,6 +638,212 @@ void SCLandlockGrantUnixSocket(void *vruleset, const char *path)
         LandlockLogGrant("Added unix socket connect permission to '%s'", path);
     }
     close(fd);
+}
+
+/**
+ * \brief Check if a directory is known to hold files of unrelated services
+ *
+ * A rule on a directory covers every file and socket beneath it, so one on
+ * such a directory would give access to the files of other services.
+ *
+ * \param dir directory with symbolic links resolved
+ */
+static bool LandlockIsSharedDirectory(const char *dir)
+{
+    static const char *const shared[] = { "/", "/run", "/var/run", "/tmp", "/var/tmp", "/dev",
+        "/dev/shm", "/var", "/var/lib", "/var/log", "/home" };
+    for (size_t i = 0; i < ARRAY_SIZE(shared); i++) {
+        if (strcmp(dir, shared[i]) == 0)
+            return true;
+    }
+    /* anybody can create a socket there */
+    struct stat sb;
+    if (stat(dir, &sb) == 0 && (sb.st_mode & S_IWOTH))
+        return true;
+    return false;
+}
+
+/**
+ * \brief Check if a directory is covered by a list of directories
+ *
+ * \param key configuration key of the list, such as
+ *        security.landlock.unix-sockets
+ * \param dir directory with symbolic links resolved
+ */
+static bool LandlockConfListCovers(const char *key, const char *dir)
+{
+    SCConfNode *list = SCConfGetNode(key);
+    if (list == NULL || !SCConfNodeIsSequence(list))
+        return false;
+    SCConfNode *item;
+    TAILQ_FOREACH (item, &list->head, next) {
+        char resolved[PATH_MAX];
+        if (item->val == NULL || SCRealPath(item->val, resolved) == NULL)
+            continue;
+        size_t len = strlen(resolved);
+        /* "/" has its separator already */
+        if (len == 1)
+            return true;
+        if (strncmp(dir, resolved, len) == 0 && (dir[len] == '\0' || dir[len] == '/'))
+            return true;
+    }
+    return false;
+}
+
+/**
+ * \brief Grant connect permission on the unix socket of an output
+ *
+ * A rule on the socket doesn't cover the socket its server creates again, on
+ * restart for example, as this is a new file. The output could not reconnect
+ * to it and its events would be lost. So the rule is added on the directory
+ * of the socket, which covers the sockets created in it later.
+ *
+ * This is not done when the directory is a shared one, such as /run or /tmp,
+ * as it would allow to connect to the sockets of other services. The rule is
+ * then added on the socket only and a warning is issued.
+ *
+ * \param vruleset opaque landlock ruleset
+ * \param path unix socket path
+ */
+void SCLandlockGrantOutputUnixSocket(void *vruleset, const char *path)
+{
+    struct landlock_ruleset *ruleset = vruleset;
+    if (ruleset == NULL || path == NULL)
+        return;
+    if ((ruleset->attr.handled_access_fs & LANDLOCK_ACCESS_FS_RESOLVE_UNIX) == 0)
+        return;
+
+    char dir[PATH_MAX];
+    char *copy = SCStrdup(path);
+    if (copy == NULL)
+        return;
+    char *resolved = SCRealPath(dirname(copy), dir);
+    SCFree(copy);
+    if (resolved == NULL) {
+        /* reports the error */
+        SCLandlockGrantUnixSocket(ruleset, path);
+        return;
+    }
+
+    if (!LandlockIsSharedDirectory(dir)) {
+        SCLandlockGrantUnixSocket(ruleset, dir);
+        return;
+    }
+    SCLandlockGrantUnixSocket(ruleset, path);
+    if (!LandlockConfListCovers("security.landlock.unix-sockets", dir)) {
+        SCLogWarning("Unix socket '%s' is in the shared directory '%s': the landlock permission "
+                     "is given on the socket only and the output can't reconnect if the socket "
+                     "is created again. Use a dedicated directory for the socket, or add '%s' "
+                     "to security.landlock.unix-sockets.",
+                path, dir, dir);
+    }
+}
+
+/**
+ * \brief Resolve the directory of an output file and check if it is shared
+ *
+ * \param path absolute path of the file
+ * \param dir buffer of PATH_MAX bytes receiving the resolved directory
+ * \param resolved set to true when the directory could be resolved
+ * \retval true if the directory was resolved and is not a shared one, or is
+ *         listed in security.landlock.directories.write
+ */
+static bool LandlockOutputDirectoryUsable(const char *directory, char *dir, bool *resolved)
+{
+    *resolved = SCRealPath(directory, dir) != NULL;
+    if (!*resolved)
+        return false;
+    return !LandlockIsSharedDirectory(dir) ||
+           LandlockConfListCovers("security.landlock.directories.write", dir);
+}
+
+/**
+ * \brief Grant write access for an output file outside of the write directories
+ *
+ * On rotation, the file is renamed by an external tool and Suricata creates
+ * it again, so write access is given on its directory. It is given on the
+ * file only when it is not a regular file, such as /dev/null, or when the
+ * directory is shared with other services: a warning is then logged as
+ * rotation by renaming the file will fail.
+ *
+ * \param ruleset opaque landlock ruleset
+ * \param path absolute path of the file
+ */
+void SCLandlockGrantOutputFile(void *vruleset, const char *path)
+{
+    struct landlock_ruleset *ruleset = vruleset;
+    if (ruleset == NULL || path == NULL)
+        return;
+
+    struct stat sb;
+    if (stat(path, &sb) == 0 && !S_ISREG(sb.st_mode)) {
+        SCLandlockGrantFile(ruleset, path, SC_LANDLOCK_FILE_WRITE);
+        return;
+    }
+
+    char dir[PATH_MAX];
+    bool resolved = false;
+    bool usable = false;
+    char *copy = SCStrdup(path);
+    if (copy != NULL) {
+        usable = LandlockOutputDirectoryUsable(dirname(copy), dir, &resolved);
+        SCFree(copy);
+    }
+    if (usable) {
+        SCLandlockGrantWritePath(ruleset, dir);
+        return;
+    }
+    SCLandlockGrantFile(ruleset, path, SC_LANDLOCK_FILE_WRITE);
+    if (resolved) {
+        SCLogWarning("Output file '%s' is in the shared directory '%s': the landlock permission "
+                     "is given on the file only and rotating it by renaming will fail. Use a "
+                     "dedicated directory, or add '%s' to security.landlock.directories.write.",
+                path, dir, dir);
+    }
+}
+
+/**
+ * \brief Grant write access on a directory where an output creates files
+ *
+ * An output creating its files after sandboxing, such as a threaded one, one
+ * with a time pattern in its filename, or one writing files in a directory
+ * like pcap-log or file-store, needs write access on their directory. It is
+ * not given on a directory shared with other services, unless it is listed in
+ * security.landlock.directories.write: a warning is logged instead, as the
+ * output will fail to create its files.
+ *
+ * \param ruleset opaque landlock ruleset
+ * \param directory directory of the files
+ * \param refer also allow renaming files from one subdirectory to another
+ * \retval true if the access is given
+ */
+bool SCLandlockGrantOutputDirectory(void *vruleset, const char *directory, bool refer)
+{
+    struct landlock_ruleset *ruleset = vruleset;
+    if (ruleset == NULL || directory == NULL)
+        return false;
+
+    char dir[PATH_MAX];
+    bool resolved;
+    if (LandlockOutputDirectoryUsable(directory, dir, &resolved)) {
+        if (refer)
+            SCLandlockGrantWriteReferPath(ruleset, dir);
+        else
+            SCLandlockGrantWritePath(ruleset, dir);
+        return true;
+    }
+    if (resolved) {
+        SCLogWarning("Output directory '%s' is shared with other services: no landlock "
+                     "permission is given on it and the output will fail to create its files. "
+                     "Use a dedicated directory, or add '%s' to "
+                     "security.landlock.directories.write.",
+                dir, dir);
+    } else {
+        SCLogWarning("Output directory '%s' can't be resolved: %s. No landlock permission is "
+                     "given on it and the output will fail to create its files.",
+                directory, strerror(errno));
+    }
+    return false;
 }
 
 static void LandlockSandboxingApplyNetPorts(
