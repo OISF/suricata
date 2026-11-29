@@ -157,6 +157,10 @@ void SCLandlockGrantWriteReferPath(void *ruleset, const char *path)
 {
 }
 
+void SCLandlockGrantListPath(void *ruleset, const char *path)
+{
+}
+
 void SCLandlockGrantNetBindTCP(void *ruleset, uint16_t port)
 {
 }
@@ -449,6 +453,24 @@ void SCLandlockGrantReadPath(void *vruleset, const char *directory)
         return;
     if (LandlockSandboxingAddRule(ruleset, directory, _LANDLOCK_ACCESS_FS_READ) == 0) {
         LandlockLogGrant("Added read permission to '%s'", directory);
+    }
+}
+
+/**
+ * \brief Grant listing the content of a directory
+ *
+ * Only the directory entries can be read, not the content of the files.
+ *
+ * \param vruleset opaque landlock ruleset
+ * \param directory directory to grant the access on
+ */
+void SCLandlockGrantListPath(void *vruleset, const char *directory)
+{
+    struct landlock_ruleset *ruleset = vruleset;
+    if (ruleset == NULL || directory == NULL)
+        return;
+    if (LandlockSandboxingAddRule(ruleset, directory, LANDLOCK_ACCESS_FS_READ_DIR) == 0) {
+        LandlockLogGrant("Added list permission to '%s'", directory);
     }
 }
 
