@@ -45,6 +45,15 @@
 #define DNP3_START_BYTE0  0x05
 #define DNP3_START_BYTE1  0x64
 
+/* app-layer.protocols.dnp3.resync-on-link-error: when yes, octets that are not
+ * a start sequence are skipped (like a bad CRC) instead of ending DNP3
+ * inspection of the flow. Default: yes. */
+static int dnp3_resync_on_link_error = 1;
+
+/* With resync-on-link-error, how far into a session picked up mid-stream the
+ * probing parser searches for a start sequence with a valid header CRC. */
+#define DNP3_RESYNC_PROBE_DEPTH 256
+
 /* Minimum length for a DNP3 frame. */
 #define DNP3_MIN_LEN      5
 
@@ -109,6 +118,8 @@ SCEnumCharMap dnp3_decoder_event_table[] = {
     { "TOO_MANY_POINTS", DNP3_DECODER_EVENT_TOO_MANY_POINTS },
     { "TOO_MANY_OBJECTS", DNP3_DECODER_EVENT_TOO_MANY_OBJECTS },
     { "TOO_LONG_REASSEMBLY", DNP3_DECODER_EVENT_TOO_LONG_REASS },
+    { "BAD_START_BYTES", DNP3_DECODER_EVENT_BAD_START_BYTES },
+    { "AFTER_RESYNC", DNP3_DECODER_EVENT_AFTER_RESYNC },
     { NULL, -1 },
 };
 
@@ -278,6 +289,27 @@ static int DNP3ContainsBanner(const uint8_t *input, uint32_t len)
 }
 
 /**
+ * \brief Checks shared by the probing parser for a header with valid start
+ *        bytes: minimum length, and direction of the flow.
+ */
+static uint16_t DNP3ProbingCheckHeader(
+        const DNP3LinkHeader *const hdr, const bool toserver, uint8_t *rdir)
+{
+    /* Verify minimum length. */
+    if (hdr->len < DNP3_MIN_LEN) {
+        SCLogDebug("Packet too small to be a valid DNP3 fragment.");
+        return ALPROTO_FAILED;
+    }
+
+    // Test compatibility between direction and dnp3.ctl.direction
+    if ((DNP3_LINK_DIR(hdr->control) != 0) != toserver) {
+        *rdir = toserver ? STREAM_TOCLIENT : STREAM_TOSERVER;
+    }
+    SCLogDebug("Detected DNP3.");
+    return ALPROTO_DNP3;
+}
+
+/**
  * \brief DNP3 probing parser.
  */
 static uint16_t DNP3ProbingParser(
@@ -313,22 +345,29 @@ static uint16_t DNP3ProbingParser(
 
     /* Verify start value (from AN2013-004b). */
     if (!DNP3CheckStartBytes(hdr)) {
-        SCLogDebug("Invalid start bytes.");
-        return ALPROTO_FAILED;
+        if (!dnp3_resync_on_link_error || !(direction & STREAM_MIDSTREAM)) {
+            SCLogDebug("Invalid start bytes.");
+            return ALPROTO_FAILED;
+        }
+        /* A session picked up mid-stream may start inside a frame, and a
+         * resynchronizing device skips octets that are not a start sequence:
+         * look for a start sequence with a valid header CRC and length
+         * further in, and check it like a header at offset 0; wait for more
+         * data if none yet. A session seen from its start is detected from
+         * its first octets, or from the other direction. */
+        for (uint32_t i = 1; i + 1 < len; i++) {
+            if (input[i] != DNP3_START_BYTE0 || input[i + 1] != DNP3_START_BYTE1)
+                continue;
+            if (len - i < sizeof(DNP3LinkHeader))
+                return ALPROTO_UNKNOWN;
+            const DNP3LinkHeader *const found = (const DNP3LinkHeader *)(input + i);
+            if (found->len >= DNP3_MIN_LEN && DNP3CheckLinkHeaderCRC(found))
+                return DNP3ProbingCheckHeader(found, toserver, rdir);
+        }
+        return len < DNP3_RESYNC_PROBE_DEPTH ? ALPROTO_UNKNOWN : ALPROTO_FAILED;
     }
 
-    /* Verify minimum length. */
-    if (hdr->len < DNP3_MIN_LEN) {
-        SCLogDebug("Packet too small to be a valid DNP3 fragment.");
-        return ALPROTO_FAILED;
-    }
-
-    // Test compatibility between direction and dnp3.ctl.direction
-    if ((DNP3_LINK_DIR(hdr->control) != 0) != toserver) {
-        *rdir = toserver ? STREAM_TOCLIENT : STREAM_TOSERVER;
-    }
-    SCLogDebug("Detected DNP3.");
-    return ALPROTO_DNP3;
+    return DNP3ProbingCheckHeader(hdr, toserver, rdir);
 }
 
 /**
@@ -1127,12 +1166,19 @@ static int DNP3HandleRequestLinkLayer(
                 DNP3Resync(&input, &input_len, &processed);
                 continue;
             }
-            /* Terminal error condition. */
-            SCReturnInt(-1);
+            if (!dnp3_resync_on_link_error) {
+                /* Terminal error condition. */
+                SCReturnInt(-1);
+            }
+            DNP3SetEvent(dnp3, true, DNP3_DECODER_EVENT_BAD_START_BYTES);
+            dnp3->link_error_ts = true;
+            DNP3Resync(&input, &input_len, &processed);
+            continue;
         }
 
         if (!DNP3CheckLinkHeaderCRC(header)) {
             DNP3SetEvent(dnp3, true, DNP3_DECODER_EVENT_BAD_LINK_CRC);
+            dnp3->link_error_ts = true;
             DNP3Resync(&input, &input_len, &processed);
             continue;
         }
@@ -1140,6 +1186,7 @@ static int DNP3HandleRequestLinkLayer(
         uint16_t frame_len = DNP3CalculateLinkLength(header->len);
         if (frame_len == 0) {
             DNP3SetEvent(dnp3, true, DNP3_DECODER_EVENT_LEN_TOO_SMALL);
+            dnp3->link_error_ts = true;
             DNP3Resync(&input, &input_len, &processed);
             continue;
         }
@@ -1164,10 +1211,27 @@ static int DNP3HandleRequestLinkLayer(
         if (!DNP3CheckUserDataCRCs(input + sizeof(DNP3LinkHeader),
                 frame_len - sizeof(DNP3LinkHeader))) {
             DNP3SetEvent(dnp3, true, DNP3_DECODER_EVENT_BAD_TRANSPORT_CRC);
+            dnp3->link_error_ts = true;
+            if (dnp3_resync_on_link_error) {
+                /* Like the endpoints: search for the next start sequence from
+                 * the next octet, rather than trusting the LENGTH of a frame
+                 * whose body failed its checksums. */
+                DNP3Resync(&input, &input_len, &processed);
+                continue;
+            }
             goto next;
         }
 
         DNP3HandleUserDataRequest(f, dnp3, input, frame_len);
+        if (dnp3->link_error_ts) {
+            /* The first well-formed frame behind a link-layer error: a
+             * stop-on-error receiver never sees it, a resynchronizing one
+             * processes it. Which the device does depends on a setting the
+             * wire does not carry. Flagged once per error, so that one
+             * transient error does not flag the rest of the session. */
+            DNP3SetEvent(dnp3, true, DNP3_DECODER_EVENT_AFTER_RESYNC);
+            dnp3->link_error_ts = false;
+        }
 
     next:
         /* Advance the input buffer. */
@@ -1210,6 +1274,13 @@ static AppLayerResult DNP3ParseRequest(Flow *f, void *state, AppLayerParserState
 
     if (input_len == 0) {
         SCReturnStruct(APP_LAYER_OK);
+    }
+
+    /* A session picked up mid-stream may start inside a frame: resynchronize
+     * as after a gap, without link-layer events. */
+    if ((stream_slice.flags & (STREAM_START | STREAM_MIDSTREAM)) ==
+            (STREAM_START | STREAM_MIDSTREAM)) {
+        dnp3->request_gap = true;
     }
 
     if (buffer->len) {
@@ -1277,12 +1348,19 @@ static int DNP3HandleResponseLinkLayer(
                 DNP3Resync(&input, &input_len, &processed);
                 continue;
             }
-            /* Terminal error condition. */
-            SCReturnInt(-1);
+            if (!dnp3_resync_on_link_error) {
+                /* Terminal error condition. */
+                SCReturnInt(-1);
+            }
+            DNP3SetEvent(dnp3, false, DNP3_DECODER_EVENT_BAD_START_BYTES);
+            dnp3->link_error_tc = true;
+            DNP3Resync(&input, &input_len, &processed);
+            continue;
         }
 
         if (!DNP3CheckLinkHeaderCRC(header)) {
             DNP3SetEvent(dnp3, false, DNP3_DECODER_EVENT_BAD_LINK_CRC);
+            dnp3->link_error_tc = true;
             DNP3Resync(&input, &input_len, &processed);
             continue;
         }
@@ -1291,6 +1369,7 @@ static int DNP3HandleResponseLinkLayer(
         uint16_t frame_len = DNP3CalculateLinkLength(header->len);
         if (frame_len == 0) {
             DNP3SetEvent(dnp3, false, DNP3_DECODER_EVENT_LEN_TOO_SMALL);
+            dnp3->link_error_tc = true;
             DNP3Resync(&input, &input_len, &processed);
             continue;
         }
@@ -1315,10 +1394,27 @@ static int DNP3HandleResponseLinkLayer(
         if (!DNP3CheckUserDataCRCs(input + sizeof(DNP3LinkHeader),
                 frame_len - sizeof(DNP3LinkHeader))) {
             DNP3SetEvent(dnp3, false, DNP3_DECODER_EVENT_BAD_TRANSPORT_CRC);
+            dnp3->link_error_tc = true;
+            if (dnp3_resync_on_link_error) {
+                /* Like the endpoints: search for the next start sequence from
+                 * the next octet, rather than trusting the LENGTH of a frame
+                 * whose body failed its checksums. */
+                DNP3Resync(&input, &input_len, &processed);
+                continue;
+            }
             goto next;
         }
 
         DNP3HandleUserDataResponse(f, dnp3, input, frame_len);
+        if (dnp3->link_error_tc) {
+            /* The first well-formed frame behind a link-layer error: a
+             * stop-on-error receiver never sees it, a resynchronizing one
+             * processes it. Which the device does depends on a setting the
+             * wire does not carry. Flagged once per error, so that one
+             * transient error does not flag the rest of the session. */
+            DNP3SetEvent(dnp3, false, DNP3_DECODER_EVENT_AFTER_RESYNC);
+            dnp3->link_error_tc = false;
+        }
 
     next:
         /* Advance the input buffer. */
@@ -1359,6 +1455,13 @@ static AppLayerResult DNP3ParseResponse(Flow *f, void *state, AppLayerParserStat
             dnp3->response_gap = true;
         }
         SCReturnStruct(APP_LAYER_OK);
+    }
+
+    /* A session picked up mid-stream may start inside a frame: resynchronize
+     * as after a gap, without link-layer events. */
+    if ((stream_slice.flags & (STREAM_START | STREAM_MIDSTREAM)) ==
+            (STREAM_START | STREAM_MIDSTREAM)) {
+        dnp3->response_gap = true;
     }
 
     if (buffer->len) {
@@ -1660,16 +1763,25 @@ void RegisterDNP3Parsers(void)
 
     const char *proto_name = "dnp3";
 
+    /* Read before the probing parser is registered: in resynchronizing mode
+     * it may need more than one link header to find a start sequence. */
+    int bval = 1;
+    if (SCConfGetBool("app-layer.protocols.dnp3.resync-on-link-error", &bval)) {
+        dnp3_resync_on_link_error = bval;
+    }
+    const uint16_t probe_depth =
+            dnp3_resync_on_link_error ? DNP3_RESYNC_PROBE_DEPTH : sizeof(DNP3LinkHeader);
+
     if (SCAppLayerProtoDetectConfProtoDetectionEnabledDefault("tcp", proto_name, false)) {
         AppLayerProtoDetectRegisterProtocol(ALPROTO_DNP3, proto_name);
 
         if (RunmodeIsUnittests()) {
             SCAppLayerProtoDetectPPRegister(IPPROTO_TCP, DNP3_DEFAULT_PORT, ALPROTO_DNP3, 0,
-                    sizeof(DNP3LinkHeader), STREAM_TOSERVER, DNP3ProbingParser, DNP3ProbingParser);
+                    probe_depth, STREAM_TOSERVER, DNP3ProbingParser, DNP3ProbingParser);
         }
         else {
             if (!SCAppLayerProtoDetectPPParseConfPorts("tcp", IPPROTO_TCP, proto_name, ALPROTO_DNP3,
-                        0, sizeof(DNP3LinkHeader), DNP3ProbingParser, DNP3ProbingParser)) {
+                        0, probe_depth, DNP3ProbingParser, DNP3ProbingParser)) {
                 return;
             }
         }
@@ -2166,6 +2278,15 @@ static int DNP3ProbingParserTest(void)
 
     /* Restore start byte. */
     pkt[0] = 0x05;
+
+    /* A stray octet before the frame: only a session picked up mid-stream
+     * is searched past offset 0. */
+    uint8_t stray[sizeof(pkt) + 1] = { 0xff };
+    memcpy(stray + 1, pkt, sizeof(pkt));
+    FAIL_IF(DNP3ProbingParser(NULL, STREAM_TOSERVER, stray, sizeof(stray), &rdir) !=
+            ALPROTO_FAILED);
+    FAIL_IF(DNP3ProbingParser(NULL, STREAM_TOSERVER | STREAM_MIDSTREAM, stray, sizeof(stray),
+                    &rdir) != ALPROTO_DNP3);
 
     /* Set the length to a value less than the minimum length of 5. */
     pkt[2] = 0x03;
