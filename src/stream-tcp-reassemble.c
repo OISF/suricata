@@ -759,27 +759,13 @@ static bool StreamTcpUrgHasHole(const Packet *p, const TCPHdr *tcph, uint16_t *i
     return true;
 }
 
-/** \brief the live out of band octet seqs of a direction, ascending
+/** \brief first live hole at or above a sequence, ascending, by wire sequence
  *
- *  An accepted out of band octet consumes a sequence number and contributes no
- *  stream octet, so everything behind it sits one lower per hole. Which holes are
- *  below which sequence is what the mapping has to answer, and the answer is exact
- *  from a list of the holes still in the window: a hole the stream has moved past
- *  shifts everything that can still be placed, so it folds into the total and needs
- *  no entry. The list is capped and nothing an endpoint sees grows it beyond the
- *  urgent data limit.
- */
-/** \brief first entry at or above a sequence, in serial number order
- *
- *  The live holes are all inside one window of the key, so the signed difference
- *  the sequence macros use is monotone over the list and bisecting it is sound
- *  even where the window straddles the wrap.
- */
-/** \brief first entry at or above a sequence, in serial number order
- *
- *  The live holes are all inside one window of the key, so the signed difference
- *  the sequence macros use is monotone over the list and bisecting it is sound
- *  even where the window straddles the wrap.
+ *  The list is the holes still in the window; one the stream moved past folds
+ *  into the total and needs no entry, which is what keeps the answer exact for
+ *  any sequence space. All entries lie inside one window of the key, so the
+ *  signed difference SEQ_LT uses is monotone over the list and bisecting it is
+ *  sound even where the window straddles the wrap.
  */
 static uint32_t StreamTcpUrgHoleAtOrAfter(const TcpUrgHoles *h, uint32_t seq)
 {
@@ -982,7 +968,8 @@ int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThre
 
     const TCPHdr *tcph = PacketGetTCP(p);
     const uint32_t raw_seq = TCP_GET_RAW_SEQ(tcph);
-    /* keyed by the direction of the data, same as the totals beside it */
+    /* keyed by the direction of the data, same as the totals beside it;
+     * StreamTcpUrgSessionSwapped() keeps both in step across a reversal */
     const uint8_t dir = PKT_IS_TOSERVER(p) ? STREAM_TOSERVER : STREAM_TOCLIENT;
     StreamTcpUrgFold(ssn, dir, stream);
 
@@ -1911,10 +1898,11 @@ static int StreamReassembleRawInline(TcpSession *ssn, const Packet *p,
      * is not below it, so it does not shift its own window. */
     const uint32_t tfo_add = (TCP_HAS_TFO(p));
     const uint16_t urg_total = PKT_IS_TOSERVER(p) ? ssn->urg_offset_ts : ssn->urg_offset_tc;
-    /* keyed by the direction of the data, same as the totals beside it */
+    /* keyed by the direction of the data, same as the totals beside it;
+     * StreamTcpUrgSessionSwapped() keeps both in step across a reversal */
     const uint8_t dir = PKT_IS_TOSERVER(p) ? STREAM_TOSERVER : STREAM_TOCLIENT;
     StreamTcpUrgFold(ssn, dir, stream);
-    /* fold can release the state, so look it up after it */
+    /* fold can free the array, so look the state up after it */
     TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, dir, false);
     /* the window has to sit where the insert put the data: the same rule answers
      * both, and a hole this packet names counts in the total and in the live list
