@@ -37,6 +37,7 @@ void SCLandlockForEachOutput(void *ruleset, const char *name, SCLandlockOutputFu
 void SCLandlockGrantLogFile(void *ruleset, SCConfNode *conf, const char *default_filename);
 
 void SCLandlockGrantReadPath(void *ruleset, const char *path);
+void SCLandlockGrantListPath(void *ruleset, const char *path);
 void SCLandlockGrantWritePath(void *ruleset, const char *path);
 void SCLandlockGrantWriteReferPath(void *ruleset, const char *path);
 void SCLandlockGrantUnixSocket(void *ruleset, const char *path);

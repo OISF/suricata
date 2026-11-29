@@ -49,6 +49,7 @@
 #include "util-buffer.h"
 #include "util-byte.h"
 #include "util-conf.h"
+#include "util-landlock.h"
 #include "util-cpu.h"
 #include "util-datalink.h"
 #include "util-misc.h"
@@ -216,6 +217,35 @@ static OutputInitResult PcapLogInitCtx(SCConfNode *);
 static void PcapLogProfilingDump(PcapLogData *);
 static bool PcapLogCondition(ThreadVars *, void *, const Packet *);
 
+static void PcapLogLandlockEnableInstance(void *ruleset, SCConfNode *conf)
+{
+    /* Same resolution as PcapLogInitCtx() */
+    char dir[PATH_MAX];
+    const char *s_dir = SCConfNodeLookupChildValue(conf, "dir");
+    if (s_dir == NULL) {
+        strlcpy(dir, SCConfigGetLogDirectory(), sizeof(dir));
+    } else if (PathIsAbsolute(s_dir)) {
+        strlcpy(dir, s_dir, sizeof(dir));
+    } else {
+        snprintf(dir, sizeof(dir), "%s/%s", SCConfigGetLogDirectory(), s_dir);
+    }
+
+    /* the log directory is already granted */
+    if (s_dir != NULL && (PathIsAbsolute(s_dir) || SCPathContainsTraversal(s_dir))) {
+        SCLandlockGrantWritePath(ruleset, dir);
+    }
+    /* In ring buffer mode, the files left by a previous run are listed when
+     * the logging threads start, after the sandbox is in place. */
+    if (SCConfNodeLookupChildValue(conf, "max-files") != NULL) {
+        SCLandlockGrantListPath(ruleset, dir);
+    }
+}
+
+static void PcapLogLandlockEnable(void *ruleset)
+{
+    SCLandlockForEachOutput(ruleset, "pcap-log", PcapLogLandlockEnableInstance);
+}
+
 void PcapLogRegister(void)
 {
     OutputPacketLoggerFunctions output_logger_functions = {
@@ -227,6 +257,10 @@ void PcapLogRegister(void)
     };
     OutputRegisterPacketModule(
             LOGGER_PCAP, MODULE_NAME, "pcap-log", PcapLogInitCtx, &output_logger_functions);
+    OutputModule *module = OutputGetModuleByConfName("pcap-log");
+    if (module != NULL) {
+        module->LandlockEnable = PcapLogLandlockEnable;
+    }
     PcapLogProfileSetup();
     SC_ATOMIC_INIT(thread_cnt);
     SC_ATOMIC_SET(thread_cnt, 1); /* first id is 1 */
