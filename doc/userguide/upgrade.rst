@@ -239,13 +239,19 @@ Other Changes
 - `alert pkthdr` is now only available for decoder event rules. Previously it acted
   like `alert ip`.
 - With Landlock enabled, recent kernels also restrict TCP connect/bind and
-  connecting to external Unix sockets. Allow the needed ports, such as the
-  Redis output one, and sockets under ``security.landlock``. See
-  :ref:`landlock`.
+  connecting to external Unix sockets. The ports and sockets used by the
+  outputs are allowed automatically, others have to be allowed under
+  ``security.landlock``. See :ref:`landlock`.
+- With Landlock enabled, outputs configured outside of the log directory,
+  and the file store, now work without adding their directory to the
+  ``write`` list.
 
 Changes for Library Users and Plugin Developers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+- The ``SCPlugin`` structure has a new ``LandlockEnable`` callback for
+  plugins to declare what they need when Landlock is enabled. See the
+  plugin section of the developer guide.
 - The built-in library run-mode has been removed. If your application
   is relying on this run-mode, it should implement its own application
   specific run-mode. See the example, ``examples/lib/custom`` for an
