@@ -1528,8 +1528,12 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
             } else {
                 KEYWORD_PROFILING_SET_LIST(det_ctx, engine->sm_list);
                 DEBUG_VALIDATE_BUG_ON(engine->v2.Callback == NULL);
+                /* an engine of the other direction reads the other buffer set,
+                 * so the contents cached for this pass are left alone */
+                det_ctx->inspect.use_xdir = (engine->dir != direction);
                 match = engine->v2.Callback(
                         de_ctx, det_ctx, engine, s, f, engine_flags, alstate, tx_ptr, tx->tx_id);
+                det_ctx->inspect.use_xdir = false;
                 TRACE_SID_TXS(s->id, tx, "engine %p match %d", engine, match);
                 if (engine->stream) {
                     can->stream_stored = true;

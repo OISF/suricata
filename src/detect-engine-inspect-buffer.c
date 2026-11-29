@@ -27,16 +27,27 @@
 
 #include "util-validate.h"
 
-void InspectionBufferClean(DetectEngineThreadCtx *det_ctx)
+/** \brief reset the single buffers of one set that are queued for a clean */
+static void InspectionBufferResetQueued(
+        InspectionBuffer *buffers, const uint32_t *to_clear_queue, const uint32_t to_clear_idx)
 {
-    /* single buffers */
-    for (uint32_t i = 0; i < det_ctx->inspect.to_clear_idx; i++) {
-        const uint32_t idx = det_ctx->inspect.to_clear_queue[i];
-        InspectionBuffer *buffer = &det_ctx->inspect.buffers[idx];
+    for (uint32_t i = 0; i < to_clear_idx; i++) {
+        InspectionBuffer *buffer = &buffers[to_clear_queue[i]];
         buffer->inspect = NULL;
         buffer->initialized = false;
     }
+}
+
+void InspectionBufferClean(DetectEngineThreadCtx *det_ctx)
+{
+    /* single buffers, one set per direction engines are inspected in */
+    InspectionBufferResetQueued(det_ctx->inspect.buffers, det_ctx->inspect.to_clear_queue,
+            det_ctx->inspect.to_clear_idx);
     det_ctx->inspect.to_clear_idx = 0;
+
+    InspectionBufferResetQueued(det_ctx->inspect.xdir_buffers, det_ctx->inspect.xdir_to_clear_queue,
+            det_ctx->inspect.xdir_to_clear_idx);
+    det_ctx->inspect.xdir_to_clear_idx = 0;
 
     /* multi buffers */
     for (uint32_t i = 0; i < det_ctx->multi_inspect.to_clear_idx; i++) {
@@ -55,6 +66,9 @@ void InspectionBufferClean(DetectEngineThreadCtx *det_ctx)
 
 InspectionBuffer *SCInspectionBufferGet(DetectEngineThreadCtx *det_ctx, const int list_id)
 {
+    if (unlikely(det_ctx->inspect.use_xdir)) {
+        return &det_ctx->inspect.xdir_buffers[list_id];
+    }
     return &det_ctx->inspect.buffers[list_id];
 }
 
@@ -179,7 +193,15 @@ static inline void InspectionBufferSetupInternal(DetectEngineThreadCtx *det_ctx,
 #ifdef UNITTESTS
         if (det_ctx && list_id != -1)
 #endif
-            det_ctx->inspect.to_clear_queue[det_ctx->inspect.to_clear_idx++] = list_id;
+        {
+            /* queued in the set the getters used for this buffer */
+            if (unlikely(det_ctx->inspect.use_xdir)) {
+                det_ctx->inspect.xdir_to_clear_queue[det_ctx->inspect.xdir_to_clear_idx++] =
+                        list_id;
+            } else {
+                det_ctx->inspect.to_clear_queue[det_ctx->inspect.to_clear_idx++] = list_id;
+            }
+        }
     }
     buffer->inspect = buffer->orig = data;
     buffer->inspect_len = buffer->orig_len = data_len;

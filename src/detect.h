@@ -1358,9 +1358,16 @@ typedef struct DetectEngineThreadCtx_ {
 
     struct {
         InspectionBuffer *buffers;
+        /** same list ids, for engines inspected in the other direction than
+         *  the pass: their getters must not touch the contents cached for
+         *  the pass, as refetching is not idempotent for streaming getters */
+        InspectionBuffer *xdir_buffers;
         uint32_t buffers_size;          /**< in number of elements */
         uint32_t to_clear_idx;
         uint32_t *to_clear_queue;
+        uint32_t xdir_to_clear_idx;
+        uint32_t *xdir_to_clear_queue;
+        bool use_xdir; /**< the buffer getters use ::xdir_buffers */
     } inspect;
 
     struct {
