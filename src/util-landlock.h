@@ -34,11 +34,14 @@
 typedef void (*SCLandlockOutputFunc)(void *ruleset, SCConfNode *conf);
 
 void SCLandlockForEachOutput(void *ruleset, const char *name, SCLandlockOutputFunc cb);
+void SCLandlockGrantLogFile(void *ruleset, SCConfNode *conf, const char *default_filename);
 
 void SCLandlockGrantReadPath(void *ruleset, const char *path);
 void SCLandlockGrantWritePath(void *ruleset, const char *path);
 void SCLandlockGrantWriteReferPath(void *ruleset, const char *path);
 void SCLandlockGrantUnixSocket(void *ruleset, const char *path);
+void SCLandlockGrantOutputUnixSocket(void *ruleset, const char *path);
+void SCLandlockGrantOutputFile(void *ruleset, const char *path);
 
 /** Per file access flags for SCLandlockGrantFile(). Combine as needed. */
 #define SC_LANDLOCK_FILE_READ     (1U << 0)
