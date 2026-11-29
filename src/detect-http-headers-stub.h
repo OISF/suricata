@@ -43,6 +43,7 @@
 
 static int g_buffer_id = 0;
 static int g_http2_thread_id = 0;
+static int g_http2_xdir_thread_id = 0;
 
 #ifdef KEYWORD_TOSERVER
 static InspectionBuffer *GetRequestData(DetectEngineThreadCtx *det_ctx,
@@ -86,7 +87,8 @@ static InspectionBuffer *GetRequestData2(DetectEngineThreadCtx *det_ctx,
         uint32_t b_len = 0;
         const uint8_t *b = NULL;
 
-        void *thread_buf = SCDetectThreadCtxGetGlobalKeywordThreadCtx(det_ctx, g_http2_thread_id);
+        void *thread_buf = SCDetectThreadCtxGetGlobalKeywordThreadCtx(
+                det_ctx, det_ctx->inspect.use_xdir ? g_http2_xdir_thread_id : g_http2_thread_id);
         if (thread_buf == NULL)
             return NULL;
         if (SCHttp2TxGetHeaderValue(txv, STREAM_TOSERVER, HEADER_NAME, &b, &b_len, thread_buf) != 1)
@@ -143,7 +145,8 @@ static InspectionBuffer *GetResponseData2(DetectEngineThreadCtx *det_ctx,
         uint32_t b_len = 0;
         const uint8_t *b = NULL;
 
-        void *thread_buf = SCDetectThreadCtxGetGlobalKeywordThreadCtx(det_ctx, g_http2_thread_id);
+        void *thread_buf = SCDetectThreadCtxGetGlobalKeywordThreadCtx(
+                det_ctx, det_ctx->inspect.use_xdir ? g_http2_xdir_thread_id : g_http2_thread_id);
         if (thread_buf == NULL)
             return NULL;
         if (SCHttp2TxGetHeaderValue(txv, STREAM_TOCLIENT, HEADER_NAME, &b, &b_len, thread_buf) != 1)
@@ -226,6 +229,11 @@ static void DetectHttpHeadersRegisterStub(void)
 
     g_http2_thread_id = SCDetectRegisterThreadCtxGlobalFuncs(
             BUFFER_NAME, SCDetectThreadBufDataInit, NULL, SCDetectThreadBufDataFree);
+    /* engines of the other direction must not reuse the thread buffer of the
+     * pass direction: a repeated header refills it and the pass buffer still
+     * points into it */
+    g_http2_xdir_thread_id = SCDetectRegisterThreadCtxGlobalFuncs(BUFFER_NAME " (other direction)",
+            SCDetectThreadBufDataInit, NULL, SCDetectThreadBufDataFree);
 
     g_buffer_id = DetectBufferTypeGetByName(BUFFER_NAME);
 }
