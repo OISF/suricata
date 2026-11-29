@@ -90,7 +90,7 @@ void SCLandlockGrantNetConnectTCP(void *ruleset, uint16_t port)
 {
 }
 
-void SCLandlockGrantTruncateFile(void *ruleset, const char *path)
+void SCLandlockGrantFile(void *ruleset, const char *path, uint32_t access)
 {
 }
 
@@ -357,43 +357,74 @@ void SCLandlockGrantReadPath(void *vruleset, const char *directory)
 }
 
 /**
- * \brief Grant write and truncate permission on a single existing file
+ * \brief Grant read, write and/or truncate access on a single file
  *
- * Used for files that are rewritten with fopen("w") such as dataset state
- * files. The file has to exist when the rule is added.
+ * The access is granted on the file itself, so the parent directory keeps its
+ * own, potentially more restrictive, permissions. As a landlock rule can only
+ * be attached to an existing inode, a missing file is created empty (0644)
+ * when a write or truncate access is asked for. An existing file is never
+ * opened for writing here.
+ *
+ * Directories are refused: a file access right on a directory would apply to
+ * every file beneath it.
  *
  * \param vruleset opaque landlock ruleset
- * \param path path of the regular file
+ * \param path path of the file to grant the access on
+ * \param access bit field of SC_LANDLOCK_FILE_* access flags
  */
-void SCLandlockGrantTruncateFile(void *vruleset, const char *path)
+void SCLandlockGrantFile(void *vruleset, const char *path, uint32_t access)
 {
     struct landlock_ruleset *ruleset = vruleset;
-    if (ruleset == NULL || path == NULL)
+    if (ruleset == NULL || path == NULL || access == 0)
         return;
 
-    int fd = open(path, O_PATH | O_CLOEXEC);
+    uint64_t permission = 0;
+    if (access & SC_LANDLOCK_FILE_READ)
+        permission |= LANDLOCK_ACCESS_FS_READ_FILE;
+    if (access & SC_LANDLOCK_FILE_WRITE)
+        permission |= LANDLOCK_ACCESS_FS_WRITE_FILE;
+    if (access & SC_LANDLOCK_FILE_TRUNCATE)
+        permission |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    permission &= ruleset->attr.handled_access_fs;
+    if (permission == 0)
+        return;
+
+    int fd = open(path, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+    if (fd == -1 && errno == ENOENT &&
+            (access & (SC_LANDLOCK_FILE_WRITE | SC_LANDLOCK_FILE_TRUNCATE)) != 0) {
+        int cfd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (cfd == -1 && errno != EEXIST) {
+            SCLogWarning("Can't create %s to grant landlock permission: %s", path, strerror(errno));
+            return;
+        }
+        if (cfd != -1)
+            close(cfd);
+        fd = open(path, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+    }
     if (fd == -1) {
-        SCLogWarning("Can't open %s to grant truncate permission: %s", path, strerror(errno));
+        SCLogWarning("Can't open %s to grant landlock permission: %s", path, strerror(errno));
         return;
     }
     struct stat sb;
-    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
-        SCLogWarning("Not granting truncate permission to '%s': not a regular file", path);
+    if (fstat(fd, &sb) != 0 || S_ISDIR(sb.st_mode) || S_ISLNK(sb.st_mode)) {
+        SCLogWarning("Not granting landlock file permission to '%s': not a file", path);
         close(fd);
         return;
     }
     struct landlock_path_beneath_attr path_beneath = {
-        .allowed_access = (LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE) &
-                          ruleset->attr.handled_access_fs,
+        .allowed_access = permission,
         .parent_fd = fd,
     };
     if (landlock_add_rule(ruleset->fd, LANDLOCK_RULE_PATH_BENEATH, &path_beneath, 0)) {
-        SCLogError("Can't add truncate rule for %s: %s", path, strerror(errno));
+        SCLogError("Can't add file rule for %s: %s", path, strerror(errno));
         close(fd);
         return;
     }
     close(fd);
-    LandlockLogGrant("Added write and truncate permission to '%s'", path);
+    LandlockLogGrant("Added file permission (%s%s%s) to '%s'",
+            (access & SC_LANDLOCK_FILE_READ) ? "r" : "",
+            (access & SC_LANDLOCK_FILE_WRITE) ? "w" : "",
+            (access & SC_LANDLOCK_FILE_TRUNCATE) ? "t" : "", path);
 }
 
 static void LandlockGrantNetPort(
