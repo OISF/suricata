@@ -113,6 +113,8 @@ enum {
     DNP3_DECODER_EVENT_TOO_MANY_POINTS,
     DNP3_DECODER_EVENT_TOO_MANY_OBJECTS,
     DNP3_DECODER_EVENT_TOO_LONG_REASS,
+    DNP3_DECODER_EVENT_BAD_START_BYTES,
+    DNP3_DECODER_EVENT_AFTER_RESYNC,
 };
 
 /**
@@ -250,6 +252,12 @@ typedef struct DNP3State_ {
     bool request_gap;          /**< A TCP gap in the request direction:
                                 * resynchronize on the next start bytes. */
     bool response_gap;         /**< The same for the response direction. */
+    /** A link-layer error occurred to server (ts) or to client (tc) and no
+     *  frame has been accepted since in that direction. A stop-on-error
+     *  endpoint would have dropped the session at the error; the next frame
+     *  accepted is one only a resynchronizing endpoint processes. */
+    bool link_error_ts;
+    bool link_error_tc;
 
     DNP3Buffer request_buffer;  /**< Request buffer for buffering
                                  * incomplete request PDUs received
