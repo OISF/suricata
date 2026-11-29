@@ -52,6 +52,15 @@ blocking (other than writing to a file) should be avoided. If writing
 to a blocking resource it is recommended to copy the buffer into
 another thread for further processing to avoid packet loss.
 
+Landlock Considerations
+***********************
+
+When Landlock is enabled (see :ref:`landlock`), the sandbox is in place before
+the ``ThreadInit`` and ``Write`` callbacks are called. Suricata only grants
+what the built-in filetypes need, so a filetype opening files, Unix sockets or
+TCP connections after ``Init`` has to declare them with the ``LandlockEnable``
+callback of its plugin.
+
 Registration
 ************
 
