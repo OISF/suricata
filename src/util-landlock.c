@@ -27,6 +27,7 @@
 #include "feature.h"
 #include "util-byte.h"
 #include "util-conf.h"
+#include "util-dpdk-common.h"
 #include "util-file.h"
 #include "util-landlock.h"
 #include "util-path.h"
@@ -435,6 +436,80 @@ static void LandlockSandboxingApplyNetPorts(
     }
 }
 
+#ifdef HAVE_DPDK
+/**
+ * \brief Allow DPDK to use its runtime directory
+ *
+ * rte_eal_init() runs after the sandbox is in place and creates its shared
+ * configuration files and its telemetry socket in the runtime directory. The
+ * directory is created here as a rule can only be added on an existing
+ * directory.
+ *
+ * The location is the one computed by DPDK in eal_create_runtime_dir():
+ * <base>/dpdk/<file-prefix>, <base> being $RUNTIME_DIRECTORY when set (DPDK
+ * 22.03+, set by systemd RuntimeDirectory=), /var/run for root, and
+ * $XDG_RUNTIME_DIR or /tmp otherwise.
+ */
+static void LandlockGrantDpdkRuntimeDir(struct landlock_ruleset *ruleset)
+{
+    const SCConfNode *eal_params = SCConfGetNode("dpdk.eal-params");
+    if (eal_params == NULL)
+        return;
+    /* The runtime directory holds the shared configuration files and the
+     * telemetry socket. It is not needed only when both are disabled: DPDK
+     * still tries to create it, but ignores the error with no-shconf. */
+    if ((SCConfNodeLookupChild(eal_params, "in-memory") != NULL ||
+                SCConfNodeLookupChild(eal_params, "no-shconf") != NULL) &&
+            SCConfNodeLookupChild(eal_params, "no-telemetry") != NULL)
+        return;
+
+    const char *prefix = SCConfNodeLookupChildValue(eal_params, "file-prefix");
+    if (prefix == NULL || prefix[0] == '\0')
+        prefix = "rte";
+    if (strchr(prefix, '/') != NULL || strcmp(prefix, "..") == 0) {
+        SCLogWarning("Invalid dpdk.eal-params.file-prefix '%s': not granting landlock "
+                     "permission on the DPDK runtime directory",
+                prefix);
+        return;
+    }
+
+    const char *base = NULL;
+#if RTE_VERSION >= RTE_VERSION_NUM(22, 3, 0, 0)
+    base = getenv("RUNTIME_DIRECTORY");
+#endif
+    if (base == NULL) {
+        if (getuid() == 0) {
+            base = "/var/run";
+        } else {
+            base = getenv("XDG_RUNTIME_DIR");
+            if (base == NULL)
+                base = "/tmp";
+        }
+    }
+
+    char dir[PATH_MAX];
+    int r = snprintf(dir, sizeof(dir), "%s/dpdk", base);
+    if (r < 0 || (size_t)r >= sizeof(dir))
+        return;
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+        SCLogWarning("Can't create DPDK runtime directory %s: %s", dir, strerror(errno));
+        return;
+    }
+    r = snprintf(dir, sizeof(dir), "%s/dpdk/%s", base, prefix);
+    if (r < 0 || (size_t)r >= sizeof(dir))
+        return;
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+        SCLogWarning("Can't create DPDK runtime directory %s: %s", dir, strerror(errno));
+        return;
+    }
+
+    if (LandlockSandboxingAddRule(
+                ruleset, dir, _LANDLOCK_SURI_ACCESS_FS_WRITE | _LANDLOCK_ACCESS_FS_READ) == 0) {
+        SCLogConfig("Added write permission to DPDK runtime directory '%s'", dir);
+    }
+}
+#endif /* HAVE_DPDK */
+
 void LandlockSandboxing(SCInstance *suri)
 {
     /* Read configuration variable and exit if no enforcement */
@@ -465,6 +540,11 @@ void LandlockSandboxing(SCInstance *suri)
         LandlockSandboxingAddRule(ruleset, DetectEngineMpmCachingGetPath(),
                 _LANDLOCK_SURI_ACCESS_FS_WRITE | _LANDLOCK_ACCESS_FS_READ);
     }
+#ifdef HAVE_DPDK
+    if (suri->run_mode == RUNMODE_DPDK) {
+        LandlockGrantDpdkRuntimeDir(ruleset);
+    }
+#endif
     if (suri->run_mode == RUNMODE_PCAP_FILE) {
         const char *pcap_file;
         if (SCConfGetNonNull("pcap-file.file", &pcap_file) == 1) {
