@@ -925,7 +925,7 @@ static int DetectDatasetTestDefaultsMemcapInvalid(void)
 }
 
 #define UT_VALUE_LEN 16384
-#define UT_VALUES    1100
+#define UT_VALUES    2200
 
 /* Once a set with no memcap reaches the default memcap, adding more
  * values recycles existing ones: some of the values added are gone. */
@@ -1039,10 +1039,10 @@ static int DetectDatasetTestJsonLoadSharedWithSet(void)
  * memcap is set, and the memcap is then set to the memory in use. */
 static int DetectDatasetTestLoadLargeFile(void)
 {
-    /* 1100 lines of 21848 base64 characters, each decoding to a distinct
-     * value of 16386 bytes: about 17 MiB of data. */
+    /* 2200 lines of 21848 base64 characters, each decoding to a distinct
+     * value of 16386 bytes: about 34 MiB of data. */
     const size_t line_len = 21848;
-    const int lines = 1100;
+    const int lines = 2200;
     char *data = SCMalloc((line_len + 1) * lines + 1);
     FAIL_IF_NULL(data);
     char *p = data;

@@ -137,7 +137,7 @@ typedef struct THashDataConfig_ {
 } THashConfig;
 
 /** memcap used when none is configured */
-#define THASH_DEFAULT_MEMCAP 16777216
+#define THASH_DEFAULT_MEMCAP 33554432
 
 #define THASH_DATA_SIZE(ctx) (sizeof(THashData) + (ctx)->config.data_size)
 
