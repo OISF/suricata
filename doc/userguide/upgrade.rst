@@ -117,6 +117,10 @@ Other Changes
   after the sender's FIN, closes a session. Use ``old-linux`` for hosts running
   an older kernel. See :ref:`host-os-policy`.
 
+- A FIN without ACK is rejected in the synchronized states, as endpoints drop it:
+  ``stream.fin_invalid_ack`` is raised and its payload is not reassembled. In IPS
+  mode ``stream.drop-invalid`` drops it.
+
 Changes for Plugin Developers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

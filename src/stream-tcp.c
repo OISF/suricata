@@ -1372,7 +1372,8 @@ static int StreamTcpPacketStateNone(
         ExceptionPolicyApply(p, stream_config.midstream_policy, PKT_DROP_REASON_STREAM_MIDSTREAM);
         StreamTcpMidstreamExceptionPolicyStatsIncr(tv, stt, stream_config.midstream_policy);
 
-        if (!stream_config.midstream || p->payload_len == 0) {
+        /* an endpoint drops an ACK-less FIN, so it cannot name the session */
+        if (!stream_config.midstream || p->payload_len == 0 || !(tcph->th_flags & TH_ACK)) {
             StreamTcpSetEvent(p, STREAM_FIN_BUT_NO_SESSION);
             SCLogDebug("FIN packet received, no session setup");
             return -1;
@@ -3845,6 +3846,14 @@ static int StreamTcpHandleFin(ThreadVars *tv, StreamTcpThread *stt, TcpSession *
     const uint32_t ack = TCP_GET_RAW_ACK(tcph);
     const uint16_t window = TCP_GET_RAW_WINDOW(tcph);
 
+    /* ACK-less segments are dropped in the synchronized states (RFC 793).
+     * accepting them lets a FIN carry data the endpoint never sees. */
+    if (!(tcph->th_flags & TH_ACK)) {
+        SCLogDebug("ssn %p: FIN without ACK", ssn);
+        StreamTcpSetEvent(p, STREAM_FIN_INVALID_ACK);
+        return -1;
+    }
+
     if (PKT_IS_TOSERVER(p)) {
         SCLogDebug("ssn %p: pkt (%" PRIu32 ") is to server: SEQ %" PRIu32 ","
                    " ACK %" PRIu32 "",
@@ -5856,6 +5865,16 @@ static inline int StreamTcpStateDispatch(
         ThreadVars *tv, Packet *p, StreamTcpThread *stt, TcpSession *ssn, const uint8_t state)
 {
     DEBUG_VALIDATE_BUG_ON(ssn == NULL);
+
+    /* ACK is mandatory in the synchronized states (RFC 793). endpoints drop
+     * ACK-less FIN segments, their payload must not be reassembled. RST is
+     * handled by sequence number and stays with the state handlers. */
+    const TCPHdr *tcph = PacketGetTCP(p);
+    if (state >= TCP_ESTABLISHED && (tcph->th_flags & (TH_FIN | TH_ACK | TH_RST)) == TH_FIN) {
+        SCLogDebug("ssn %p: FIN without ACK in state %u", ssn, state);
+        StreamTcpSetEvent(p, STREAM_FIN_INVALID_ACK);
+        return -1;
+    }
 
     SCLogDebug("ssn: %p", ssn);
     switch (state) {
