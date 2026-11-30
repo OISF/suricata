@@ -599,14 +599,19 @@ pub const HTTP2_FLAG_HEADER_PADDED: u8 = 0x8;
 const HTTP2_FLAG_HEADER_PRIORITY: u8 = 0x20;
 
 fn http2_parse_headers_blocks<'a>(
-    input: &'a [u8], dyn_headers: &mut HTTP2DynTable,
+    input: &'a [u8], dyn_headers: &mut HTTP2DynTable, max_headers: usize,
 ) -> IResult<&'a [u8], Vec<HTTP2FrameHeaderBlock>> {
     let mut blocks = Vec::new();
     let mut i3 = input;
     while !i3.is_empty() {
         match http2_parse_headers_block(i3, dyn_headers) {
             Ok((rem, b)) => {
-                blocks.push(b);
+                if blocks.len() <= max_headers {
+                    // allow to put one more than the limit
+                    // so that caller handle_headers detects
+                    // we cross the limit
+                    blocks.push(b);
+                }
                 debug_validate_bug_on!(i3.len() == rem.len());
                 if i3.len() == rem.len() {
                     //infinite loop
@@ -658,7 +663,7 @@ pub(super) fn get_frame_headers_hpack(
 }
 
 pub fn http2_parse_frame_headers<'a>(
-    input: &'a [u8], flags: u8, dyn_headers: &mut HTTP2DynTable,
+    input: &'a [u8], flags: u8, dyn_headers: &mut HTTP2DynTable, max_headers: usize,
 ) -> IResult<&'a [u8], HTTP2FrameHeaders> {
     let (i2, padlength) = cond(flags & HTTP2_FLAG_HEADER_PADDED != 0, be_u8)(input)?;
     let (i3, priority) = cond(
@@ -673,7 +678,7 @@ pub fn http2_parse_frame_headers<'a>(
     } else {
         i3
     };
-    let (i3, blocks) = http2_parse_headers_blocks(i3, dyn_headers)?;
+    let (i3, blocks) = http2_parse_headers_blocks(i3, dyn_headers, max_headers)?;
     return Ok((
         i3,
         HTTP2FrameHeaders {
@@ -693,7 +698,7 @@ pub struct HTTP2FramePushPromise {
 }
 
 pub fn http2_parse_frame_push_promise<'a>(
-    input: &'a [u8], flags: u8, dyn_headers: &mut HTTP2DynTable,
+    input: &'a [u8], flags: u8, dyn_headers: &mut HTTP2DynTable, max_headers: usize,
 ) -> IResult<&'a [u8], HTTP2FramePushPromise> {
     let (i2, padlength) = cond(flags & HTTP2_FLAG_HEADER_PADDED != 0, be_u8)(input)?;
     let (i3, stream_id) = bits(tuple((take_bits(1u8), take_bits(31u32))))(i2)?;
@@ -705,7 +710,7 @@ pub fn http2_parse_frame_push_promise<'a>(
     } else {
         i3
     };
-    let (i3, blocks) = http2_parse_headers_blocks(i3, dyn_headers)?;
+    let (i3, blocks) = http2_parse_headers_blocks(i3, dyn_headers, max_headers)?;
     return Ok((
         i3,
         HTTP2FramePushPromise {
@@ -727,9 +732,9 @@ pub struct HTTP2FrameContinuation {
 }
 
 pub fn http2_parse_frame_continuation<'a>(
-    input: &'a [u8], dyn_headers: &mut HTTP2DynTable,
+    input: &'a [u8], dyn_headers: &mut HTTP2DynTable, max_headers: usize,
 ) -> IResult<&'a [u8], HTTP2FrameContinuation> {
-    let (i3, blocks) = http2_parse_headers_blocks(input, dyn_headers)?;
+    let (i3, blocks) = http2_parse_headers_blocks(input, dyn_headers, max_headers)?;
     return Ok((
         i3,
         HTTP2FrameContinuation {

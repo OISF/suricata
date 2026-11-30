@@ -2010,8 +2010,8 @@ default, it is set to 1MiB.
 Configure HTTP2
 ~~~~~~~~~~~~~~~
 
-HTTP2 has 2 parameters that can be customized.
-The point of these 2 parameters is to find a balance between the completeness
+HTTP2 has 3 parameters that can be customized.
+The point of these 3 parameters is to find a balance between the completeness
 of analysis and the resource consumption.
 
 `http2.max-table-size` refers to `SETTINGS_HEADER_TABLE_SIZE` from rfc 7540 section 6.5.2.
@@ -2019,6 +2019,13 @@ Its default value is 4096 bytes, but it can be set to any uint32 by a flow.
 
 `http2.max-streams` refers to `SETTINGS_MAX_CONCURRENT_STREAMS` from rfc 7540 section 6.5.2.
 Its default value is 256.
+
+`http2.max-header-count` is related to `SETTINGS_MAX_HEADER_LIST_SIZE` from rfc 7540 section 6.5.2.
+But Suricata limits header fields (name-value) per transaction and direction, not the total size in octets.
+Its default value is 1024.
+Header fields after this limit are ignored (not logged, not detected).
+The anomaly event ``http2.too_many_headers`` is raised for the transaction
+when the number of header fields exceeds the configured limit.
 
 SSL/TLS
 ~~~~~~~

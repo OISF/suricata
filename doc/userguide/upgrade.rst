@@ -215,6 +215,7 @@ Default Changes
   in use after loading its file if that is larger, instead of no limit.
   Once the memcap is reached, existing entries are removed to make room for
   new values. See :ref:`the dataset memcap note <datasets_default_memcap>`.
+- ``http2`` now limits headers per transaction for each direction (1024 by default).
 
 Other Changes
 ~~~~~~~~~~~~~

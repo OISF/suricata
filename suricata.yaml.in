@@ -1049,6 +1049,8 @@ app-layer:
       #max-reassembly-size: 102400
       # Maximum number of frames per tx
       #max-frames: 65536
+      # Maximum number of headers per tx for each direction
+      #max-header-count: 1024
       # Maximum data to decompress if the decompress ratio is too high
       #compression-bomb-limit: 1MiB
     smtp:
