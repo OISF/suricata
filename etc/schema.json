@@ -2540,6 +2540,10 @@
                         "type": "object",
                         "additionalProperties": false,
                         "properties": {
+                            "error": {
+                                "description": "error when decoding a header block",
+                                "type": "string"
+                            },
                             "name": {
                                 "type": "string"
                             },
@@ -2564,6 +2568,10 @@
                         "type": "object",
                         "additionalProperties": false,
                         "properties": {
+                            "error": {
+                                "description": "error when decoding a header block",
+                                "type": "string"
+                            },
                             "name": {
                                 "type": "string"
                             },
