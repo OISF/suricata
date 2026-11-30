@@ -182,6 +182,9 @@ Keyword Changes
 
 - Packet keywords such as ``dsize`` are no longer accepted in app-hook rules.
 
+- HTTP keywords that are only to server (like http.accept) no longer accept
+  an optional argument (they were never meant to).
+
 Default Changes
 ~~~~~~~~~~~~~~~
 - ``dnp3`` has reduced the maximum number of open transactions from
