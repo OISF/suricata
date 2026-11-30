@@ -85,6 +85,8 @@ Other Changes
   (``max-rcpt-size``, ``max-rcpt``); recipients past either limit are not
   logged or matched. See :ref:`suricata-yaml-configure-smtp`.
 
+- ``http2`` now limits headers per transaction for each direction (1024 by default).
+
 Changes for Plugin Developers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
