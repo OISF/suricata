@@ -1442,7 +1442,11 @@ Several options are provided to control how to deal with the urgent pointer.
  - `drop`: drop URG packets before they affect the stream engine
  - `inline`: ignore the urgent pointer and process all data inline
  - `oob` (out of band): treat the byte the urgent pointer aims at, at sequence number
-          `SEQ + URG_PTR - 1` (RFC 6093, 3.1), as out of band and drop it from the stream
+          `SEQ + URG_PTR - 1` (RFC 6093, 3.1), as out of band and drop it from the stream.
+          For a receiver with the `linux` or `old-linux`
+          :ref:`host-os-policy <host-os-policy>`, a pointer of 0 names the first octet,
+          as 1 does: Linux does not decrement a zero pointer. Other policies ignore it,
+          as BSD does
  - `gap`: skip the last byte, but do no adjust sequence offsets, leading to
           gaps in the data. Unlike `oob` this is not derived from the urgent
           pointer, so a pointer aimed away from the tail still holds back the

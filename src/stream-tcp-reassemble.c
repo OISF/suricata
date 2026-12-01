@@ -749,17 +749,23 @@ uint32_t StreamDataAvailableForProtoDetect(TcpStream *stream)
  *  have to know about it. One answer for both, so the reassembly insert and the
  *  raw detection window cannot disagree.
  */
-static bool StreamTcpUrgHasHole(const Packet *p, const TCPHdr *tcph, uint16_t *idx)
+static bool StreamTcpUrgHasHole(
+        const TcpStream *stream, const Packet *p, const TCPHdr *tcph, uint16_t *idx)
 {
     if (!(tcph->th_flags & TH_URG))
         return false;
     const uint16_t urg_ptr = SCNtohs(tcph->th_urp);
-    if (urg_ptr == 0 || urg_ptr > p->payload_len)
+    if (urg_ptr > p->payload_len)
+        return false;
+    /* Linux tcp_check_urg() decrements only a non-zero pointer, so 0 names the
+     * first octet as 1 does; BSD ignores it. With no payload it names nothing. */
+    if (urg_ptr == 0 && (p->payload_len == 0 || (stream->os_policy != OS_POLICY_LINUX &&
+                                                        stream->os_policy != OS_POLICY_OLD_LINUX)))
         return false;
     if (stream_config.urgent_policy != TCP_STREAM_URGENT_OOB &&
             stream_config.urgent_policy != TCP_STREAM_URGENT_GAP)
         return false;
-    *idx = urg_ptr - 1; /* RFC 6093 3.1: the endpoint drops this one, not the tail */
+    *idx = urg_ptr ? urg_ptr - 1 : 0; /* RFC 6093 3.1: the endpoint drops this one, not the tail */
     return true;
 }
 
@@ -913,11 +919,11 @@ static const uint32_t *StreamTcpUrgHoleWindow(
  *  the same. The insert and the raw window both need the width of the in band
  *  data, so one answer serves them.
  */
-static bool StreamTcpUrgGapHold(
-        const TcpUrgHoles *h, uint16_t total, const Packet *p, const TCPHdr *tcph)
+static bool StreamTcpUrgGapHold(const TcpStream *stream, const TcpUrgHoles *h, uint16_t total,
+        const Packet *p, const TCPHdr *tcph)
 {
     uint16_t idx = 0;
-    if (!StreamTcpUrgHasHole(p, tcph, &idx))
+    if (!StreamTcpUrgHasHole(stream, p, tcph, &idx))
         return false;
     if (stream_config.urgent_policy == TCP_STREAM_URGENT_GAP)
         return true;
@@ -988,14 +994,14 @@ int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThre
     /* an octet the gap policy keeps back is the last one of the range, so it is
      * out of what the stream sees before the holes are counted. The same answer
      * the raw window uses, so the two cannot drift apart. */
-    const bool gap_hold = StreamTcpUrgGapHold(h, urg_total, p, tcph);
+    const bool gap_hold = StreamTcpUrgGapHold(stream, h, urg_total, p, tcph);
     const uint16_t kept = p->payload_len - (gap_hold ? 1 : 0);
     uint16_t nhole = 0;
     const uint32_t *hwin = StreamTcpUrgHoleWindow(h, raw_seq, kept, &nhole);
 
     /* if stream_config.urgent_policy == TCP_STREAM_URGENT_DROP, we won't get here */
     uint16_t hole_idx = 0;
-    if (StreamTcpUrgHasHole(p, tcph, &hole_idx)) {
+    if (StreamTcpUrgHasHole(stream, p, tcph, &hole_idx)) {
         if (stream_config.urgent_policy != TCP_STREAM_URGENT_GAP) {
             const uint32_t hole_seq = raw_seq + hole_idx;
             if (StreamTcpUrgHoleSeen(h, hole_seq)) {
@@ -1907,7 +1913,7 @@ static int StreamReassembleRawInline(TcpSession *ssn, const Packet *p,
      * both, and a hole this packet names counts in the total and in the live list
      * alike, so it never shifts its own start. The octets taken aside are on the
      * wire but not in the stream, so the window is as wide as the in band data. */
-    const bool gap_hold = StreamTcpUrgGapHold(h, urg_total, p, tcph);
+    const bool gap_hold = StreamTcpUrgGapHold(stream, h, urg_total, p, tcph);
     const uint16_t kept = p->payload_len - (gap_hold ? 1 : 0);
     uint16_t nhole = 0;
     (void)StreamTcpUrgHoleWindow(h, TCP_GET_RAW_SEQ(tcph), kept, &nhole);

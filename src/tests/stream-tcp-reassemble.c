@@ -662,6 +662,89 @@ static int StreamTcpReassembleUrgentTest05(void)
     PASS;
 }
 
+/** \test an urgent pointer of 0 names the first octet, not the one before
+ *
+ *  Measured against a Linux receiver: tcp_check_urg() only decrements a non-zero
+ *  pointer, so a URG packet with a pointer of 0 loses its first octet from the
+ *  stream. Reading 0 as "no pointer" leaves that octet in band here instead.
+ */
+static int StreamTcpReassembleUrgentTest06(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_LINUX;
+    stream_config.reassembly_toserver_chunk_size = 9;
+    stream_config.reassembly_toclient_chunk_size = 9;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    TcpStream *stream = &ssn.client;
+
+    Packet *p = UTHBuildPacketReal(
+            (uint8_t *)"GET /XX", 7, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(0);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    FAIL_IF(ssn.urg_offset_ts != 1);
+
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl < 6 || memcmp(d, "ET /XX", 6) != 0);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/** \test BSD ignores an urgent pointer of 0: the octet stays in band */
+static int StreamTcpReassembleUrgentZeroBsdTest(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_BSD;
+    stream_config.reassembly_toserver_chunk_size = 9;
+    stream_config.reassembly_toclient_chunk_size = 9;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    TcpStream *stream = &ssn.client;
+
+    Packet *p = UTHBuildPacketReal(
+            (uint8_t *)"GET /XX", 7, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(0);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    FAIL_IF(ssn.urg_offset_ts != 0);
+
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl < 7 || memcmp(d, "GET /XX", 7) != 0);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
 static void StreamTcpReassembleUrgentRegisterTests(void)
 {
     UtRegisterTest("StreamTcpReassembleUrgentTest01 -- urgent oob drops the pointed octet",
@@ -680,6 +763,10 @@ static void StreamTcpReassembleUrgentRegisterTests(void)
             StreamTcpReassembleUrgentTest04);
     UtRegisterTest("StreamTcpReassembleUrgentTest05 -- hole state follows a flow swap",
             StreamTcpReassembleUrgentTest05);
+    UtRegisterTest("StreamTcpReassembleUrgentTest06 -- a pointer of 0 names the first octet",
+            StreamTcpReassembleUrgentTest06);
+    UtRegisterTest("StreamTcpReassembleUrgentZeroBsdTest -- BSD ignores a pointer of 0",
+            StreamTcpReassembleUrgentZeroBsdTest);
 }
 
 static void StreamTcpReassembleRawRegisterTests(void)
