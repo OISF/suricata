@@ -6386,6 +6386,62 @@ static int HTPParserTest39(void)
     PASS;
 }
 
+/** \test Junk after chunk data, cut from its line ending by a segment
+ *        boundary. The junk used to be buffered and then prepended to the next
+ *        chunk size, which read a 16-byte chunk and swallowed the pipelined
+ *        request. The response side already drops these bytes; the request side
+ *        now does the same. */
+static int HTPParserTest70(void)
+{
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    FAIL_IF_NULL(alp_tctx);
+
+    uint8_t part1[] = "POST /1 HTTP/1.1\r\n"
+                      "Host: myhost.lan\r\n"
+                      "Transfer-Encoding: chunked\r\n"
+                      "\r\n"
+                      "5\r\n"
+                      "hello1";
+    uint8_t part2[] = "\r\n"
+                      "0\r\n"
+                      "\r\n"
+                      "GET /2 HTTP/1.1\r\n"
+                      "Host: myhost.lan\r\n"
+                      "\r\n";
+
+    StreamTcpInitConfig(true);
+
+    memset(&ssn, 0, sizeof(ssn));
+    Flow *f = UTHBuildFlow(AF_INET, "1.2.3.4", "1.2.3.5", 1024, 80);
+    FAIL_IF_NULL(f);
+    f->protoctx = &ssn;
+    f->proto = IPPROTO_TCP;
+    f->alproto = ALPROTO_HTTP1;
+
+    int r = AppLayerParserParse(NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOSERVER | STREAM_START,
+            part1, sizeof(part1) - 1);
+    FAIL_IF(r != 0);
+    r = AppLayerParserParse(
+            NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOSERVER, part2, sizeof(part2) - 1);
+    FAIL_IF(r != 0);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_HTTP1, f->alstate, 0);
+    FAIL_IF_NULL(tx);
+    FAIL_IF(!HTPEventAlreadyRaised(
+            htp_tx_get_user_data(tx), HTP_LOG_CODE_REQUEST_CHUNK_BAD_SEPARATOR));
+
+    void *tx1 = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_HTTP1, f->alstate, 1);
+    FAIL_IF_NULL(tx1);
+    FAIL_IF(HTPEventAlreadyRaised(
+            htp_tx_get_user_data(tx1), HTP_LOG_CODE_REQUEST_CHUNK_BAD_SEPARATOR));
+
+    UTHFreeFlow(f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
 /**
  *  \brief  Register the Unit tests for the HTTP protocol
  */
@@ -6449,6 +6505,7 @@ static void HTPParserRegisterTests(void)
     UtRegisterTest("HTPParserTest37", HTPParserTest37);
     UtRegisterTest("HTPParserTest38", HTPParserTest38);
     UtRegisterTest("HTPParserTest39", HTPParserTest39);
+    UtRegisterTest("HTPParserTest70", HTPParserTest70);
 
     HTPFileParserRegisterTests();
 }

@@ -1451,6 +1451,25 @@ fn PostChunkedSplitChunk() {
     assert_eq!(1, t.connp.tx_size());
 }
 
+/// Junk after chunk data must not be prepended to the next size line. The
+/// terminator here is cut by the segment boundary, so the parser is in the
+/// no-LF path when it sees it.
+#[test]
+fn RequestChunkJunkSplit() {
+    let mut t = Test::new(TestConfig());
+
+    assert!(t.run_file("114-request-chunk-junk-split.t").is_ok());
+
+    assert_eq!(2, t.connp.tx_size());
+
+    let tx = t.connp.tx(0).unwrap();
+    assert!(tx.flags.is_set(HtpFlags::FIELD_REQ_CHUNK_SEP));
+
+    let tx = t.connp.tx(1).unwrap();
+    assert!(tx.request_uri.as_ref().unwrap().eq_slice("/2"));
+    assert!(!tx.flags.is_set(HtpFlags::FIELD_REQ_CHUNK_SEP));
+}
+
 #[test]
 fn LongRequestLine1() {
     let mut t = Test::new(TestConfig());
