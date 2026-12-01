@@ -223,6 +223,19 @@ jobs:
           cargo clippy -- -D warnings
           cargo build
 
+      - name: Test worker flow finish callback
+        working-directory: examples/plugins/rust
+        run: |
+          # This TLS connection is still established at EOF, so the packet worker
+          # receives it back for final reassembly rather than the recycler.
+          log=flow-finish.log
+          SC_LOG_FORMAT='%i %M' ../../../src/suricata -S /dev/null --plugin ./target/debug/libsuricata_rust_plugin.so \
+              --runmode=single -l . -c ../../../suricata.yaml -k none \
+              -r ../../../qa/docker/pcaps/tls.pcap 'tcp port 49368' >"$log" 2>&1
+          worker=$(awk '/rust example flow init callback:/ {print $1}' "$log")
+          test "$(grep -c 'rust example flow finish callback:' "$log")" = 1
+          grep -E "^$worker rust example flow finish callback: .*flow_packets=[1-9]" "$log"
+
       - name: Install Suricata and library
         run: make install install-headers install-library
 

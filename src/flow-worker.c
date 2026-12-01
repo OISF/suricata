@@ -49,6 +49,7 @@
 #include "util-validate.h"
 #include "tmqh-packetpool.h"
 
+#include "flow-callbacks.h"
 #include "flow-util.h"
 #include "flow-manager.h"
 #include "flow-timeout.h"
@@ -186,6 +187,7 @@ static void CheckWorkQueue(ThreadVars *tv, FlowWorkerThreadData *fw, FlowTimeout
         }
         StatsCounterDecr(&tv->stats, fw->dtv->counter_flow_active);
 
+        SCFlowRunFinishCallbacks(tv, f);
         FlowClearMemory (f, f->protomap);
         FLOWLOCK_UNLOCK(f);
 
