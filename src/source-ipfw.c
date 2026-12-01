@@ -131,6 +131,8 @@ typedef struct IPFWThreadVars_
     uint32_t errs;
     uint32_t accepted;
     uint32_t dropped;
+    /* accepted packets the kernel refused when written back */
+    uint32_t send_errors;
 } IPFWThreadVars;
 
 static IPFWThreadVars ipfw_t[IPFW_MAX_QUEUE];
@@ -783,21 +785,31 @@ TmEcode IPFWSetVerdict(ThreadVars *tv, IPFWThreadVars *ptv, Packet *p)
         /* Reinject with the sockaddr this packet came with. In autofp the
          * receive thread has read other packets from the socket by now. */
         IPFWMutexLock(nq);
-        if (sendto(nq->fd, GET_PKT_DATA(p), GET_PKT_LEN(p), 0,
-                    (struct sockaddr *)&p->ipfw_v.ipfw_sin, sizeof(p->ipfw_v.ipfw_sin)) == -1) {
-            int r = errno;
+        const ssize_t sent = sendto(nq->fd, GET_PKT_DATA(p), GET_PKT_LEN(p), 0,
+                (struct sockaddr *)&p->ipfw_v.ipfw_sin, sizeof(p->ipfw_v.ipfw_sin));
+        const int r = errno;
+        IPFWMutexUnlock(nq);
+
+        if (sent == -1) {
             switch (r) {
-                default:
-                    SCLogWarning("Write to ipfw divert socket failed: %s", strerror(r));
-                    IPFWMutexUnlock(nq);
+                case EBADF:
+                case ENOTSOCK:
+                    /* the socket itself can't be used any more */
+                    SCLogError("Write to ipfw divert socket failed: %s", strerror(r));
                     SCReturnInt(TM_ECODE_FAILED);
-                case EHOSTDOWN:
-                case ENETDOWN:
+                default:
+                    /* An error for this packet only. On FreeBSD a packet written
+                     * back as outbound goes through ip_output() within sendto(),
+                     * so a later firewall rule, the route or the MTU can refuse
+                     * it. The packet is not forwarded, the socket is fine. */
+                    if (ptv->send_errors++ == 0) {
+                        SCLogWarning("Write to ipfw divert socket failed: %s (further "
+                                     "failures are counted, not logged)",
+                                strerror(r));
+                    }
                     break;
             }
         }
-
-        IPFWMutexUnlock(nq);
 
         SCLogDebug("Sent Packet back into IPFW Len: %d",GET_PKT_LEN(p));
 
@@ -907,7 +919,9 @@ TmEcode VerdictIPFWThreadDeinit(ThreadVars *tv, void *data)
 void VerdictIPFWThreadExitStats(ThreadVars *tv, void *data)
 {
     IPFWThreadVars *ptv = (IPFWThreadVars *)data;
-    SCLogInfo("IPFW Processing: - (%s) Pkts accepted %" PRIu32 ", dropped %" PRIu32 "", tv->name, ptv->accepted, ptv->dropped);
+    SCLogInfo("IPFW Processing: - (%s) Pkts accepted %" PRIu32 ", dropped %" PRIu32
+              ", send errors %" PRIu32 "",
+            tv->name, ptv->accepted, ptv->dropped, ptv->send_errors);
 }
 
 /**
@@ -1496,6 +1510,78 @@ static int IPFWSetVerdictTest03(void)
     PASS;
 }
 
+/**
+ * \test A packet the kernel refuses to take back is counted and the verdict
+ *       thread keeps going. Here sendto() fails with EMSGSIZE, as it does on
+ *       FreeBSD for an outbound packet larger than the egress MTU.
+ */
+static int IPFWSetVerdictTest04(void)
+{
+    IPFWTestSockets s;
+    IPFWThreadVars ptv;
+    memset(&ptv, 0, sizeof(ptv));
+
+    const int ready = IPFWTestSetup(&s);
+    FAIL_IF(ready < 0);
+    if (ready == 0) {
+        PASS;
+    }
+
+    /* make the first packet from a larger than any UDP datagram */
+    Packet *pbig = IPFWTestReceive(&s, s.a, 'x');
+    FAIL_IF_NULL(pbig);
+    const uint32_t big_len = 65600;
+    uint8_t *big = SCCalloc(1, big_len);
+    FAIL_IF_NULL(big);
+    big[0] = 'x';
+    FAIL_IF(PacketCopyData(pbig, big, big_len) != 0);
+    SCFree(big);
+    Packet *pok = IPFWTestReceive(&s, s.a, 'o');
+    FAIL_IF_NULL(pok);
+
+    FAIL_IF(IPFWSetVerdict(NULL, &ptv, pbig) != TM_ECODE_OK);
+    FAIL_IF(ptv.send_errors != 1);
+    FAIL_IF(IPFWSetVerdict(NULL, &ptv, pok) != TM_ECODE_OK);
+    FAIL_IF(ptv.send_errors != 1);
+    FAIL_IF(ptv.accepted != 2);
+
+    /* only the second packet came back */
+    FAIL_IF_NOT(IPFWTestGot(s.a, 'o'));
+
+    PacketFree(pbig);
+    PacketFree(pok);
+    IPFWTestTeardown(&s);
+    PASS;
+}
+
+/**
+ * \test A socket that can't be written to any more fails the verdict thread.
+ */
+static int IPFWSetVerdictTest05(void)
+{
+    IPFWTestSockets s;
+    IPFWThreadVars ptv;
+    memset(&ptv, 0, sizeof(ptv));
+
+    const int ready = IPFWTestSetup(&s);
+    FAIL_IF(ready < 0);
+    if (ready == 0) {
+        PASS;
+    }
+
+    Packet *p = IPFWTestReceive(&s, s.a, 'a');
+    FAIL_IF_NULL(p);
+
+    /* queue 0 has no socket any more: EBADF */
+    ipfw_q[0].fd = -1;
+    FAIL_IF(IPFWSetVerdict(NULL, &ptv, p) != TM_ECODE_FAILED);
+    FAIL_IF(ptv.send_errors != 0);
+
+    PacketFree(p);
+    IPFWTestTeardown(&s);
+    PASS;
+}
+
 static void SourceIPFWRegisterTests(void)
 {
     UtRegisterTest("IPFWParseBufferSizeTest01", IPFWParseBufferSizeTest01);
@@ -1511,6 +1597,8 @@ static void SourceIPFWRegisterTests(void)
     UtRegisterTest("IPFWSetVerdictTest01", IPFWSetVerdictTest01);
     UtRegisterTest("IPFWSetVerdictTest02", IPFWSetVerdictTest02);
     UtRegisterTest("IPFWSetVerdictTest03", IPFWSetVerdictTest03);
+    UtRegisterTest("IPFWSetVerdictTest04", IPFWSetVerdictTest04);
+    UtRegisterTest("IPFWSetVerdictTest05", IPFWSetVerdictTest05);
 }
 #endif /* UNITTESTS */
 
