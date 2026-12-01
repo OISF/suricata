@@ -1894,14 +1894,33 @@
 
     enable_hiredis_async="no"
     if test "$enable_hiredis" = "yes"; then
+        # pkg-config is consulted unconditionally (house style, cf.
+        # libpcap); an explicit --with-libhiredis-* dir is added before
+        # the pkg-config flags, so it is still searched first
         if test "$with_libhiredis_includes" != "no"; then
             CPPFLAGS="${CPPFLAGS} -I${with_libhiredis_includes}"
+        fi
+        if $PKG_CONFIG --exists hiredis; then
+            CPPFLAGS="${CPPFLAGS} $($PKG_CONFIG --cflags hiredis)"
+            # hiredis < 1.1 cflags list only the hiredis/ dir, but the
+            # code includes <hiredis/hiredis.h>: add the parent, from
+            # --cflags-only-I (--variable lacks the sysroot in freedesktop)
+            for hflag in $($PKG_CONFIG --cflags-only-I hiredis); do
+                case "$hflag" in
+                    -I*/hiredis)
+                        CPPFLAGS="${CPPFLAGS} -I$(dirname "${hflag#-I}")"
+                        ;;
+                esac
+            done
         fi
 
         AC_CHECK_HEADER("hiredis/hiredis.h",HIREDIS="yes",HIREDIS="no")
         if test "$HIREDIS" = "yes"; then
             if test "$with_libhiredis_libraries" != "no"; then
-                LDFLAGS="${LDFLAGS}  -L${with_libhiredis_libraries}"
+                LDFLAGS="${LDFLAGS} -L${with_libhiredis_libraries}"
+            fi
+            if $PKG_CONFIG --exists hiredis; then
+                LDFLAGS="${LDFLAGS} $($PKG_CONFIG --libs-only-L hiredis)"
             fi
             AC_CHECK_LIB(hiredis, redisConnect,, HIREDIS="no")
         fi
@@ -1913,6 +1932,12 @@
             echo "   Ubuntu: apt-get install libhiredis-dev"
             echo "   Fedora: dnf install hiredis-devel"
             echo "   CentOS/RHEL: yum install hiredis-devel"
+            echo
+            echo "   A source-built install is not found in a non-default"
+            echo "   prefix unless PKG_CONFIG_PATH points at its pkgconfig"
+            echo "   dir, or --with-libhiredis-includes points at the"
+            echo "   parent of the hiredis/ header dir (e.g."
+            echo "   /usr/local/include, not /usr/local/include/hiredis)"
             echo
             exit 1
         fi
