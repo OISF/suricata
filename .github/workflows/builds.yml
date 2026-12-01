@@ -2945,7 +2945,7 @@ jobs:
     needs: [ prepare-deps, prepare-cbindgen ]
     strategy:
       matrix:
-        dpdk_version: [ 24.11.3, 23.11.5, 22.11.10, 21.11.9 ]
+        dpdk_version: [ "26.11", 25.11.4, 24.11.8, 23.11.8, 22.11.11, 21.11.9 ]
     env:
       RV: "1.89"
     steps:
