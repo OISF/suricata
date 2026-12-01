@@ -3557,6 +3557,16 @@ error:
     return TM_ECODE_FAILED;
 }
 
+/** \brief does the rule set have '=>' rules that inspect both directions in one pass */
+static bool DetectEngineHasBothDirRules(const DetectEngineCtx *de_ctx)
+{
+    for (const Signature *s = de_ctx->sig_list; s != NULL; s = s->next) {
+        if (s->flags & SIG_FLAG_TXBOTHDIR)
+            return true;
+    }
+    return false;
+}
+
 /** \internal
  *  \brief Helper for DetectThread setup functions
  */
@@ -3616,6 +3626,23 @@ static TmEcode ThreadCtxDoInit (DetectEngineCtx *de_ctx, DetectEngineThreadCtx *
         return TM_ECODE_FAILED;
     }
     det_ctx->inspect.to_clear_idx = 0;
+
+    /* a '=>' rule runs the engines of the other direction in this pass, and
+     * refetching a buffer for another direction is not idempotent for
+     * streaming getters, so those engines get their own buffer set */
+    if (DetectEngineHasBothDirRules(de_ctx)) {
+        det_ctx->inspect.xdir_buffers =
+                SCCalloc(det_ctx->inspect.buffers_size, sizeof(InspectionBuffer));
+        if (det_ctx->inspect.xdir_buffers == NULL) {
+            return TM_ECODE_FAILED;
+        }
+        det_ctx->inspect.xdir_to_clear_queue =
+                SCCalloc(det_ctx->inspect.buffers_size, sizeof(uint32_t));
+        if (det_ctx->inspect.xdir_to_clear_queue == NULL) {
+            return TM_ECODE_FAILED;
+        }
+        det_ctx->inspect.xdir_to_clear_idx = 0;
+    }
 
     det_ctx->multi_inspect.buffers_size = de_ctx->buffer_type_id;
     det_ctx->multi_inspect.buffers = SCCalloc(det_ctx->multi_inspect.buffers_size, sizeof(InspectionBufferMultipleForList));
@@ -3904,6 +3931,15 @@ static void DetectEngineThreadCtxFree(DetectEngineThreadCtx *det_ctx)
     }
     if (det_ctx->inspect.to_clear_queue) {
         SCFree(det_ctx->inspect.to_clear_queue);
+    }
+    if (det_ctx->inspect.xdir_buffers) {
+        for (uint32_t i = 0; i < det_ctx->inspect.buffers_size; i++) {
+            InspectionBufferFree(&det_ctx->inspect.xdir_buffers[i]);
+        }
+        SCFree(det_ctx->inspect.xdir_buffers);
+    }
+    if (det_ctx->inspect.xdir_to_clear_queue) {
+        SCFree(det_ctx->inspect.xdir_to_clear_queue);
     }
     if (det_ctx->multi_inspect.buffers) {
         for (uint32_t i = 0; i < det_ctx->multi_inspect.buffers_size; i++) {
