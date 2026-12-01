@@ -346,9 +346,14 @@ impl ConnectionParser {
             self.request_state = State::BodyChunkedLength;
             Ok(())
         } else {
+            // Bytes after chunk data are the terminator, not part of the next
+            // size line: buffering them here makes the following size parse
+            // wrong. What they say about the terminator is kept in the term
+            // state, so the condition is still reported once the LF lands.
             req.request_message_len = req.request_message_len.wrapping_add(input.len() as u64);
             self.request_chunk_term = chunk_term_partial(self.request_chunk_term, input.as_slice());
-            self.handle_request_absent_lf(input)
+            self.request_data_consume(input, input.len());
+            Err(HtpStatus::DATA_BUFFER)
         }
     }
 
