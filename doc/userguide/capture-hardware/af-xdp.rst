@@ -122,42 +122,46 @@ copy-mode
 
 By default the AF_XDP source is capture-only. Setting ``copy-mode: ips``
 enables inline IPS on the interface: the verdict for every inspected frame
-is transmitted through an AF_XDP tx ring.
+is transmitted on this interface.
 
 Without ``copy-iface`` the verdict leaves the same port (hairpin /
-single-port inline):
+single-port inline). Pass frames are transmitted, dropped frames are not.
 
-- pass frames that were not modified (or were only edited in place within
-  the umem frame) are published zero-copy from the rx umem address and the
-  frame is held until the tx completion arrives
-- pass frames that were rewritten are copied into a umem tx frame
-- dropped frames are not transmitted
+With ``copy-iface`` the verdict leaves the peer interface instead (a
+two-port A->B / B->A inline bridge):
 
-With ``copy-iface`` the verdict leaves the peer interface (a two-port
-A->B / B->A inline bridge):
+- the peer has to be an af-xdp interface with ``copy-mode: ips``, not the
+  interface itself, and both interfaces need the same ``threads`` value
+- ``copy-iface`` has to be reciprocal: that interface's own
+  ``copy-iface`` must name this one again, otherwise startup fails. For a
+  two-port bridge configure both directions
+- a thread with no peer on its queue number aborts startup after a 10
+  second wait (AF_PACKET parity). ``tx_peer_dropped`` counts the verdicts
+  dropped at runtime, when the peer port is down or its tx ring or frame
+  pool is exhausted
 
-- the verdict frame is copied into the peer interface's umem tx frame pool
-  and the descriptor is published on the peer's socket (a tx descriptor
-  address is only valid inside the socket's own umem, so cross-port TX is
-  a copy)
-- the local rx frame is returned to the fill-ring pool immediately
-- the peer must be an af-xdp interface with ``copy-mode: ips``; the
-  copy-iface must not be the interface itself (same as AF_PACKET)
-- for a full bridge, configure ``copy-iface`` in both directions
-- verdict egress requires ``enable-busy-poll: yes`` (kernel 5.11+);
-  ``copy-mode: ips`` with ``enable-busy-poll: no`` is rejected at
-  startup
-- if a thread with ``copy-iface`` cannot resolve a peer thread on its
-  queue number (the peer has fewer threads, or the configuration is
-  one-sided), its verdicts are dropped and counted in
-  ``tx_peer_dropped``; if peering does not resolve at all the engine
-  aborts at startup (AF_PACKET parity)
+Every ``copy-mode: ips`` interface, hairpin included, needs:
 
-All interfaces of one Suricata process should use the same mode. A mixed
-configuration (``ips`` and capture-only interfaces) is logged and the
-engine starts in IDS mode, with the ``ips`` interfaces still transmitting
-every frame (same behaviour as AF_PACKET). ``tap`` is not implemented and
-is rejected at startup.
+- ``enable-busy-poll: yes`` (kernel 5.11+); an interface configured with
+  ``enable-busy-poll: no``, or on a kernel that cannot set busy polling
+  up, is rejected at startup
+- ``threads`` equal to the number of RSS queues. The sockets bind queues
+  0..threads-1 only, and the default XDP program passes every other queue
+  to the host stack, so flows hashed to them are neither inspected nor
+  forwarded. Either set ``threads`` to the queue count or reduce the
+  count with ``ethtool -L <iface> combined <n>``. The interface also has
+  to report its queue count; ``lo``, veth and some virtual NICs do not
+- RX VLAN offload off (``ethtool -K <iface> rxvlan off``): the NIC strips
+  the 802.1Q tag before XDP sees the frame and AF_XDP descriptors carry no
+  VLAN metadata, so the verdict would leave untagged. An interface with
+  the offload on is rejected at startup. The check covers the 802.1Q
+  (C-tag) bit only, not hardware S-tag parsing
+- the same mode on every interface: a mixed configuration (``ips`` and
+  capture-only interfaces) is rejected at startup, because in IDS mode
+  the ``ips`` interfaces would still forward verdicts while
+  ``stream.inline`` stays off
+
+``tap`` is not implemented and is rejected at startup.
 
 ::
 
@@ -170,10 +174,6 @@ is rejected at startup.
       copy-mode: ips
       copy-iface: enp1s0f0np0
       threads: 8
-
-In IPS mode the socket is additionally bound with ``XDP_USE_NEED_WAKEUP``
-and the verdict descriptors are submitted in batches; the kernel is
-notified of each submit so the xsk NAPI drains the tx ring.
 
 The following counters are exposed in ``stats.log`` in IPS mode:
 
@@ -199,6 +199,58 @@ thread that reclaims the completion ring: the peer reclaims its whole ring,
 so its ``tx_completions`` also includes the cross-port descriptors that
 completed on its socket.
 
+Independent of the mode, the per-socket counters the kernel keeps are
+exposed as well:
+
+- ``capture.afxdp.rx_dropped``: frames dropped by the kernel, e.g. because
+  no UMEM frame was available or the frame did not fit the chunk
+- ``capture.afxdp.rx_invalid_descs``: descriptors the kernel rejected as
+  invalid
+- ``capture.afxdp.rx_ring_full``: frames dropped because the rx ring was
+  full
+- ``capture.afxdp.fill_ring_empty``: times the kernel found the fill ring
+  empty. In copy mode each of those events is also counted in
+  ``rx_dropped``; in zero-copy mode the driver retries, so this is not a
+  drop count
+
+``capture.afxdp.acquire_pkt_failed`` is Suricata's own counter: frames
+dropped because no packet could be allocated.
+
+``capture.kernel_drops`` aggregates ``rx_dropped``, ``rx_invalid_descs``
+and ``rx_ring_full``, so it is not additive with them, nor is
+``fill_ring_empty`` additive with ``rx_dropped``. The counters are kept
+monotonic across an interface down/up cycle, which reopens the socket and
+restarts the kernel counters.
+
+umem-frames
+~~~~~~~~~~~~~~~~
+
+Number of frames in the UMEM, a power of two, at least 4. Defaults to
+4096. Together with ``frame-size`` it sets the memory per thread
+(``umem-frames`` x ``frame-size``) and the rx ring depth, which is
+``umem-frames / 2``. The fill ring is sized for the whole UMEM.
+
+::
+
+  af-xdp:
+    umem-frames: 8192
+
+frame-size
+~~~~~~~~~~~~~~~~
+
+Size of one UMEM frame in bytes: a power of two from 2048 to the page
+size (4096 on 4K-page kernels), defaults to 4096. A frame holds a single
+packet, and the kernel stores it past its own 256 byte headroom plus the
+umem headroom, so a 2048 byte frame carries at most 1792 bytes. A
+``frame-size`` that cannot hold the interface MTU plus the Ethernet header
+is accepted with a warning, and the larger packets are then dropped by the
+kernel and counted in ``capture.afxdp.rx_dropped``.
+
+::
+
+  af-xdp:
+    frame-size: 2048
+
 mem-unaligned
 ~~~~~~~~~~~~~~~~
 
@@ -220,19 +272,22 @@ Therefore, it is recommended to first find out to which NUMA node the NIC is
 connected to and only then allocate hugepages and set CPU cores affinity
 to the given NUMA node.
 
-Memory assigned per socket/thread is ``umem-frames`` x ``frame-size``,
-16 MB at the defaults; with ``copy-mode: ips`` that umem is split 50/50
+Memory assigned per socket/thread is ``umem-frames`` x ``frame-size``
+(16 MiB at the defaults); with ``copy-mode: ips`` that umem is split 50/50
 between the rx frame pool (lower half, used by the fill ring) and the tx
 frame pool (upper half, verdict frames), so each worker thread requires
 at least that much free space. As stated above
 hugepages can be of various sizes, consult the OS with
 ``cat /proc/meminfo``.
 
-Example ::
-  
-    8 worker threads * 16Mb = 128Mb
-    hugepages = 2048 kB
-    so: pages required = 62.5 (63) pages
+Each thread maps its own UMEM, rounded up to the hugepage size, so the
+pages needed are ``threads * ceil(umem-frames * frame-size / hugepage size)``.
+
+Example at the defaults ::
+
+    8 worker threads * 16 MiB = 128 MiB
+    hugepage size = 2 MiB
+    pages required = 8 * 8 = 64
 
 See https://www.kernel.org/doc/Documentation/vm/hugetlbpage.txt for detailed
 description.
