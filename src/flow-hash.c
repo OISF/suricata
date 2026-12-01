@@ -150,7 +150,7 @@ static inline void FlowHashIp6Fill(FlowHashKey6 *fhk, const Packet *p)
     fhk->tunnel_id = p->tunnel_id;
 }
 
-uint32_t FlowGetIpPairProtoHash(const Packet *p)
+static uint32_t FlowGetIpPairHashInternal(const Packet *p, uint8_t proto)
 {
     uint32_t hash = 0;
     if (PacketIsIPv4(p)) {
@@ -164,6 +164,7 @@ uint32_t FlowGetIpPairProtoHash(const Packet *p)
         fhk.ports[1] = 0xba98;
 
         FlowHashIp4Fill(&fhk, p);
+        fhk.proto = proto;
 
         hash = hashword(fhk.u32, ARRAY_SIZE(fhk.u32), flow_config.hash_rand);
     } else if (PacketIsIPv6(p)) {
@@ -192,10 +193,28 @@ uint32_t FlowGetIpPairProtoHash(const Packet *p)
         fhk.ports[1] = 0xba98;
 
         FlowHashIp6Fill(&fhk, p);
+        fhk.proto = proto;
 
         hash = hashword(fhk.u32, ARRAY_SIZE(fhk.u32), flow_config.hash_rand);
     }
     return hash;
+}
+
+uint32_t FlowGetIpPairProtoHash(const Packet *p)
+{
+    return FlowGetIpPairHashInternal(p, p->proto);
+}
+
+/** \brief IP pair hash without the protocol, for non-flow packet
+ *  dispatch. Direction-invariant like FlowGetIpPairProtoHash, and keeps
+ *  the VLAN/livedev/recursion handling of the flow machinery, but the
+ *  protocol is excluded because p->proto changes on fragments (IPv6
+ *  fragments report FRAG), which must not split a conversation.
+ *
+ *  \retval hash */
+uint32_t FlowGetIpPairHash(const Packet *p)
+{
+    return FlowGetIpPairHashInternal(p, 0);
 }
 
 /* calculate the hash key for this packet
