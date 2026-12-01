@@ -44,6 +44,8 @@
 
 #include "flow-bypass.h"
 
+#include "decode-ethernet.h"
+
 #include "util-conf.h"
 #include "util-debug.h"
 #include "util-cpu.h"
@@ -57,6 +59,7 @@
 #include "source-af-xdp.h"
 
 #ifdef HAVE_AF_XDP
+#include <linux/bpf.h>
 #include <linux/if_xdp.h>
 #include <linux/if_link.h>
 #include <xdp/xsk.h>
@@ -179,10 +182,13 @@ void RunModeIdsAFXDPRegister(void)
 #define DEFAULT_RX_RING_SIZE      XSK_RING_CONS__DEFAULT_NUM_DESCS
 #define DEFAULT_UMEM_FRAMES       (XSK_RING_PROD__DEFAULT_NUM_DESCS * 2)
 #define DEFAULT_FRAME_SIZE        XSK_UMEM__DEFAULT_FRAME_SIZE
+/* below this the rx ring (umem-frames / 2) is too small to receive */
+#define UMEM_FRAMES_MIN 4
+/* smallest chunk size the kernel accepts, the upper bound is the page size */
+#define FRAME_SIZE_MIN 2048
 
-/* Function to check if x is power of 2
- * https://www.geeksforgeeks.org/c/c-program-to-find-whether-a-no-is-power-of-two/ */
-static bool isPowerOfTwo(uint32_t x)
+/* Frames and bytes: both have to be a power of two for the kernel. */
+static bool IsPowerOfTwo(uint32_t x)
 {
     return x && (!(x & (x - 1)));
 }
@@ -413,27 +419,54 @@ static void *ParseAFXDPConfig(const char *iface)
         }
     }
 
-    /* UMEM count of frames */
-    if (SCConfGetChildValueIntWithDefault(if_root, if_default, "umem-frames", &conf_val_int) == 1) {
-        if (conf_val_int > 0) {
-            aconf->umem_frames = (uint32_t)conf_val_int;
+    /* UMEM count of frames. Read the string: the int getter clamps values
+     * above INT_MAX to the minimum instead of failing. */
+    const char *numstr = NULL;
+    if (SCConfGetChildValueWithDefault(if_root, if_default, "umem-frames", &numstr) == 1) {
+        if (StringParseUint32(&aconf->umem_frames, 10, 0, numstr) < 0) {
+            FatalError(
+                    "%s: af-xdp umem-frames '%s' is not a valid frame count", aconf->iface, numstr);
         }
     }
-    if (!isPowerOfTwo(aconf->umem_frames)) {
+    if (!IsPowerOfTwo(aconf->umem_frames)) {
         FatalError("%s: af-xdp umem-frames (%u) must be a power of two", aconf->iface,
                 aconf->umem_frames);
     }
+    if (aconf->umem_frames < UMEM_FRAMES_MIN) {
+        FatalError("%s: af-xdp umem-frames (%u) must be at least %u", aconf->iface,
+                aconf->umem_frames, UMEM_FRAMES_MIN);
+    }
     aconf->rx_ring_size = aconf->umem_frames / 2;
 
-    /* Size of one UMEM frame in bytes. Must be a power of two. */
-    if (SCConfGetChildValueIntWithDefault(if_root, if_default, "frame-size", &conf_val_int) == 1) {
-        if (conf_val_int > 0) {
-            aconf->frame_size = (uint32_t)conf_val_int;
+    /* Size of one UMEM frame in bytes: a power of two, and large enough for
+     * the largest packet. xdp_umem_reg() rejects chunk sizes below 2048 and
+     * above the page size, so fail here with the option name instead. */
+    if (SCConfGetChildValueWithDefault(if_root, if_default, "frame-size", &numstr) == 1) {
+        if (StringParseUint32(&aconf->frame_size, 10, 0, numstr) < 0) {
+            FatalError(
+                    "%s: af-xdp frame-size '%s' is not a valid byte count", aconf->iface, numstr);
         }
     }
-    if (!isPowerOfTwo(aconf->frame_size)) {
+    if (!IsPowerOfTwo(aconf->frame_size)) {
         FatalError("%s: af-xdp frame-size (%u) must be a power of two", aconf->iface,
                 aconf->frame_size);
+    }
+    const uint32_t page_size = (uint32_t)sysconf(_SC_PAGESIZE);
+    if (aconf->frame_size < FRAME_SIZE_MIN || aconf->frame_size > page_size) {
+        FatalError("%s: af-xdp frame-size (%u) must be a power of two from %u to %u", aconf->iface,
+                aconf->frame_size, FRAME_SIZE_MIN, page_size);
+    }
+    /* the kernel stores a received frame past its own headroom and the umem
+     * headroom, see xsk_pool_get_rx_frame_size() */
+    const uint32_t frame_capacity =
+            aconf->frame_size - XDP_PACKET_HEADROOM - XSK_UMEM__DEFAULT_FRAME_HEADROOM;
+    const int mtu = GetIfaceMTU(aconf->iface);
+    if (mtu > 0 && (uint32_t)mtu + ETHERNET_HEADER_LEN > frame_capacity) {
+        SCLogWarning("%s: af-xdp frame-size (%u) holds frames of up to %u bytes, a %d byte MTU "
+                     "needs %u; full-size frames are dropped by the kernel and counted in "
+                     "capture.afxdp.rx_dropped",
+                aconf->iface, aconf->frame_size, frame_capacity, mtu,
+                (uint32_t)mtu + ETHERNET_HEADER_LEN);
     }
 
     SCLogConfig("%s: af-xdp: rx-ring-size %u, umem %u frames of %u bytes: %" PRIu64
