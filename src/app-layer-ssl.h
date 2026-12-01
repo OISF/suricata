@@ -282,6 +282,10 @@ typedef struct SSLState_ {
 
     enum TlsStateClient client_state;
     enum TlsStateServer server_state;
+    /* a ServerHello decoded from the server stream, or server app data: the
+     * evidence client app data needs to end the handshake. Not the phase,
+     * which a header, a failed hello or EOF can advance */
+    bool server_evidence;
 
     SSLStateConnp client_connp;
     SSLStateConnp server_connp;

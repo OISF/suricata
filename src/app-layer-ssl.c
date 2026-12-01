@@ -1724,6 +1724,9 @@ static int SSLv3ParseHandshakeType(SSLState *ssl_state, const uint8_t *input,
             rc = TLSDecodeHandshakeHello(ssl_state, input, input_len);
             if (rc < 0)
                 return rc;
+            if (ssl_state->curr_connp == &ssl_state->server_connp &&
+                    !ssl_state->curr_connp->phase_suppressed)
+                ssl_state->server_evidence = true;
             break;
 
         case SSLV3_HS_SERVER_KEY_EXCHANGE:
@@ -2526,9 +2529,16 @@ static struct SSLDecoderResult SSLv2Decode(uint8_t direction, SSLState *ssl_stat
             break;
 
         case SSLV2_MT_SERVER_HELLO:
+            /* parsed from either stream; only the server's own may raise the
+             * server state and the SERVER_HS flag the encrypted path reads */
+            if (direction == 0) {
+                SCLogDebug("SSLv2 server_hello in the toserver direction");
+                break;
+            }
             ssl_state->current_flags = SSL_AL_FLAG_STATE_SERVER_HELLO;
             ssl_state->current_flags |= SSL_AL_FLAG_SSL_SERVER_HS;
             ssl_state->curr_connp->hello_decoded = true;
+            ssl_state->server_evidence = true;
             UpdateServerState(ssl_state, TLS_STATE_SERVER_HELLO);
 
             break;
@@ -2724,13 +2734,14 @@ static struct SSLDecoderResult SSLv3Decode(uint8_t direction, SSLState *ssl_stat
             break;
         }
         case SSLV3_APPLICATION_PROTOCOL:
-            /* In TLSv1.3 early data (0-RTT) could be sent before the
-               handshake is complete (rfc8446, section 2.3). We should
-               therefore not mark the handshake as done before we have
-               seen the ServerHello record. */
-            if ((ssl_state->flags & SSL_AL_FLAG_EARLY_DATA) &&
-                    ((ssl_state->flags & SSL_AL_FLAG_STATE_SERVER_HELLO) == 0))
+            /* client app data ends the handshake only behind server evidence,
+             * which the client cannot supply. TLS 1.3 early data precedes the
+             * ServerHello, so it stays inspected as before. */
+            if (direction == 0 && !ssl_state->server_evidence) {
+                SCLogDebug("client application data with no server evidence: not ending the "
+                           "handshake");
                 break;
+            }
 
             /* if we see (encrypted) application data, then this means the
                handshake must be done */
@@ -2738,6 +2749,7 @@ static struct SSLDecoderResult SSLv3Decode(uint8_t direction, SSLState *ssl_stat
                 UpdateClientState(ssl_state, TLS_STATE_CLIENT_DATA);
             } else {
                 UpdateServerState(ssl_state, TLS_STATE_SERVER_DATA);
+                ssl_state->server_evidence = true;
             }
 
             if (ssl_config.encrypt_mode != SSL_CNF_ENC_HANDLE_FULL) {
