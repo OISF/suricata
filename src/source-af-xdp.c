@@ -125,7 +125,8 @@ TmEcode NoAFXDPSupportExit(ThreadVars *tv, const void *initdata, void **data)
 enum state { AFXDP_STATE_DOWN, AFXDP_STATE_UP };
 
 struct XskInitProtect {
-    SCMutex queue_protect;
+    /* serialises xsk_socket__create() across threads */
+    SCMutex socket_protect;
 } xsk_protect;
 
 struct UmemInfo {
@@ -136,11 +137,13 @@ struct UmemInfo {
     struct xsk_umem_config cfg;
     int mmap_alignment_flag;
     uint64_t mem_bytes;
+    /* size of the mapping, >= mem_bytes: a MAP_HUGETLB mapping is rounded up
+     * to the hugepage size by the kernel and has to be unmapped as such */
+    uint64_t mmap_bytes;
 };
 
 struct QueueAssignment {
     uint32_t queue_num;
-    bool assigned;
 };
 
 /* UMEM frame index free list; guarded by ptv->lock */
@@ -276,6 +279,8 @@ static void ReceiveAFXDPThreadExitStats(ThreadVars *, void *);
 static TmEcode ReceiveAFXDPThreadDeinit(ThreadVars *, void *);
 static TmEcode ReceiveAFXDPLoop(ThreadVars *tv, void *data, void *slot);
 
+static void AFXDPDetectHugepageSize(void);
+
 static TmEcode DecodeAFXDPThreadInit(ThreadVars *, const void *, void **);
 static TmEcode DecodeAFXDPThreadDeinit(ThreadVars *tv, void *data);
 static TmEcode DecodeAFXDP(ThreadVars *, Packet *, void *);
@@ -357,18 +362,15 @@ static inline void AFXDPDumpCounters(AFXDPThreadVars *ptv)
 /**
  * \brief Init function for socket creation.
  *
- * Mutex used to synchronise initialisation - each socket opens a
- * different queue. The specific order in which each queue is
- * opened is not important, but it is vital the queue_num's
- * are different.
- *
- * \param tv pointer to ThreadVars
+ * Initialise the mutex that serialises xsk_socket__create() and the
+ * cross-port peer registry.
  */
 TmEcode AFXDPQueueProtectionInit(void)
 {
     SCEnter();
 
-    SCMutexInit(&xsk_protect.queue_protect, NULL);
+    AFXDPDetectHugepageSize();
+    SCMutexInit(&xsk_protect.socket_protect, NULL);
     SCMutexInit(&afxdp_peer_reg.protect, NULL);
     afxdp_peer_reg.reg_count = 0;
     afxdp_peer_reg.capacity = 0;
@@ -399,20 +401,53 @@ bool AFXDPCrossPortPeersPending(void)
 
 static void AFXDPAllThreadsRunning(AFXDPThreadVars *ptv)
 {
-    SCMutexLock(&xsk_protect.queue_protect);
+    SCMutexLock(&xsk_protect.socket_protect);
     if ((ptv->threads - 1) == (int)ptv->xsk.queue.queue_num) {
         SCLogDebug("All AF_XDP capture threads are running.");
     }
-    SCMutexUnlock(&xsk_protect.queue_protect);
+    SCMutexUnlock(&xsk_protect.socket_protect);
+}
+
+/* Default hugepage size, set before the threads start. A MAP_HUGETLB mapping
+ * is rounded up to it by the kernel, so munmap() needs the rounded size. */
+static uint64_t afxdp_hugepage_size;
+
+static void AFXDPDetectHugepageSize(void)
+{
+    afxdp_hugepage_size = 2 * 1024 * 1024;
+
+    FILE *fp = fopen("/proc/meminfo", "r");
+    if (fp == NULL) {
+        return;
+    }
+    char line[128];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        uint64_t kb = 0;
+        if (sscanf(line, "Hugepagesize: %" SCNu64 " kB", &kb) == 1 && kb > 0) {
+            afxdp_hugepage_size = kb * 1024;
+            break;
+        }
+    }
+    fclose(fp);
 }
 
 static TmEcode AcquireBuffer(AFXDPThreadVars *ptv)
 {
     int mmap_flags = MAP_PRIVATE | MAP_ANONYMOUS | ptv->umem.mmap_alignment_flag;
-    ptv->umem.buf = mmap(NULL, ptv->umem.mem_bytes, PROT_READ | PROT_WRITE, mmap_flags, -1, 0);
 
+    ptv->umem.mmap_bytes = ptv->umem.mem_bytes;
+    if (ptv->umem.mmap_alignment_flag == MAP_HUGETLB) {
+        const uint64_t hpage = afxdp_hugepage_size > 0 ? afxdp_hugepage_size : 2 * 1024 * 1024;
+        ptv->umem.mmap_bytes = (ptv->umem.mem_bytes + hpage - 1) / hpage * hpage;
+    }
+
+    ptv->umem.buf = mmap(NULL, ptv->umem.mmap_bytes, PROT_READ | PROT_WRITE, mmap_flags, -1, 0);
     if (ptv->umem.buf == MAP_FAILED) {
-        SCLogError("mmap: failed to acquire memory");
+        SCLogError("mmap: failed to acquire %" PRIu64 " bytes%s: %s", ptv->umem.mmap_bytes,
+                ptv->umem.mmap_alignment_flag == MAP_HUGETLB
+                        ? " of hugepage memory (see HugePages_Free in /proc/meminfo)"
+                        : "",
+                strerror(errno));
         SCReturnInt(TM_ECODE_FAILED);
     }
 
@@ -550,13 +585,13 @@ static TmEcode OpenXSKSocket(AFXDPThreadVars *ptv)
 {
     int ret;
 
-    SCMutexLock(&xsk_protect.queue_protect);
+    SCMutexLock(&xsk_protect.socket_protect);
 
     if ((ret = xsk_socket__create(&ptv->xsk.xsk, ptv->livedev->dev, ptv->xsk.queue.queue_num,
                  ptv->umem.umem, &ptv->xsk.rx,
                  ptv->copy_mode == AFXDP_COPY_MODE_IPS ? &ptv->xsk.tx : NULL, &ptv->xsk.cfg))) {
         SCLogError("Failed to create socket: %s", strerror(-ret));
-        SCMutexUnlock(&xsk_protect.queue_protect);
+        SCMutexUnlock(&xsk_protect.socket_protect);
         SCReturnInt(TM_ECODE_FAILED);
     }
     SCLogDebug("bind to %s on queue %u", ptv->iface, ptv->xsk.queue.queue_num);
@@ -565,7 +600,7 @@ static TmEcode OpenXSKSocket(AFXDPThreadVars *ptv)
     ptv->xsk.fd.fd = xsk_socket__fd(ptv->xsk.xsk);
     ptv->xsk.fd.events = POLLIN;
 
-    SCMutexUnlock(&xsk_protect.queue_protect);
+    SCMutexUnlock(&xsk_protect.socket_protect);
     SCReturnInt(TM_ECODE_OK);
 }
 
@@ -1128,7 +1163,6 @@ static TmEcode ReceiveAFXDPThreadInit(ThreadVars *tv, const void *initdata, void
 
     /* threads of an interface init in parallel, claim a queue index atomically */
     ptv->xsk.queue.queue_num = SC_ATOMIC_ADD(afxdpconfig->queue_idx, 1);
-    ptv->xsk.queue.assigned = true;
 
     /* UMEM geometry for this thread, from the (now configurable) UMEM size */
     ptv->frame_size = afxdpconfig->frame_size;
@@ -1564,7 +1598,10 @@ static TmEcode ReceiveAFXDPThreadDeinit(ThreadVars *tv, void *data)
         xsk_umem__delete(ptv->umem.umem);
         ptv->umem.umem = NULL;
     }
-    munmap(ptv->umem.buf, ptv->umem.mem_bytes);
+    if (munmap(ptv->umem.buf, ptv->umem.mmap_bytes) != 0) {
+        SCLogWarning(
+                "munmap of %" PRIu64 " bytes failed: %s", ptv->umem.mmap_bytes, strerror(errno));
+    }
     SCMutexDestroy(&ptv->lock);
     if (ptv->copy_mode == AFXDP_COPY_MODE_IPS) {
         SCFree(ptv->rx_free.idx);
