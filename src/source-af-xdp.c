@@ -203,6 +203,13 @@ typedef struct AFXDPThreadVars_ {
     /* Stats parameters */
     uint64_t pkts;
     uint64_t bytes;
+    /* last kernel counter values, for the delta to add: they restart at 0
+     * when the socket is reopened */
+    uint64_t kernel_drops;
+    uint64_t kernel_rx_dropped;
+    uint64_t kernel_rx_invalid_descs;
+    uint64_t kernel_rx_ring_full;
+    uint64_t kernel_fill_ring_empty;
     StatsCounterId capture_afxdp_packets;
     StatsCounterId capture_kernel_drops;
     StatsCounterId capture_afxdp_poll;
@@ -317,33 +324,50 @@ void TmModuleDecodeAFXDPRegister(void)
     tmm_modules[TMM_DECODEAFXDP].flags = TM_FLAG_DECODE_TM;
 }
 
+/**
+ * \brief add the delta of a kernel counter to a stats counter.
+ * The kernel counters restart at 0 when the socket is reopened, so a value
+ * below the previous one is a restart, not a negative delta.
+ */
+static inline uint64_t AFXDPKernelCounterDelta(
+        AFXDPThreadVars *ptv, StatsCounterId id, uint64_t *prev, uint64_t value)
+{
+    if (value < *prev) {
+        *prev = 0;
+    }
+    const uint64_t delta = value - *prev;
+    StatsCounterAddI64(&ptv->tv->stats, id, delta);
+    *prev = value;
+    return delta;
+}
+
 static inline void AFXDPDumpCounters(AFXDPThreadVars *ptv)
 {
-    struct xdp_statistics stats;
+    /* kernels before 5.9 report only the first three counters and shorten len,
+     * so start from zero: what the kernel did not report stays 0 */
+    struct xdp_statistics stats = { 0 };
     socklen_t len = sizeof(struct xdp_statistics);
     int fd = xsk_socket__fd(ptv->xsk.xsk);
 
     if (getsockopt(fd, SOL_XDP, XDP_STATISTICS, &stats, &len) >= 0) {
-        uint64_t rx_dropped = stats.rx_dropped + stats.rx_invalid_descs + stats.rx_ring_full;
+        const uint64_t rx_dropped = stats.rx_dropped + stats.rx_invalid_descs + stats.rx_ring_full;
 
-        StatsCounterAddI64(&ptv->tv->stats, ptv->capture_kernel_drops,
-                rx_dropped - StatsCounterGetLocalValue(&ptv->tv->stats, ptv->capture_kernel_drops));
+        const uint64_t kernel_drop_delta = AFXDPKernelCounterDelta(
+                ptv, ptv->capture_kernel_drops, &ptv->kernel_drops, rx_dropped);
         StatsCounterAddI64(&ptv->tv->stats, ptv->capture_afxdp_packets, ptv->pkts);
 
-        StatsCounterAddI64(&ptv->tv->stats, ptv->capture_afxdp_rx_dropped,
-                stats.rx_dropped -
-                        StatsCounterGetLocalValue(&ptv->tv->stats, ptv->capture_afxdp_rx_dropped));
-        StatsCounterAddI64(&ptv->tv->stats, ptv->capture_afxdp_rx_invalid_descs,
-                stats.rx_invalid_descs - StatsCounterGetLocalValue(&ptv->tv->stats,
-                                                 ptv->capture_afxdp_rx_invalid_descs));
-        StatsCounterAddI64(&ptv->tv->stats, ptv->capture_afxdp_rx_ring_full,
-                stats.rx_ring_full - StatsCounterGetLocalValue(
-                                             &ptv->tv->stats, ptv->capture_afxdp_rx_ring_full));
-        StatsCounterAddI64(&ptv->tv->stats, ptv->capture_afxdp_fill_ring_empty,
-                stats.rx_fill_ring_empty_descs - StatsCounterGetLocalValue(&ptv->tv->stats,
-                                                         ptv->capture_afxdp_fill_ring_empty));
+        AFXDPKernelCounterDelta(
+                ptv, ptv->capture_afxdp_rx_dropped, &ptv->kernel_rx_dropped, stats.rx_dropped);
+        AFXDPKernelCounterDelta(ptv, ptv->capture_afxdp_rx_invalid_descs,
+                &ptv->kernel_rx_invalid_descs, stats.rx_invalid_descs);
+        AFXDPKernelCounterDelta(ptv, ptv->capture_afxdp_rx_ring_full, &ptv->kernel_rx_ring_full,
+                stats.rx_ring_full);
+        AFXDPKernelCounterDelta(ptv, ptv->capture_afxdp_fill_ring_empty,
+                &ptv->kernel_fill_ring_empty, stats.rx_fill_ring_empty_descs);
 
-        (void)SC_ATOMIC_SET(ptv->livedev->drop, rx_dropped);
+        /* every thread adds its own delta: a set would leave only one queue's
+         * count in the device total */
+        (void)SC_ATOMIC_ADD(ptv->livedev->drop, kernel_drop_delta);
         (void)SC_ATOMIC_ADD(ptv->livedev->pkts, ptv->pkts);
 
         SCLogDebug("(%s) Kernel: Packets %" PRIu64 ", bytes %" PRIu64 ", dropped %" PRIu64
@@ -688,6 +712,12 @@ static TmEcode AFXDPTryReopen(AFXDPThreadVars *ptv)
      * that is being torn down or use a half-rebuilt pool. */
     SCMutexLock(&ptv->lock);
     AFXDPCloseSocket(ptv);
+    /* the kernel counters restart with the new socket */
+    ptv->kernel_drops = 0;
+    ptv->kernel_rx_dropped = 0;
+    ptv->kernel_rx_invalid_descs = 0;
+    ptv->kernel_rx_ring_full = 0;
+    ptv->kernel_fill_ring_empty = 0;
     if (ptv->copy_mode == AFXDP_COPY_MODE_IPS) {
         /* The umem is recreated: every frame is free again and the old
          * tx ring's pending descriptors are gone. */
