@@ -104,6 +104,9 @@ void ThresholdDestroy(void)
 
 typedef struct ThresholdEntry_ {
     uint32_t key[5];
+    /* rate_filter new_action duration in secs, 0 if unused. Kept in the
+     * padding after key[] so the entry size does not change. */
+    uint32_t timeout;
 
     SCTime_t tv_timeout;    /**< Timeout for new_action (for rate_filter)
                                  its not "seconds", that define the time interval */
@@ -206,10 +209,16 @@ static bool ThresholdEntryExpire(void *data, const SCTime_t ts)
 {
     const ThresholdEntry *e = data;
     const SCTime_t entry = SCTIME_ADD_SECS(e->tv1, e->seconds);
-    if (SCTIME_CMP_GT(ts, entry)) {
-        return true;
+    if (SCTIME_CMP_LTE(ts, entry)) {
+        return false;
     }
-    return false;
+    /* rate_filter arms its new_action for "timeout", which may outlive the
+     * counting window. Compared in whole seconds, as the in-band check in
+     * ThresholdCheckUpdate() does, or the two disagree on sub-second stamps. */
+    if (e->timeout > 0 && SCTIME_CMP_NEQ(e->tv_timeout, SCTIME_INITIALIZER)) {
+        return (SCTIME_SECS(ts) - SCTIME_SECS(e->tv_timeout)) > e->timeout;
+    }
+    return true;
 }
 
 static int ThresholdsInit(struct Thresholds *t)
@@ -819,6 +828,7 @@ static int ThresholdSetup(const DetectThresholdData *td, ThresholdEntry *te,
     te->key[TENANT] = tenant_id;
 
     te->seconds = td->seconds;
+    te->timeout = (td->type == TYPE_RATE) ? td->timeout : 0;
     te->current_count = 1;
 
     switch (td->type) {
