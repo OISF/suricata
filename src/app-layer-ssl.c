@@ -2054,10 +2054,16 @@ static int SSLv3ParseAlertProtocol(
         uint8_t level = input[0];
         // uint8_t desc = input[1];
 
-        /* if level Fatal, we consider the tx finished */
+        /* if level Fatal, we consider the tx finished: only the track that
+         * carried the alert. The peer track is not ours to advance, and a
+         * client must not be able to close the server side from its own
+         * stream (direction 1 is toclient, 0 is toserver) */
         if (level == 2) {
-            UpdateClientState(ssl_state, TLS_STATE_CLIENT_FINISHED);
-            UpdateServerState(ssl_state, TLS_STATE_SERVER_FINISHED);
+            if (direction) {
+                UpdateServerState(ssl_state, TLS_STATE_SERVER_FINISHED);
+            } else {
+                UpdateClientState(ssl_state, TLS_STATE_CLIENT_FINISHED);
+            }
         }
     }
     return 0;
