@@ -114,6 +114,7 @@ static void DPDKDerefConfig(void *conf);
 #define DPDK_CONFIG_DEFAULT_MEMPOOL_CACHE_SIZE          "auto"
 #define DPDK_CONFIG_DEFAULT_RX_DESCRIPTORS              "auto"
 #define DPDK_CONFIG_DEFAULT_TX_DESCRIPTORS              "auto"
+#define DPDK_CONFIG_DEFAULT_IDS_TX_DESCRIPTORS          64
 #define DPDK_CONFIG_DEFAULT_RSS_HASH_FUNCTIONS          RTE_ETH_RSS_IP
 #define DPDK_CONFIG_DEFAULT_MTU                         1500
 #define DPDK_CONFIG_DEFAULT_PROMISCUOUS_MODE            1
@@ -721,7 +722,8 @@ static int ConfigSetTxDescriptors(
         if (iface_sends_pkts) {
             iconf->nb_tx_desc = (uint16_t)GreatestPowOf2UpTo(max_desc);
         } else {
-            iconf->nb_tx_desc = 0;
+            // TX queues stay unused, but some drivers do not configure or start without them
+            iconf->nb_tx_desc = DPDK_CONFIG_DEFAULT_IDS_TX_DESCRIPTORS;
         }
         SCReturnInt(0);
     }
@@ -980,7 +982,7 @@ static int ConfigLoad(DPDKIfaceConfig *iconf, const char *iface)
     if (retval < 0)
         SCReturnInt(retval);
 
-    // currently only mapping "1 thread == 1 RX (and 1 TX queue in IPS mode)" is supported
+    // currently only mapping "1 thread == 1 RX (and 1 TX) queue" is supported
     retval = ConfigSetRxQueues(iconf, iconf->threads, dev_info.max_rx_queues);
     if (retval < 0) {
         SCLogError("%s: too many threads configured - reduce thread count to: %" PRIu16,
@@ -988,7 +990,7 @@ static int ConfigLoad(DPDKIfaceConfig *iconf, const char *iface)
         SCReturnInt(retval);
     }
 
-    // currently only mapping "1 thread == 1 RX (and 1 TX queue in IPS mode)" is supported
+    // a TX queue per thread, unless TX descriptors are 0 (possible in IDS mode only)
     uint16_t tx_queues = iconf->nb_tx_desc > 0 ? iconf->threads : 0;
     retval = ConfigSetTxQueues(iconf, tx_queues, dev_info.max_tx_queues, iface_sends_pkts);
     if (retval < 0) {
