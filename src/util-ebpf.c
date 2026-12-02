@@ -1,4 +1,4 @@
-/* Copyright (C) 2018-2021 Open Information Security Foundation
+/* Copyright (C) 2018-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -166,6 +166,33 @@ int EBPFGetMapFDByName(const char *iface, const char *name)
     }
 
     return -1;
+}
+
+/**
+ * \brief Convert a libbpf_num_possible_cpus() result to a buffer size
+ *
+ * When the count can't be read, use 1: a map that is not per-CPU still
+ * fits, and EBPFCheckFlowTable() refuses a per-CPU map.
+ */
+static uint16_t EBPFPossibleCPUsToCount(int possible_cpus)
+{
+    if (possible_cpus <= 0) {
+        return 1;
+    }
+    if (possible_cpus > UINT16_MAX) {
+        return UINT16_MAX;
+    }
+    return (uint16_t)possible_cpus;
+}
+
+/**
+ * \brief Get the number of values a per-CPU map lookup returns
+ *
+ * \retval number of possible CPUs, or 1 if it can't be read
+ */
+uint16_t EBPFGetPossibleCPUs(void)
+{
+    return EBPFPossibleCPUsToCount(libbpf_num_possible_cpus());
 }
 
 static int EBPFLoadPinnedMapsFile(LiveDevice *livedev, const char *file)
@@ -1082,5 +1109,26 @@ int EBPFUpdateFlow(Flow *f, Packet *p, void *data)
 }
 
 #endif /* HAVE_PACKET_XDP */
+
+#ifdef UNITTESTS
+#include "util-unittest.h"
+
+/** \test unreadable and out of range possible CPU counts */
+static int EBPFPossibleCPUsToCountTest01(void)
+{
+    FAIL_IF(EBPFPossibleCPUsToCount(-ENOENT) != 1);
+    FAIL_IF(EBPFPossibleCPUsToCount(0) != 1);
+    FAIL_IF(EBPFPossibleCPUsToCount(1) != 1);
+    FAIL_IF(EBPFPossibleCPUsToCount(16) != 16);
+    FAIL_IF(EBPFPossibleCPUsToCount(UINT16_MAX) != UINT16_MAX);
+    FAIL_IF(EBPFPossibleCPUsToCount(UINT16_MAX + 1) != UINT16_MAX);
+    PASS;
+}
+
+void EBPFRegisterTests(void)
+{
+    UtRegisterTest("EBPFPossibleCPUsToCountTest01", EBPFPossibleCPUsToCountTest01);
+}
+#endif /* UNITTESTS */
 
 #endif
