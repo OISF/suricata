@@ -302,6 +302,8 @@ from one card to the second card without going by the kernel network stack.
 
 If you are using hardware XDP offload you may have to set ``use-percpu-hash`` to false and
 build and install the XDP filter file after setting ``USE_PERCPU_HASH`` to 0.
+Suricata exits at startup if ``use-percpu-hash`` is false but the XDP filter file was built
+with ``USE_PERCPU_HASH`` set to 1.
 
 In the XDP filter file, you can set ``ENCRYPTED_TLS_BYPASS`` to 1 if you want to bypass
 the encrypted TLS 1.2 packets in the eBPF code. Be aware that this will mean that Suricata will
