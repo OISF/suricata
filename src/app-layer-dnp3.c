@@ -2740,6 +2740,131 @@ static int DNP3ParserDecodeG70V2TruncatedTest(void)
 }
 
 /**
+ * \test Decode a G70V1 file object carrying a single data block.
+ */
+static int DNP3ParserDecodeG70V1Test(void)
+{
+    // clang-format off
+    const uint8_t input[] = {
+        0x04, 0x00,             /* filename size */
+        0x00, 0x03,             /* file type, attribute */
+        0x00, 0x00,             /* start record */
+        0x00, 0x00,             /* end record */
+        0x2a, 0x00, 0x00, 0x00, /* file size */
+        0x98, 0xbe, 0x4f, 0x2d, 0x85, 0x01, /* creation time */
+        0x01, 0x00,             /* permissions */
+        0x00, 0x00, 0x00, 0x00, /* file id */
+        0x00, 0x00, 0x00, 0x00, /* owner id */
+        0x00, 0x00, 0x00, 0x00, /* group id */
+        0x03, 0x00,             /* file function code, status */
+        'f', 'i', 'l', 'e',
+        0x05, 0x00,             /* block size */
+        'h', 'e', 'l', 'l', 'o',
+    };
+    // clang-format on
+    const uint8_t *buf = input;
+    uint16_t len = sizeof(input);
+    DNP3PointList *points = DNP3PointListAlloc();
+    FAIL_IF_NULL(points);
+
+    int event = DNP3DecodeObject(70, 1, &buf, &len, 0, 0, 1, points);
+    FAIL_IF(event != 0);
+    FAIL_IF(len != 0);
+    DNP3Point *point = TAILQ_FIRST(points);
+    FAIL_IF_NULL(point);
+    DNP3ObjectG70V1 *data = point->data;
+    FAIL_IF_NULL(data);
+    FAIL_IF(strcmp(data->filename, "file") != 0);
+    FAIL_IF(data->filename_size != 4);
+    FAIL_IF(data->file_size != 42);
+    FAIL_IF(data->file_function_code != 3);
+    FAIL_IF(data->data_size != 5);
+    FAIL_IF_NULL(data->data);
+    FAIL_IF(strcmp(data->data, "hello") != 0);
+
+    DNP3FreeObjectPointList(70, 1, points);
+    PASS;
+}
+
+/**
+ * \test Decode a G70V1 file object without file data, as sent in a
+ * response that only reports the file status.
+ */
+static int DNP3ParserDecodeG70V1NoDataTest(void)
+{
+    // clang-format off
+    const uint8_t input[] = {
+        0x04, 0x00,             /* filename size */
+        0x00, 0x00,             /* file type, attribute */
+        0xff, 0xff,             /* start record */
+        0xff, 0xff,             /* end record */
+        0x08, 0x07, 0x00, 0x00, /* file size */
+        0x98, 0xbe, 0x4f, 0x2d, 0x85, 0x01, /* creation time */
+        0x00, 0x00,             /* permissions */
+        0x00, 0x00, 0x00, 0x00, /* file id */
+        0x00, 0x00, 0x00, 0x00, /* owner id */
+        0x00, 0x00, 0x00, 0x00, /* group id */
+        0xff, 0x00,             /* file function code, status */
+        'f', 'i', 'l', 'e',
+    };
+    // clang-format on
+    const uint8_t *buf = input;
+    uint16_t len = sizeof(input);
+    DNP3PointList *points = DNP3PointListAlloc();
+    FAIL_IF_NULL(points);
+
+    int event = DNP3DecodeObject(70, 1, &buf, &len, 0, 0, 1, points);
+    FAIL_IF(event != 0);
+    FAIL_IF(len != 0);
+    DNP3Point *point = TAILQ_FIRST(points);
+    FAIL_IF_NULL(point);
+    DNP3ObjectG70V1 *data = point->data;
+    FAIL_IF_NULL(data);
+    FAIL_IF(strcmp(data->filename, "file") != 0);
+    FAIL_IF(data->file_size != 1800);
+    FAIL_IF(data->data_size != 0);
+
+    DNP3FreeObjectPointList(70, 1, points);
+    PASS;
+}
+
+/**
+ * \test Reject a G70V1 file object whose data block is truncated.
+ */
+static int DNP3ParserDecodeG70V1TruncatedBlockTest(void)
+{
+    // clang-format off
+    const uint8_t input[] = {
+        0x04, 0x00,             /* filename size */
+        0x00, 0x03,             /* file type, attribute */
+        0x00, 0x00,             /* start record */
+        0x00, 0x00,             /* end record */
+        0x2a, 0x00, 0x00, 0x00, /* file size */
+        0x98, 0xbe, 0x4f, 0x2d, 0x85, 0x01, /* creation time */
+        0x01, 0x00,             /* permissions */
+        0x00, 0x00, 0x00, 0x00, /* file id */
+        0x00, 0x00, 0x00, 0x00, /* owner id */
+        0x00, 0x00, 0x00, 0x00, /* group id */
+        0x03, 0x00,             /* file function code, status */
+        'f', 'i', 'l', 'e',
+        0x05, 0x00,             /* block size */
+        'h', 'e', 'l', 'l',
+    };
+    // clang-format on
+    const uint8_t *buf = input;
+    uint16_t len = sizeof(input);
+    DNP3PointList *points = DNP3PointListAlloc();
+    FAIL_IF_NULL(points);
+
+    int event = DNP3DecodeObject(70, 1, &buf, &len, 0, 0, 1, points);
+    FAIL_IF(event != DNP3_DECODER_EVENT_MALFORMED);
+    FAIL_IF_NOT(TAILQ_EMPTY(points));
+
+    DNP3FreeObjectPointList(70, 1, points);
+    PASS;
+}
+
+/**
  * \test Test the decode of a DNP3 fragment with a single 70:3 object.
  */
 static int DNP3ParserDecodeG70V3Test(void)
@@ -2888,6 +3013,10 @@ void DNP3ParserRegisterTests(void)
     UtRegisterTest("DNP3ParserTestFlooded", DNP3ParserTestFlooded);
     UtRegisterTest("DNP3ParserTestParsePDU01", DNP3ParserTestParsePDU01);
     UtRegisterTest("DNP3ParserObjectStructSizeTest", DNP3ParserObjectStructSizeTest);
+    UtRegisterTest("DNP3ParserDecodeG70V1Test", DNP3ParserDecodeG70V1Test);
+    UtRegisterTest("DNP3ParserDecodeG70V1NoDataTest", DNP3ParserDecodeG70V1NoDataTest);
+    UtRegisterTest(
+            "DNP3ParserDecodeG70V1TruncatedBlockTest", DNP3ParserDecodeG70V1TruncatedBlockTest);
     UtRegisterTest("DNP3ParserDecodeG70V2Test", DNP3ParserDecodeG70V2Test);
     UtRegisterTest("DNP3ParserDecodeG70V2TruncatedTest", DNP3ParserDecodeG70V2TruncatedTest);
     UtRegisterTest("DNP3ParserDecodeG70V3Test", DNP3ParserDecodeG70V3Test);
