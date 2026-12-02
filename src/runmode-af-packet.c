@@ -1,4 +1,4 @@
-/* Copyright (C) 2011-2025 Open Information Security Foundation
+/* Copyright (C) 2011-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -216,7 +216,7 @@ static void *ParseAFPConfig(const char *iface)
     aconf->block_size = getpagesize() << AFP_BLOCK_SIZE_DEFAULT_ORDER;
     aconf->v2_block_size = 0;
 #ifdef HAVE_PACKET_EBPF
-    aconf->ebpf_t_config.cpus_count = UtilCpuGetNumProcessorsConfigured();
+    aconf->ebpf_t_config.cpus_count = EBPFGetPossibleCPUs();
 #endif
 
     /* Find initial node */
