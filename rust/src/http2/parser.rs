@@ -361,6 +361,16 @@ pub struct HTTP2FrameHeaderBlock {
     pub sizeupdate: u64,
 }
 
+impl HTTP2FrameHeaderBlock {
+    pub fn name(&self) -> &[u8] {
+        &self.name
+    }
+
+    pub fn value(&self) -> &[u8] {
+        &self.value
+    }
+}
+
 fn http2_parse_headers_block_indexed<'a>(
     input: &'a [u8], dyn_headers: &HTTP2DynTable,
 ) -> IResult<&'a [u8], HTTP2FrameHeaderBlock> {
@@ -442,7 +452,7 @@ fn http2_parse_headers_block_literal_incindex<'a>(
                 sizeupdate: 0,
             };
             if head.error == HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess {
-                dyn_headers.current_size += 32 + headcopy.name.len() + headcopy.value.len();
+                dyn_headers.current_size += 32 + headcopy.name().len() + headcopy.value().len();
                 //in case of overflow, best effort is to keep first headers
                 if dyn_headers.overflow > 0 {
                     if dyn_headers.overflow == 1 {
@@ -462,8 +472,8 @@ fn http2_parse_headers_block_literal_incindex<'a>(
                     && toremove < dyn_headers.table.len()
                 {
                     dyn_headers.current_size -= 32
-                        + dyn_headers.table[toremove].name.len()
-                        + dyn_headers.table[toremove].value.len();
+                        + dyn_headers.table[toremove].name().len()
+                        + dyn_headers.table[toremove].value().len();
                     toremove += 1;
                 }
                 dyn_headers.table.drain(0..toremove);
@@ -564,8 +574,8 @@ fn http2_parse_headers_block_dynamic_size<'a>(
             // we check dyn_headers.table as we may be in best effort
             // because the previous maxsize was too big for us to retain all the headers
             dyn_headers.current_size -= 32
-                + dyn_headers.table[toremove].name.len()
-                + dyn_headers.table[toremove].value.len();
+                + dyn_headers.table[toremove].name().len()
+                + dyn_headers.table[toremove].value().len();
             toremove += 1;
         }
         dyn_headers.table.drain(0..toremove);
@@ -858,8 +868,8 @@ mod tests {
         match r0 {
             Ok((remainder, hd)) => {
                 // Check the first message.
-                assert_eq!(hd.name, ":method".as_bytes().to_vec().into());
-                assert_eq!(hd.value, "GET".as_bytes().to_vec().into());
+                assert_eq!(hd.name(), b":method");
+                assert_eq!(hd.value(), b"GET");
                 // And we should have no bytes left.
                 assert_eq!(remainder.len(), 0);
             }
@@ -875,8 +885,8 @@ mod tests {
         match r1 {
             Ok((remainder, hd)) => {
                 // Check the first message.
-                assert_eq!(hd.name, "accept".as_bytes().to_vec().into());
-                assert_eq!(hd.value, "*/*".as_bytes().to_vec().into());
+                assert_eq!(hd.name(), b"accept");
+                assert_eq!(hd.value(), b"*/*");
                 // And we should have no bytes left.
                 assert_eq!(remainder.len(), 0);
                 assert_eq!(dynh.table.len(), 1);
@@ -895,8 +905,8 @@ mod tests {
         match result {
             Ok((remainder, hd)) => {
                 // Check the first message.
-                assert_eq!(hd.name, ":authority".as_bytes().to_vec().into());
-                assert_eq!(hd.value, "localhost:3000".as_bytes().to_vec().into());
+                assert_eq!(hd.name(), b":authority");
+                assert_eq!(hd.value(), b"localhost:3000");
                 // And we should have no bytes left.
                 assert_eq!(remainder.len(), 0);
                 assert_eq!(dynh.table.len(), 2);
@@ -913,8 +923,8 @@ mod tests {
         match r3 {
             Ok((remainder, hd)) => {
                 // same as before
-                assert_eq!(hd.name, ":authority".as_bytes().to_vec().into());
-                assert_eq!(hd.value, "localhost:3000".as_bytes().to_vec().into());
+                assert_eq!(hd.name(), b":authority");
+                assert_eq!(hd.value(), b"localhost:3000");
                 // And we should have no bytes left.
                 assert_eq!(remainder.len(), 0);
                 assert_eq!(dynh.table.len(), 2);
@@ -949,8 +959,8 @@ mod tests {
         match r2 {
             Ok((remainder, hd)) => {
                 // Check the first message.
-                assert_eq!(hd.name, ":path".as_bytes().to_vec().into());
-                assert_eq!(hd.value, "/doc/manual/html/index.html".as_bytes().to_vec().into());
+                assert_eq!(hd.name(), b":path");
+                assert_eq!(hd.value(), b"/doc/manual/html/index.html");
                 // And we should have no bytes left.
                 assert_eq!(remainder.len(), 0);
                 assert_eq!(dynh.table.len(), 2);

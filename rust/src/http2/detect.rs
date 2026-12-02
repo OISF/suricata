@@ -368,7 +368,7 @@ pub unsafe extern "C" fn SCHttp2TxGetHeaderName(
             for frame in &tx.frames_ts {
                 if let Some(blocks) = http2_header_blocks(frame) {
                     if nb < pos + blocks.len() as u32 {
-                        let value = &blocks[(nb - pos) as usize].name;
+                        let value = blocks[(nb - pos) as usize].name();
                         *buffer = value.as_ptr(); //unsafe
                         *buffer_len = value.len() as u32;
                         return true;
@@ -382,7 +382,7 @@ pub unsafe extern "C" fn SCHttp2TxGetHeaderName(
             for frame in &tx.frames_tc {
                 if let Some(blocks) = http2_header_blocks(frame) {
                     if nb < pos + blocks.len() as u32 {
-                        let value = &blocks[(nb - pos) as usize].name;
+                        let value = blocks[(nb - pos) as usize].name();
                         *buffer = value.as_ptr(); //unsafe
                         *buffer_len = value.len() as u32;
                         return true;
@@ -407,8 +407,8 @@ fn http2_frames_get_header_firstvalue<'a>(
     for frame in frames {
         if let Some(blocks) = http2_header_blocks(frame) {
             for block in blocks.iter() {
-                if block.name.as_ref() == name.as_bytes() {
-                    return Ok(&block.value);
+                if block.name() == name.as_bytes() {
+                    return Ok(block.value());
                 }
             }
         }
@@ -429,9 +429,9 @@ pub fn http2_frames_get_header_first_value(
     for frame in frames {
         if let Some(blocks) = http2_header_blocks(frame) {
             for block in blocks.iter() {
-                if block.name.as_ref() == name.as_bytes() {
+                if block.name() == name.as_bytes() {
                     let mut vec = Vec::new();
-                    vec.extend_from_slice(&block.value);
+                    vec.extend_from_slice(block.value());
                     return Ok(vec);
                 }
             }
@@ -462,23 +462,23 @@ fn http2_frames_get_header_value<'a>(
     for frame in frames {
         if let Some(blocks) = http2_header_blocks(frame) {
             for block in blocks.iter() {
-                if block.name.as_ref() == name.as_bytes() {
+                if block.name() == name.as_bytes() {
                     if repeated.add(block) {
                         continue;
                     }
                     if found == 0 {
-                        single = Some(Http2Header::Single(&block.value));
+                        single = Some(Http2Header::Single(block.value()));
                         found = 1;
                     } else if found == 1 {
                         if let Some(Http2Header::Single(s)) = single {
                             vec.extend_from_slice(s);
                         }
                         vec.extend_from_slice(b", ");
-                        vec.extend_from_slice(&block.value);
+                        vec.extend_from_slice(block.value());
                         found = 2;
                     } else {
                         vec.extend_from_slice(b", ");
-                        vec.extend_from_slice(&block.value);
+                        vec.extend_from_slice(block.value());
                     }
                 }
             }
@@ -804,12 +804,12 @@ pub unsafe extern "C" fn SCHttp2TxGetHeaderValue(
 
 fn http2_escape_header(blocks: &[parser::HTTP2FrameHeaderBlock], i: u32, vec: &mut Vec<u8>) {
     //minimum size + 2 for escapes
-    let normalsize = blocks[i as usize].value.len() + 2 + blocks[i as usize].name.len();
+    let normalsize = blocks[i as usize].value().len() + 2 + blocks[i as usize].name().len();
     vec.clear();
     vec.reserve(normalsize);
-    vec.extend_from_slice(&blocks[i as usize].name);
+    vec.extend_from_slice(blocks[i as usize].name());
     vec.extend_from_slice(b": ");
-    vec.extend_from_slice(&blocks[i as usize].value);
+    vec.extend_from_slice(blocks[i as usize].value());
 }
 
 #[derive(Default)]
@@ -849,7 +849,7 @@ pub unsafe extern "C" fn SCHttp2TxGetHeaderNames(
                     continue;
                 }
                 // we do not escape linefeeds in headers names
-                tbuf.data.extend_from_slice(&block.name);
+                tbuf.data.extend_from_slice(block.name());
                 tbuf.data.extend_from_slice(b"\r\n");
             }
         }
@@ -912,15 +912,15 @@ pub unsafe extern "C" fn SCHttp2TxGetHeaders(
     for frame in frames {
         if let Some(blocks) = http2_header_blocks(frame) {
             for block in blocks.iter() {
-                if !http2_header_iscookie(direction.into(), &block.name) {
+                if !http2_header_iscookie(direction.into(), block.name()) {
                     if repeated.add(block) {
                         continue;
                     }
                     // we do not escape linefeeds nor : in headers names
-                    tbuf.data.extend_from_slice(&block.name);
+                    tbuf.data.extend_from_slice(block.name());
                     tbuf.data.extend_from_slice(b": ");
                     tbuf.data
-                        .extend_from_slice(http2_header_trimspaces(&block.value));
+                        .extend_from_slice(http2_header_trimspaces(block.value()));
                     tbuf.data.extend_from_slice(b"\r\n");
                 }
             }
@@ -954,9 +954,9 @@ pub unsafe extern "C" fn SCHttp2TxGetHeadersRaw(
                     continue;
                 }
                 // we do not escape linefeeds nor : in headers names
-                tbuf.data.extend_from_slice(&block.name);
+                tbuf.data.extend_from_slice(block.name());
                 tbuf.data.extend_from_slice(b": ");
-                tbuf.data.extend_from_slice(&block.value);
+                tbuf.data.extend_from_slice(block.value());
                 tbuf.data.extend_from_slice(b"\r\n");
             }
         }
