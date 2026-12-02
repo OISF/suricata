@@ -123,12 +123,12 @@ pub unsafe extern "C" fn SCHttpParseContentRange(
 }
 
 fn http2_range_key_get(tx: &mut HTTP2Transaction) -> Result<(Vec<u8>, usize), ()> {
-    let hostv = detect::http2_frames_get_header_value_vec(tx, Direction::ToServer, ":authority")?;
+    let hostv = detect::http2_frames_get_header_first_value(tx, Direction::ToServer, ":authority")?;
     let mut hostv = &hostv[..];
     if let Some(p) = hostv.iter().position(|&x| x == b':') {
         hostv = &hostv[..p];
     }
-    let uriv = detect::http2_frames_get_header_value_vec(tx, Direction::ToServer, ":path")?;
+    let uriv = detect::http2_frames_get_header_first_value(tx, Direction::ToServer, ":path")?;
     let mut uriv = &uriv[..];
     if let Some(p) = uriv.iter().position(|&x| x == b'?') {
         uriv = &uriv[..p];
