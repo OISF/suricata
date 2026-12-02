@@ -380,15 +380,15 @@ impl HTTP2Transaction {
         let mut already_checked_hosts = HashSet::<usize>::new();
         let mut already_checked_auth = HashSet::<usize>::new();
         for block in blocks {
-            if block.name.as_ref() == b"content-encoding" {
-                self.decoder.http2_encoding_fromvec(&block.value, dir);
-            } else if block.name.as_ref() == b"accept" {
+            if block.name() == b"content-encoding" {
+                self.decoder.http2_encoding_fromvec(block.value(), dir);
+            } else if block.name() == b"accept" {
                 //TODO? faster pattern matching
-                if block.value.as_ref() == b"application/dns-message" {
+                if block.value() == b"application/dns-message" {
                     doh = true;
                 }
-            } else if block.name.as_ref() == b"content-type" {
-                if block.value.as_ref() == b"application/dns-message" {
+            } else if block.name() == b"content-type" {
+                if block.value() == b"application/dns-message" {
                     if let Some(doh) = &mut self.doh {
                         doh.is_doh_data[dir.index()] = true;
                     } else {
@@ -397,33 +397,34 @@ impl HTTP2Transaction {
                         self.doh = Some(doh);
                     }
                 }
-            } else if block.name.as_ref() == b":path" {
-                path = Some(&block.value);
-            } else if block.name.eq_ignore_ascii_case(b":authority") && dir == Direction::ToServer {
+            } else if block.name() == b":path" {
+                path = Some(block.value());
+            } else if block.name().eq_ignore_ascii_case(b":authority") && dir == Direction::ToServer
+            {
                 if let Some(ref a) = authority {
                     if Rc::strong_count(&block.value) > 1
                         && !already_checked_auth.insert(Rc::as_ptr(&block.value) as usize)
                     {
                         continue;
                     }
-                    if !a.eq_ignore_ascii_case(&block.value) {
+                    if !a.eq_ignore_ascii_case(block.value()) {
                         self.set_event(HTTP2Event::DifferentAuthorities);
                     }
                 }
                 authority = Some(block.value.clone());
-                if block.value.contains(&b'@') {
+                if block.value().contains(&b'@') {
                     // it is forbidden by RFC 9113 to have userinfo in this field
                     // when in HTTP1 we can have user:password@domain.com
                     self.set_event(HTTP2Event::UserinfoInUri);
                 }
-            } else if block.name.eq_ignore_ascii_case(b"host") && dir == Direction::ToServer {
+            } else if block.name().eq_ignore_ascii_case(b"host") && dir == Direction::ToServer {
                 if let Some(ref h) = host {
                     if Rc::strong_count(&block.value) > 1
                         && !already_checked_hosts.insert(Rc::as_ptr(&block.value) as usize)
                     {
                         continue;
                     }
-                    if !h.eq_ignore_ascii_case(&block.value) {
+                    if !h.eq_ignore_ascii_case(block.value()) {
                         self.set_event(HTTP2Event::DifferentHosts);
                     }
                 }
@@ -808,18 +809,18 @@ impl HTTP2RepeatedHeaders {
             }
             return false;
         }
-        self.size += block.name.len();
+        self.size += block.name().len();
         if Rc::strong_count(&block.value) > 2
             && !self.values.insert(Rc::as_ptr(&block.value) as usize)
         {
-            self.size += block.value.len();
+            self.size += block.value().len();
             // same name+value
             return true;
         }
         // always keep headers whose name is <= HTTP2_MAX_REPEATED_HEADER_NAME_LEN
         // and drop bigger ones only when total size reached the threshold
         return self.size > HTTP2_MAX_REPEATED_HEADERS_SIZE
-            && block.name.len() > HTTP2_MAX_REPEATED_HEADER_NAME_LEN;
+            && block.name().len() > HTTP2_MAX_REPEATED_HEADER_NAME_LEN;
     }
 }
 
