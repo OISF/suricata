@@ -30,6 +30,7 @@
 #include "output.h"          /* DEFAULT_LOG_* */
 #include "util-byte.h"
 #include "util-conf.h"
+#include "util-landlock.h"
 #include "util-path.h"
 #include "util-misc.h"
 #include "util-time.h"
@@ -134,7 +135,13 @@ static int SCLogUnixSocketReconnect(LogFileCtx *log_ctx)
         /* Connected at last (or reconnected) */
         SCLogDebug("Reconnected socket \"%s\"", log_ctx->filename);
     } else if (disconnected) {
-        SCLogWarning("Reconnect failed: %s (will keep trying)", strerror(errno));
+        if (errno == EACCES && SCLandlockIsEnforced()) {
+            SCLogError("Reconnect to \"%s\" denied, maybe by landlock: add the directory of the "
+                       "socket to security.landlock.unix-sockets (will keep trying)",
+                    log_ctx->filename);
+        } else {
+            SCLogWarning("Reconnect failed: %s (will keep trying)", strerror(errno));
+        }
     }
 
     return log_ctx->fp ? 1 : 0;
