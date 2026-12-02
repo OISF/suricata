@@ -57,5 +57,6 @@ void SCLandlockGrantNetConnectTCP(void *ruleset, uint16_t port);
 void LandlockRunPluginSetup(void *ruleset, const char *name, SCLandlockEnableFunc cb);
 
 void LandlockSandboxing(SCInstance *suri);
+bool SCLandlockIsEnforced(void);
 
 #endif /* SURICATA_UTIL_LANDLOCK_H */

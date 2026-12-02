@@ -151,6 +151,11 @@ void SCLandlockGrantOutputUnixSocket(void *ruleset, const char *path)
 {
 }
 
+bool SCLandlockIsEnforced(void)
+{
+    return false;
+}
+
 void SCLandlockGrantWriteReferPath(void *ruleset, const char *path)
 {
 }
@@ -343,6 +348,21 @@ static inline struct landlock_ruleset *LandlockCreateRuleset(void)
     return ruleset;
 }
 
+/* Set once the sandbox is in place, before the packet threads are started. */
+static bool landlock_enforced = false;
+
+/**
+ * \brief Check if the landlock sandbox is in place
+ *
+ * To be used to give a hint when an access is denied.
+ *
+ * \retval true if the sandbox is in place
+ */
+bool SCLandlockIsEnforced(void)
+{
+    return landlock_enforced;
+}
+
 static inline void LandlockEnforceRuleset(struct landlock_ruleset *ruleset)
 {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1) {
@@ -351,7 +371,9 @@ static inline void LandlockEnforceRuleset(struct landlock_ruleset *ruleset)
     }
     if (landlock_restrict_self(ruleset->fd, 0)) {
         SCLogError("Can't self restrict (landlock phase): %s", strerror(errno));
+        return;
     }
+    landlock_enforced = true;
 }
 
 /* Name of the plugin whose LandlockEnable callback is running, NULL when the
