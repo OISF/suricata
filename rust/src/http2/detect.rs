@@ -30,7 +30,6 @@ use crate::jsonbuilder::JsonBuilder;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::ffi::CStr;
 use std::os::raw::c_void;
-use std::rc::Rc;
 use suricata_sys::sys::{DetectEngineThreadCtx, SCJsonBuilder};
 
 #[no_mangle]
@@ -259,10 +258,10 @@ fn http2_detect_sizeupdate_match(
     blocks: &[parser::HTTP2FrameHeaderBlock], ctx: &DetectUintData<u64>,
 ) -> std::os::raw::c_int {
     for block in blocks.iter() {
-        if block.error == parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSizeUpdate
-            && detect_match_uint(ctx, block.sizeupdate)
-        {
-            return 1;
+        if let parser::HTTP2FrameHeaderBlock::SizeUpdate(size) = block {
+            if detect_match_uint(ctx, *size) {
+                return 1;
+            }
         }
     }
     return 0;
@@ -982,12 +981,10 @@ fn http2_tx_set_header(state: &mut HTTP2State, name: &[u8], input: &[u8]) {
         stream_id: 1,
     };
     let mut blocks = Vec::new();
-    let b = parser::HTTP2FrameHeaderBlock {
-        name: Rc::new(name.to_vec()),
-        value: Rc::new(input.to_vec()),
-        error: parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess,
-        sizeupdate: 0,
-    };
+    let b = parser::HTTP2FrameHeaderBlock::Value(parser::HTTP2NameValue {
+        name: parser::HTTP2HeaderValue::Dynamic(name.to_vec()),
+        value: parser::HTTP2HeaderValue::Dynamic(input.to_vec()),
+    });
     blocks.push(b);
     let hs = parser::HTTP2FrameHeaders {
         padlength: None,
@@ -1141,19 +1138,15 @@ mod tests {
             stream_id: 1,
         };
         let mut blocks = Vec::new();
-        let b = parser::HTTP2FrameHeaderBlock {
-            name: "Host".as_bytes().to_vec().into(),
-            value: "abc.com".as_bytes().to_vec().into(),
-            error: parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess,
-            sizeupdate: 0,
-        };
+        let b = parser::HTTP2FrameHeaderBlock::Value(parser::HTTP2NameValue {
+            name: parser::HTTP2HeaderValue::Dynamic(b"Host".to_vec()),
+            value: parser::HTTP2HeaderValue::Dynamic(b"abc.com".to_vec()),
+        });
         blocks.push(b);
-        let b2 = parser::HTTP2FrameHeaderBlock {
-            name: "Host".as_bytes().to_vec().into(),
-            value: "efg.net".as_bytes().to_vec().into(),
-            error: parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess,
-            sizeupdate: 0,
-        };
+        let b2 = parser::HTTP2FrameHeaderBlock::Value(parser::HTTP2NameValue {
+            name: parser::HTTP2HeaderValue::Dynamic(b"Host".to_vec()),
+            value: parser::HTTP2HeaderValue::Dynamic(b"efg.net".to_vec()),
+        });
         blocks.push(b2);
         let hs = parser::HTTP2FrameHeaders {
             padlength: None,

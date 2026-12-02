@@ -241,37 +241,21 @@ fn http2_frame_header_static(n: u64, dyn_headers: &HTTP2DynTable) -> HTTP2FrameH
         _ => ("", ""),
     };
     if !name.is_empty() {
-        return HTTP2FrameHeaderBlock {
-            name: Rc::new(name.as_bytes().to_vec()),
-            value: Rc::new(value.as_bytes().to_vec()),
-            error: HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess,
-            sizeupdate: 0,
-        };
+        return HTTP2FrameHeaderBlock::Value(HTTP2NameValue {
+            name: HTTP2HeaderValue::StaticIndexed(name.as_bytes()),
+            value: HTTP2HeaderValue::StaticIndexed(value.as_bytes()),
+        });
     } else {
         //use dynamic table
         if n == 0 {
-            return HTTP2FrameHeaderBlock {
-                name: Rc::new(Vec::new()),
-                value: Rc::new(Vec::new()),
-                error: HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIndex0,
-                sizeupdate: 0,
-            };
+            return HTTP2FrameHeaderBlock::Error(HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIndex0);
         } else if n > (dyn_headers.table.len() + HTTP2_STATIC_HEADERS_NUMBER) as u64 {
-            return HTTP2FrameHeaderBlock {
-                name: Rc::new(Vec::new()),
-                value: Rc::new(Vec::new()),
-                error: HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeNotIndexed,
-                sizeupdate: 0,
-            };
+            return HTTP2FrameHeaderBlock::Error(
+                HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeNotIndexed,
+            );
         } else {
             let indyn = dyn_headers.table.len() - (n as usize - HTTP2_STATIC_HEADERS_NUMBER);
-            let headcopy = HTTP2FrameHeaderBlock {
-                name: dyn_headers.table[indyn].name.clone(),
-                value: dyn_headers.table[indyn].value.clone(),
-                error: HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess,
-                sizeupdate: 0,
-            };
-            return headcopy;
+            return dyn_headers.table[indyn].dynamic_indexed_clone();
         }
     }
 }
@@ -280,7 +264,6 @@ fn http2_frame_header_static(n: u64, dyn_headers: &HTTP2DynTable) -> HTTP2FrameH
 #[derive(Copy, Clone, PartialOrd, PartialEq, Eq, Debug)]
 pub enum HTTP2HeaderDecodeStatus {
     HTTP2HeaderDecodeSuccess = 0,
-    HTTP2HeaderDecodeSizeUpdate = 1,
     HTTP2HeaderDecodeError = 0x80,
     HTTP2HeaderDecodeNotIndexed = 0x81,
     HTTP2HeaderDecodeIntegerOverflow = 0x82,
@@ -294,22 +277,84 @@ impl fmt::Display for HTTP2HeaderDecodeStatus {
 }
 
 #[derive(Clone, Debug)]
-pub struct HTTP2FrameHeaderBlock {
-    // Use Rc reference counted so that indexed headers do not get copied.
-    // Otherwise, this leads to quadratic complexity in memory occupation.
-    pub name: Rc<Vec<u8>>,
-    pub value: Rc<Vec<u8>>,
-    pub error: HTTP2HeaderDecodeStatus,
-    pub sizeupdate: u64,
+pub enum HTTP2FrameHeaderBlock {
+    Error(HTTP2HeaderDecodeStatus),
+    SizeUpdate(u64),
+    Value(HTTP2NameValue),
+}
+
+#[derive(Clone, Debug)]
+pub struct HTTP2NameValue {
+    pub name: HTTP2HeaderValue,
+    pub value: HTTP2HeaderValue,
+}
+
+#[derive(Clone, Debug)]
+pub enum HTTP2HeaderValue {
+    StaticIndexed(&'static [u8]),
+    DynamicIndexed(Rc<Vec<u8>>),
+    Dynamic(Vec<u8>),
+}
+
+impl HTTP2HeaderValue {
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::StaticIndexed(value) => value,
+            Self::DynamicIndexed(value) => value,
+            Self::Dynamic(value) => value,
+        }
+    }
+
+    fn to_dynamic_indexed(&self) -> Self {
+        match self {
+            Self::StaticIndexed(value) => Self::StaticIndexed(value),
+            Self::DynamicIndexed(value) => Self::DynamicIndexed(value.clone()),
+            Self::Dynamic(value) => Self::DynamicIndexed(Rc::new(value.clone())),
+        }
+    }
 }
 
 impl HTTP2FrameHeaderBlock {
     pub fn name(&self) -> &[u8] {
-        &self.name
+        match self {
+            Self::Value(name_value) => name_value.name.as_bytes(),
+            Self::Error(_) | Self::SizeUpdate(_) => &[],
+        }
     }
 
     pub fn value(&self) -> &[u8] {
-        &self.value
+        match self {
+            Self::Value(name_value) => name_value.value.as_bytes(),
+            Self::Error(_) | Self::SizeUpdate(_) => &[],
+        }
+    }
+
+    pub fn status(&self) -> HTTP2HeaderDecodeStatus {
+        match self {
+            Self::Error(status) => *status,
+            Self::SizeUpdate(_) => HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess,
+            Self::Value(_) => HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess,
+        }
+    }
+
+    pub fn dynamic_value(&self) -> Option<&Rc<Vec<u8>>> {
+        match self {
+            Self::Value(HTTP2NameValue {
+                value: HTTP2HeaderValue::DynamicIndexed(value),
+                ..
+            }) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn dynamic_indexed_clone(&self) -> Self {
+        match self {
+            Self::Value(name_value) => Self::Value(HTTP2NameValue {
+                name: name_value.name.to_dynamic_indexed(),
+                value: name_value.value.to_dynamic_indexed(),
+            }),
+            _ => Self::Error(HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeNotIndexed),
+        }
     }
 }
 
@@ -348,32 +393,28 @@ fn http2_parse_headers_block_string(input: &[u8]) -> IResult<&[u8], Vec<u8>> {
 fn http2_parse_headers_block_literal_common<'a>(
     input: &'a [u8], index: u64, dyn_headers: &HTTP2DynTable,
 ) -> IResult<&'a [u8], HTTP2FrameHeaderBlock> {
-    let (i3, name, error) = if index == 0 {
+    let (i3, name) = if index == 0 {
         match http2_parse_headers_block_string(input) {
-            Ok((r, n)) => Ok((
-                r,
-                Rc::new(n),
-                HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess,
-            )),
+            Ok((r, n)) => Ok((r, HTTP2HeaderValue::Dynamic(n))),
             Err(e) => Err(e),
         }
     } else {
-        let x = http2_frame_header_static(index, dyn_headers);
-        Ok((
-            input,
-            x.name,
-            HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess,
-        ))
+        match http2_frame_header_static(index, dyn_headers) {
+            HTTP2FrameHeaderBlock::Value(HTTP2NameValue { name, .. }) => Ok((input, name)),
+            // in case we have a not indexed name, just produce an empty string
+            // so that we can go on with later headers in midstream/gap case
+            HTTP2FrameHeaderBlock::Error(_) | HTTP2FrameHeaderBlock::SizeUpdate(_) => {
+                Ok((input, HTTP2HeaderValue::Dynamic(Vec::new())))
+            }
+        }
     }?;
     let (i4, value) = http2_parse_headers_block_string(i3)?;
     return Ok((
         i4,
-        HTTP2FrameHeaderBlock {
+        HTTP2FrameHeaderBlock::Value(HTTP2NameValue {
             name,
-            value: Rc::new(value),
-            error,
-            sizeupdate: 0,
-        },
+            value: HTTP2HeaderValue::Dynamic(value),
+        }),
     ));
 }
 
@@ -391,13 +432,9 @@ fn http2_parse_headers_block_literal_incindex<'a>(
     let r = http2_parse_headers_block_literal_common(i3, indexreal, dyn_headers);
     match r {
         Ok((r, head)) => {
-            let headcopy = HTTP2FrameHeaderBlock {
-                name: head.name.clone(),
-                value: head.value.clone(),
-                error: head.error,
-                sizeupdate: 0,
-            };
-            if head.error == HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess {
+            let headcopy = head.dynamic_indexed_clone();
+            let head = headcopy.clone();
+            if head.status() == HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess {
                 dyn_headers.current_size += 32 + headcopy.name().len() + headcopy.value().len();
                 //in case of overflow, best effort is to keep first headers
                 if dyn_headers.overflow > 0 {
@@ -504,12 +541,7 @@ fn http2_parse_headers_block_dynamic_size<'a>(
         // so return an HTTP2FrameHeaderBlock indicating the error HTTP2HeaderDecodeIntegerOverflow
         return Ok((
             i3,
-            HTTP2FrameHeaderBlock {
-                name: Rc::new(Vec::new()),
-                value: Rc::new(Vec::new()),
-                error: HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIntegerOverflow,
-                sizeupdate: maxsize2,
-            },
+            HTTP2FrameHeaderBlock::Error(HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIntegerOverflow),
         ));
     }
     if (maxsize2 as usize) < dyn_headers.max_size {
@@ -533,15 +565,7 @@ fn http2_parse_headers_block_dynamic_size<'a>(
         dyn_headers.overflow = 1;
     }
     dyn_headers.max_size = maxsize2 as usize;
-    return Ok((
-        i3,
-        HTTP2FrameHeaderBlock {
-            name: Rc::new(Vec::new()),
-            value: Rc::new(Vec::new()),
-            error: HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSizeUpdate,
-            sizeupdate: maxsize2,
-        },
-    ));
+    return Ok((i3, HTTP2FrameHeaderBlock::SizeUpdate(maxsize2)));
 }
 
 fn http2_parse_headers_block<'a>(
@@ -593,12 +617,9 @@ fn http2_parse_headers_blocks<'a>(
             Err(Err::Error(ref err)) => {
                 // if we error from http2_parse_var_uint, we keep the first parsed headers
                 if err.code == ErrorKind::LengthValue {
-                    blocks.push(HTTP2FrameHeaderBlock {
-                        name: Rc::new(Vec::new()),
-                        value: Rc::new(Vec::new()),
-                        error: HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIntegerOverflow,
-                        sizeupdate: 0,
-                    });
+                    blocks.push(HTTP2FrameHeaderBlock::Error(
+                        HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIntegerOverflow,
+                    ));
                     break;
                 }
             }
@@ -894,7 +915,10 @@ mod tests {
         let r4 = http2_parse_headers_block(buf4, &mut dynh);
         match r4 {
             Ok((remainder, hd)) => {
-                assert_eq!(hd.error, HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIndex0);
+                assert_eq!(
+                    hd.status(),
+                    HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIndex0
+                );
                 assert_eq!(remainder.len(), 0);
                 assert_eq!(dynh.table.len(), 2);
             }

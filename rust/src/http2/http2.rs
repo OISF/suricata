@@ -402,16 +402,23 @@ impl HTTP2Transaction {
             } else if block.name().eq_ignore_ascii_case(b":authority") && dir == Direction::ToServer
             {
                 if let Some(ref a) = authority {
-                    if Rc::strong_count(&block.value) > 1
-                        && !already_checked_auth.insert(Rc::as_ptr(&block.value) as usize)
-                    {
-                        continue;
+                    if let Some(value) = block.dynamic_value() {
+                        if Rc::strong_count(value) > 1
+                            && !already_checked_auth.insert(Rc::as_ptr(value) as usize)
+                        {
+                            continue;
+                        }
                     }
                     if !a.eq_ignore_ascii_case(block.value()) {
                         self.set_event(HTTP2Event::DifferentAuthorities);
                     }
                 }
-                authority = Some(block.value.clone());
+                authority = Some(
+                    block
+                        .dynamic_value()
+                        .cloned()
+                        .unwrap_or_else(|| Rc::new(block.value().to_vec())),
+                );
                 if block.value().contains(&b'@') {
                     // it is forbidden by RFC 9113 to have userinfo in this field
                     // when in HTTP1 we can have user:password@domain.com
@@ -419,16 +426,23 @@ impl HTTP2Transaction {
                 }
             } else if block.name().eq_ignore_ascii_case(b"host") && dir == Direction::ToServer {
                 if let Some(ref h) = host {
-                    if Rc::strong_count(&block.value) > 1
-                        && !already_checked_hosts.insert(Rc::as_ptr(&block.value) as usize)
-                    {
-                        continue;
+                    if let Some(value) = block.dynamic_value() {
+                        if Rc::strong_count(value) > 1
+                            && !already_checked_hosts.insert(Rc::as_ptr(value) as usize)
+                        {
+                            continue;
+                        }
                     }
                     if !h.eq_ignore_ascii_case(block.value()) {
                         self.set_event(HTTP2Event::DifferentHosts);
                     }
                 }
-                host = Some(block.value.clone());
+                host = Some(
+                    block
+                        .dynamic_value()
+                        .cloned()
+                        .unwrap_or_else(|| Rc::new(block.value().to_vec())),
+                );
             }
         }
         if let Some(ref a) = authority {
@@ -796,26 +810,32 @@ pub(super) struct HTTP2RepeatedHeaders {
 
 impl HTTP2RepeatedHeaders {
     pub fn add(&mut self, block: &parser::HTTP2FrameHeaderBlock) -> bool {
-        if Rc::strong_count(&block.name) <= 2 {
-            return false;
-        }
-        // more than one reference in headers table + current headers
-        let ptr = Rc::as_ptr(&block.name) as usize;
+        let ptr = match block {
+            parser::HTTP2FrameHeaderBlock::Value(x) => match x.name {
+                parser::HTTP2HeaderValue::StaticIndexed(ns) => ns.as_ptr() as usize,
+                parser::HTTP2HeaderValue::DynamicIndexed(ref nd) => Rc::as_ptr(nd) as usize,
+                parser::HTTP2HeaderValue::Dynamic(_) => {
+                    return false;
+                }
+            },
+            _ => {
+                return false;
+            }
+        };
         if self.names.insert(ptr) {
             // was not already in self.names : first time we see this name in the tx
-            if Rc::strong_count(&block.value) > 2 {
-                // still insert the value if an indexed one, but we will return false anyways
-                _ = self.values.insert(Rc::as_ptr(&block.value) as usize);
+            if let Some(value) = block.dynamic_value() {
+                _ = self.values.insert(Rc::as_ptr(value) as usize);
             }
             return false;
         }
         self.size += block.name().len();
-        if Rc::strong_count(&block.value) > 2
-            && !self.values.insert(Rc::as_ptr(&block.value) as usize)
-        {
-            self.size += block.value().len();
-            // same name+value
-            return true;
+        if let Some(value) = block.dynamic_value() {
+            if Rc::strong_count(value) > 2 && !self.values.insert(Rc::as_ptr(value) as usize) {
+                self.size += block.value().len();
+                // same name+value
+                return true;
+            }
         }
         // always keep headers whose name is <= HTTP2_MAX_REPEATED_HEADER_NAME_LEN
         // and drop bigger ones only when total size reached the threshold
@@ -1095,9 +1115,9 @@ impl HTTP2State {
         let mut repeated = HTTP2RepeatedHeaders::default();
         let mut has_repeated = false;
         for block in blocks {
-            if block.error >= parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeError {
+            if block.status() >= parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeError {
                 events.push(HTTP2Event::InvalidHeader);
-            } else if block.error
+            } else if block.status()
                 == parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIntegerOverflow
             {
                 events.push(HTTP2Event::HeaderIntegerOverflow);

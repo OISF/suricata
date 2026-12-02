@@ -39,8 +39,8 @@ fn log_http2_headers<'a>(
     let mut has_auth = false;
     for block in blocks {
         // delay js.start_object() because we skip suplicate headers
-        match block.error {
-            parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess => {
+        match block {
+            parser::HTTP2FrameHeaderBlock::Value(_) => {
                 if repeated.add(block) {
                     continue;
                 }
@@ -75,13 +75,13 @@ fn log_http2_headers<'a>(
                     }
                 }
             }
-            parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSizeUpdate => {
+            parser::HTTP2FrameHeaderBlock::SizeUpdate(size) => {
                 js.start_object()?;
-                js.set_uint("table_size_update", block.sizeupdate)?;
+                js.set_uint("table_size_update", *size)?;
             }
-            _ => {
+            parser::HTTP2FrameHeaderBlock::Error(error) => {
                 js.start_object()?;
-                js.set_string("error", &block.error.to_string())?;
+                js.set_string("error", &error.to_string())?;
             }
         }
         js.close()?;
