@@ -18,19 +18,39 @@ jobs:
       - run: sudo apt update && sudo apt -y install jq curl
       - name: Parse repo and branch information
         env:
-          # We fetch the actual pull request to get the latest body as
-          # github.event.pull_request.body has the body from the
-          # initial pull request.
+          # The event carries the body from the time the pull request was
+          # opened, so a synchronize run after a body edit would read a stale
+          # copy. The API has the current one, but this lookup is best effort:
+          # GitHub throttles it (403) and a missing override is not worth a red
+          # run.
           PR_HREF: ${{ github.event.pull_request._links.self.href }}
+          PR_BODY: ${{ github.event.pull_request.body }}
           # Unauthenticated calls get 60 requests/hour per runner's egress IP.
           # Authenticating moves the limit to 1000+ requests/hour per repo.
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eo pipefail
           if test "${PR_HREF}"; then
-              body=$(curl --silent --show-error --fail \
-                  --header "Authorization: Bearer ${GH_TOKEN}" \
-                  "${PR_HREF}" | jq -r '.body' | tr -d '\r')
+              body=""
+              # --retry covers 5xx and 429 only; a burst gets throttled with a
+              # 403, which needs --retry-all-errors to be retried at all.
+              if resp=$(curl --silent --show-error --fail \
+                      --retry 3 --retry-delay 5 --retry-all-errors --max-time 30 \
+                      --header "Authorization: Bearer ${GH_TOKEN}" \
+                      "${PR_HREF}"); then
+                  body=$(printf '%s' "${resp}" | jq -r '.body // ""' | tr -d '\r')
+              else
+                  echo "::warning::GET ${PR_HREF} failed, using the body from the event"
+                  # Ask again without --fail, so the reason survives: the body
+                  # and retry-after separate a rate limit from a permission
+                  # error, and --fail throws both away.
+                  diag=$(curl --silent --show-error --max-time 30 \
+                      --header "Authorization: Bearer ${GH_TOKEN}" \
+                      --write-out '\nHTTP %{http_code}' \
+                      "${PR_HREF}" || true)
+                  printf '%s\n' "${diag}" | tail -c 500
+                  body=$(printf '%s' "${PR_BODY}" | tr -d '\r')
+              fi
 
               echo "Parsing branch and PR info from:"
               echo "${body}"
