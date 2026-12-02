@@ -31,6 +31,9 @@ counted as ``ips.accepted``. If it was dropped by firewall, only ``firewall.bloc
 will be incremented. No ``ips.*`` counter will be updated as conceptually the TD
 instance won't have seen the packet.
 
+.. note:: If a firewall rule uses the :ref:`bypass keyword<bypass-keyword>`, an
+   accepted packet will not be passed along to the TD step of the pipeline.
+
 Tables
 ------
 
@@ -297,7 +300,9 @@ In ``app:*:*`` the per application layer states are all evaluated at least once.
 these states an ``accept:hook`` is required to progress to the next state. When all available states
 have been accepted, the pipeline moves to the final table ``app:td`` (application layer threat
 detection). A ``drop`` in the ``app:filter`` table is immediate, however and ``accept`` is
-conditional on the verdict of the ``app:td`` table.
+conditional on the verdict of the ``app:td`` table. With several transactions in one packet
+(e.g. pipelined requests), a ``drop`` for any of them drops the packet, even if another one was
+accepted.
 
 The default ``drop`` in one of the ``app:*:*`` tables is a ``drop:flow``. This means that the
 current packet as well as all future packets from that flow are dropped.
