@@ -473,6 +473,7 @@ static void *ParseAFPConfig(const char *iface)
 #ifdef HAVE_PACKET_EBPF
             SCLogConfig("%s: using bypass kernel functionality for AF_PACKET", aconf->iface);
             aconf->flags |= AFP_BYPASS;
+            aconf->ebpf_t_config.flags |= EBPF_BYPASS;
             BypassedFlowManagerRegisterUpdateFunc(EBPFUpdateFlow, NULL);
 #else
             SCLogError("%s: bypass set but eBPF support is not built-in", iface);
@@ -505,6 +506,7 @@ static void *ParseAFPConfig(const char *iface)
         if (conf_val) {
             SCLogConfig("%s: using bypass kernel functionality for AF_PACKET", aconf->iface);
             aconf->flags |= AFP_XDPBYPASS;
+            aconf->ebpf_t_config.flags |= EBPF_BYPASS;
             /* if maps are pinned we need to read them at start */
             if (aconf->ebpf_t_config.flags & EBPF_PINNED_MAPS) {
                 RunModeEnablesBypassManager();

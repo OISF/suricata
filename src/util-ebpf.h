@@ -74,6 +74,7 @@ typedef struct EBPFBypassData_ {
 #define EBPF_XDP_CODE       (1<<1)
 #define EBPF_PINNED_MAPS    (1<<2)
 #define EBPF_XDP_HW_MODE    (1<<3)
+#define EBPF_BYPASS         (1 << 4)
 
 int EBPFGetMapFDByName(const char *iface, const char *name);
 int EBPFLoadFile(const char *iface, const char *path, const char * section,
