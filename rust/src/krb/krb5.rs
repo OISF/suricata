@@ -22,7 +22,7 @@ use crate::core::*;
 use crate::direction::Direction;
 use crate::flow::Flow;
 use asn1_rs::FromDer;
-use der_parser::ber::Class;
+use der_parser::ber::{Class, Length};
 use der_parser::der::der_read_element_header;
 use kerberos_parser::krb5::{
     EncryptionType, ErrorCode, KrbError, MessageType, PrincipalName, Realm,
@@ -371,6 +371,67 @@ pub extern "C" fn krb5_tx_get_alstate_progress(
 
 static mut ALPROTO_KRB5: AppProto = ALPROTO_UNKNOWN;
 
+/// Probe verdict: confirmed KRB5, definitely not, or a valid prefix
+/// that more data may complete.
+#[derive(PartialEq, Eq, Debug)]
+enum Krb5Probe {
+    Krb5,
+    NotKrb5,
+    Incomplete,
+}
+
+/// Inspect a KRB5 message (record header not included).
+///
+/// DER headers are walked with length-aware parsing instead of fixed
+/// offsets, so short- and long-form (>= 128 bytes) encodings both
+/// work, and a prefix that is valid so far but cut short reports
+/// Incomplete rather than NotKrb5.
+fn krb5_probe_der(body: &[u8]) -> Krb5Probe {
+    let (outer, outer_hdr) = match der_read_element_header(body) {
+        Ok(v) => v,
+        Err(Err::Incomplete(_)) => return Krb5Probe::Incomplete,
+        Err(_) => return Krb5Probe::NotKrb5,
+    };
+    // Kerberos messages start with an APPLICATION header, tag <= 30
+    if outer_hdr.class() != Class::Application || outer_hdr.tag().0 > 30 {
+        return Krb5Probe::NotKrb5;
+    }
+    if outer.is_empty() {
+        return Krb5Probe::Incomplete;
+    }
+    // Kerberos messages contain sequences
+    if outer[0] != 0x30 {
+        return Krb5Probe::NotKrb5;
+    }
+    let (inner, _seq_hdr) = match der_read_element_header(outer) {
+        Ok(v) => v,
+        Err(Err::Incomplete(_)) => return Krb5Probe::Incomplete,
+        Err(_) => return Krb5Probe::NotKrb5,
+    };
+    if inner.is_empty() {
+        return Krb5Probe::Incomplete;
+    }
+    // first sequence element carries the pvno; walk its header so the
+    // value check does not depend on the enclosing length forms
+    let (pvno, pvno_hdr) = match der_read_element_header(inner) {
+        Ok(v) => v,
+        Err(Err::Incomplete(_)) => return Krb5Probe::Incomplete,
+        Err(_) => return Krb5Probe::NotKrb5,
+    };
+    let value_len = match pvno_hdr.length() {
+        Length::Definite(len) => len,
+        Length::Indefinite => return Krb5Probe::NotKrb5,
+    };
+    if pvno.len() < value_len {
+        return Krb5Probe::Incomplete;
+    }
+    // Encoding of DER integer 5 (version)
+    if value_len >= 3 && pvno[0] == 2 && pvno[1] == 1 && pvno[2] == 5 {
+        return Krb5Probe::Krb5;
+    }
+    Krb5Probe::NotKrb5
+}
+
 unsafe extern "C" fn krb5_probing_parser(
     _flow: *const Flow, _direction: u8, input: *const u8, input_len: u32, _rdir: *mut u8,
 ) -> AppProto {
@@ -379,71 +440,39 @@ unsafe extern "C" fn krb5_probing_parser(
     }
     let slice = build_slice!(input, input_len as usize);
     let alproto = ALPROTO_KRB5;
-    if slice.len() <= 10 {
-        return ALPROTO_FAILED;
-    }
-    match der_read_element_header(slice) {
-        Ok((rem, ref hdr)) => {
-            // Kerberos messages start with an APPLICATION header
-            if hdr.class() != Class::Application {
-                return ALPROTO_FAILED;
-            }
-            // Tag number should be <= 30
-            if hdr.tag().0 > 30 {
-                return ALPROTO_FAILED;
-            }
-            // Kerberos messages contain sequences
-            if rem.is_empty() || rem[0] != 0x30 {
-                return ALPROTO_FAILED;
-            }
-            // Check kerberos version
-            if let Ok((rem, _hdr)) = der_read_element_header(rem) {
-                if rem.len() > 5 {
-                    #[allow(clippy::single_match)]
-                    match (rem[2], rem[3], rem[4]) {
-                        // Encoding of DER integer 5 (version)
-                        (2, 1, 5) => {
-                            return alproto;
-                        }
-                        _ => (),
-                    }
-                }
-            }
-            return ALPROTO_FAILED;
-        }
-        Err(Err::Incomplete(_)) => {
-            return ALPROTO_UNKNOWN;
-        }
-        Err(_) => {
-            return ALPROTO_FAILED;
-        }
+    // a datagram is a complete unit and the side is not probed again,
+    // so an incomplete prefix is simply not KRB5 here
+    if krb5_probe_der(slice) == Krb5Probe::Krb5 {
+        alproto
+    } else {
+        ALPROTO_FAILED
     }
 }
 
 unsafe extern "C" fn krb5_probing_parser_tcp(
-    _flow: *const Flow, direction: u8, input: *const u8, input_len: u32, rdir: *mut u8,
+    _flow: *const Flow, _direction: u8, input: *const u8, input_len: u32, _rdir: *mut u8,
 ) -> AppProto {
     if input.is_null() {
         return ALPROTO_UNKNOWN;
     }
     let slice = build_slice!(input, input_len as usize);
-    if slice.len() <= 14 {
-        return ALPROTO_FAILED;
-    }
     match be_u32(slice) as IResult<&[u8], u32> {
         Ok((rem, record_mark)) => {
             // protocol implementations forbid very large requests
             if record_mark > 16384 {
                 return ALPROTO_FAILED;
             }
-            return krb5_probing_parser(_flow, direction, rem.as_ptr(), rem.len() as u32, rdir);
+            match krb5_probe_der(rem) {
+                // clients may split the record header, the BER headers
+                // or the pvno across segments; a valid prefix must not
+                // mask the parser while the stream grows
+                Krb5Probe::Krb5 => ALPROTO_KRB5,
+                Krb5Probe::Incomplete => ALPROTO_UNKNOWN,
+                Krb5Probe::NotKrb5 => ALPROTO_FAILED,
+            }
         }
-        Err(Err::Incomplete(_)) => {
-            return ALPROTO_UNKNOWN;
-        }
-        Err(_) => {
-            return ALPROTO_FAILED;
-        }
+        Err(Err::Incomplete(_)) => ALPROTO_UNKNOWN,
+        Err(_) => ALPROTO_FAILED,
     }
 }
 
@@ -566,6 +595,8 @@ pub unsafe extern "C" fn SCRegisterKrb5Parser() {
         probe_ts: Some(krb5_probing_parser),
         probe_tc: Some(krb5_probing_parser),
         min_depth: 0,
+        // >= 16: the TCP probe's longest incomplete prefix is 16 bytes
+        // (17 decides); PPGetProto masks UNKNOWN once buflen > max_depth
         max_depth: 16,
         state_new: krb5_state_new,
         state_free: krb5_state_free,
@@ -622,5 +653,92 @@ pub unsafe extern "C" fn SCRegisterKrb5Parser() {
         SCAppLayerParserRegisterLogger(IPPROTO_TCP, ALPROTO_KRB5);
     } else {
         SCLogDebug!("Protocol detector and parser disabled for KRB5/TCP.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // AS-REQ prefix: APPLICATION(10) > SEQUENCE > pvno context tag >
+    // INTEGER 5. Windows sends the pvno as context tag [1]; the RFC
+    // form is [0]. The probe is tag-agnostic. Long form encodes the
+    // same with >= 128 byte lengths.
+    const SHORT: &[u8] = &[0x6a, 0x0b, 0x30, 0x09, 0xa1, 0x03, 0x02, 0x01, 0x05];
+    const LONG: &[u8] = &[
+        0x6a, 0x82, 0x00, 0x80, 0x30, 0x82, 0x00, 0x7c, 0xa1, 0x03, 0x02, 0x01, 0x05,
+    ];
+
+    #[test]
+    fn probe_complete_prefix_is_krb5() {
+        assert_eq!(krb5_probe_der(SHORT), Krb5Probe::Krb5);
+        assert_eq!(krb5_probe_der(LONG), Krb5Probe::Krb5);
+        // RFC pvno context tag [0] is accepted as well
+        let mut rfc = SHORT.to_vec();
+        rfc[4] = 0xa0;
+        assert_eq!(krb5_probe_der(&rfc), Krb5Probe::Krb5);
+    }
+
+    #[test]
+    fn probe_truncated_prefix_is_incomplete() {
+        // pvno value cut off after one byte
+        assert_eq!(krb5_probe_der(&LONG[..11]), Krb5Probe::Incomplete);
+        // long-form length field itself cut off
+        assert_eq!(krb5_probe_der(&LONG[..6]), Krb5Probe::Incomplete);
+        // outer header only
+        assert_eq!(krb5_probe_der(&LONG[..4]), Krb5Probe::Incomplete);
+        assert_eq!(krb5_probe_der(&[]), Krb5Probe::Incomplete);
+    }
+
+    #[test]
+    fn probe_wrong_pvno_is_not_krb5() {
+        let mut body = SHORT.to_vec();
+        body[8] = 4; // pvno 4
+        assert_eq!(krb5_probe_der(&body), Krb5Probe::NotKrb5);
+    }
+
+    #[test]
+    fn probe_foreign_data_is_not_krb5() {
+        assert_eq!(
+            krb5_probe_der(b"\x30\x09\xa0\x03\x02\x01\x05"),
+            Krb5Probe::NotKrb5
+        );
+        assert_eq!(krb5_probe_der(b"GET / HTTP/1.1\r\n"), Krb5Probe::NotKrb5);
+    }
+
+    #[test]
+    fn probe_tcp_record_header_only_is_unknown() {
+        // the ticket's case: 4-byte record header as its own segment
+        let buf = [0u8, 0, 0, 0xb5];
+        let mut rdir = 0;
+        let r = unsafe {
+            krb5_probing_parser_tcp(
+                std::ptr::null(),
+                STREAM_TOSERVER,
+                buf.as_ptr(),
+                buf.len() as u32,
+                &mut rdir,
+            )
+        };
+        assert_eq!(r, ALPROTO_UNKNOWN);
+    }
+
+    #[test]
+    fn probe_tcp_long_form_prefix_is_unknown() {
+        // record header + long-form BER headers + truncated pvno: a
+        // valid prefix must not mask the parser while the stream grows
+        let mut buf = vec![0u8, 0, 0, 0x80];
+        buf.extend_from_slice(&LONG[..11]);
+        let mut rdir = 0;
+        let r = unsafe {
+            krb5_probing_parser_tcp(
+                std::ptr::null(),
+                STREAM_TOSERVER,
+                buf.as_ptr(),
+                buf.len() as u32,
+                &mut rdir,
+            )
+        };
+        assert_eq!(r, ALPROTO_UNKNOWN);
     }
 }
