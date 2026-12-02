@@ -2573,6 +2573,208 @@ static int SCThresholdConfTest23(void)
     ThresholdDestroy();
     PASS;
 }
+
+/* one detection pass at a given timestamp; 1 if the new_action was applied */
+static int SCThresholdConfRateFilterDetect(ThreadVars *th_v, DetectEngineCtx *de_ctx,
+        DetectEngineThreadCtx *det_ctx, Packet *p, SCTime_t ts)
+{
+    p->ts = ts;
+    p->alerts.cnt = 0;
+    p->action = 0;
+    SigMatchSignatures(th_v, de_ctx, det_ctx, p);
+    return PacketTestAction(p, ACTION_DROP) ? 1 : 0;
+}
+
+static FILE *SCThresholdConfGenerateValidDummyFD24(void)
+{
+    FILE *fd = NULL;
+    const char *buffer = "rate_filter gen_id 1, sig_id 10, track by_src, count 3, seconds 1, "
+                         "new_action drop, timeout 10\n";
+
+    fd = SCFmemopen((void *)buffer, strlen(buffer), "r");
+    if (fd == NULL)
+        SCLogDebug("Error with SCFmemopen() called by Threshold Config test code");
+
+    return fd;
+}
+
+static FILE *SCThresholdConfGenerateValidDummyFD25(void)
+{
+    FILE *fd = NULL;
+    const char *buffer = "rate_filter gen_id 1, sig_id 10, track by_src, count 3, seconds 60, "
+                         "new_action drop, timeout 5\n";
+
+    fd = SCFmemopen((void *)buffer, strlen(buffer), "r");
+    if (fd == NULL)
+        SCLogDebug("Error with SCFmemopen() called by Threshold Config test code");
+
+    return fd;
+}
+
+static FILE *SCThresholdConfGenerateValidDummyFD26(void)
+{
+    FILE *fd = NULL;
+    const char *buffer = "rate_filter gen_id 1, sig_id 10, track by_src, count 3, seconds 1, "
+                         "new_action drop, timeout 5\n";
+
+    fd = SCFmemopen((void *)buffer, strlen(buffer), "r");
+    if (fd == NULL)
+        SCLogDebug("Error with SCFmemopen() called by Threshold Config test code");
+
+    return fd;
+}
+
+/* Redmine #2257: the new_action is armed for "timeout", which here outlives the
+ * "seconds" counting window. Housekeeping must not prune the armed entry. */
+static int SCThresholdConfTest24(void)
+{
+    const SCTime_t base = SCTIME_FROM_SECS(1700000000);
+    ThreadVars th_v;
+    memset(&th_v, 0, sizeof(th_v));
+
+    ThresholdInit();
+
+    Packet *p = UTHBuildPacket((uint8_t *)"lalala", 6, IPPROTO_TCP);
+    FAIL_IF_NULL(p);
+
+    DetectEngineThreadCtx *det_ctx = NULL;
+
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    de_ctx->flags |= DE_QUIET;
+
+    Signature *sig = DetectEngineAppendSig(de_ctx,
+            "alert tcp any any -> any any (msg:\"ratefilter timeout test\"; gid:1; sid:10;)");
+    FAIL_IF_NULL(sig);
+
+    FAIL_IF_NOT_NULL(g_ut_threshold_fp);
+    g_ut_threshold_fp = SCThresholdConfGenerateValidDummyFD24();
+    FAIL_IF_NULL(g_ut_threshold_fp);
+    FAIL_IF(-1 == SCThresholdConfInitContext(de_ctx));
+
+    SigGroupBuild(de_ctx);
+    DetectEngineThreadCtxInit(&th_v, (void *)de_ctx, (void *)&det_ctx);
+
+    for (int i = 0; i < 4; i++) {
+        int drop = SCThresholdConfRateFilterDetect(&th_v, de_ctx, det_ctx, p, base);
+        /* the 4th match crosses "count 3" and arms the new_action */
+        FAIL_IF(drop != (i == 3));
+    }
+
+    /* housekeeping well past "seconds", but inside "timeout" */
+    ThresholdsExpire(SCTIME_ADD_SECS(base, 5));
+    FAIL_IF(!SCThresholdConfRateFilterDetect(&th_v, de_ctx, det_ctx, p, SCTIME_ADD_SECS(base, 5)));
+
+    UTHFreePacket(p);
+
+    DetectEngineThreadCtxDeinit(&th_v, (void *)det_ctx);
+    DetectEngineCtxFree(de_ctx);
+    ThresholdDestroy();
+    StatsThreadCleanup(&th_v);
+    PASS;
+}
+
+/* "timeout" (5) shorter than "seconds" (60): once the timeout is over the
+ * counting window is still open, so the next match re-arms right away. The
+ * entry must live to the later of the two deadlines. */
+static int SCThresholdConfTest25(void)
+{
+    const SCTime_t base = SCTIME_FROM_SECS(1700000000);
+    ThreadVars th_v;
+    memset(&th_v, 0, sizeof(th_v));
+
+    ThresholdInit();
+
+    Packet *p = UTHBuildPacket((uint8_t *)"lalala", 6, IPPROTO_TCP);
+    FAIL_IF_NULL(p);
+
+    DetectEngineThreadCtx *det_ctx = NULL;
+
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    de_ctx->flags |= DE_QUIET;
+
+    Signature *sig = DetectEngineAppendSig(de_ctx,
+            "alert tcp any any -> any any (msg:\"ratefilter timeout test\"; gid:1; sid:10;)");
+    FAIL_IF_NULL(sig);
+
+    FAIL_IF_NOT_NULL(g_ut_threshold_fp);
+    g_ut_threshold_fp = SCThresholdConfGenerateValidDummyFD25();
+    FAIL_IF_NULL(g_ut_threshold_fp);
+    FAIL_IF(-1 == SCThresholdConfInitContext(de_ctx));
+
+    SigGroupBuild(de_ctx);
+    DetectEngineThreadCtxInit(&th_v, (void *)de_ctx, (void *)&det_ctx);
+
+    for (int i = 0; i < 4; i++) {
+        int drop = SCThresholdConfRateFilterDetect(&th_v, de_ctx, det_ctx, p, base);
+        FAIL_IF(drop != (i == 3));
+    }
+
+    ThresholdsExpire(SCTIME_ADD_SECS(base, 6));
+    /* timeout over, so no new_action for this match */
+    FAIL_IF(SCThresholdConfRateFilterDetect(&th_v, de_ctx, det_ctx, p, SCTIME_ADD_SECS(base, 6)));
+    /* still inside the counting window and over "count", so it re-arms */
+    FAIL_IF(!SCThresholdConfRateFilterDetect(&th_v, de_ctx, det_ctx, p, SCTIME_ADD_SECS(base, 6)));
+
+    UTHFreePacket(p);
+
+    DetectEngineThreadCtxDeinit(&th_v, (void *)det_ctx);
+    DetectEngineCtxFree(de_ctx);
+    ThresholdDestroy();
+    StatsThreadCleanup(&th_v);
+    PASS;
+}
+
+/* The expiry and the in-band check must agree on whole seconds: armed at
+ * t+0.9 with "timeout 5" the new_action holds until t+6, not until t+5.9. */
+static int SCThresholdConfTest26(void)
+{
+    const SCTime_t base = SCTIME_FROM_SECS(1700000000);
+    const SCTime_t armed = SCTIME_ADD_USECS(base, 900000);
+    ThreadVars th_v;
+    memset(&th_v, 0, sizeof(th_v));
+
+    ThresholdInit();
+
+    Packet *p = UTHBuildPacket((uint8_t *)"lalala", 6, IPPROTO_TCP);
+    FAIL_IF_NULL(p);
+
+    DetectEngineThreadCtx *det_ctx = NULL;
+
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    de_ctx->flags |= DE_QUIET;
+
+    Signature *sig = DetectEngineAppendSig(de_ctx,
+            "alert tcp any any -> any any (msg:\"ratefilter timeout test\"; gid:1; sid:10;)");
+    FAIL_IF_NULL(sig);
+
+    FAIL_IF_NOT_NULL(g_ut_threshold_fp);
+    g_ut_threshold_fp = SCThresholdConfGenerateValidDummyFD26();
+    FAIL_IF_NULL(g_ut_threshold_fp);
+    FAIL_IF(-1 == SCThresholdConfInitContext(de_ctx));
+
+    SigGroupBuild(de_ctx);
+    DetectEngineThreadCtxInit(&th_v, (void *)de_ctx, (void *)&det_ctx);
+
+    for (int i = 0; i < 4; i++) {
+        int drop = SCThresholdConfRateFilterDetect(&th_v, de_ctx, det_ctx, p, armed);
+        FAIL_IF(drop != (i == 3));
+    }
+
+    ThresholdsExpire(SCTIME_ADD_USECS(base, 5950000));
+    const SCTime_t probe = SCTIME_ADD_USECS(base, 5970000);
+    FAIL_IF(!SCThresholdConfRateFilterDetect(&th_v, de_ctx, det_ctx, p, probe));
+
+    UTHFreePacket(p);
+
+    DetectEngineThreadCtxDeinit(&th_v, (void *)det_ctx);
+    DetectEngineCtxFree(de_ctx);
+    ThresholdDestroy();
+    StatsThreadCleanup(&th_v);
+    PASS;
+}
 #endif /* UNITTESTS */
 
 /**
@@ -2618,6 +2820,9 @@ void SCThresholdConfRegisterTests(void)
                    SCThresholdConfTest22);
     UtRegisterTest("SCThresholdConfTest23 - rate_filter by_both opposite",
         SCThresholdConfTest23);
+    UtRegisterTest("SCThresholdConfTest24 - rate_filter timeout expiry", SCThresholdConfTest24);
+    UtRegisterTest("SCThresholdConfTest25 - rate_filter timeout in window", SCThresholdConfTest25);
+    UtRegisterTest("SCThresholdConfTest26 - rate_filter timeout sub-second", SCThresholdConfTest26);
 
 #endif /* UNITTESTS */
 }
