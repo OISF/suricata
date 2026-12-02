@@ -378,13 +378,11 @@ fn http2_frames_get_header_firstvalue<'a>(
     return Err(());
 }
 
-// same as http2_frames_get_header_value but returns a new Vec
-// instead of using the transaction to store the result slice
-pub fn http2_frames_get_header_value_vec(
+// same as http2_frames_get_header but returns a new Vec
+// with just the first occurrence of the header
+pub fn http2_frames_get_header_first_value(
     tx: &HTTP2Transaction, direction: Direction, name: &str,
 ) -> Result<Vec<u8>, ()> {
-    let mut found = 0;
-    let mut vec = Vec::new();
     let frames = if direction == Direction::ToServer {
         &tx.frames_ts
     } else {
@@ -394,26 +392,14 @@ pub fn http2_frames_get_header_value_vec(
         if let Some(blocks) = http2_header_blocks(frame) {
             for block in blocks.iter() {
                 if block.name.as_ref() == name.as_bytes() {
-                    if found == 0 {
-                        vec.extend_from_slice(&block.value);
-                        found = 1;
-                    } else if found == 1 && Rc::strong_count(&block.name) <= 2 {
-                        vec.extend_from_slice(b", ");
-                        vec.extend_from_slice(&block.value);
-                        found = 2;
-                    } else if Rc::strong_count(&block.name) <= 2 {
-                        vec.extend_from_slice(b", ");
-                        vec.extend_from_slice(&block.value);
-                    }
+                    let mut vec = Vec::new();
+                    vec.extend_from_slice(&block.value);
+                    return Ok(vec);
                 }
             }
         }
     }
-    if found == 0 {
-        return Err(());
-    } else {
-        return Ok(vec);
-    }
+    return Err(());
 }
 
 #[derive(Debug, PartialEq)]
