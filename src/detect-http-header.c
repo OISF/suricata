@@ -174,6 +174,8 @@ static InspectionBuffer *GetData1(DetectEngineThreadCtx *det_ctx,
     if (buffer->inspect == NULL) {
         uint32_t data_len = 0;
         uint8_t *data = GetBufferForTX(txv, det_ctx, flags, &data_len);
+        if (data == NULL)
+            return NULL;
         SCInspectionBufferSetupAndApplyTransforms(
                 det_ctx, list_id, buffer, data, data_len, transforms);
     }
