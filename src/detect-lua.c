@@ -811,6 +811,13 @@ static int DetectLuaSetup (DetectEngineCtx *de_ctx, Signature *s, const char *st
             list = g_lua_ja3_list_id;
         } else if (lua->flags & FLAG_LIST_JA3S) {
             list = g_lua_ja3s_list_id;
+        } else if (s->init_data->list != DETECT_SM_LIST_NOTSET) {
+            list = s->init_data->list;
+            lua->buffername = SCStrdup("buffer");
+            if (lua->buffername == NULL) {
+                SCLogError("alloc error");
+                goto error;
+            }
         }
     }
 
