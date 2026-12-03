@@ -138,13 +138,9 @@ static int DetectWithinSetup(DetectEngineCtx *de_ctx, Signature *s, const char *
     }
     if (prev_pm->type == DETECT_CONTENT) {
         DetectContentData *prev_cd = (DetectContentData *)prev_pm->ctx;
-        if (prev_cd->flags & DETECT_CONTENT_FAST_PATTERN_ONLY) {
-            SCLogError("previous keyword "
-                       "has a fast_pattern:only; set. Can't "
-                       "have relative keywords around a fast_pattern "
-                       "only content");
-            return -1;
-        }
+        /* the fast_pattern:only check on prev_pm runs in
+         * SigValidateRelativeAgainstFastPatternOnly, on the finalized
+         * per-buffer lists (Redmine #1826) */
         prev_cd->flags |= DETECT_CONTENT_WITHIN_NEXT;
     } else if (prev_pm->type == DETECT_PCRE) {
         DetectPcreData *pd = (DetectPcreData *)prev_pm->ctx;

@@ -3403,6 +3403,65 @@ static bool SigValidateFlowbitUse(DetectEngineCtx *de_ctx, const Signature *s)
 }
 
 /**
+ * \brief check one SM list for a relative keyword (distance/within)
+ *        anchored on a fast_pattern:only content.
+ *
+ * \retval 0 invalid
+ * \retval 1 valid
+ */
+static int SigValidateListRelativeAgainstFastPatternOnly(const Signature *s, const SigMatch *head)
+{
+    for (const SigMatch *sm = head; sm != NULL; sm = sm->next) {
+        if (sm->type != DETECT_CONTENT)
+            continue;
+        const DetectContentData *cd = (const DetectContentData *)sm->ctx;
+        if ((cd->flags & (DETECT_CONTENT_DISTANCE | DETECT_CONTENT_WITHIN)) == 0)
+            continue;
+
+        const SigMatch *prev =
+                DetectGetLastSMByListPtr(s, sm->prev, DETECT_CONTENT, DETECT_PCRE, -1);
+        if (prev == NULL || prev->type != DETECT_CONTENT)
+            continue;
+        const DetectContentData *prev_cd = (const DetectContentData *)prev->ctx;
+        if (prev_cd->flags & DETECT_CONTENT_FAST_PATTERN_ONLY) {
+            SCLogError("previous keyword "
+                       "has a fast_pattern:only; set. Can't "
+                       "have relative keywords around a fast_pattern "
+                       "only content");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/**
+ * \brief reject a relative keyword (distance/within) anchored on a
+ *        fast_pattern:only content.
+ *
+ * Runs on the finalized per-buffer SM lists. While parsing, buffer
+ * modifiers (http_uri, file_data, ...) transfer contents between lists,
+ * so the predecessor seen when the relative keyword was parsed can
+ * differ from the one used at match time (Redmine #1826).
+ *
+ * \retval 0 invalid
+ * \retval 1 valid
+ */
+static int SigValidateRelativeAgainstFastPatternOnly(const Signature *s)
+{
+    /* static SM lists */
+    for (uint32_t x = 0; x < DETECT_SM_LIST_MAX; x++) {
+        if (SigValidateListRelativeAgainstFastPatternOnly(s, s->init_data->smlists[x]) == 0)
+            return 0;
+    }
+    /* dynamic per-buffer lists */
+    for (uint32_t x = 0; x < s->init_data->buffer_index; x++) {
+        if (SigValidateListRelativeAgainstFastPatternOnly(s, s->init_data->buffers[x].head) == 0)
+            return 0;
+    }
+    return 1;
+}
+
+/**
  *  \internal
  *  \brief validate and consolidate parsed signature
  *
@@ -3433,6 +3492,10 @@ static int SigValidateConsolidate(
     int dir_amb = 0;
 
     if (SigValidateCheckBuffers(de_ctx, s, &ts_excl, &tc_excl, &dir_amb) == 0) {
+        SCReturnInt(0);
+    }
+
+    if (SigValidateRelativeAgainstFastPatternOnly(s) == 0) {
         SCReturnInt(0);
     }
 
