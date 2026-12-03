@@ -2085,8 +2085,9 @@ fi
     fi
     AC_PATH_PROG(RUSTDOC, $RUSTDOC, "no")
     if test "$RUSTDOC" = "no"; then
-        AC_MSG_ERROR([rustdoc required])
+        AC_MSG_WARN([rustdoc not found; Rust make check and make doc require it])
     fi
+    AM_CONDITIONAL([HAVE_RUSTDOC], [test "$RUSTDOC" != "no"])
 
     AC_DEFINE([HAVE_RUST],[1],[Enable Rust language])
     AM_CONDITIONAL([HAVE_RUST],true)

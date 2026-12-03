@@ -52,7 +52,11 @@ if RUST_CROSS_COMPILE
 RUST_TARGET = --target $(host_triplet)
 endif
 
-CARGO_ENV =	RUSTC="$(RUSTC)" RUSTDOC="$(RUSTDOC)"
+CARGO_ENV =	RUSTC="$(RUSTC)"
+
+if HAVE_RUSTDOC
+CARGO_ENV +=	RUSTDOC="$(RUSTDOC)"
+endif
 
 if HAVE_CYGPATH
 CARGO_ENV +=	@rustup_home@ \
@@ -131,10 +135,15 @@ else
 endif
 
 check:
+if HAVE_RUSTDOC
 	cd $(abs_top_srcdir)/rust && \
 		$(CARGO_ENV) \
 		$(CARGO) test --workspace $(RELEASE) --features "$(RUST_FEATURES)"
 	$(MAKE) check-bindgen-bindings
+else
+	@echo "error: Rust tests require rustdoc; install it and rerun configure" >&2
+	@exit 1
+endif
 
 vendor:
 	$(CARGO_ENV) $(CARGO) vendor
@@ -203,7 +212,12 @@ gen/rust-ffi.h:
 endif
 
 doc:
+if HAVE_RUSTDOC
 	$(CARGO_ENV) $(CARGO) doc --all-features --no-deps
+else
+	@echo "error: Rust documentation requires rustdoc; install it and rerun configure" >&2
+	@exit 1
+endif
 
 if HAVE_CBINDGEN
 dist/rust-bindings.h:
