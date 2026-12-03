@@ -38,6 +38,9 @@ extern uint32_t max_pending_packets;
 extern PcapFileGlobalVars pcap_g;
 
 static PcapFileFileVars *pcap_current_pfv = NULL;
+/* Held to use pcap_current_pfv, and by cleanup to make sure a file is no
+ * longer the current file before it is freed. */
+static SCMutex pcap_current_pfv_lock = SCMUTEX_INITIALIZER;
 
 static void PcapFileCallbackLoop(char *user, struct pcap_pkthdr *h, u_char *pkt);
 
@@ -75,10 +78,18 @@ void CleanupPcapFileFileVars(PcapFileFileVars *pfv)
 
     /* If there are still packets in flight, defer ALL cleanup actions, including
      * the deletion decision, until the last packet completes. */
+    SCMutexLock(&pcap_current_pfv_lock);
     if (SC_ATOMIC_GET(pfv->ref_cnt) != 0) {
         pfv->cleanup_requested = true;
+        SCMutexUnlock(&pcap_current_pfv_lock);
         return;
     }
+    /* From here no alerts are counted against it and no reference is taken
+     * through the current file pointer. */
+    if (pcap_current_pfv == pfv) {
+        pcap_current_pfv = NULL;
+    }
+    SCMutexUnlock(&pcap_current_pfv_lock);
 
     /* No packets in flight anymore: it's now safe to close, decide, and delete. */
     if (pfv->pcap_handle != NULL) {
@@ -98,9 +109,6 @@ void CleanupPcapFileFileVars(PcapFileFileVars *pfv)
     }
 
     pfv->shared = NULL;
-    if (pcap_current_pfv == pfv) {
-        pcap_current_pfv = NULL;
-    }
     SCFree(pfv);
 }
 
@@ -175,12 +183,17 @@ const char *PcapFileGetFilename(void)
 
 void PcapFileSetCurrentPfv(PcapFileFileVars *pfv)
 {
+    SCMutexLock(&pcap_current_pfv_lock);
     pcap_current_pfv = pfv;
+    SCMutexUnlock(&pcap_current_pfv_lock);
 }
 
 PcapFileFileVars *PcapFileGetCurrentPfv(void)
 {
-    return pcap_current_pfv;
+    SCMutexLock(&pcap_current_pfv_lock);
+    PcapFileFileVars *pfv = pcap_current_pfv;
+    SCMutexUnlock(&pcap_current_pfv_lock);
+    return pfv;
 }
 
 /**
@@ -422,12 +435,15 @@ static void PcapCaptureOnPacketWithAlerts(const Packet *p)
          * until this packet is released */
         pfv = p->root->pcap_v.pfv;
     }
-    if (pfv == NULL) {
-        pfv = PcapFileGetCurrentPfv();
-    }
+    /* alerts.cnt is uint16_t; count alerts for delete-on-non-alerts logic */
     if (pfv != NULL) {
-        /* alerts.cnt is uint16_t; count alerts for delete-on-non-alerts logic */
         PcapFileAddAlertCount(pfv, p->alerts.cnt);
+    } else {
+        /* no reference is held on the current file, the lock keeps it from
+         * being freed */
+        SCMutexLock(&pcap_current_pfv_lock);
+        PcapFileAddAlertCount(pcap_current_pfv, p->alerts.cnt);
+        SCMutexUnlock(&pcap_current_pfv_lock);
     }
 }
 
@@ -436,12 +452,14 @@ static void PcapCaptureOnPseudoPacketCreated(Packet *p)
     /* For pseudo packets created by generic layers, associate with current pfv
      * and ensure refcount held so deletion defers. */
     if (p->pcap_v.pfv == NULL) {
-        PcapFileFileVars *pfv = PcapFileGetCurrentPfv();
+        SCMutexLock(&pcap_current_pfv_lock);
+        PcapFileFileVars *pfv = pcap_current_pfv;
         if (pfv != NULL) {
             p->pcap_v.pfv = pfv;
             p->ReleasePacket = PcapFileReleasePseudoPacket;
             SC_ATOMIC_ADD(pfv->ref_cnt, 1);
         }
+        SCMutexUnlock(&pcap_current_pfv_lock);
     }
 }
 
