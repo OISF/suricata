@@ -4,6 +4,11 @@ This is an example of using the Suricata library to capture live
 traffic from a network interface with custom packet handling and
 threading.
 
+Suricata creates the default packet pool when `SCRunModeLibSpawnWorker(tv)`
+initializes a worker and releases it in `SCTmThreadsSlotPacketLoopFinish(tv)`.
+The application passes the worker's `tv` to `PacketGetFromQueueOrAlloc(tv)`;
+it does not need to create or register a packet pool.
+
 ## Building In Tree
 
 The Suricata build system has created a Makefile that should allow you
