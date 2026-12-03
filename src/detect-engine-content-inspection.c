@@ -624,6 +624,10 @@ static int DetectEngineContentInspectionInternal(DetectEngineThreadCtx *det_ctx,
 
         uint8_t nbytes;
         if (bmd->flags & DETECT_BYTEMATH_FLAG_NBYTES_VAR) {
+            if (det_ctx->byte_values[bmd->nbytes].value > UINT8_MAX) {
+                // DetectByteMathDoMatch will fail if nbytes > 10
+                goto no_match;
+            }
             nbytes = (uint8_t)det_ctx->byte_values[bmd->nbytes].value;
         } else {
             nbytes = bmd->nbytes;
