@@ -706,6 +706,7 @@ static bool EBPFCreateFlowForKey(struct flows_stats *flowstats, LiveDevice *dev,
             SCFlowSetStorageById(f, GetFlowBypassInfoID(), fc);
             fc->BypassUpdate = EBPFBypassUpdate;
             fc->BypassFree = EBPFBypassFree;
+            fc->BypassDowngrade = EBPFBypassDowngrade;
             fc->todstpktcnt = pkts_cnt;
             fc->todstbytecnt = bytes_cnt;
             f->livedev_id = dev->id;
@@ -817,6 +818,32 @@ static bool EBPFBypassCheckHalfFlow(Flow *f, FlowBypassInfo *fc,
     }
 
     return false;
+}
+
+/**
+ * \brief BypassDowngrade callback: the flow was downgraded to local bypass.
+ *        Read the counters and delete the entries from the eBPF map.
+ *
+ * \param f flow (locked)
+ * \param data EBPFBypassData of the flow
+ */
+void EBPFBypassDowngrade(Flow *f, void *data)
+{
+    EBPFBypassData *eb = (EBPFBypassData *)data;
+    if (eb == NULL)
+        return;
+    FlowBypassInfo *fc = SCFlowGetStorageById(f, GetFlowBypassInfoID());
+    SCLogDebug("Downgraded flow, delete entries: %u (%" PRIu64 ")", FLOW_IS_IPV6(f), FlowGetId(f));
+    if (eb->key[0] != NULL) {
+        if (fc != NULL)
+            EBPFBypassCheckHalfFlow(f, fc, eb, eb->key[0], 0);
+        EBPFDeleteKey(eb->mapfd, eb->key[0]);
+    }
+    if (eb->key[1] != NULL) {
+        if (fc != NULL)
+            EBPFBypassCheckHalfFlow(f, fc, eb, eb->key[1], 1);
+        EBPFDeleteKey(eb->mapfd, eb->key[1]);
+    }
 }
 
 /** Check both half flows for update
