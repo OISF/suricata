@@ -568,6 +568,7 @@ static bool EBPFCreateFlowForKey(struct flows_stats *flowstats, LiveDevice *dev,
             SCFlowSetStorageById(f, GetFlowBypassInfoID(), fc);
             fc->BypassUpdate = EBPFBypassUpdate;
             fc->BypassFree = EBPFBypassFree;
+            fc->BypassDowngrade = EBPFBypassDowngrade;
             fc->todstpktcnt = pkts_cnt;
             fc->todstbytecnt = bytes_cnt;
             f->livedev_id = dev->id;
@@ -619,6 +620,26 @@ static bool EBPFCreateFlowForKey(struct flows_stats *flowstats, LiveDevice *dev,
     f->livedev_id = dev->id;
     FLOWLOCK_UNLOCK(f);
     return false;
+}
+
+/**
+ * \brief BypassDowngrade callback: the flow was downgraded to local bypass, so it is
+ *        bypassed in software from now on. Remove its entries from the flow
+ *        table map so the eBPF/XDP filter stops dropping its packets.
+ *
+ * \param f flow (locked)
+ * \param data EBPFBypassData of the flow
+ */
+void EBPFBypassDowngrade(Flow *f, void *data)
+{
+    EBPFBypassData *eb = (EBPFBypassData *)data;
+    if (eb == NULL)
+        return;
+    SCLogDebug("Downgraded flow, delete entries: %u (%" PRIu64 ")", FLOW_IS_IPV6(f), FlowGetId(f));
+    if (eb->key[0] != NULL)
+        EBPFDeleteKey(eb->mapfd, eb->key[0]);
+    if (eb->key[1] != NULL)
+        EBPFDeleteKey(eb->mapfd, eb->key[1]);
 }
 
 void EBPFBypassFree(void *data)

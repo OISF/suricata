@@ -2228,6 +2228,7 @@ static int AFPSetFlowStorage(Packet *p, int map_fd, void *key0, void* key1,
         eb->cpus_count = p->afp_v.nr_cpus;
         fc->BypassUpdate = EBPFBypassUpdate;
         fc->BypassFree = EBPFBypassFree;
+        fc->BypassDowngrade = EBPFBypassDowngrade;
         fc->bypass_data = eb;
     } else {
         EBPFDeleteKey(map_fd, key0);
