@@ -35,6 +35,7 @@
 #include "decode.h"
 #include "decode-events.h"
 #include "decode-gre.h"
+#include "flow.h"
 
 #include "util-validate.h"
 #include "util-debug.h"
@@ -62,6 +63,7 @@ int DecodeGRE(ThreadVars *tv, DecodeThreadVars *dtv, Packet *p, const uint8_t *p
     }
 
     GREHdr *greh = PacketSetGRE(p, pkt);
+    FlowSetupPacket(p);
 
     SCLogDebug("p %p pkt %p GRE protocol %04x Len: %d GRE version %x", p, pkt, GRE_GET_PROTO(greh),
             len, GRE_GET_VERSION(greh));
@@ -318,6 +320,7 @@ static int DecodeGREtest01 (void)
 
     DecodeGRE(&tv, &dtv, p, raw_gre, sizeof(raw_gre));
     FAIL_IF_NOT(ENGINE_ISSET_EVENT(p, GRE_PKT_TOO_SMALL));
+    FAIL_IF(p->flags & PKT_WANTS_FLOW);
 
     PacketFree(p);
     PASS;
@@ -354,6 +357,7 @@ static int DecodeGREtest02 (void)
 
     DecodeGRE(&tv, &dtv, p, raw_gre, sizeof(raw_gre));
     FAIL_IF_NOT(ENGINE_ISSET_EVENT(p, GRE_WRONG_VERSION));
+    FAIL_IF_NOT(p->flags & PKT_WANTS_FLOW);
 
     PacketFree(p);
     PASS;
@@ -391,6 +395,7 @@ static int DecodeGREtest03 (void)
 
     DecodeGRE(&tv, &dtv, p, raw_gre, sizeof(raw_gre));
     FAIL_IF_NOT(PacketIsGRE(p));
+    FAIL_IF_NOT(p->flags & PKT_WANTS_FLOW);
 
     PacketFree(p);
     PASS;
