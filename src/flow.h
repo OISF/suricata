@@ -536,6 +536,7 @@ typedef struct FlowProtoFreeFunc_ {
 typedef struct FlowBypassInfo_ {
     bool (* BypassUpdate)(Flow *f, void *data, time_t tsec);
     void (* BypassFree)(void *data);
+    void (*BypassDowngrade)(Flow *f, void *data);
     void *bypass_data;
     uint64_t tosrcpktcnt;
     uint64_t tosrcbytecnt;
