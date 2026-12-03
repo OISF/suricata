@@ -54,6 +54,7 @@
 #include "util-flow-rate.h"
 
 #include "util-debug.h"
+#include "util-device-private.h"
 
 #include "rust.h"
 #include "app-layer-parser.h"
@@ -411,6 +412,62 @@ static inline void FlowUpdateEthernet(
     }
 }
 
+#ifdef CAPTURE_OFFLOAD
+/** \brief Register end of capture bypass for a flow
+ *
+ *  \param f locked flow
+ *  \param fc bypass info of the flow
+ *
+ *  \retval true the capture bypass was ended
+ *  \retval false the flow was not polled: nothing to end
+ */
+bool FlowCaptureBypassEnd(Flow *f, FlowBypassInfo *fc)
+{
+    if (fc->BypassUpdate == NULL) {
+        return false;
+    }
+    fc->BypassUpdate = NULL;
+    LiveDevice *dev = LiveDeviceGetById(f->livedev_id);
+    if (dev) {
+        if (FLOW_IS_IPV4(f)) {
+            LiveDevSubBypassStats(dev, 1, AF_INET);
+        } else if (FLOW_IS_IPV6(f)) {
+            LiveDevSubBypassStats(dev, 1, AF_INET6);
+        }
+    }
+    return true;
+}
+
+/** \brief Release a flow downgraded to local bypass from the capture method
+ *
+ *  \param f locked flow, already in local bypass
+ */
+static void FlowCaptureBypassDowngrade(ThreadVars *tv, DecodeThreadVars *dtv, Flow *f)
+{
+    StatsCounterIncr(&tv->stats, dtv->counter_flow_bypassed_downgraded);
+    FlowBypassInfo *fc = SCFlowGetStorageById(f, GetFlowBypassInfoID());
+    if (fc == NULL) {
+        return;
+    }
+    const uint64_t pkts = fc->todstpktcnt + fc->tosrcpktcnt;
+    const uint64_t bytes = fc->todstbytecnt + fc->tosrcbytecnt;
+    if (fc->BypassDowngrade != NULL) {
+        fc->BypassDowngrade(f, fc->bypass_data);
+    }
+    const uint64_t new_pkts = fc->todstpktcnt + fc->tosrcpktcnt - pkts;
+    const uint64_t new_bytes = fc->todstbytecnt + fc->tosrcbytecnt - bytes;
+    if (new_pkts > 0) {
+        LiveDevice *dev = LiveDeviceGetById(f->livedev_id);
+        if (dev) {
+            SC_ATOMIC_ADD(dev->bypassed, new_pkts);
+        }
+        StatsCounterAddI64(&tv->stats, dtv->counter_flow_bypassed_pkts, (int64_t)new_pkts);
+        StatsCounterAddI64(&tv->stats, dtv->counter_flow_bypassed_bytes, (int64_t)new_bytes);
+    }
+    FlowCaptureBypassEnd(f, fc);
+}
+#endif
+
 /** \brief Update Packet and Flow
  *
  *  Updates packet and flow based on the new packet.
@@ -443,6 +500,7 @@ void FlowHandlePacketUpdate(Flow *f, Packet *p, ThreadVars *tv, DecodeThreadVars
             SCLogDebug("Downgrading flow to local bypass");
             f->lastts = p->ts;
             FlowUpdateState(f, FLOW_STATE_LOCAL_BYPASSED);
+            FlowCaptureBypassDowngrade(tv, dtv, f);
         } else {
             /* In IPS mode the packet could come from the other interface so it would
              * need to be bypassed */
@@ -1659,6 +1717,82 @@ static int FlowTestCaptureBypassedNoUpdateWorkerTimeout(void)
     return FlowTestCaptureBypassedWorkerTimeoutRun(false);
 }
 
+static int flow_test_downgrade_calls = 0;
+
+/** \brief like a capture method: reads 5 packets dropped since the last poll */
+static void FlowTestBypassDowngrade(Flow *f, void *data)
+{
+    flow_test_downgrade_calls++;
+    FlowBypassInfo *fc = SCFlowGetStorageById(f, GetFlowBypassInfoID());
+    fc->todstpktcnt += 5;
+    fc->todstbytecnt += 500;
+}
+
+/**
+ *  \test A packet of a capture-bypassed flow seen more than half the
+ *        bypassed timeout after the last update downgrades the flow to
+ *        local bypass. The capture method is told and reads its counters a
+ *        last time, which stay in the flow, and the capture bypass is
+ *        ended, so the flow is no longer polled.
+ */
+static int FlowTestCaptureBypassedDowngrade(void)
+{
+    FlowTestCaptureBypassInit();
+
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+    DecodeThreadVars dtv;
+    memset(&dtv, 0, sizeof(dtv));
+    FlowLookupStruct fls;
+    memset(&fls, 0, sizeof(fls));
+    uint8_t payload[] = "Payload";
+
+    Packet *p = UTHBuildPacketSrcDst(payload, sizeof(payload), IPPROTO_UDP, "1.2.3.4", "5.6.7.8");
+    FAIL_IF_NULL(p);
+    p->ts = SCTIME_FROM_SECS(1000);
+    FlowHandlePacket(&tv, &fls, p);
+    Flow *f = p->flow;
+    FAIL_IF_NULL(f);
+    FAIL_IF_NOT(FlowTestCaptureBypass(f, true));
+    FlowBypassInfo *fc = SCFlowGetStorageById(f, GetFlowBypassInfoID());
+    FAIL_IF_NULL(fc);
+    fc->BypassDowngrade = FlowTestBypassDowngrade;
+    flow_test_downgrade_calls = 0;
+    f->lastts = p->ts;
+    const SCTime_t lastts = f->lastts;
+    FlowProtoTimeoutPtr flow_timeouts = SC_ATOMIC_GET(flow_timeouts);
+    const uint32_t half = flow_timeouts[f->protomap].bypassed_timeout / 2;
+
+    /* within half the bypassed timeout: still capture bypassed */
+    p->ts = SCTIME_ADD_SECS(lastts, half);
+    FlowHandlePacketUpdate(f, p, &tv, &dtv);
+    FAIL_IF(f->flow_state != FLOW_STATE_CAPTURE_BYPASSED);
+    FAIL_IF(flow_test_downgrade_calls != 0);
+    FAIL_IF_NULL(fc->BypassUpdate);
+
+    /* later: downgraded to local bypass, capture bypass ended */
+    p->ts = SCTIME_ADD_SECS(lastts, half + 1);
+    FlowHandlePacketUpdate(f, p, &tv, &dtv);
+    FAIL_IF(f->flow_state != FLOW_STATE_LOCAL_BYPASSED);
+    FAIL_IF(flow_test_downgrade_calls != 1);
+    FAIL_IF_NOT_NULL(fc->BypassUpdate);
+    FAIL_IF(fc->todstpktcnt != 5 || fc->todstbytecnt != 500);
+
+    /* ending it again is a no-op */
+    FAIL_IF(FlowCaptureBypassEnd(f, fc));
+    FAIL_IF_NOT_NULL(fc->BypassUpdate);
+
+    FLOWLOCK_UNLOCK(f);
+    UTHFreePacket(p);
+    Flow *spare;
+    while ((spare = FlowQueuePrivateGetFromTop(&fls.spare_queue))) {
+        FlowFree(spare);
+    }
+    FlowShutdown();
+    SCStorageCleanup();
+    PASS;
+}
+
 /** \brief no spare flows, memcap reached and only 2 rows to pick a used flow from */
 static void FlowTestCaptureBypassMemcap(FlowLookupStruct *fls)
 {
@@ -1816,6 +1950,7 @@ void FlowRegisterTests (void)
     UtRegisterTest("FlowTestCaptureBypassedWorkerTimeout", FlowTestCaptureBypassedWorkerTimeout);
     UtRegisterTest("FlowTestCaptureBypassedNoUpdateWorkerTimeout",
             FlowTestCaptureBypassedNoUpdateWorkerTimeout);
+    UtRegisterTest("FlowTestCaptureBypassedDowngrade", FlowTestCaptureBypassedDowngrade);
     UtRegisterTest("FlowTestCaptureBypassedGetUsedBehind", FlowTestCaptureBypassedGetUsedBehind);
     UtRegisterTest("FlowTestCaptureBypassedGetUsedBehindRecent",
             FlowTestCaptureBypassedGetUsedBehindRecent);
