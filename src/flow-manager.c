@@ -265,14 +265,7 @@ static inline bool FlowBypassedTimeout(Flow *f, SCTime_t ts, FlowTimeoutCounters
         }
         SCLogDebug("No new packet, dead flow %" PRIu64 "", FlowGetId(f));
         /* the capture side entries are gone: no further polls */
-        fc->BypassUpdate = NULL;
-        if (dev) {
-            if (FLOW_IS_IPV4(f)) {
-                LiveDevSubBypassStats(dev, 1, AF_INET);
-            } else if (FLOW_IS_IPV6(f)) {
-                LiveDevSubBypassStats(dev, 1, AF_INET6);
-            }
-        }
+        FlowCaptureBypassEnd(f, fc);
         counters->bypassed_count++;
     }
     return true;

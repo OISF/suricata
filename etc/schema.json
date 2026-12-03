@@ -8703,11 +8703,15 @@
                     "properties": {
                         "bytes": {
                             "type": "integer",
-                            "description": "Bytes of bypassed flows counted by the capture method, read at the bypassed flow timeout and at shutdown"
+                            "description": "Bytes of bypassed flows counted by the capture method, read at the bypassed flow timeout, at the downgrade to local bypass and at shutdown"
                         },
                         "closed": {
                             "type": "integer",
                             "description": "Bypassed flows that ended: removed from the capture method after they had no new packets, or still in the flow table at shutdown"
+                        },
+                        "downgraded": {
+                            "type": "integer",
+                            "description": "Capture-bypassed flows downgraded to local bypass, as Suricata still saw their packets"
                         },
                         "local_bytes": {
                             "type": "integer"
@@ -8723,7 +8727,7 @@
                         },
                         "pkts": {
                             "type": "integer",
-                            "description": "Packets of bypassed flows counted by the capture method, read at the bypassed flow timeout and at shutdown"
+                            "description": "Packets of bypassed flows counted by the capture method, read at the bypassed flow timeout, at the downgrade to local bypass and at shutdown"
                         }
                     }
                 },

@@ -536,6 +536,7 @@ typedef struct FlowProtoFreeFunc_ {
 typedef struct FlowBypassInfo_ {
     bool (* BypassUpdate)(Flow *f, void *data, time_t tsec);
     void (* BypassFree)(void *data);
+    void (*BypassDowngrade)(Flow *f, void *data);
     void *bypass_data;
     uint64_t tosrcpktcnt;
     uint64_t tosrcbytecnt;
@@ -672,5 +673,9 @@ void *FlowGetAppState(const Flow *f);
 uint8_t FlowGetDisruptionFlags(const Flow *f, uint8_t flags);
 
 void FlowHandlePacketUpdate(Flow *f, Packet *p, ThreadVars *tv, DecodeThreadVars *dtv);
+
+#ifdef CAPTURE_OFFLOAD
+bool FlowCaptureBypassEnd(Flow *f, FlowBypassInfo *fc);
+#endif
 
 #endif /* SURICATA_FLOW_H */
