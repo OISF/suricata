@@ -417,6 +417,11 @@ void PcapFileAddAlertCount(PcapFileFileVars *pfv, uint16_t alert_count)
 static void PcapCaptureOnPacketWithAlerts(const Packet *p)
 {
     PcapFileFileVars *pfv = p->pcap_v.pfv;
+    if (pfv == NULL && p->root != NULL) {
+        /* tunnel or defrag packet: the root holds a reference on its file
+         * until this packet is released */
+        pfv = p->root->pcap_v.pfv;
+    }
     if (pfv == NULL) {
         pfv = PcapFileGetCurrentPfv();
     }
@@ -1055,6 +1060,35 @@ static int SourcePcapFilePacketPoolReuseTest(void)
     PASS;
 }
 
+/** \test Alerts on a packet with a root are counted against the root's file. */
+static int SourcePcapFileRootPacketAlertTest(void)
+{
+    PcapFileInstallCaptureHooks();
+
+    PcapFileFileVars root_pfv = { 0 };
+    PcapFileFileVars current_pfv = { 0 };
+    SC_ATOMIC_INIT(root_pfv.alerts_count);
+    SC_ATOMIC_INIT(current_pfv.alerts_count);
+    PcapFileSetCurrentPfv(&current_pfv);
+
+    Packet *root = PacketGetFromAlloc();
+    FAIL_IF_NULL(root);
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    root->pcap_v.pfv = &root_pfv;
+    p->root = root;
+    p->alerts.cnt = 3;
+
+    CaptureHooksOnPacketWithAlerts(p);
+    FAIL_IF_NOT(SC_ATOMIC_GET(root_pfv.alerts_count) == 3);
+    FAIL_IF_NOT(SC_ATOMIC_GET(current_pfv.alerts_count) == 0);
+
+    PcapFileSetCurrentPfv(NULL);
+    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(root);
+    PASS;
+}
+
 /**
  * \brief Register unit tests for pcap file helper
  */
@@ -1076,5 +1110,6 @@ void SourcePcapFileHelperRegisterTests(void)
     UtRegisterTest("SourcePcapFileHelperTest14", SourcePcapFileHelperTest14);
     UtRegisterTest("SourcePcapFileHelperTest15", SourcePcapFileHelperTest15);
     UtRegisterTest("SourcePcapFilePacketPoolReuseTest", SourcePcapFilePacketPoolReuseTest);
+    UtRegisterTest("SourcePcapFileRootPacketAlertTest", SourcePcapFileRootPacketAlertTest);
 }
 #endif /* UNITTESTS */
