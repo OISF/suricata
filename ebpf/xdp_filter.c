@@ -524,9 +524,8 @@ static int __always_inline filter_ipv6(struct xdp_md *ctx, void *data, __u64 nh_
 #endif
 }
 
-static int __always_inline filter_erspan(
-        struct xdp_md *ctx, void *data, __u64 nh_off, void *data_end, struct iphdr *iph,
-        __u16 proto)
+static int __always_inline filter_erspan(struct xdp_md *ctx, void *data, __u64 nh_off,
+        void *data_end, struct iphdr *iph, __u16 proto)
 {
     struct erspan_hdr {
         __be16 ver_vlan;
@@ -657,8 +656,7 @@ static int __always_inline filter_gre(
 
     proto = grhdr->proto;
     // only handle erspan over gre
-    if (proto == __constant_htons(ETH_P_ERSPAN) ||
-            proto == __constant_htons(ETH_P_ERSPAN_III)) {
+    if (proto == __constant_htons(ETH_P_ERSPAN) || proto == __constant_htons(ETH_P_ERSPAN_III)) {
         return filter_erspan(ctx, data, nh_off, data_end, iph, proto);
     }
     return XDP_TUNNEL_UNHANDLED;
