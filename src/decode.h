@@ -732,6 +732,9 @@ static inline bool PacketIsIPv6(const Packet *p);
 #define MINIMUM_MTU 68      /**< ipv4 minimum: rfc791 */
 
 #define DEFAULT_PACKET_SIZE (DEFAULT_MTU + ETHERNET_HEADER_LEN)
+/** data size needed to build a flow timeout or stream pseudo packet:
+ *  IPv6 header and TCP header */
+#define PSEUDO_PACKET_DATA_SIZE (IPV6_HEADER_LEN + TCP_HEADER_LEN)
 /* storage: maximum ip packet size + link header */
 #define MAX_PAYLOAD_SIZE (IPV6_HEADER_LEN + 65536 + 28)
 extern uint32_t default_packet_size;

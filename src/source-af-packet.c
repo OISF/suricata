@@ -42,6 +42,7 @@
 #include "tm-modules.h"
 #include "tm-threads.h"
 #include "conf.h"
+#include "util-misc.h"
 #include "util-cpu.h"
 #include "util-datalink.h"
 #include "util-debug.h"
@@ -1547,6 +1548,27 @@ int AFPGetLinkType(const char *ifname)
     return ltype;
 }
 
+/**
+ * \brief get default-packet-size as set in the configuration
+ *
+ * When unset in the configuration, the global default_packet_size only
+ * sizes the data embedded in the Packet structure and must not be used
+ * to size the frames of the ring. The ring setup then selects its own
+ * default (interface MTU, or a bigger value when defrag is enabled).
+ *
+ * \retval configured value or 0 if unset
+ */
+static int AFPGetConfiguredPacketSize(void)
+{
+    const char *str;
+    uint32_t size = 0;
+    if (SCConfGetNonNull("default-packet-size", &str) != 1)
+        return 0;
+    if (ParseSizeStringU32(str, &size) < 0 || size > INT_MAX)
+        return 0;
+    return (int)size;
+}
+
 static int AFPComputeRingParams(AFPThreadVars *ptv, int order)
 {
     /* Compute structure:
@@ -1574,7 +1596,7 @@ sockaddr_ll) + ETH_HLEN) - ETH_HLEN);
 
      */
     int tp_hdrlen = sizeof(struct tpacket_hdr);
-    int snaplen = default_packet_size;
+    int snaplen = AFPGetConfiguredPacketSize();
 
     if (snaplen == 0) {
         if (ptv->cluster_type & PACKET_FANOUT_FLAG_DEFRAG) {
@@ -1635,7 +1657,7 @@ sockaddr_ll) + ETH_HLEN) - ETH_HLEN);
 
      */
     int tp_hdrlen = sizeof(struct tpacket_hdr);
-    int snaplen = default_packet_size;
+    int snaplen = AFPGetConfiguredPacketSize();
 
     if (snaplen == 0) {
         if (ptv->cluster_type & PACKET_FANOUT_FLAG_DEFRAG) {
@@ -1678,7 +1700,7 @@ static int AFPComputeRingParamsV3(AFPThreadVars *ptv)
     ptv->req.v3.tp_frame_size = 2048;
     int frames_per_block = 0;
     int tp_hdrlen = sizeof(struct tpacket3_hdr);
-    int snaplen = default_packet_size;
+    int snaplen = AFPGetConfiguredPacketSize();
 
     if (snaplen == 0) {
         snaplen = GetIfaceMaxPacketSize(ptv->livedev);
