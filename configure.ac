@@ -2084,9 +2084,15 @@ fi
         RUSTDOC="rustdoc"
     fi
     AC_PATH_PROG(RUSTDOC, $RUSTDOC, "no")
-    if test "$RUSTDOC" = "no"; then
-        AC_MSG_ERROR([rustdoc required])
-    fi
+
+    AC_ARG_ENABLE(rustdoc,
+           AS_HELP_STRING([--disable-rustdoc], [Build without Rustdoc. Incompatible with `check` and `doc` make targets]),[enable_rustdoc=$enableval],[enable_rustdoc=yes])
+    AS_IF([test "x$enable_rustdoc" = "xyes"], [
+        if test "$RUSTDOC" = "no"; then
+            AC_MSG_ERROR([rustdoc required])
+        fi
+    ])
+    AM_CONDITIONAL(HAVE_RUSTDOC,[test "x$enable_rustdoc" != "xno"])
 
     AC_DEFINE([HAVE_RUST],[1],[Enable Rust language])
     AM_CONDITIONAL([HAVE_RUST],true)
