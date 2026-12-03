@@ -1339,7 +1339,8 @@ void DecodeGlobalConfigDeinit(void);
 
 /** Packet checksum is not computed (TX packet for example) */
 #define PKT_IGNORE_CHECKSUM BIT_U32(15)
-/** Packet comes from zero copy (ext_pkt must not be freed) */
+/** Packet data is not owned by the packet (ext_pkt must not be freed):
+ *  zero copy capture, or tunnel packet pointing into the data of its root */
 #define PKT_ZERO_COPY BIT_U32(16)
 
 #define PKT_HOST_SRC_LOOKED_UP BIT_U32(17)
