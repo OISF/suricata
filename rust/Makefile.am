@@ -124,10 +124,15 @@ else
 endif
 
 check:
+if HAVE_RUSTDOC
 	cd $(abs_top_srcdir)/rust && \
 		$(CARGO_ENV) RUSTDOC=$(RUSTDOC) \
 		$(CARGO) test --all $(RELEASE) --features "$(RUST_FEATURES)"
 	$(MAKE) check-bindgen-bindings
+else
+	@echo "error: --enable-rustdoc not configured, can't perform self-tests"
+	exit 1
+endif
 
 vendor:
 	$(CARGO_ENV) $(CARGO) vendor
@@ -189,7 +194,12 @@ gen/htp/htp_rs.h:
 endif
 
 doc:
+if HAVE_RUSTDOC
 	CARGO_HOME=$(CARGO_HOME) RUSTDOC=$(RUSTDOC) $(CARGO) doc --all-features --no-deps
+else
+	@echo "error: --enable-rustdoc not configured, can't build documentation"
+	exit 1
+endif
 
 if HAVE_CBINDGEN
 dist/rust-bindings.h:
