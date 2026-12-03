@@ -116,6 +116,9 @@ pub struct POP3State {
     response_gap: bool,
     retr_data: u32,
     auth_data_next: bool,
+    /// Number of bytes of an incomplete AUTH data line already checked to be
+    /// base64.
+    auth_data_scanned: usize,
     /// Number of bytes of the current incomplete multiline response
     /// already searched for the end of message marker.
     eom_search_offset: usize,
@@ -243,10 +246,13 @@ impl POP3State {
             // sawp_pop3 can't handle the AUTH blob "command", so
             // handle that here.
             if self.auth_data_next {
-                match parse_base64_message(start) {
+                // Resume after the bytes an earlier call already checked.
+                let skip = std::cmp::min(self.auth_data_scanned, start.len());
+                match parse_base64_message(&start[skip..]) {
                     Ok((rem, _base64_blob)) => {
                         SCLogDebug!("AUTH SASL blob {:?}", _base64_blob);
                         self.auth_data_next = false;
+                        self.auth_data_scanned = 0;
 
                         if let Some(mut tx) = self.new_tx() {
                             SCLogDebug!("tx created");
@@ -268,6 +274,9 @@ impl POP3State {
                     Err(nom7::Err::Incomplete(needed)) => {
                         if let nom7::Needed::Size(n) = needed {
                             SCLogDebug!("needed {}", n);
+                            // Every byte is base64 except a trailing "\r",
+                            // which the next call checks again.
+                            self.auth_data_scanned = start.len() - start.ends_with(b"\r") as usize;
                             let consumed = input.len() - start.len();
                             let needed = start.len() + n.get();
                             return AppLayerResult::incomplete(consumed as u32, needed as u32);
@@ -624,6 +633,7 @@ impl POP3State {
 
     fn on_request_gap(&mut self) {
         self.request_gap = true;
+        self.auth_data_scanned = 0;
     }
 
     fn on_response_gap(&mut self) {
@@ -1002,6 +1012,48 @@ mod tests {
         });
         let response = list.unwrap().response.as_ref().unwrap();
         assert_eq!(response.data, vec![b"1 100".to_vec()]);
+    }
+
+    // The second call changes bytes the first call already checked to
+    // characters that are not base64. Only a scan that starts over sees them.
+    #[test]
+    fn test_auth_data_scan_resumes() {
+        let mut state = POP3State::new();
+        state.auth_data_next = true;
+        let r = state.parse_request(std::ptr::null_mut(), b"QUJD");
+        assert!(r.is_incomplete());
+        assert_eq!(r.consumed, 0);
+        assert_eq!(state.auth_data_scanned, 4);
+        let r = state.parse_request(std::ptr::null_mut(), b"!!!!QUJD");
+        assert!(r.is_incomplete());
+        assert_eq!(state.auth_data_scanned, 8);
+    }
+
+    // The CRLF arrives split across two calls.
+    #[test]
+    fn test_auth_data_split_crlf() {
+        let mut state = POP3State::new();
+        state.auth_data_next = true;
+        let r = state.parse_request(std::ptr::null_mut(), b"QUJD\r");
+        assert!(r.is_incomplete());
+        assert_eq!(state.auth_data_scanned, 4);
+        let r = state.parse_request(std::ptr::null_mut(), b"QUJD\r\n");
+        assert!(r.is_ok());
+        assert!(!state.auth_data_next);
+        assert_eq!(state.auth_data_scanned, 0);
+        assert_eq!(state.transactions.len(), 1);
+    }
+
+    // A request gap means the next input is not the same AUTH line.
+    #[test]
+    fn test_auth_data_scan_reset_on_gap() {
+        let mut state = POP3State::new();
+        state.auth_data_next = true;
+        let r = state.parse_request(std::ptr::null_mut(), b"QUJDQUJD");
+        assert!(r.is_incomplete());
+        assert_eq!(state.auth_data_scanned, 8);
+        state.on_request_gap();
+        assert_eq!(state.auth_data_scanned, 0);
     }
 
     // After a response gap the next input is a different, shorter
