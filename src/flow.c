@@ -441,6 +441,12 @@ void FlowHandlePacketUpdate(Flow *f, Packet *p, ThreadVars *tv, DecodeThreadVars
             SCLogDebug("Downgrading flow to local bypass");
             f->lastts = p->ts;
             FlowUpdateState(f, FLOW_STATE_LOCAL_BYPASSED);
+            /* the flow is bypassed in software from now on: let the capture
+             * method remove its entries for it */
+            FlowBypassInfo *fc = SCFlowGetStorageById(f, GetFlowBypassInfoID());
+            if (fc != NULL && fc->BypassDowngrade != NULL) {
+                fc->BypassDowngrade(f, fc->bypass_data);
+            }
         } else {
             /* In IPS mode the packet could come from the other interface so it would
              * need to be bypassed */
