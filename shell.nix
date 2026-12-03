@@ -22,7 +22,7 @@ in with pkgs;
       pkg-config
       elfutils
       jansson
-      libbpf_0
+      libbpf
       libcap_ng
       libevent
       libmaxminddb
