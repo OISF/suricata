@@ -231,6 +231,12 @@ maintained by Suricata to handle the lists of flows to bypass.
 If you are not using VLAN tracking (``vlan.use-for-tracking`` set to `false` in suricata.yaml) then you also have to set
 the ``VLAN_TRACKING`` define to `0` in ``bypass_filter.c``.
 
+Tunneled flows can be bypassed only if these tunnels are identified, see :ref:`tunnels`.
+
+If you enable vxlan decoding on another port with ``decoder.vxlan.ports``,
+the ``VXLAN_PORT`` in ``xdp_filter.c`` should be redefined to match the suricata.yaml configuration.
+
+
 Setup eBPF load balancing
 -------------------------
 
