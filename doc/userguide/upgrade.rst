@@ -206,6 +206,9 @@ Other Changes
   for the rest of the flow: the partial frame is dropped, open transactions
   in that direction are closed, and the parser resynchronizes on the next
   link-layer start bytes.
+- ``dnp3`` raises the new event ``dnp3.bad_link_rule`` for a link header
+  that breaks a link-layer rule, and no longer treats the data after such a
+  header as its body.
 - Hyperscan caching (`detect.sgh-mpm-caching`), when enabled, prunes
   cache files that have not been used in the last 7 days by default.
   See :ref:`Hyperscan caching configuration
