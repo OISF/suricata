@@ -3498,6 +3498,8 @@ Only IPv4 addresses are supported for now.
 
 These tunnel identifiers can be used for multi-tenancy.
 
+These tunnels also support capture-level ebpf XDP bypass, see :ref:`ebpf-xdp`.
+
 Advanced Options
 ----------------
 
