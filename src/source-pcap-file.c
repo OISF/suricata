@@ -248,6 +248,11 @@ TmEcode ReceivePcapFileLoop(ThreadVars *tv, void *data, void *slot)
     SCReturnInt(status);
 }
 
+static TmEcode PcapFileThreadInitFailure(void)
+{
+    return RunModeUnixSocketIsActive() ? TM_ECODE_OK : TM_ECODE_FAILED;
+}
+
 TmEcode ReceivePcapFileThreadInit(ThreadVars *tv, const void *initdata, void **data)
 {
     SCEnter();
@@ -256,15 +261,22 @@ TmEcode ReceivePcapFileThreadInit(ThreadVars *tv, const void *initdata, void **d
     const char *tmpstring = NULL;
     const char *tmp_bpf_string = NULL;
 
+    /* Failing the thread init is how a runmode start tells the engine the
+     * capture source is not usable: the init wait turns it into a failed
+     * startup and main() into a non-zero exit. The unix socket daemon must not
+     * take that path - it runs many captures in one process, and a receive
+     * thread that exits during init leaves job threads the deactivation cannot
+     * disable, which kills the daemon. There the NULL handoff stays, and the
+     * loop reports the task over the socket. */
     if (initdata == NULL) {
         SCLogError("error: initdata == NULL");
 
-        SCReturnInt(TM_ECODE_OK);
+        SCReturnInt(PcapFileThreadInitFailure());
     }
 
     PcapFileThreadVars *ptv = SCCalloc(1, sizeof(PcapFileThreadVars));
     if (unlikely(ptv == NULL)) {
-        SCReturnInt(TM_ECODE_OK);
+        SCReturnInt(PcapFileThreadInitFailure());
     }
     memset(&ptv->shared.last_processed, 0, sizeof(struct timespec));
 
@@ -287,7 +299,7 @@ TmEcode ReceivePcapFileThreadInit(ThreadVars *tv, const void *initdata, void **d
 
             CleanupPcapFileThreadVars(ptv);
 
-            SCReturnInt(TM_ECODE_OK);
+            SCReturnInt(PcapFileThreadInitFailure());
         }
     }
 
@@ -297,7 +309,7 @@ TmEcode ReceivePcapFileThreadInit(ThreadVars *tv, const void *initdata, void **d
     SCLogDebug("checking file or directory %s", (char*)initdata);
     if(PcapDetermineDirectoryOrFile((char *)initdata, &directory) == TM_ECODE_FAILED) {
         CleanupPcapFileThreadVars(ptv);
-        SCReturnInt(TM_ECODE_OK);
+        SCReturnInt(PcapFileThreadInitFailure());
     }
 
     if(directory == NULL) {
@@ -307,7 +319,7 @@ TmEcode ReceivePcapFileThreadInit(ThreadVars *tv, const void *initdata, void **d
         if (unlikely(pv == NULL)) {
             SCLogError("Failed to allocate file vars");
             CleanupPcapFileThreadVars(ptv);
-            SCReturnInt(TM_ECODE_OK);
+            SCReturnInt(PcapFileThreadInitFailure());
         }
 
         pv->filename = SCStrdup((char *)initdata);
@@ -315,7 +327,7 @@ TmEcode ReceivePcapFileThreadInit(ThreadVars *tv, const void *initdata, void **d
             SCLogError("Failed to allocate filename");
             CleanupPcapFileFileVars(pv);
             CleanupPcapFileThreadVars(ptv);
-            SCReturnInt(TM_ECODE_OK);
+            SCReturnInt(PcapFileThreadInitFailure());
         }
 
         pv->shared = &ptv->shared;
@@ -324,10 +336,10 @@ TmEcode ReceivePcapFileThreadInit(ThreadVars *tv, const void *initdata, void **d
             ptv->is_directory = 0;
             ptv->behavior.file = pv;
         } else {
-            SCLogWarning("Failed to init pcap file %s, skipping", pv->filename);
+            SCLogError("Failed to init pcap file %s", pv->filename);
             CleanupPcapFileFileVars(pv);
             CleanupPcapFileThreadVars(ptv);
-            SCReturnInt(TM_ECODE_OK);
+            SCReturnInt(PcapFileThreadInitFailure());
         }
     } else {
         SCLogInfo("Argument %s was a directory", (char *)initdata);
@@ -336,7 +348,7 @@ TmEcode ReceivePcapFileThreadInit(ThreadVars *tv, const void *initdata, void **d
             SCLogError("Failed to allocate directory vars");
             closedir(directory);
             CleanupPcapFileThreadVars(ptv);
-            SCReturnInt(TM_ECODE_OK);
+            SCReturnInt(PcapFileThreadInitFailure());
         }
 
         pv->filename = SCStrdup((char*)initdata);
@@ -345,7 +357,7 @@ TmEcode ReceivePcapFileThreadInit(ThreadVars *tv, const void *initdata, void **d
             closedir(directory);
             CleanupPcapFileDirectoryVars(pv);
             CleanupPcapFileThreadVars(ptv);
-            SCReturnInt(TM_ECODE_OK);
+            SCReturnInt(PcapFileThreadInitFailure());
         }
 
         int should_recurse;
@@ -366,7 +378,7 @@ TmEcode ReceivePcapFileThreadInit(ThreadVars *tv, const void *initdata, void **d
             closedir(directory);
             CleanupPcapFileDirectoryVars(pv);
             CleanupPcapFileThreadVars(ptv);
-            SCReturnInt(TM_ECODE_FAILED);
+            SCReturnInt(PcapFileThreadInitFailure());
         }
 
         pv->delay = 30;
