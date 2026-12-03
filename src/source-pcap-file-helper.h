@@ -41,6 +41,11 @@ typedef struct PcapFileGlobalVars_ {
     uint32_t read_buffer_size;
 } PcapFileGlobalVars;
 
+/** Set in PcapFileFileVars::ref_cnt once cleanup of the file is requested. It
+ *  is kept in the reference count so that dropping the last reference and
+ *  seeing the request is a single atomic step. */
+#define PCAP_FILE_REF_CLEANUP BIT_U32(31)
+
 /**
  * Data that is shared amongst File, Directory, and Thread level vars
  */
@@ -88,7 +93,6 @@ typedef struct PcapFileFileVars_
      * cleaned up or the file deleted before all dependent processing that may
      * still raise alerts has completed. */
     SC_ATOMIC_DECLARE(uint32_t, ref_cnt);
-    bool cleanup_requested;
 
     /* fields used to get the first packet's timestamp early,
      * so it can be used to setup the time subsys. */
