@@ -312,6 +312,16 @@ be blind on packets on port 443 with the correct pattern.
 If you are not using VLAN tracking (``vlan.use-for-tracking`` set to false in suricata.yaml) then you also have to set
 the VLAN_TRACKING define to 0 in ``xdp_filter.c``.
 
+Tunneled flows can be bypassed only if these tunnels are identified, see :ref:`tunnels`.
+
+The number of tunnels allowing bypass is limited
+and the limit is defined by ``SC_MAX_TUNNELS``.
+Having more configured tunnels will turn off all bypass for tunnels.
+
+If you enable vxlan decoding on another port with ``decoder.vxlan.ports``,
+the ``VXLAN_PORT`` in ``xdp_filter.c`` should be redefined to match the suricata.yaml configuration.
+XDP filtering of vxlan does not follow the ``decoder.vxlan.reserved-bits-check: permissive`` mode.
+
 Intel NIC setup
 ~~~~~~~~~~~~~~~
 
