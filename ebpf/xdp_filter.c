@@ -74,6 +74,8 @@
 /* vxlan port configurable */
 #define VXLAN_PORT 4789
 
+#define ETH_P_ERSPAN_III 0x22EB
+
 struct vlan_hdr {
     __u16	h_vlan_TCI;
     __u16	h_vlan_encapsulated_proto;
@@ -523,18 +525,28 @@ static int __always_inline filter_ipv6(struct xdp_md *ctx, void *data, __u64 nh_
 }
 
 static int __always_inline filter_erspan(
-        struct xdp_md *ctx, void *data, __u64 nh_off, void *data_end, struct iphdr *iph)
+        struct xdp_md *ctx, void *data, __u64 nh_off, void *data_end, struct iphdr *iph,
+        __u16 proto)
 {
     struct erspan_hdr {
         __be16 ver_vlan;
         __be16 flags_spanid;
         __be32 padding;
     };
+    struct erspan3_hdr {
+        __be16 ver_vlan;
+        __be16 flags_spanid;
+        __be32 timestamp;
+        __be16 sgt;
+        __be16 flags;
+    };
     __u16 vlan0 = 0;
     __u16 vlan1 = 0;
     struct flowtunnel_keys tuple;
     __u16 h_proto;
     __u16 flags_spanid;
+    __u16 er3_flags = 0;
+    __u64 erspan_hdr_len = sizeof(struct erspan_hdr);
     struct flowtunnel_id *value;
 
     struct erspan_hdr *erhdr = (struct erspan_hdr *)(data + nh_off);
@@ -542,17 +554,34 @@ static int __always_inline filter_erspan(
         return XDP_TUNNEL_UNHANDLED;
 
     __u16 version = __constant_ntohs(erhdr->ver_vlan) >> 12;
-    if (version != 0x1) {
+    if (proto == __constant_htons(ETH_P_ERSPAN_III)) {
+        struct erspan3_hdr *er3hdr = (struct erspan3_hdr *)(data + nh_off);
+        if ((void *)(er3hdr + 1) > data_end)
+            return XDP_TUNNEL_UNHANDLED;
+
+        if (version != 0x2) {
+            return XDP_TUNNEL_UNHANDLED;
+        }
+        er3_flags = __constant_ntohs(er3hdr->flags);
+        if ((er3_flags & 0x7c00) != 0) {
+            return XDP_TUNNEL_UNHANDLED;
+        }
+        erspan_hdr_len = sizeof(struct erspan3_hdr);
+        if (er3_flags & 0x0001)
+            erspan_hdr_len += 8;
+        if (data + nh_off + erspan_hdr_len > data_end)
+            return XDP_TUNNEL_UNHANDLED;
+    } else if (version != 0x1) {
         // only handle ERSPAN 2
         return XDP_TUNNEL_UNHANDLED;
     }
     flags_spanid = __constant_ntohs(erhdr->flags_spanid);
-    if ((flags_spanid & 0x1800) == 0x800) {
+    if (proto == __constant_htons(ETH_P_ERSPAN) && (flags_spanid & 0x1800) == 0x800) {
         // do not handle ISL encapsulated
         return XDP_TUNNEL_UNHANDLED;
     }
 
-    tuple.tunnel = 1; // DECODE_TUNNEL_ERSPANII
+    tuple.tunnel = proto == __constant_htons(ETH_P_ERSPAN_III) ? 11 : 1;
     tuple.src = iph->saddr;
     tuple.dst = iph->daddr;
     tuple.session = flags_spanid & 0x3FF;
@@ -563,7 +592,7 @@ static int __always_inline filter_erspan(
     }
     vlan1 = 0x8000 | value->tunnel_id;
 
-    nh_off += 8;
+    nh_off += erspan_hdr_len;
     if (data + nh_off + sizeof(struct ethhdr) > data_end)
         return XDP_TUNNEL_UNHANDLED;
 
@@ -573,7 +602,9 @@ static int __always_inline filter_erspan(
     h_proto = eth->h_proto;
 
 #if VLAN_TRACKING
-    if ((flags_spanid & 0x1800) != 0x1800) {
+    if (proto == __constant_htons(ETH_P_ERSPAN) && (flags_spanid & 0x1800) != 0x1800) {
+        vlan0 = __constant_ntohs(erhdr->ver_vlan) & 0xFFF;
+    } else if (proto == __constant_htons(ETH_P_ERSPAN_III)) {
         vlan0 = __constant_ntohs(erhdr->ver_vlan) & 0xFFF;
     }
 #endif
@@ -626,8 +657,9 @@ static int __always_inline filter_gre(
 
     proto = grhdr->proto;
     // only handle erspan over gre
-    if (proto == __constant_htons(ETH_P_ERSPAN)) {
-        return filter_erspan(ctx, data, nh_off, data_end, iph);
+    if (proto == __constant_htons(ETH_P_ERSPAN) ||
+            proto == __constant_htons(ETH_P_ERSPAN_III)) {
+        return filter_erspan(ctx, data, nh_off, data_end, iph, proto);
     }
     return XDP_TUNNEL_UNHANDLED;
 }
