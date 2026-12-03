@@ -90,8 +90,9 @@ static int DetectBypassMatch(DetectEngineThreadCtx *det_ctx, Packet *p,
         const Signature *s, const SigMatchCtx *ctx)
 {
     if (s->flags & SIG_FLAG_FIREWALL) {
-        /* skip TD now; the bypass itself waits for the fw accept at finalize */
-        if (p->flow != NULL && !PKT_IS_PSEUDOPKT(p))
+        /* skip TD now; the bypass itself waits for the fw accept at finalize.
+         * A packet of another protocol (ICMP error) must not bypass the flow. */
+        if (p->flow != NULL && !PKT_IS_PSEUDOPKT(p) && p->proto == p->flow->proto)
             p->flags |= PKT_FW_BYPASSED;
         return 1;
     }
