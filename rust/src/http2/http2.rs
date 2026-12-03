@@ -485,7 +485,7 @@ impl HTTP2Transaction {
                 // we are now sure that new_chunk will open a file
                 // even if it may close it right afterwards
                 self.tx_data.incr_files_opened();
-                if let Ok(value) = detect::http2_frames_get_header_value_vec(
+                if let Ok(value) = detect::http2_frames_get_header_first_value(
                     self,
                     Direction::ToClient,
                     "content-range",

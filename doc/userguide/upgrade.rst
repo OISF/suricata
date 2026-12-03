@@ -184,8 +184,21 @@ Keyword Changes
 
 Default Changes
 ~~~~~~~~~~~~~~~
+- ``dnp3`` has reduced the maximum number of open transactions from
+  500 down to 32, the maximum number of points per message from
+  unbounded to 16384, and the maximum number of objects per message
+  from unbounded to 2048. Configuration options, ``max-tx``,
+  ``max-points``, and ``max-objects`` have been added for users who
+  may need to change these defaults.
 - An absent configuration value for ``stream.reassembly.urgent.policy`` is now treated as ``oob`` instead of ``inline``.
 - An absent configuration value for ``stream.reassembly.urgent.oob-limit-policy`` is now treated as ``drop`` instead of ``inline``.
+- ``ldap`` has bound the maximum number of responses per transaction
+  to 1024 by default.
+- ``http2`` default value for max-streams is now 256 (instead of 4096).
+- ``ftp`` keeps at most 16 preliminary (``1xx``) responses per transaction
+  by default, set with ``max-preliminary-responses``. Past the limit, the
+  ``ftp.too_many_preliminary_responses`` event is raised. See
+  :ref:`suricata-yaml-configure-ftp`.
 
 Other Changes
 ~~~~~~~~~~~~~
@@ -196,12 +209,6 @@ Other Changes
   - tcp.seq
   - tcp.window
 
-- ``dnp3`` has reduced the maximum number of open transactions from
-  500 down to 32, the maximum number of points per message from
-  unbounded to 16384, and the maximum number of objects per message
-  from unbounded to 2048. Configuration options, ``max-tx``,
-  ``max-points``, and ``max-objects`` have been added for users who
-  may need to change these defaults.
 - ``dnp3`` now recovers from TCP gaps. A gap no longer ends DNP3 parsing
   for the rest of the flow: the partial frame is dropped, open transactions
   in that direction are closed, and the parser resynchronizes on the next
@@ -222,13 +229,6 @@ Other Changes
 
 - `alert pkthdr` is now only available for decoder event rules. Previously it acted
   like `alert ip`.
-- ``ldap`` has bound the maximum number of responses per transaction
-  to 1024 by default.
-- ``http2`` default value for max-streams is now 256 (instead of 4096).
-- ``ftp`` keeps at most 16 preliminary (``1xx``) responses per transaction
-  by default, set with ``max-preliminary-responses``. Past the limit, the
-  ``ftp.too_many_preliminary_responses`` event is raised. See
-  :ref:`suricata-yaml-configure-ftp`.
 - With Landlock enabled, recent kernels also restrict TCP connect/bind and
   connecting to external Unix sockets. Allow the needed ports, such as the
   Redis output one, and sockets under ``security.landlock``. See
