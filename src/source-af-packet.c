@@ -164,6 +164,9 @@ TmEcode NoAFPSupportExit(ThreadVars *tv, const void *initdata, void **data)
 
 #define AFP_IFACE_NAME_LENGTH 48
 
+/* libpcap maximum snaplen, used for the BPF filter in TPACKET_V3 */
+#define AFP_V3_BPF_SNAPLEN    262144
+
 #define AFP_STATE_DOWN 0
 #define AFP_STATE_UP 1
 
@@ -1709,7 +1712,9 @@ static int AFPComputeRingParamsV3(AFPThreadVars *ptv)
             snaplen = 1514;
         }
     }
-    ptv->snaplen = snaplen;
+    /* In TPACKET_V3 frames are variable sized and the kernel only truncates
+     * to the block size, so don't let the BPF filter truncate at snaplen. */
+    ptv->snaplen = AFP_V3_BPF_SNAPLEN;
 
     ptv->req.v3.tp_frame_size = TPACKET_ALIGN(snaplen +TPACKET_ALIGN(TPACKET_ALIGN(tp_hdrlen) + sizeof(struct sockaddr_ll) + ETH_HLEN) - ETH_HLEN);
     frames_per_block = ptv->req.v3.tp_block_size / ptv->req.v3.tp_frame_size;
