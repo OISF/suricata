@@ -530,15 +530,23 @@ unsafe extern "C" fn sip_parse_response_tcp(
     state.parse_response_tcp(flow, stream_slice)
 }
 
+// enough for the longest probed method, the separator and the scheme
+const SIP_PROBE_MAX_LEN: u16 = 32;
+
 unsafe extern "C" fn sip_probing_parser(
-    _f: *const Flow, _direction: u8, input: *const u8, input_len: u32, _rdir: *mut u8,
+    _f: *const Flow, _direction: u8, input: *const u8, input_len: u32, rdir: *mut u8,
 ) -> AppProto {
     if input.is_null() || input_len == 0 {
         return ALPROTO_UNKNOWN;
     }
     let buf = std::slice::from_raw_parts(input, input_len as usize);
     match sip_probe_protocol(buf) {
-        Ok(_) => ALPROTO_SIP,
+        Ok(_) => {
+            // only registered with the request patterns: a request may be
+            // seen first in the other direction when picked up midstream
+            *rdir = Direction::ToServer.into();
+            ALPROTO_SIP
+        }
         Err(Err::Incomplete(_)) => ALPROTO_UNKNOWN,
         Err(_) => ALPROTO_FAILED,
     }
@@ -590,7 +598,7 @@ fn register_pattern_probe(proto: u8) -> i8 {
                 Direction::ToServer as u8,
                 Some(sip_probing_parser),
                 0,
-                0,
+                SIP_PROBE_MAX_LEN,
             );
         }
 
