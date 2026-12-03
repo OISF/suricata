@@ -50,7 +50,74 @@ The different modes are
 By default, (if no mode is specified), the mode is ``direction``.
 
 .. note:: when negation is used, like ``!http``, it will not match on the
-   "unknown" state in the flow.
+   "unknown" state in the flow. It does match on the "failed" state.
+
+.. _app-layer-protocol-detection-in-progress:
+
+Protocol detection in progress
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+While the flow's protocol is still unknown, app-layer rules cannot match but
+packet rules are evaluated on every packet as it arrives. Packet verdicts are
+final, so a packet-scope ``drop`` or ``reject`` rule that does not constrain
+``app-layer-protocol`` also drops the data segments that arrive before the
+flow is classified. In IPS mode such a segment is gone before the protocol is
+known, and a later ``pass`` rule cannot take the verdict back.
+
+For a "pass one protocol, drop everything else" policy, constrain the deny
+rule with a negated value and use the ``final`` mode::
+
+    pass tls any any -> any any (msg:"allow TLS"; flow:to_server,established; sid:1;)
+    drop tcp any any -> any any (msg:"drop other to_server TCP"; \
+        flow:to_server,established; app-layer-protocol:!tls,final; sid:2;)
+
+Negated values do not match while the protocol is unknown, so the
+pre-detection segments are not denied. Once the flow is classified as
+something other than TLS the deny rule matches. If detection gives up, the
+flow becomes ``failed``; that counts as known and also matches the negation,
+so a flow detection could not classify is still denied. The ``final`` mode
+reads the flow wide protocol, so a direction that latched a protocol but was
+given up on later does not keep a stale value that the rule would trust.
+
+To accept the pre-detection window explicitly instead, match ``unknown`` in a
+``pass`` rule::
+
+    pass tcp any any -> any any (msg:"no verdict before detection"; \
+        flow:to_server,established; app-layer-protocol:unknown; sid:9;)
+
+For a pass rule that only matches on packet state, as this one does, the
+pass applies to the packet: later packets are still inspected. It is not a
+permanent exemption: when protocol detection gives up the flow becomes
+``failed`` and the rule stops matching.
+
+Firewall mode
+~~~~~~~~~~~~~
+
+A policy of the form "allow these destinations or protocols, deny everything
+else" is better expressed in firewall mode. There the connection is carried
+to an app-layer hook explicitly and the hook decides it::
+
+    accept:hook tcp:all $HOME_NET any -> $EXTERNAL_NET any ( \
+        tcp.session:setup,established; app-layer-protocol:unknown|tls; sid:1;)
+    accept:hook tcp:all $EXTERNAL_NET any -> $HOME_NET any ( \
+        tcp.session:setup,established; app-layer-protocol:unknown|tls; sid:2;)
+    accept:flow tls:<client_hello $HOME_NET any -> $EXTERNAL_NET any ( \
+        tls.sni; content:"allowed.example.com"; sid:3;)
+
+The ``unknown`` term carries the connection while protocol detection is in
+progress, so a data segment that arrives ahead of a gap is accepted and the
+flow continues to the hook; no packet deny rule judges it. When the
+ClientHello completes, the TLS hook runs and the SNI rule either accepts the
+flow or, when it does not match, the per-table default policy drops the flow
+from the hook on. The carrier is not a permanent exemption: when protocol
+detection gives up, ``unknown`` stops matching and the default policy
+applies.
+
+For an allowlist policy this is the shape to use: the pre-detection segment
+is carried explicitly and the decision is made on the completed ClientHello.
+The packet-scope drop from the classic rule examples above is the fail-closed
+reading of an unconstrained deny rule, not a firewall-mode behaviour. See
+:ref:`Firewall Mode Design <firewall mode design>`.
 
 Protocol equivalences and the ``exact`` option
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
