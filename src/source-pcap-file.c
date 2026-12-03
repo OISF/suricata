@@ -240,7 +240,7 @@ TmEcode ReceivePcapFileLoop(ThreadVars *tv, void *data, void *slot)
          * during EngineStop/flow drain. */
         PcapFileSetCurrentPfv(ptv->behavior.file);
         uint32_t prev = SC_ATOMIC_SUB(ptv->behavior.file->ref_cnt, 1);
-        if (prev == 1 && ptv->behavior.file->cleanup_requested) {
+        if (prev == (PCAP_FILE_REF_CLEANUP | 1)) {
             CleanupPcapFileFileVars(ptv->behavior.file);
             ptv->behavior.file = NULL;
         }
