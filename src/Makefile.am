@@ -272,6 +272,7 @@ noinst_HEADERS = \
 	detect-ssl-version.h \
 	detect-stream_size.h \
 	detect-tag.h \
+	detect-telnet.h \
 	detect-target.h \
 	detect-tcp-ack.h \
 	detect-tcp-flags.h \
@@ -847,6 +848,7 @@ libsuricata_c_a_SOURCES = \
 	detect-ssl-version.c \
 	detect-stream_size.c \
 	detect-tag.c \
+	detect-telnet.c \
 	detect-target.c \
 	detect-tcp-ack.c \
 	detect-tcp-flags.c \

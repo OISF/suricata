@@ -31,9 +31,17 @@
 
 /** last progress value per tx type and direction, must match Rust */
 #define TELNET_LOGIN_COMPLETE_TS   2
+#define TELNET_LOGIN_RESULT_TC     2
 #define TELNET_LOGIN_COMPLETE_TC   3
 #define TELNET_COMMAND_COMPLETE_TS 1
 #define TELNET_COMMAND_COMPLETE_TC 1
+
+/** auth result values, must match SCTelnetTxGetAuthResult */
+#define TELNET_AUTH_PENDING 0
+#define TELNET_AUTH_SUCCESS 1
+#define TELNET_AUTH_FAILURE 2
+
+uint8_t SCTelnetTxGetAuthResult(const void *tx);
 
 void TelnetParserRegister(void);
 
