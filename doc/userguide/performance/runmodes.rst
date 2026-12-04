@@ -57,6 +57,11 @@ The default value is `hash`, which means the packet is assigned to threads
 using the 5-7 tuple hash, which is also used anyways to store the flows
 in memory.
 
+Packets that are not part of a flow, such as the outer packets of GRE
+tunnels, are assigned using the IP addresses only, so that a
+conversation is handled by a single thread. Non-IP packets, which have
+no IP pair, are assigned to the first thread.
+
 This option can also be set to
 - `ippair` : packets are assigned to threads using addresses only.
 - `ftp-hash` : same as `hash` except for flows that may be ftp or ftp-data
