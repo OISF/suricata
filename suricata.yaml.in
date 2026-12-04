@@ -1451,6 +1451,23 @@ host-mode: auto
 # impact caching.
 #max-pending-packets: 1024
 
+# Memory and CPU resources. Suricata estimates the most memory the
+# configuration can use and, when a limit is set, exits at startup if the
+# estimate is larger. Run with --memory-analysis to print the estimate.
+#resources:
+#  # Report memory and CPU use in the stats event's resources section.
+#  enabled: yes
+#  memory:
+#    # Also report the heap counters. Reading the heap can delay packet
+#    # threads, so they are off by default.
+#    heap: no
+#    limit: 8 GiB
+#    # Added to the estimate for memory no memcap limits: a size, or a
+#    # percentage of the estimate.
+#    headroom: 10%
+#    # Log a warning and continue instead of exiting.
+#    report-only: no
+
 # Runmode the engine should use. Please check --list-runmodes to get the available
 # runmodes for each packet acquisition method. Default depends on selected capture
 # method. 'workers' generally gives best performance.

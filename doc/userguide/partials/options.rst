@@ -310,6 +310,24 @@
    exit. Please have a look at the conf parameter engine-analysis on
    what reports can be printed
 
+.. option:: --memory-analysis
+
+   Estimate the memory the configuration needs, print the estimate by component and exit. With
+   a capture option, Suricata also creates its threads and capture buffers before it exits; it
+   processes no packets. The estimate is also written to ``memory-analysis.json`` in the log
+   directory. Can't be combined with ``--engine-analysis`` or ``--unix-socket``. See
+   :ref:`memory-sizing`.
+
+.. option:: --memory-limit=<size>
+
+   Exit at startup when the estimated memory use is larger than ``<size>``, for example
+   ``8GiB``. Same as setting ``resources.memory.limit``. See :ref:`memory-sizing`.
+
+.. option:: --memory-report
+
+   When the estimate is larger than the memory limit, log a warning and continue instead of
+   exiting. Same as setting ``resources.memory.report-only``.
+
 .. option:: --unix-socket=<file>
 
    Use file as the Suricata unix control socket. Overrides the
