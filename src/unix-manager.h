@@ -42,6 +42,7 @@ TmEcode UnixManagerRegisterCommand(const char * keyword,
 TmEcode UnixManagerRegisterBackgroundTask(
         TmEcode (*Func)(void *),
         void *data);
+void UnixManagerWakeup(void);
 #endif
 
 void TmModuleUnixManagerRegister(void);

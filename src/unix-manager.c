@@ -46,6 +46,7 @@
 #include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <fcntl.h>
 
 #include "output.h"
 #include "output-json.h"
@@ -97,6 +98,10 @@ typedef struct UnixCommand_ {
     TAILQ_HEAD(, Command_) commands;
     TAILQ_HEAD(, Task_) tasks;
     TAILQ_HEAD(, UnixClient_) clients;
+    /* Self-pipe that wakes the select() in UnixMain() early when a
+     * pcap-file task completes; {-1, -1} if the pipe could not be created,
+     * in which case the manager keeps polling. */
+    int wakeup_pipe[2];
 } UnixCommand;
 
 /**
@@ -206,6 +211,21 @@ static int UnixNew(UnixCommand * this)
     if (listen(this->socket, 1) == -1) {
         SCLogWarning("Command server: UNIX socket listen() error: %s", strerror(errno));
         return 0;
+    }
+
+    /* self-pipe for early wakeup of the select() in UnixMain(); on failure
+     * the manager keeps polling with its 200 ms timeout */
+    this->wakeup_pipe[0] = -1;
+    this->wakeup_pipe[1] = -1;
+    if (pipe(this->wakeup_pipe) == 0) {
+        int flags = fcntl(this->wakeup_pipe[0], F_GETFL, 0);
+        if (flags != -1)
+            fcntl(this->wakeup_pipe[0], F_SETFL, flags | O_NONBLOCK);
+        flags = fcntl(this->wakeup_pipe[1], F_GETFL, 0);
+        if (flags != -1)
+            fcntl(this->wakeup_pipe[1], F_SETFL, flags | O_NONBLOCK);
+    } else {
+        SCLogDebug("unable to create unix-manager wakeup pipe: %s", strerror(errno));
     }
     return 1;
 }
@@ -649,10 +669,16 @@ static int UnixMain(UnixCommand * this)
     TAILQ_FOREACH(uclient, &this->clients, next) {
         FD_SET(uclient->fd, &select_set);
     }
+    int max_fd = this->select_max;
+    if (this->wakeup_pipe[0] != -1) {
+        FD_SET(this->wakeup_pipe[0], &select_set);
+        if (this->wakeup_pipe[0] >= max_fd)
+            max_fd = this->wakeup_pipe[0] + 1;
+    }
 
     tv.tv_sec = 0;
     tv.tv_usec = 200 * 1000;
-    ret = select(this->select_max, &select_set, NULL, NULL, &tv);
+    ret = select(max_fd, &select_set, NULL, NULL, &tv);
 
     /* catch select() error */
     if (ret == -1) {
@@ -667,6 +693,13 @@ static int UnixMain(UnixCommand * this)
     /* timeout: continue */
     if (ret == 0) {
         return 1;
+    }
+
+    if (this->wakeup_pipe[0] != -1 && FD_ISSET(this->wakeup_pipe[0], &select_set)) {
+        /* drain the pipe so the next select() waits again */
+        char wbuf[64];
+        while (read(this->wakeup_pipe[0], wbuf, sizeof(wbuf)) > 0) {
+        }
     }
 
     TAILQ_FOREACH_SAFE(uclient, &this->clients, next, tclient) {
@@ -969,6 +1002,17 @@ TmEcode UnixManagerReloadRules(json_t *cmd,
 #endif
 
 static UnixCommand command;
+
+void UnixManagerWakeup(void)
+{
+    if (command.wakeup_pipe[1] != -1) {
+        const char b = 'w';
+        /* a single byte; EAGAIN (pipe already signalled) is harmless */
+        if (write(command.wakeup_pipe[1], &b, 1) != 1) {
+            /* best effort: the manager keeps its 200 ms polling fallback */
+        }
+    }
+}
 
 /**
  * \brief Add a command to the list of commands

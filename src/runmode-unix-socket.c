@@ -578,11 +578,15 @@ TmEcode UnixSocketPcapFile(TmEcode tm, struct timespec *last_processed)
         case TM_ECODE_DONE:
             SCLogInfo("Marking current task as done");
             unix_manager_pcap_task_running = 0;
+            /* wake the manager thread so the next queued file starts now,
+             * instead of at the next select() timeout */
+            UnixManagerWakeup();
             return TM_ECODE_DONE;
         case TM_ECODE_FAILED:
             SCLogInfo("Marking current task as failed");
             unix_manager_pcap_task_running = 0;
             unix_manager_pcap_task_failed = 1;
+            UnixManagerWakeup();
             //if we return failed, we can't stop the thread and suricata will fail to close
             return TM_ECODE_FAILED;
         case TM_ECODE_OK:
