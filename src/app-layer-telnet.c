@@ -59,11 +59,6 @@ void TelnetParserRegisterTests(void);
 #define TELNET_PROGRESS_COMMAND_TC_RESPONSE      0
 #define TELNET_PROGRESS_COMMAND_TC_COMPLETE      1
 
-/** auth result values, must match SCTelnetTxGetAuthResult */
-#define TELNET_AUTH_PENDING 0
-#define TELNET_AUTH_SUCCESS 1
-#define TELNET_AUTH_FAILURE 2
-
 /** decoder event ids, must match the Rust TelnetEvent enum */
 #define TELNET_EVENT_TOO_MANY_TRANSACTIONS 0
 

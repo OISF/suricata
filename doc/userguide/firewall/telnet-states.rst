@@ -99,6 +99,14 @@ are such packets, since the command transaction only exists once the
 line is complete, and so is everything past ``max-tx``. A policy that
 must not let them through has to cover them at the packet layer.
 
+The login outcome is also a rule keyword: ``telnet.auth_result`` reads
+``success`` or ``failure`` at the ``response_result`` hook of the login
+exchange, so a policy can accept a successful login and drop a failed one
+at one hook. A rule with the keyword at another hook is refused when it
+loads. The value is absent until a result line has been recognised, so
+``content:!"success"`` does not match on the walk that an undecided
+login makes when its tx completes.
+
 A login whose result line the parser does not recognise (a shell prompt
 outside the success patterns) never opens a command transaction: its
 session lines stay in the login exchange, no ``telnet:command:*`` hook
