@@ -11,6 +11,7 @@ in with pkgs;
       rustc
       rust-cbindgen
       rust-analyzer
+      rustfmt
       tree-sitter-grammars.tree-sitter-rust
       clang
       libclang.python
@@ -18,6 +19,7 @@ in with pkgs;
       automake
       autoconf
       autogen
+      hiredis
       libtool
       pkg-config
       elfutils
