@@ -4,6 +4,9 @@ Statistics
 The stats.log produces statistics records on a fixed interval, by
 default every 8 seconds.
 
+The ``resources.memory`` and ``resources.cpu`` counters report
+Suricata's memory and CPU use. See :ref:`memory-sizing`.
+
 stats.log file
 --------------
 
