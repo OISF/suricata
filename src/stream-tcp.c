@@ -3470,16 +3470,20 @@ static int StreamTcpPacketStateEstablished(
         if (PKT_IS_TOSERVER(p)) {
             StreamTcpCloseSsnWithReset(p, ssn);
 
-            /* a RST without the ACK flag has no valid ack value (usually 0),
-             * so don't use it to update next_seq. */
-            if (tcph->th_flags & TH_ACK)
+            /* Only use the ack value if the ACK flag is set and the value
+             * is valid. A RST without ACK usually has an ack value of 0.
+             * Like for other packets, next_seq is only moved forward, for
+             * the case where we missed the packets being ACK'd. */
+            const bool ack_valid =
+                    (tcph->th_flags & TH_ACK) && StreamTcpValidateAck(ssn, &ssn->server, p) == 0;
+            if (ack_valid && SEQ_LT(ssn->server.next_seq, ack))
                 ssn->server.next_seq = ack;
             ssn->client.next_seq = seq + p->payload_len;
             SCLogDebug("ssn %p: ssn->server.next_seq %" PRIu32 "", ssn,
                     ssn->server.next_seq);
             ssn->client.window = window << ssn->client.wscale;
 
-            if ((tcph->th_flags & TH_ACK) && StreamTcpValidateAck(ssn, &ssn->server, p) == 0)
+            if (ack_valid)
                 StreamTcpUpdateLastAck(ssn, &ssn->server, ack);
 
             StreamTcpUpdateLastAck(ssn, &ssn->client, seq);
@@ -3499,17 +3503,18 @@ static int StreamTcpPacketStateEstablished(
         } else {
             StreamTcpCloseSsnWithReset(p, ssn);
 
+            /* see the comment in the to server case above */
+            const bool ack_valid =
+                    (tcph->th_flags & TH_ACK) && StreamTcpValidateAck(ssn, &ssn->client, p) == 0;
             ssn->server.next_seq = seq + p->payload_len + 1;
-            /* a RST without the ACK flag has no valid ack value (usually 0),
-             * so don't use it to update next_seq. */
-            if (tcph->th_flags & TH_ACK)
+            if (ack_valid && SEQ_LT(ssn->client.next_seq, ack))
                 ssn->client.next_seq = ack;
 
             SCLogDebug("ssn %p: ssn->server.next_seq %" PRIu32 "", ssn,
                     ssn->server.next_seq);
             ssn->server.window = window << ssn->server.wscale;
 
-            if ((tcph->th_flags & TH_ACK) && StreamTcpValidateAck(ssn, &ssn->client, p) == 0)
+            if (ack_valid)
                 StreamTcpUpdateLastAck(ssn, &ssn->client, ack);
 
             StreamTcpUpdateLastAck(ssn, &ssn->server, seq);
