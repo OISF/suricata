@@ -79,6 +79,7 @@
 #include "output-json-dcerpc.h"
 #include "output-json-frame.h"
 #include "app-layer-parser.h"
+#include "app-layer-telnet.h"
 #include "output-filestore.h"
 #include "output-json-arp.h"
 #include "output-json-llmnr.h"
@@ -1126,10 +1127,16 @@ void OutputRegisterLoggers(void)
 
     SCLogDebug("modbus json logger registered.");
 
-    /* telnet json logger. */
-    OutputRegisterTxSubModule(LOGGER_JSON_TX, "eve-log", "JsonTelnetLog", "eve-log.telnet",
-            OutputJsonLogInitSub, ALPROTO_TELNET, JsonGenericDirFlowLogger, JsonLogThreadInit,
-            JsonLogThreadDeinit);
+    /* telnet json logger: one module per tx type, as the loggers are
+     * selected by sub state */
+    OutputRegisterTxSubModuleWithProgressSubState(LOGGER_JSON_TX, "eve-log", "JsonTelnetLog::login",
+            "eve-log.telnet", OutputJsonLogInitSub, ALPROTO_TELNET, TELNET_TX_TYPE_LOGIN,
+            JsonGenericDirFlowLogger, TELNET_LOGIN_COMPLETE_TC, TELNET_LOGIN_COMPLETE_TS,
+            JsonLogThreadInit, JsonLogThreadDeinit);
+    OutputRegisterTxSubModuleWithProgressSubState(LOGGER_JSON_TX, "eve-log",
+            "JsonTelnetLog::command", "eve-log.telnet", OutputJsonLogInitSub, ALPROTO_TELNET,
+            TELNET_TX_TYPE_COMMAND, JsonGenericDirFlowLogger, TELNET_COMMAND_COMPLETE_TC,
+            TELNET_COMMAND_COMPLETE_TS, JsonLogThreadInit, JsonLogThreadDeinit);
     SCLogDebug("telnet json logger registered.");
     /* tcp streaming data */
     LogTcpDataLogRegister();

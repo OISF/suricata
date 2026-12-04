@@ -116,10 +116,17 @@ const PASSWD_PROMPTS: &[&[u8]] = &[
     b"passwd:",
 ];
 
-fn prompt_prefix<'a>(i: &'a [u8], prompts: &'static [&'static [u8]]) -> Option<&'a [u8]> {
-    let n = i.len().min(20);
+/// (start, end) of the prompt a pending line starts with, blanks that
+/// pad it included in the range. `eos` says the input ends the stream,
+/// the only case where a colon with no byte after it settles a prompt.
+fn prompt_prefix(i: &[u8], prompts: &'static [&'static [u8]], eos: bool) -> Option<(usize, usize)> {
+    // the blank trailing a prompt split at its colon is held and
+    // prepended to the next data, so a pending prompt can start blanks
+    let off = i.iter().position(|&b| b != b' ')?;
+    let rest = &i[off..];
+    let n = rest.len().min(20);
     let mut lower = [0u8; 20];
-    for (d, s) in lower.iter_mut().zip(&i[..n]) {
+    for (d, s) in lower.iter_mut().zip(&rest[..n]) {
         *d = s.to_ascii_lowercase();
     }
     let s = &lower[..n];
@@ -127,22 +134,28 @@ fn prompt_prefix<'a>(i: &'a [u8], prompts: &'static [&'static [u8]]) -> Option<&
         if !s.starts_with(p) {
             continue;
         }
-        // the colon-only variants are words unless followed by a
-        // space, line end or end of input
+        // the colon-only variants are words unless a space or a line
+        // end decides; the end of a segment decides nothing, so the
+        // caller holds the line and asks again with the next data
         if !(*p).ends_with(b" ") {
-            match i.get(p.len()).copied() {
-                Some(b' ') | Some(b'\r') | Some(b'\n') | None => {}
+            match rest.get(p.len()).copied() {
+                Some(b' ') | Some(b'\r') | Some(b'\n') => {}
+                None if eos => {}
                 _ => continue,
             }
         }
-        return Some(&i[..p.len().min(i.len())]);
+        return Some((off, off + p.len()));
     }
     None
 }
 
-/// The prompt a pending (line-end-less) data line starts with, if any.
-pub fn parse_prompt(i: &[u8]) -> Option<&[u8]> {
-    prompt_prefix(i, LOGIN_PROMPTS).or_else(|| prompt_prefix(i, PASSWD_PROMPTS))
+/// The prompt a pending (line-end-less) data line starts with, and how
+/// much input it covers: the line without its padding blanks, the
+/// range with them.
+pub fn parse_prompt(i: &[u8], eos: bool) -> Option<(&[u8], usize)> {
+    prompt_prefix(i, LOGIN_PROMPTS, eos)
+        .or_else(|| prompt_prefix(i, PASSWD_PROMPTS, eos))
+        .map(|(s, e)| (&i[s..e], e))
 }
 
 fn prompt_line_match(line: &[u8], prompts: &[&[u8]]) -> bool {
@@ -272,11 +285,10 @@ pub fn parse_message(
                         &i[i.len()..],
                         TelnetMessageType::TruncatedData(&i[..max_line], true),
                     ))
-                } else if let Some(prompt) = parse_prompt(i) {
-                    // pending login/password prompt: consumed now, the
-                    // client answers before the line end arrives
-                    Ok((&i[prompt.len()..], TelnetMessageType::Data(prompt)))
                 } else {
+                    // not settled yet, prompt shapes included: a
+                    // line end, the client answer or EOF decides,
+                    // so segmentation cannot change the outcome
                     Err(nom8::Err::Incomplete(nom8::Needed::new(1)))
                 }
             }
@@ -557,14 +569,50 @@ mod tests {
 
     #[test]
     fn test_message_pending_prompt() {
-        // a prompt without a line end is consumed as its own message
-        let (rem, msg) = parse_message(b"login: ", 4096, false, false).unwrap();
-        assert!(rem.is_empty());
-        assert_eq!(msg, TelnetMessageType::Data(b"login: "));
+        // a prompt without a line end is not a message yet: it is
+        // held, and the line end, a client answer or the end of the
+        // stream decides it, so the segmentation cannot change the
+        // outcome
+        assert!(matches!(
+            parse_message(b"login: ", 4096, false, false),
+            Err(nom8::Err::Incomplete(_))
+        ));
+        assert!(matches!(
+            parse_message(b"Password: x", 4096, false, false),
+            Err(nom8::Err::Incomplete(_))
+        ));
+        // blanks that pad a prompt are not part of the line: the
+        // blank trailing a prompt split at its colon arrives as the
+        // next segment, and the settle still recognizes the prompt
+        assert!(matches!(
+            parse_message(b" Password: ", 4096, false, false),
+            Err(nom8::Err::Incomplete(_))
+        ));
+        assert_eq!(
+            parse_prompt(b" Password: ", true),
+            Some((&b"Password: "[..], 11))
+        );
+    }
 
-        let (rem, msg) = parse_message(b"Password: x", 4096, false, false).unwrap();
-        assert_eq!(rem, b"x");
-        assert_eq!(msg, TelnetMessageType::Data(b"Password: "));
+    #[test]
+    fn test_message_prompt_split_at_colon() {
+        // the colon-only match waits for the byte that tells a prompt
+        // from a word: a segment boundary tells nothing, so how the
+        // segments fall cannot decide whether a prompt is recognised
+        assert!(matches!(
+            parse_message(b"login:", 4096, false, false),
+            Err(nom8::Err::Incomplete(_))
+        ));
+        // undecided as a word, held until the line end decides
+        assert!(matches!(
+            parse_message(b"login:admin", 4096, false, false),
+            Err(nom8::Err::Incomplete(_))
+        ));
+        // at the end of the stream the deciding byte never arrives
+        assert_eq!(parse_prompt(b"login:", true), Some((&b"login:"[..], 6)));
+        assert_eq!(parse_prompt(b"login:", false), None);
+        assert_eq!(parse_prompt(b" login: ", true), Some((&b"login: "[..], 8)));
+        assert_eq!(parse_prompt(b"loginfoo", true), None);
     }
 
     #[test]

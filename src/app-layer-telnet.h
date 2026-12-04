@@ -25,6 +25,16 @@
 #ifndef APP_LAYER_TELNET_H
 #define APP_LAYER_TELNET_H
 
+/** tx types (sub states), must match the Rust parser */
+#define TELNET_TX_TYPE_LOGIN   1
+#define TELNET_TX_TYPE_COMMAND 2
+
+/** last progress value per tx type and direction, must match Rust */
+#define TELNET_LOGIN_COMPLETE_TS   2
+#define TELNET_LOGIN_COMPLETE_TC   3
+#define TELNET_COMMAND_COMPLETE_TS 1
+#define TELNET_COMMAND_COMPLETE_TC 1
+
 void TelnetParserRegister(void);
 
 #endif /* APP_LAYER_TELNET_H */

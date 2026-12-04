@@ -26,8 +26,8 @@ use std;
 use std::ffi::CString;
 use suricata_sys::sys::{
     AppLayerParserState, AppProto, SCAppLayerParserConfParserEnabled,
-    SCAppLayerParserRegisterLogger, SCAppLayerParserStateIssetFlag,
-    SCAppLayerProtoDetectConfProtoDetectionEnabled,
+    SCAppLayerParserRegisterGetTxSubStateFuncs, SCAppLayerParserRegisterLogger,
+    SCAppLayerParserStateIssetFlag, SCAppLayerProtoDetectConfProtoDetectionEnabled,
 };
 
 static mut ALPROTO_TELNET: AppProto = ALPROTO_UNKNOWN;
@@ -41,16 +41,96 @@ static mut TELNET_MAX_LINE_LEN: usize = 4096;
 // text; off by default (mqtt/pgsql convention), the logger redacts it
 pub(crate) static mut TELNET_LOG_PASSWORDS: bool = false;
 
-/// Per-direction tx progress values. A tx is complete when the auth
-/// decision is known; a flow end finalizes whatever is still open.
-const TELNET_PROGRESS_NONE: u8 = 0;
-const TELNET_PROGRESS_LOGIN: u8 = 1;
-const TELNET_PROGRESS_PASSWORD: u8 = 2;
-const TELNET_PROGRESS_DONE: u8 = 3;
-
 /// Cap for the request/response data stored in a tx: two lines at the
 /// max-line-length cap.
 const TELNET_MAX_DATA: usize = 8192;
+
+/// tx types (sub states) exposed to the firewall mode
+const TELNET_TX_LOGIN: u8 = 1;
+const TELNET_TX_COMMAND: u8 = 2;
+
+/// login exchange, to_server phases: `login` done -> `password` ->
+/// `complete` when the exchange completes
+#[repr(u8)]
+#[derive(AppLayerState, Copy, Clone, PartialOrd, PartialEq, Eq, Debug)]
+#[suricata(alstate_strip_prefix = "")]
+pub enum TelnetLoginTs {
+    Login = 0,
+    Password = 1,
+    Complete = 2,
+}
+
+/// login exchange, to_client phases: advanced by the server lines only.
+/// `complete` is the tx-level completion, not a server unit
+#[repr(u8)]
+#[derive(AppLayerState, Copy, Clone, PartialOrd, PartialEq, Eq, Debug)]
+#[suricata(alstate_strip_prefix = "")]
+pub enum TelnetLoginTc {
+    LoginPrompt = 0,
+    PasswordPrompt = 1,
+    Result = 2,
+    Complete = 3,
+}
+
+/// command tx, to_server: the command line is complete when the tx is
+/// created, so the phase is left on creation
+#[repr(u8)]
+#[derive(AppLayerState, Copy, Clone, PartialOrd, PartialEq, Eq, Debug)]
+#[suricata(alstate_strip_prefix = "")]
+pub enum TelnetCommandTs {
+    Command = 0,
+    Complete = 1,
+}
+
+/// command tx, to_client: the response span is active until the next
+/// client line closes it
+#[repr(u8)]
+#[derive(AppLayerState, Copy, Clone, PartialOrd, PartialEq, Eq, Debug)]
+#[suricata(alstate_strip_prefix = "")]
+pub enum TelnetCommandTc {
+    Response = 0,
+    Complete = 1,
+}
+
+unsafe extern "C" fn telnet_login_id_by_name(
+    name: *const std::os::raw::c_char, dir: u8,
+) -> std::os::raw::c_int {
+    if dir & u8::from(Direction::ToServer) != 0 {
+        TelnetLoginTs::ffi_id_from_name(name, dir)
+    } else {
+        TelnetLoginTc::ffi_id_from_name(name, dir)
+    }
+}
+
+unsafe extern "C" fn telnet_login_name_by_id(
+    id: std::os::raw::c_int, dir: u8,
+) -> *const std::os::raw::c_char {
+    if dir & u8::from(Direction::ToServer) != 0 {
+        TelnetLoginTs::ffi_name_from_id(id, dir)
+    } else {
+        TelnetLoginTc::ffi_name_from_id(id, dir)
+    }
+}
+
+unsafe extern "C" fn telnet_command_id_by_name(
+    name: *const std::os::raw::c_char, dir: u8,
+) -> std::os::raw::c_int {
+    if dir & u8::from(Direction::ToServer) != 0 {
+        TelnetCommandTs::ffi_id_from_name(name, dir)
+    } else {
+        TelnetCommandTc::ffi_id_from_name(name, dir)
+    }
+}
+
+unsafe extern "C" fn telnet_command_name_by_id(
+    id: std::os::raw::c_int, dir: u8,
+) -> *const std::os::raw::c_char {
+    if dir & u8::from(Direction::ToServer) != 0 {
+        TelnetCommandTs::ffi_name_from_id(id, dir)
+    } else {
+        TelnetCommandTc::ffi_name_from_id(id, dir)
+    }
+}
 
 #[derive(AppLayerEvent)]
 enum TelnetEvent {
@@ -125,7 +205,7 @@ pub struct TelnetTransaction {
 
 impl TelnetTransaction {
     fn new(tx_id: u64) -> TelnetTransaction {
-        TelnetTransaction {
+        let mut tx = TelnetTransaction {
             tx_id,
             command: false,
             request: Vec::new(),
@@ -136,11 +216,17 @@ impl TelnetTransaction {
             redacted: Vec::new(),
             result: TelnetAuth::Pending,
             state: TelnetProtocolState::LoginPrompt,
-            progress_ts: TELNET_PROGRESS_NONE,
-            progress_tc: TELNET_PROGRESS_NONE,
+            progress_ts: TelnetLoginTs::Login as u8,
+            progress_tc: TelnetLoginTc::PasswordPrompt as u8,
             complete: false,
             tx_data: AppLayerTxData::new(),
-        }
+        };
+        // firewall states are exposed per tx type: a login exchange is
+        // the default, a command tx overrides the type and the values
+        tx.tx_data.0.tx_type = TELNET_TX_LOGIN;
+        tx.tx_data.0.tx_type_eop_ts = TelnetLoginTs::Complete as u8;
+        tx.tx_data.0.tx_type_eop_tc = TelnetLoginTc::Complete as u8;
+        tx
     }
 
     fn append_data(data: &mut Vec<u8>, truncated: &mut bool, line: &[u8]) {
@@ -204,8 +290,13 @@ impl TelnetTransaction {
         } else if result == TelnetAuth::Failure {
             self.state = TelnetProtocolState::AuthFail;
         }
-        self.progress_ts = TELNET_PROGRESS_DONE;
-        self.progress_tc = TELNET_PROGRESS_DONE;
+        if self.tx_data.0.tx_type == TELNET_TX_COMMAND {
+            self.progress_ts = TelnetCommandTs::Complete as u8;
+            self.progress_tc = TelnetCommandTc::Complete as u8;
+        } else {
+            self.progress_ts = TelnetLoginTs::Complete as u8;
+            self.progress_tc = TelnetLoginTc::Complete as u8;
+        }
         self.complete = true;
         self.tx_data.0.updated_ts = true;
         self.tx_data.0.updated_tc = true;
@@ -398,10 +489,75 @@ impl TelnetState {
         self.request_held.clear();
     }
 
+    /// The bytes held without a line end settle at the stream and
+    /// span boundaries: emit them as the line they are, so where the
+    /// segments fell cannot change the state walk or the record.
+    fn flush_held_prompt(&mut self, flow: *mut Flow) {
+        let max_line = unsafe { TELNET_MAX_LINE_LEN };
+        let held = std::mem::take(&mut self.response_held);
+        if held.is_empty() {
+            return;
+        }
+        match parser::parse_prompt(&held, true) {
+            Some((p, len)) if len == held.len() => {
+                if !self.cmd_frame {
+                    // the response frames opened for the prompt end
+                    // with it
+                    if let Some(frame) = &self.response_frame {
+                        frame.set_len(flow, len as i64);
+                        self.response_frame = None;
+                    }
+                    if let Some(frame) = &self.response_specific_frame {
+                        frame.set_len(flow, len as i64);
+                        self.response_specific_frame = None;
+                    }
+                }
+                self.process_response_line(p, false);
+                if self.cmd_frame && !self.command_tx_open() {
+                    // the prompt closed the command: its streaming
+                    // frame ends here, as it did when the prompt was
+                    // emitted on arrival
+                    self.close_cmd_response_frame(flow);
+                }
+                self.response_held = Vec::new();
+                return;
+            }
+            // held at the cap with no line end in reach: a
+            // truncated line, clipped here
+            _ if held.len() >= max_line => {
+                if !self.cmd_frame {
+                    if let Some(frame) = &self.response_frame {
+                        frame.set_len(flow, held.len() as i64);
+                        self.response_frame = None;
+                    }
+                    if let Some(frame) = &self.response_specific_frame {
+                        frame.set_len(flow, held.len() as i64);
+                        self.response_specific_frame = None;
+                    }
+                }
+                self.process_response_line(&held[..max_line], true);
+                self.response_held = Vec::new();
+                return;
+            }
+            // a line that is more than a prompt and below the cap:
+            // keep holding, it can still grow
+            _ => {
+                self.response_held = held;
+            }
+        };
+    }
+
     /// Handle a client data line. A clipped line is flagged on the
     /// tx that stores it. Returns the id of a post-auth command tx
     /// opened by this line.
     fn process_request_line(&mut self, line: &[u8], clipped: bool) -> Option<u64> {
+        let decoded;
+        let line = if line.contains(&b'\xff') {
+            decoded = decode_ctl_escapes(line);
+            &decoded[..]
+        } else {
+            line
+        };
         // after a successful login the session is a raw shell: one
         // tx per client line (command)
         if self.last_auth == Some(TelnetAuth::Success) {
@@ -425,7 +581,7 @@ impl TelnetState {
                 TelnetProtocolState::LoginPrompt => {
                     tx.set_login(line);
                     tx.state = TelnetProtocolState::LoginSent;
-                    tx.progress_ts = TELNET_PROGRESS_LOGIN;
+                    tx.progress_ts = TelnetLoginTs::Password as u8;
                 }
                 // the password; it may arrive before the prompt
                 TelnetProtocolState::LoginSent | TelnetProtocolState::PasswordPrompt => {
@@ -435,7 +591,9 @@ impl TelnetState {
                             .push(tx.request.iter().filter(|&&b| b == b'\n').count());
                     }
                     tx.state = TelnetProtocolState::PasswordSent;
-                    tx.progress_ts = TELNET_PROGRESS_PASSWORD;
+                    // the password line's last byte ends the to_server
+                    // side; the to_client side keeps its own progress
+                    tx.progress_ts = TelnetLoginTs::Complete as u8;
                 }
                 // extra client lines after the password: no state change
                 _ => {}
@@ -449,7 +607,6 @@ impl TelnetState {
         if let Some(index) = self.new_tx() {
             let tx = &mut self.transactions[index];
             tx.state = TelnetProtocolState::LoginSent;
-            tx.progress_ts = TELNET_PROGRESS_LOGIN;
             tx.tx_data.0.updated_ts = true;
             tx.add_request(line);
             // a possible password: the logger redacts it by default
@@ -521,6 +678,12 @@ impl TelnetState {
             let tx = &mut self.transactions[index];
             tx.command = true;
             tx.state = TelnetProtocolState::Command;
+            tx.tx_data.0.tx_type = TELNET_TX_COMMAND;
+            tx.tx_data.0.tx_type_eop_ts = TelnetCommandTs::Complete as u8;
+            tx.tx_data.0.tx_type_eop_tc = TelnetCommandTc::Complete as u8;
+            // the command line is complete when the tx is created
+            tx.progress_ts = TelnetCommandTs::Complete as u8;
+            tx.progress_tc = TelnetCommandTc::Response as u8;
             tx.tx_data.0.updated_ts = true;
             tx.add_request(line);
             if clipped {
@@ -572,7 +735,7 @@ impl TelnetState {
                     if let Some(index) = self.new_tx() {
                         let tx = &mut self.transactions[index];
                         tx.state = TelnetProtocolState::LoginPrompt;
-                        tx.progress_tc = TELNET_PROGRESS_LOGIN;
+                        tx.progress_tc = TelnetLoginTc::PasswordPrompt as u8;
                         tx.tx_data.0.updated_tc = true;
                         tx.add_response(line);
                     }
@@ -611,16 +774,17 @@ impl TelnetState {
                 TelnetProtocolState::LoginPrompt => {
                     if parser::is_password_prompt(line) {
                         tx.state = TelnetProtocolState::PasswordPrompt;
-                        tx.progress_tc = TELNET_PROGRESS_PASSWORD;
                     }
                 }
                 // login name sent: the prompt, or a rejection
                 TelnetProtocolState::LoginSent => {
                     if parser::is_password_prompt(line) {
                         tx.state = TelnetProtocolState::PasswordPrompt;
-                        tx.progress_tc = TELNET_PROGRESS_PASSWORD;
                     } else if is_auth_fail(line) {
-                        // rejected before a password prompt
+                        // rejected before a password prompt: the failure
+                        // line is the result line, so the phase opens on
+                        // it before the tx completes
+                        tx.progress_tc = TelnetLoginTc::Result as u8;
                         tx.complete(TelnetAuth::Failure);
                         self.last_auth = Some(TelnetAuth::Failure);
                     }
@@ -628,6 +792,7 @@ impl TelnetState {
                 // waiting for the client password
                 TelnetProtocolState::PasswordPrompt => {
                     if is_auth_fail(line) {
+                        tx.progress_tc = TelnetLoginTc::Result as u8;
                         tx.complete(TelnetAuth::Failure);
                         self.last_auth = Some(TelnetAuth::Failure);
                     }
@@ -640,10 +805,12 @@ impl TelnetState {
                         // banner lines are logged with the exchange
                         tx.result = TelnetAuth::Success;
                         tx.state = TelnetProtocolState::AuthOk;
+                        tx.progress_tc = TelnetLoginTc::Result as u8;
                         tx.tx_data.0.updated_tc = true;
                         self.last_auth = Some(TelnetAuth::Success);
                         self.echo_at_success = self.server_echo;
                     } else if is_auth_fail(line) {
+                        tx.progress_tc = TelnetLoginTc::Result as u8;
                         tx.complete(TelnetAuth::Failure);
                         self.last_auth = Some(TelnetAuth::Failure);
                     }
@@ -662,7 +829,7 @@ impl TelnetState {
                         if let Some(index) = self.new_tx() {
                             let tx = &mut self.transactions[index];
                             tx.state = TelnetProtocolState::LoginPrompt;
-                            tx.progress_tc = TELNET_PROGRESS_LOGIN;
+                            tx.progress_tc = TelnetLoginTc::PasswordPrompt as u8;
                             tx.tx_data.0.updated_tc = true;
                             tx.add_response(line);
                         }
@@ -685,17 +852,21 @@ impl TelnetState {
                 self.last_auth = None;
                 let tx = &mut self.transactions[index];
                 tx.state = TelnetProtocolState::LoginPrompt;
-                tx.progress_tc = TELNET_PROGRESS_LOGIN;
+                tx.progress_tc = TelnetLoginTc::PasswordPrompt as u8;
                 tx.tx_data.0.updated_tc = true;
                 tx.add_response(line);
             }
         } else if self.last_auth != Some(TelnetAuth::Success) && parser::is_password_prompt(line) {
             // password prompt before any login: password-only exchange,
-            // the next client line is the password, not a login name
+            // the next client line is the password, not a login name.
+            // The phase opens at the prompt: under option (a) `result`
+            // starts on the result line, so no policy there can fire
+            // before the outcome exists
             if let Some(index) = self.new_tx() {
                 let tx = &mut self.transactions[index];
                 tx.state = TelnetProtocolState::PasswordPrompt;
-                tx.progress_tc = TELNET_PROGRESS_PASSWORD;
+                tx.progress_ts = TelnetLoginTs::Password as u8;
+                tx.progress_tc = TelnetLoginTc::PasswordPrompt as u8;
                 tx.tx_data.0.updated_tc = true;
                 tx.add_response(line);
             }
@@ -1096,27 +1267,18 @@ impl TelnetState {
                         let mut new_tail = false;
                         match response {
                             parser::TelnetMessageType::Data(d) => {
-                                let joined;
-                                let d = if line_prefix.is_empty() {
-                                    d
-                                } else {
-                                    joined =
-                                        [std::mem::take(&mut line_prefix).as_slice(), d].concat();
-                                    &joined[..]
-                                };
-                                if !d.is_empty() {
-                                    self.process_response_line(d, false);
+                                // a control sequence may have split the
+                                // line: the prefix joins it
+                                let mut joined = std::mem::take(&mut line_prefix);
+                                joined.extend_from_slice(d);
+                                if joined.len() > max_line {
+                                    joined.truncate(max_line);
+                                    self.process_response_line(&joined, true);
+                                } else if !joined.is_empty() {
+                                    self.process_response_line(&joined, false);
                                 }
                             }
                             parser::TelnetMessageType::TruncatedData(d, open) => {
-                                let joined;
-                                let d = if line_prefix.is_empty() {
-                                    d
-                                } else {
-                                    joined =
-                                        [std::mem::take(&mut line_prefix).as_slice(), d].concat();
-                                    &joined[..]
-                                };
                                 if open {
                                     self.response_tail_discard = true;
                                     self.response_tail_prev_cr = end_cr;
@@ -1125,7 +1287,12 @@ impl TelnetState {
                                 // the clip truncates the line even
                                 // below the record cap: the flag goes
                                 // on the tx that stores the line
-                                self.process_response_line(d, true);
+                                let mut joined = std::mem::take(&mut line_prefix);
+                                joined.extend_from_slice(d);
+                                if joined.len() > max_line {
+                                    joined.truncate(max_line);
+                                }
+                                self.process_response_line(&joined, true);
                             }
                             parser::TelnetMessageType::TailDiscard(open) => {
                                 if !open {
@@ -1136,8 +1303,8 @@ impl TelnetState {
                                 }
                             }
                             parser::TelnetMessageType::PartialData(d) => {
-                                // the line continues behind the
-                                // control sequence that follows it
+                                // the line continues behind the control
+                                // sequence that follows it
                                 line_prefix.extend_from_slice(d);
                             }
                             parser::TelnetMessageType::Control(c) => {
@@ -1178,9 +1345,9 @@ impl TelnetState {
                     // a data line without line end, or a split IAC
                     let pos = buf.len() - start.len();
                     if pos >= old && start.first() == Some(&b'\xff') {
-                        // a split IAC in the new data: the stream
-                        // layer holds it, the line bytes before it
-                        // stay ours
+                        // a split IAC at the start of a message: the
+                        // stream layer holds the control bytes, the
+                        // line bytes seen so far stay held here
                         let consumed = (pos - old) as u32;
                         self.response_held = std::mem::take(&mut line_prefix);
                         return AppLayerResult::incomplete(consumed, start.len() as u32 + 1);
@@ -1199,6 +1366,16 @@ impl TelnetState {
                     }
                     let mut h = std::mem::take(&mut line_prefix);
                     h.extend_from_slice(start);
+                    if h.len() > max_line {
+                        // a line past the cap with a control sequence
+                        // inside it: commit the clipped part, the tail
+                        // is discarded as it arrives
+                        self.process_response_line(&h[..max_line], true);
+                        self.response_tail_discard = true;
+                        self.response_tail_prev_cr = h.last() == Some(&b'\r');
+                        self.response_held.clear();
+                        return AppLayerResult::ok();
+                    }
                     self.response_held = h;
                     return AppLayerResult::ok();
                 }
@@ -1209,9 +1386,8 @@ impl TelnetState {
             }
         }
 
-        // Input was fully consumed: a line split by a control
-        // sequence keeps its bytes held, the rest of it can still
-        // arrive
+        // Input was fully consumed: a line split by a control sequence
+        // keeps its bytes held, the rest of it can still arrive
         if !line_prefix.is_empty() {
             self.response_held = line_prefix;
         }
@@ -1323,6 +1499,9 @@ unsafe extern "C" fn telnet_parse_request(
     let eof = SCAppLayerParserStateIssetFlag(pstate, APP_LAYER_PARSER_EOF_TS) > 0;
     let state = cast_pointer!(state, TelnetState);
 
+    // the client's data answers the prompt a split may have left held
+    state.flush_held_prompt(flow);
+
     let result = if stream_slice.is_gap() {
         // Here we have a gap signaled by the input being null, but a greater
         // than 0 input_len which provides the size of the gap.
@@ -1333,9 +1512,11 @@ unsafe extern "C" fn telnet_parse_request(
         state.parse_request(flow, &stream_slice, buf)
     };
 
-    // The call that delivers the final data also sets EOF: parse that
-    // data first, then finalize the open tx so it is still processed.
+    // The call that delivers the final data also sets EOF: decide a
+    // prompt still held on it, parse that data first, then finalize
+    // the open tx so it is still processed.
     if eof {
+        state.flush_held_prompt(flow);
         state.close_cmd_response_frame(flow);
         state.finalize();
     }
@@ -1359,9 +1540,11 @@ unsafe extern "C" fn telnet_parse_response(
         state.parse_response(flow, &stream_slice, buf)
     };
 
-    // The call that delivers the final data also sets EOF: parse that
-    // data first, then finalize the open tx so it is still processed.
+    // The call that delivers the final data also sets EOF: decide a
+    // prompt still held on it, parse that data first, then finalize
+    // the open tx so it is still processed.
     if eof {
+        state.flush_held_prompt(flow);
         state.close_cmd_response_frame(flow);
         state.finalize();
     }
@@ -1452,8 +1635,8 @@ pub unsafe extern "C" fn SCRegisterTelnetParser() {
         parse_tc: telnet_parse_response,
         get_tx_count: telnet_state_get_tx_count,
         get_tx: telnet_state_get_tx,
-        tx_comp_st_ts: TELNET_PROGRESS_DONE as i32,
-        tx_comp_st_tc: TELNET_PROGRESS_DONE as i32,
+        tx_comp_st_ts: TelnetLoginTs::Complete as i32,
+        tx_comp_st_tc: TelnetLoginTc::Complete as i32,
         tx_get_progress: telnet_tx_get_alstate_progress,
         get_eventinfo: Some(TelnetEvent::get_event_info),
         get_eventinfo_byid: Some(TelnetEvent::get_event_info_by_id),
@@ -1480,6 +1663,28 @@ pub unsafe extern "C" fn SCRegisterTelnetParser() {
             let _ = AppLayerRegisterParser(&parser, alproto);
         }
         SCAppLayerParserRegisterLogger(IPPROTO_TCP, ALPROTO_TELNET);
+
+        // per-direction firewall states, one sub state per tx type
+        unsafe {
+            SCAppLayerParserRegisterGetTxSubStateFuncs(
+                ALPROTO_TELNET,
+                TELNET_TX_LOGIN,
+                b"login\0".as_ptr() as *const std::os::raw::c_char,
+                TelnetLoginTs::Complete as u8,
+                TelnetLoginTc::Complete as u8,
+                Some(telnet_login_id_by_name),
+                Some(telnet_login_name_by_id),
+            );
+            SCAppLayerParserRegisterGetTxSubStateFuncs(
+                ALPROTO_TELNET,
+                TELNET_TX_COMMAND,
+                b"command\0".as_ptr() as *const std::os::raw::c_char,
+                TelnetCommandTs::Complete as u8,
+                TelnetCommandTc::Complete as u8,
+                Some(telnet_command_id_by_name),
+                Some(telnet_command_name_by_id),
+            );
+        }
         if conf_get_bool("app-layer.protocols.telnet.passwords") {
             unsafe {
                 TELNET_LOG_PASSWORDS = true;
@@ -1560,8 +1765,8 @@ mod tests {
         s.process_request_line(b"ls", false);
         let tx = &s.transactions[0];
         assert!(tx.complete);
-        assert_eq!(tx.progress_ts, TELNET_PROGRESS_DONE);
-        assert_eq!(tx.progress_tc, TELNET_PROGRESS_DONE);
+        assert_eq!(tx.progress_ts, TelnetLoginTs::Complete as u8);
+        assert_eq!(tx.progress_tc, TelnetLoginTc::Complete as u8);
     }
 
     #[test]
@@ -1796,7 +2001,7 @@ mod tests {
         assert_eq!(s.tx_id, 1);
         let tx = last_tx(&s);
         assert_eq!(tx.state, TelnetProtocolState::LoginSent);
-        assert_eq!(tx.progress_ts, TELNET_PROGRESS_LOGIN);
+        assert_eq!(tx.progress_ts, TelnetLoginTs::Login as u8);
         // unclassified: no login prompt was seen, so the identity
         // stays unset even when a password prompt follows
         assert_eq!(tx.login.as_deref(), None);
@@ -1902,6 +2107,78 @@ mod tests {
     }
 
     #[test]
+    fn test_firewall_state_phases() {
+        // the per-direction phases the firewall mode walks
+        let mut s = TelnetState::new();
+        s.process_response_line(b"login: ", false);
+        let tx = last_tx(&s);
+        assert_eq!(tx.progress_ts, TelnetLoginTs::Login as u8);
+        // the login prompt is done: the password prompt phase is active
+        assert_eq!(tx.progress_tc, TelnetLoginTc::PasswordPrompt as u8);
+
+        s.process_request_line(b"root", false);
+        let tx = last_tx(&s);
+        assert_eq!(tx.progress_ts, TelnetLoginTs::Password as u8);
+        // the client line does not move the to_client side
+        assert_eq!(tx.progress_tc, TelnetLoginTc::PasswordPrompt as u8);
+
+        s.process_response_line(b"Password: ", false);
+        let tx = last_tx(&s);
+        // the password prompt stays the active phase until the result
+        // line arrives
+        assert_eq!(tx.progress_tc, TelnetLoginTc::PasswordPrompt as u8);
+        assert_eq!(tx.progress_ts, TelnetLoginTs::Password as u8);
+
+        s.process_request_line(b"secret", false);
+        let tx = last_tx(&s);
+        // the password line's last byte ends the to_server side; the
+        // to_client side still waits for the result and the banner
+        assert_eq!(tx.progress_ts, TelnetLoginTs::Complete as u8);
+        assert_eq!(tx.progress_tc, TelnetLoginTc::PasswordPrompt as u8);
+
+        s.process_response_line(b"Last login: Tue Apr 5 12:00:00 2022", false);
+        let tx = last_tx(&s);
+        assert_eq!(tx.progress_tc, TelnetLoginTc::Result as u8);
+
+        // the first command line completes the exchange and opens a
+        // command tx: the command line is complete when it is created
+        s.process_request_line(b"ls", false);
+        let tx = &s.transactions[0];
+        assert_eq!(tx.progress_ts, TelnetLoginTs::Complete as u8);
+        assert_eq!(tx.progress_tc, TelnetLoginTc::Complete as u8);
+        let cmd = last_tx(&s);
+        assert_eq!(cmd.progress_ts, TelnetCommandTs::Complete as u8);
+        assert_eq!(cmd.progress_tc, TelnetCommandTc::Response as u8);
+
+        // the next client line closes the command's response span
+        s.process_response_line(b"a b c", false);
+        s.process_request_line(b"id", false);
+        let cmd = &s.transactions[1];
+        assert_eq!(cmd.progress_tc, TelnetCommandTc::Complete as u8);
+    }
+
+    #[test]
+    fn test_firewall_state_phases_pwonly() {
+        // a password-only device: the exchange opens at the password
+        // prompt, so `result` still starts on the result line
+        let mut s = TelnetState::new();
+        s.process_response_line(b"Password: ", false);
+        let tx = last_tx(&s);
+        assert_eq!(tx.progress_ts, TelnetLoginTs::Password as u8);
+        assert_eq!(tx.progress_tc, TelnetLoginTc::PasswordPrompt as u8);
+
+        s.process_request_line(b"secret", false);
+        let tx = last_tx(&s);
+        assert_eq!(tx.progress_ts, TelnetLoginTs::Complete as u8);
+        // the to_client side waits for the result line
+        assert_eq!(tx.progress_tc, TelnetLoginTc::PasswordPrompt as u8);
+
+        s.process_response_line(b"Last login: Tue Apr 5 12:00:00 2022", false);
+        let tx = last_tx(&s);
+        assert_eq!(tx.progress_tc, TelnetLoginTc::Result as u8);
+    }
+
+    #[test]
     fn test_eof_finalizes_open_tx() {
         let mut s = TelnetState::new();
         s.process_response_line(b"login: ", false);
@@ -1915,8 +2192,8 @@ mod tests {
         assert_eq!(tx.result, TelnetAuth::Pending);
         // the state stays where the exchange stopped
         assert_eq!(tx.state, TelnetProtocolState::LoginSent);
-        assert_eq!(tx.progress_ts, TELNET_PROGRESS_DONE);
-        assert_eq!(tx.progress_tc, TELNET_PROGRESS_DONE);
+        assert_eq!(tx.progress_ts, TelnetLoginTs::Complete as u8);
+        assert_eq!(tx.progress_tc, TelnetLoginTc::Complete as u8);
     }
 
     #[test]
