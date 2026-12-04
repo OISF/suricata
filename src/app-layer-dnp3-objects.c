@@ -394,7 +394,6 @@ static int DNP3DecodeObjectG1V1(const uint8_t **buf, uint32_t *len,
     DNP3PointList *points)
 {
     DNP3ObjectG1V1 *object = NULL;
-    uint32_t bytes = (count / 8) + 1;
     uint32_t prefix = 0;
     uint32_t point_index = start;
 
@@ -402,7 +401,9 @@ static int DNP3DecodeObjectG1V1(const uint8_t **buf, uint32_t *len,
         goto error;
     }
 
-    for (uint32_t i = 0; i < bytes; i++) {
+    /* Points are packed 8 to an octet, read octets until all points
+     * have been decoded. */
+    while (count) {
 
         uint8_t octet;
 
@@ -427,7 +428,6 @@ static int DNP3DecodeObjectG1V1(const uint8_t **buf, uint32_t *len,
             count--;
             point_index++;
         }
-
     }
 
     return 1;
@@ -654,7 +654,6 @@ static int DNP3DecodeObjectG3V1(const uint8_t **buf, uint32_t *len,
     DNP3PointList *points)
 {
     DNP3ObjectG3V1 *object = NULL;
-    uint32_t bytes = (count / 8) + 1;
     uint32_t prefix = 0;
     uint32_t point_index = start;
 
@@ -662,7 +661,9 @@ static int DNP3DecodeObjectG3V1(const uint8_t **buf, uint32_t *len,
         goto error;
     }
 
-    for (uint32_t i = 0; i < bytes; i++) {
+    /* Points are packed 4 to an octet, read octets until all points
+     * have been decoded. */
+    while (count) {
 
         uint8_t octet;
 
@@ -687,7 +688,6 @@ static int DNP3DecodeObjectG3V1(const uint8_t **buf, uint32_t *len,
             count--;
             point_index++;
         }
-
     }
 
     return 1;
@@ -921,7 +921,6 @@ static int DNP3DecodeObjectG10V1(const uint8_t **buf, uint32_t *len,
     DNP3PointList *points)
 {
     DNP3ObjectG10V1 *object = NULL;
-    uint32_t bytes = (count / 8) + 1;
     uint32_t prefix = 0;
     uint32_t point_index = start;
 
@@ -929,7 +928,9 @@ static int DNP3DecodeObjectG10V1(const uint8_t **buf, uint32_t *len,
         goto error;
     }
 
-    for (uint32_t i = 0; i < bytes; i++) {
+    /* Points are packed 8 to an octet, read octets until all points
+     * have been decoded. */
+    while (count) {
 
         uint8_t octet;
 
@@ -954,7 +955,6 @@ static int DNP3DecodeObjectG10V1(const uint8_t **buf, uint32_t *len,
             count--;
             point_index++;
         }
-
     }
 
     return 1;
@@ -1269,7 +1269,6 @@ static int DNP3DecodeObjectG12V3(const uint8_t **buf, uint32_t *len,
     DNP3PointList *points)
 {
     DNP3ObjectG12V3 *object = NULL;
-    uint32_t bytes = (count / 8) + 1;
     uint32_t prefix = 0;
     uint32_t point_index = start;
 
@@ -1277,7 +1276,9 @@ static int DNP3DecodeObjectG12V3(const uint8_t **buf, uint32_t *len,
         goto error;
     }
 
-    for (uint32_t i = 0; i < bytes; i++) {
+    /* Points are packed 8 to an octet, read octets until all points
+     * have been decoded. */
+    while (count) {
 
         uint8_t octet;
 
@@ -1302,7 +1303,6 @@ static int DNP3DecodeObjectG12V3(const uint8_t **buf, uint32_t *len,
             count--;
             point_index++;
         }
-
     }
 
     return 1;
@@ -7500,7 +7500,6 @@ static int DNP3DecodeObjectG80V1(const uint8_t **buf, uint32_t *len,
     DNP3PointList *points)
 {
     DNP3ObjectG80V1 *object = NULL;
-    uint32_t bytes = (count / 8) + 1;
     uint32_t prefix = 0;
     uint32_t point_index = start;
 
@@ -7508,7 +7507,9 @@ static int DNP3DecodeObjectG80V1(const uint8_t **buf, uint32_t *len,
         goto error;
     }
 
-    for (uint32_t i = 0; i < bytes; i++) {
+    /* Points are packed 8 to an octet, read octets until all points
+     * have been decoded. */
+    while (count) {
 
         uint8_t octet;
 
@@ -7533,7 +7534,6 @@ static int DNP3DecodeObjectG80V1(const uint8_t **buf, uint32_t *len,
             count--;
             point_index++;
         }
-
     }
 
     return 1;
