@@ -75,6 +75,9 @@ impl HtpFlags {
     pub const FIELD_FOLDED: u64 = 0x0000_0000_0010;
     /// Field has been seen more than once.
     pub const FIELD_REPEATED: u64 = 0x0000_0000_0020;
+    /// Repeated C-L whose values disagree or do not parse. A repeat of the same
+    /// value is not ambiguous: RFC 9110 8.6 lets a recipient collapse it.
+    pub const FIELD_CL_CONFLICT: u64 = 0x0000_0010_0000_0000;
     // Field is too long.
     //pub const FIELD_LONG: u64 = 0x0000_0000_0040;
     // Field contains raw null byte.
@@ -147,6 +150,29 @@ impl HtpFlags {
     pub const FIELD_REQ_CHUNK_EXTENSION: u64 = 0x0100_0000_0000;
     /// Response chunk extension, log only once.
     pub const FIELD_RESP_CHUNK_EXTENSION: u64 = 0x0200_0000_0000;
+    /// Request chunk size with leading zeros, log only once.
+    pub const FIELD_REQ_CHUNK_ZEROS: u64 = 0x0400_0000_0000;
+    /// Request chunk size with whitespace, log only once.
+    pub const FIELD_REQ_CHUNK_WS: u64 = 0x0800_0000_0000;
+    /// Request chunk line ending with a bare LF, log only once.
+    pub const FIELD_REQ_CHUNK_LF: u64 = 0x1000_0000_0000;
+    /// Request chunk data not followed by CRLF, log only once.
+    pub const FIELD_REQ_CHUNK_SEP: u64 = 0x2000_0000_0000;
+    /// Response chunk size with leading zeros, log only once.
+    pub const FIELD_RESP_CHUNK_ZEROS: u64 = 0x4000_0000_0000;
+    /// Response chunk size with whitespace, log only once.
+    pub const FIELD_RESP_CHUNK_WS: u64 = 0x8000_0000_0000;
+    /// Response chunk line ending with a bare LF, log only once.
+    pub const FIELD_RESP_CHUNK_LF: u64 = 0x0001_0000_0000_0000;
+    /// Response chunk data not followed by CRLF, log only once.
+    pub const FIELD_RESP_CHUNK_SEP: u64 = 0x0002_0000_0000_0000;
+    /// Request chunk size followed by data, log only once.
+    pub const FIELD_REQ_CHUNK_TRAILING: u64 = 0x0004_0000_0000_0000;
+    /// Response chunk size followed by data, log only once.
+    pub const FIELD_RESP_CHUNK_TRAILING: u64 = 0x0008_0000_0000_0000;
+    /// Response body framing is ambiguous. Kept apart from
+    /// REQUEST_SMUGGLING because both directions share these flags.
+    pub const RESPONSE_SMUGGLING: u64 = 0x0010_0000_0000_0000;
 }
 
 #[allow(clippy::upper_case_acronyms)]
@@ -815,5 +841,73 @@ mod tests {
             split_on_predicate(input.as_bytes(), reverse, trim, |c| *c == 0x20),
             (expected.0.as_bytes(), expected.1.as_bytes())
         );
+    }
+
+    /// Request and response share one flag word, so a reused bit makes one
+    /// condition silence another in the same transaction.
+    #[test]
+    fn test_htp_flags_are_distinct() {
+        let flags = [
+            HtpFlags::FIELD_UNPARSEABLE,
+            HtpFlags::FIELD_INVALID,
+            HtpFlags::FIELD_FOLDED,
+            HtpFlags::FIELD_REPEATED,
+            HtpFlags::REQUEST_SMUGGLING,
+            HtpFlags::INVALID_FOLDING,
+            HtpFlags::REQUEST_INVALID_T_E,
+            HtpFlags::MULTI_PACKET_HEAD,
+            HtpFlags::HOST_MISSING,
+            HtpFlags::HOST_AMBIGUOUS,
+            HtpFlags::PATH_ENCODED_NUL,
+            HtpFlags::PATH_RAW_NUL,
+            HtpFlags::PATH_INVALID_ENCODING,
+            HtpFlags::PATH_OVERLONG_U,
+            HtpFlags::PATH_ENCODED_SEPARATOR,
+            HtpFlags::PATH_UTF8_VALID,
+            HtpFlags::PATH_UTF8_INVALID,
+            HtpFlags::PATH_UTF8_OVERLONG,
+            HtpFlags::PATH_HALF_FULL_RANGE,
+            HtpFlags::STATUS_LINE_INVALID,
+            HtpFlags::HOSTU_INVALID,
+            HtpFlags::HOSTH_INVALID,
+            HtpFlags::URLEN_ENCODED_NUL,
+            HtpFlags::URLEN_INVALID_ENCODING,
+            HtpFlags::URLEN_OVERLONG_U,
+            HtpFlags::URLEN_HALF_FULL_RANGE,
+            HtpFlags::URLEN_RAW_NUL,
+            HtpFlags::REQUEST_INVALID,
+            HtpFlags::REQUEST_INVALID_C_L,
+            HtpFlags::AUTH_INVALID,
+            HtpFlags::HEADERS_TOO_MANY,
+            HtpFlags::FIELD_100_CONTINUE,
+            HtpFlags::FIELD_REQ_CHUNK_EXTENSION,
+            HtpFlags::FIELD_RESP_CHUNK_EXTENSION,
+            HtpFlags::FIELD_REQ_CHUNK_ZEROS,
+            HtpFlags::FIELD_REQ_CHUNK_WS,
+            HtpFlags::FIELD_REQ_CHUNK_LF,
+            HtpFlags::FIELD_REQ_CHUNK_SEP,
+            HtpFlags::FIELD_RESP_CHUNK_ZEROS,
+            HtpFlags::FIELD_RESP_CHUNK_WS,
+            HtpFlags::FIELD_RESP_CHUNK_LF,
+            HtpFlags::FIELD_RESP_CHUNK_SEP,
+            HtpFlags::FIELD_REQ_CHUNK_TRAILING,
+            HtpFlags::FIELD_RESP_CHUNK_TRAILING,
+            HtpFlags::RESPONSE_SMUGGLING,
+        ];
+        for (i, f) in flags.iter().enumerate() {
+            assert_ne!(*f, 0, "flag {} is empty", i);
+            assert_eq!(*f & (f - 1), 0, "flag {} is not a single bit", i);
+            for (j, g) in flags.iter().enumerate().skip(i + 1) {
+                assert_eq!(
+                    *f & *g,
+                    0,
+                    "flags[{}] {:#x} and flags[{}] {:#x} share a bit",
+                    i,
+                    f,
+                    j,
+                    g
+                );
+            }
+        }
     }
 }

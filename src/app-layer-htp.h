@@ -160,7 +160,6 @@ typedef struct HtpTxUserData_ {
 
     uint8_t tsflags;
     uint8_t tcflags;
-
     uint8_t request_body_type;
 
     HtpBody request_body;
