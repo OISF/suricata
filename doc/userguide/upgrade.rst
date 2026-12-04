@@ -50,6 +50,11 @@ Major Changes
   also covers FTP-DATA file buffering. An invalid value also keeps the 64 MiB
   default. Set it to ``0`` to remove the limit.
 - LLMNR protocol parser, logger and sticky buffers are implemented.
+- ``--memory-analysis`` estimates the memory a configuration needs, ``resources.memory.limit``
+  stops Suricata at startup when the estimate is larger than the limit, and the stats event
+  reports memory and CPU use in ``resources.memory`` and ``resources.cpu`` unless
+  ``resources.enabled`` is ``no``. The heap counters need ``resources.memory.heap: yes``. See
+  :ref:`memory-sizing`.
 - ERSPAN Type III (GRE protocol type ``0x22EB``) is now decoded. Only
   Ethernet frames are supported; other frame types set the
   ``erspan.unsupported_encapsulation`` decoder event.
