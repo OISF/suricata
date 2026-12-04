@@ -3470,7 +3470,10 @@ static int StreamTcpPacketStateEstablished(
         if (PKT_IS_TOSERVER(p)) {
             StreamTcpCloseSsnWithReset(p, ssn);
 
-            ssn->server.next_seq = ack;
+            /* a RST without the ACK flag has no valid ack value (usually 0),
+             * so don't use it to update next_seq. */
+            if (tcph->th_flags & TH_ACK)
+                ssn->server.next_seq = ack;
             ssn->client.next_seq = seq + p->payload_len;
             SCLogDebug("ssn %p: ssn->server.next_seq %" PRIu32 "", ssn,
                     ssn->server.next_seq);
@@ -3497,7 +3500,10 @@ static int StreamTcpPacketStateEstablished(
             StreamTcpCloseSsnWithReset(p, ssn);
 
             ssn->server.next_seq = seq + p->payload_len + 1;
-            ssn->client.next_seq = ack;
+            /* a RST without the ACK flag has no valid ack value (usually 0),
+             * so don't use it to update next_seq. */
+            if (tcph->th_flags & TH_ACK)
+                ssn->client.next_seq = ack;
 
             SCLogDebug("ssn %p: ssn->server.next_seq %" PRIu32 "", ssn,
                     ssn->server.next_seq);
