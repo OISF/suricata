@@ -53,6 +53,11 @@ Major Changes
   (``max-rcpt-size``, ``max-rcpt``); recipients past either limit are not
   logged or matched. See :ref:`suricata-yaml-configure-smtp`.
 - LLMNR protocol parser, logger and sticky buffers are implemented.
+- ``--memory-analysis`` estimates the memory a configuration needs, ``resources.memory.limit``
+  stops Suricata at startup when the estimate is larger than the limit, and the stats event
+  reports memory and CPU use in ``resources.memory`` and ``resources.cpu`` when
+  ``resources.enabled`` is ``yes``. The heap counters also need ``resources.memory.heap: yes``. See
+  :ref:`memory-sizing`.
 - ERSPAN Type III (GRE protocol type ``0x22EB``) is now decoded. Only
   Ethernet frames are supported; other frame types set the
   ``erspan.unsupported_encapsulation`` decoder event.
