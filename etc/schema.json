@@ -6446,6 +6446,68 @@
         "src_port": {
             "type": "integer"
         },
+        "ssdp": {
+            "type": "object",
+            "description": "SSDP request, notification, or response data",
+            "additionalProperties": false,
+            "required": [
+                "type"
+            ],
+            "properties": {
+                "headers": {
+                    "type": "array",
+                    "description": "Ordered SSDP message headers",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                            "name",
+                            "value"
+                        ],
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "description": "Header name as received"
+                            },
+                            "value": {
+                                "type": "string",
+                                "description": "Header value"
+                            }
+                        }
+                    }
+                },
+                "method": {
+                    "type": "string",
+                    "description": "Request method"
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Response reason phrase"
+                },
+                "status": {
+                    "type": "integer",
+                    "description": "Response status code"
+                },
+                "type": {
+                    "type": "string",
+                    "description": "SSDP message type",
+                    "enum": [
+                        "malformed",
+                        "request",
+                        "response"
+                    ]
+                },
+                "uri": {
+                    "type": "string",
+                    "description": "Request URI"
+                },
+                "version": {
+                    "type": "string",
+                    "description": "HTTP protocol version"
+                }
+            }
+        },
         "ssh": {
             "type": "object",
             "additionalProperties": false,
@@ -6683,6 +6745,10 @@
                                     "description": "Errors encountered parsing SNMP",
                                     "$ref": "#/$defs/stats_applayer_error"
                                 },
+                                "ssdp": {
+                                    "description": "Errors encountered parsing SSDP",
+                                    "$ref": "#/$defs/stats_applayer_error"
+                                },
                                 "ssh": {
                                     "description": "Errors encountered parsing SSH protocol",
                                     "$ref": "#/$defs/stats_applayer_error"
@@ -6874,6 +6940,10 @@
                                     "type": "integer",
                                     "description": "Number of flows for SNMP"
                                 },
+                                "ssdp": {
+                                    "type": "integer",
+                                    "description": "Number of flows for SSDP"
+                                },
                                 "ssh": {
                                     "type": "integer",
                                     "description": "Number of flows for SSH protocol"
@@ -7052,6 +7122,10 @@
                                 "snmp": {
                                     "type": "integer",
                                     "description": "Number of transactions for SNMP"
+                                },
+                                "ssdp": {
+                                    "type": "integer",
+                                    "description": "Number of transactions for SSDP"
                                 },
                                 "ssh": {
                                     "type": "integer",
