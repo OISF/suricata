@@ -8,4 +8,5 @@ Firewall Mode
    firewall-stats
    tls-state-migration
    ssh-state-migration
+   telnet-states
    firewall-unsupported-keywords

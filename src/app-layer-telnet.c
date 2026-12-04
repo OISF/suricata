@@ -45,11 +45,19 @@ void TelnetParserRegisterTests(void);
 #include "stream-tcp-util.h"
 #include "util-unittest-helper.h"
 
-/** tx progress values, must match the Rust parser */
-#define TELNET_PROGRESS_NONE     0
-#define TELNET_PROGRESS_LOGIN    1
-#define TELNET_PROGRESS_PASSWORD 2
-#define TELNET_PROGRESS_DONE     3
+/** tx progress values (firewall states), must match the Rust parser:
+ *  one phase table per tx type and direction. The phase a tx is created
+ *  in (login_prompt, command) is left out: the unit that opens it
+ *  completes in the call that creates the tx, so it is never read. */
+#define TELNET_PROGRESS_LOGIN_TS_LOGIN           0
+#define TELNET_PROGRESS_LOGIN_TS_PASSWORD        1
+#define TELNET_PROGRESS_LOGIN_TS_COMPLETE        2
+#define TELNET_PROGRESS_LOGIN_TC_PASSWORD_PROMPT 1
+#define TELNET_PROGRESS_LOGIN_TC_RESULT          2
+#define TELNET_PROGRESS_LOGIN_TC_COMPLETE        3
+#define TELNET_PROGRESS_COMMAND_TS_COMPLETE      1
+#define TELNET_PROGRESS_COMMAND_TC_RESPONSE      0
+#define TELNET_PROGRESS_COMMAND_TC_COMPLETE      1
 
 /** auth result values, must match SCTelnetTxGetAuthResult */
 #define TELNET_AUTH_PENDING 0
@@ -118,9 +126,9 @@ static int TelnetParserTest01(void)
     FAIL_IF_NULL(tx);
     FAIL_IF(SCTelnetTxGetAuthResult(tx) != TELNET_AUTH_SUCCESS);
     FAIL_IF(AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_TELNET, tx, STREAM_TOSERVER) !=
-            TELNET_PROGRESS_DONE);
+            TELNET_PROGRESS_LOGIN_TS_COMPLETE);
     FAIL_IF(AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_TELNET, tx, STREAM_TOCLIENT) !=
-            TELNET_PROGRESS_DONE);
+            TELNET_PROGRESS_LOGIN_TC_COMPLETE);
 
     TelnetParserTestUtilCleanup(&f, alp_tctx);
     PASS;
@@ -213,7 +221,7 @@ static int TelnetParserTest03(void)
     FAIL_IF_NULL(tx2);
     FAIL_IF(SCTelnetTxGetAuthResult(tx2) != TELNET_AUTH_PENDING);
     FAIL_IF(AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_TELNET, tx2, STREAM_TOSERVER) !=
-            TELNET_PROGRESS_LOGIN);
+            TELNET_PROGRESS_LOGIN_TS_PASSWORD);
 
     TelnetParserTestUtilCleanup(&f, alp_tctx);
     PASS;
@@ -238,7 +246,7 @@ static int TelnetParserTest04(void)
     void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 0);
     FAIL_IF_NULL(tx);
     FAIL_IF(AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_TELNET, tx, STREAM_TOSERVER) !=
-            TELNET_PROGRESS_LOGIN);
+            TELNET_PROGRESS_LOGIN_TS_LOGIN);
 
     TelnetParserTestUtilCleanup(&f, alp_tctx);
     PASS;
@@ -269,9 +277,9 @@ static int TelnetParserTest05(void)
     void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 0);
     FAIL_IF_NULL(tx);
     FAIL_IF(AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_TELNET, tx, STREAM_TOSERVER) !=
-            TELNET_PROGRESS_DONE);
+            TELNET_PROGRESS_LOGIN_TS_COMPLETE);
     FAIL_IF(AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_TELNET, tx, STREAM_TOCLIENT) !=
-            TELNET_PROGRESS_DONE);
+            TELNET_PROGRESS_LOGIN_TC_COMPLETE);
     FAIL_IF(SCTelnetTxGetAuthResult(tx) != TELNET_AUTH_PENDING);
 
     TelnetParserTestUtilCleanup(&f, alp_tctx);
@@ -341,8 +349,8 @@ static int TelnetParserTest07(void)
     FAIL_IF_NULL(state);
     FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
 
-    /* the re-login prompt overflows the limit: the new exchange is
-       dropped and the event is carried by the retained tx */
+    /* the re-login prompt is held until a client line decides it;
+       the overflow drop and its event happen on that answer */
     FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
             (uint8_t *)"login: ", strlen("login: ")));
     FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
@@ -350,14 +358,17 @@ static int TelnetParserTest07(void)
     void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 0);
     FAIL_IF_NULL(tx);
     FAIL_IF(SCTelnetTxGetAuthResult(tx) != TELNET_AUTH_SUCCESS);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"ls\r\n", strlen("ls\r\n")));
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
+
     AppLayerDecoderEvents *devents = AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_TELNET, tx);
     FAIL_IF_NULL(devents);
     FAIL_IF(devents->cnt < 1);
     FAIL_IF(devents->events[0] != TELNET_EVENT_TOO_MANY_TRANSACTIONS);
 
-    /* two more dropped txs: the event is set once */
-    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
-            (uint8_t *)"ls\r\n", strlen("ls\r\n")));
+    /* one more dropped tx: the event is set once */
     FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
             (uint8_t *)"id\r\n", strlen("id\r\n")));
     FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
@@ -567,6 +578,112 @@ static int TelnetParserTest11(void)
     PASS;
 }
 
+/** \test The firewall progress values of both tx types, walked in
+ *  order. Pins the C side of the state table: the numbers the hook
+ *  engine registers must match the phases the parser reports. */
+static int TelnetParserTest12(void)
+{
+    Flow f;
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    TelnetParserTestUtilInit(&f, &ssn);
+    uint8_t tc[9], ts[9];
+    int n = 0;
+
+#define MARK(TX, TC, TS)                                                                           \
+    do {                                                                                           \
+        tc[n] = (uint8_t)AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_TELNET, TX, TC);      \
+        ts[n] = (uint8_t)AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_TELNET, TX, TS);      \
+        n++;                                                                                       \
+    } while (0)
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"login: ", strlen("login: ")));
+    FAIL_IF_NULL(f.alstate);
+    /* a prompt without line end is held: the exchange opens when
+     * the client answers it, not when the prompt half-arrives */
+    FAIL_IF(AppLayerParserGetTxCnt(&f, f.alstate) != 0);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"root\r\n", strlen("root\r\n")));
+    void *login = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, f.alstate, 0);
+    FAIL_IF_NULL(login);
+    MARK(login, STREAM_TOCLIENT, STREAM_TOSERVER);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Password: ", strlen("Password: ")));
+    MARK(login, STREAM_TOCLIENT, STREAM_TOSERVER);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"secret\r\n", strlen("secret\r\n")));
+    MARK(login, STREAM_TOCLIENT, STREAM_TOSERVER);
+
+    /* the result line, not the prompt, opens the result phase */
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Last login: Mon Nov 17 10:00:00 2026\r\n",
+            strlen("Last login: Mon Nov 17 10:00:00 2026\r\n")));
+    MARK(login, STREAM_TOCLIENT, STREAM_TOSERVER);
+
+    /* the first command line completes the login tx and opens one */
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"id\r\n", strlen("id\r\n")));
+    MARK(login, STREAM_TOCLIENT, STREAM_TOSERVER);
+    void *cmd = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, f.alstate, 1);
+    FAIL_IF_NULL(cmd);
+    MARK(cmd, STREAM_TOCLIENT, STREAM_TOSERVER);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"uid=0(root)\r\n", strlen("uid=0(root)\r\n")));
+    MARK(cmd, STREAM_TOCLIENT, STREAM_TOSERVER);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"ls\r\n", strlen("ls\r\n")));
+    MARK(cmd, STREAM_TOCLIENT, STREAM_TOSERVER);
+    FAIL_IF(n != 8);
+#undef MARK
+
+    const uint8_t want_tc[8] = { TELNET_PROGRESS_LOGIN_TC_PASSWORD_PROMPT,
+        TELNET_PROGRESS_LOGIN_TC_PASSWORD_PROMPT, TELNET_PROGRESS_LOGIN_TC_PASSWORD_PROMPT,
+        TELNET_PROGRESS_LOGIN_TC_RESULT, TELNET_PROGRESS_LOGIN_TC_COMPLETE,
+        TELNET_PROGRESS_COMMAND_TC_RESPONSE, TELNET_PROGRESS_COMMAND_TC_RESPONSE,
+        TELNET_PROGRESS_COMMAND_TC_COMPLETE };
+    const uint8_t want_ts[8] = { TELNET_PROGRESS_LOGIN_TS_PASSWORD,
+        TELNET_PROGRESS_LOGIN_TS_PASSWORD, TELNET_PROGRESS_LOGIN_TS_COMPLETE,
+        TELNET_PROGRESS_LOGIN_TS_COMPLETE, TELNET_PROGRESS_LOGIN_TS_COMPLETE,
+        TELNET_PROGRESS_COMMAND_TS_COMPLETE, TELNET_PROGRESS_COMMAND_TS_COMPLETE,
+        TELNET_PROGRESS_COMMAND_TS_COMPLETE };
+    for (int a = 0; a < n; a++) {
+        FAIL_IF(tc[a] != want_tc[a]);
+        FAIL_IF(ts[a] != want_ts[a]);
+    }
+
+    TelnetParserTestUtilCleanup(&f, alp_tctx);
+    PASS;
+}
+
+/** \test Midstream pickup: with no prompt behind the name line, the
+ *  to_client side waits for a prompt of its own. */
+static int TelnetParserTest13(void)
+{
+    Flow f;
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    TelnetParserTestUtilInit(&f, &ssn);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"root\r\n", strlen("root\r\n")));
+    FAIL_IF_NULL(f.alstate);
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, f.alstate, 0);
+    FAIL_IF_NULL(tx);
+    FAIL_IF(AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_TELNET, tx, STREAM_TOCLIENT) !=
+            TELNET_PROGRESS_LOGIN_TC_PASSWORD_PROMPT);
+    FAIL_IF(AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_TELNET, tx, STREAM_TOSERVER) !=
+            TELNET_PROGRESS_LOGIN_TS_LOGIN);
+
+    TelnetParserTestUtilCleanup(&f, alp_tctx);
+    PASS;
+}
+
 void TelnetParserRegisterTests(void)
 {
     UtRegisterTest("TelnetParserTest01 - realistic login success", TelnetParserTest01);
@@ -580,6 +697,8 @@ void TelnetParserRegisterTests(void)
     UtRegisterTest("TelnetParserTest09 - max-line-length tail discard", TelnetParserTest09);
     UtRegisterTest("TelnetParserTest10 - max-line-length split CR NUL clip", TelnetParserTest10);
     UtRegisterTest("TelnetParserTest11 - post-auth command transactions", TelnetParserTest11);
+    UtRegisterTest("TelnetParserTest12 - firewall progress values", TelnetParserTest12);
+    UtRegisterTest("TelnetParserTest13 - midstream pickup progress", TelnetParserTest13);
 }
 
 #endif /* UNITTESTS */
