@@ -341,7 +341,6 @@ static int DNP3DecodeObjectG{{object.group}}V{{object.variation}}(const uint8_t 
     DNP3PointList *points)
 {
     DNP3ObjectG{{object.group}}V{{object.variation}} *object = NULL;
-    uint32_t bytes = (count / 8) + 1;
     uint32_t prefix = 0;
     uint32_t point_index = start;
 
@@ -349,7 +348,9 @@ static int DNP3DecodeObjectG{{object.group}}V{{object.variation}}(const uint8_t 
         goto error;
     }
 
-    for (uint32_t i = 0; i < bytes; i++) {
+    /* Points are packed {{ 8 // object.fields[0].width }} to an octet, read octets until all points
+     * have been decoded. */
+    while (count) {
 
         uint8_t octet;
 
@@ -380,7 +381,6 @@ static int DNP3DecodeObjectG{{object.group}}V{{object.variation}}(const uint8_t 
             count--;
             point_index++;
         }
-
     }
 
     return 1;
