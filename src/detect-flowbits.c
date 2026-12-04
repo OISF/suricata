@@ -56,6 +56,8 @@
 #include "detect-engine-alert.h"
 #endif
 
+SC_ATOMIC_EXTERN(unsigned int, engine_stage);
+
 #define PARSE_REGEX         "^([a-z]+)(?:,\\s*(.*))?"
 static DetectParseRegex parse_regex;
 
@@ -668,17 +670,18 @@ static int CreateGraphFromSignatures(FlowbitSidStore *graph, const DetectEngineC
  * it for dependencies that cannot be met at runtime.
  *
  * \param de_ctx detection engine context with the loaded signatures
+ * \param strict true if strict parsing is enabled for flowbits
  *
  * \retval 0 if no issues were found
  * \retval -1 if signatures that can never match were found, or on error
  */
-static int DetectFlowbitsCheckDependencies(const DetectEngineCtx *de_ctx)
+static int DetectFlowbitsCheckDependencies(const DetectEngineCtx *de_ctx, const bool strict)
 {
     FlowbitSidStore *graph = SCFlowbitGraphNew();
     if (CreateGraphFromSignatures(graph, de_ctx) < 0) {
         goto error;
     }
-    if (SCFlowbitGraphCheckDependencies(graph) < 0) {
+    if (SCFlowbitGraphCheckDependencies(graph, strict) < 0) {
         /* the signatures that can never match were logged already */
         SCFlowbitGraphFree(graph);
         return -1;
@@ -688,7 +691,11 @@ static int DetectFlowbitsCheckDependencies(const DetectEngineCtx *de_ctx)
     return 0;
 
 error:
-    SCLogError("Error resolving flowbit dependencies");
+    if (strict) {
+        SCLogError("Error resolving flowbit dependencies");
+    } else {
+        SCLogWarning("Error resolving flowbit dependencies");
+    }
     SCFlowbitGraphFree(graph);
     return -1;
 }
@@ -699,8 +706,14 @@ int DetectFlowbitsAnalyze(DetectEngineCtx *de_ctx)
     if (max_fb_id == 0)
         return 0;
 
-    /* check for flowbit dependencies that cannot be met at runtime */
-    (void)DetectFlowbitsCheckDependencies(de_ctx);
+    /* check for flowbit dependencies that cannot be met at runtime; only
+     * fatal if strict parsing was requested for flowbits, and only at
+     * startup so that a rule reload does not take the engine down */
+    const bool strict = SigMatchStrictEnabled(DETECT_FLOWBITS);
+    if (DetectFlowbitsCheckDependencies(de_ctx, strict) < 0 && strict &&
+            SC_ATOMIC_GET(engine_stage) == SURICATA_INIT) {
+        return -1;
+    }
 
     struct FBAnalyzer fba = { .array = NULL, .array_size = 0 };
     const uint32_t array_size = max_fb_id + 1;

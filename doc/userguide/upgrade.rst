@@ -209,6 +209,10 @@ Keyword Changes
 - HTTP keywords that are only to server (like http.accept) no longer accept
   an optional argument (they were never meant to).
 
+- Rules that can never match due to cyclic or never set flowbits now warn. With
+  ``--strict-rule-keywords`` (no argument, ``all`` or ``flowbits``) startup fails,
+  e.g. for rulesets with disabled flowbit setters. Reloads only log errors.
+
 Default Changes
 ~~~~~~~~~~~~~~~
 - ``dnp3`` has reduced the maximum number of open transactions from

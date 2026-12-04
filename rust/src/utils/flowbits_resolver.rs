@@ -165,7 +165,7 @@ fn add_edge(fss: &mut FlowbitSidStore, from_idx: NodeIndex, to_idx: NodeIndex) -
     return 0;
 }
 
-fn check_cycle_update_graph(graph: &mut StableDiGraph<SCGNode, ()>) -> i8 {
+fn check_cycle_update_graph(graph: &mut StableDiGraph<SCGNode, ()>, strict: bool) -> i8 {
     /* Signatures that can match are those reachable from the ones that
      * check no flowbit */
     let mut pending: HashMap<NodeIndex, usize> = HashMap::new();
@@ -219,19 +219,33 @@ fn check_cycle_update_graph(graph: &mut StableDiGraph<SCGNode, ()>) -> i8 {
     }
 
     for sid in &cyclic {
-        SCLogError!(
-            "rule sid:{} will never match: unsatisfiable cyclic flowbit dependency",
-            sid
-        );
+        if strict {
+            SCLogError!(
+                "rule sid:{} will never match: unsatisfiable cyclic flowbit dependency",
+                sid
+            );
+        } else {
+            SCLogWarning!(
+                "rule sid:{} will never match: unsatisfiable cyclic flowbit dependency",
+                sid
+            );
+        }
     }
     for sid in &dependent {
-        SCLogWarning!(
-            "rule sid:{} will never match: depends on flowbits that are never set at runtime",
-            sid
-        );
+        if strict {
+            SCLogError!(
+                "rule sid:{} will never match: depends on flowbits that are never set at runtime",
+                sid
+            );
+        } else {
+            SCLogWarning!(
+                "rule sid:{} will never match: depends on flowbits that are never set at runtime",
+                sid
+            );
+        }
     }
 
-    if cyclic.is_empty() {
+    if cyclic.is_empty() && (!strict || dependent.is_empty()) {
         0
     } else {
         -1
@@ -240,11 +254,13 @@ fn check_cycle_update_graph(graph: &mut StableDiGraph<SCGNode, ()>) -> i8 {
 
 /// Check the graph for flowbit dependencies that cannot be met at runtime
 #[no_mangle]
-pub unsafe extern "C" fn SCFlowbitGraphCheckDependencies(fss: *mut FlowbitSidStore) -> i8 {
+pub unsafe extern "C" fn SCFlowbitGraphCheckDependencies(
+    fss: *mut FlowbitSidStore, strict: bool,
+) -> i8 {
     SCLogDebug!("Checking flowbit dependencies");
     let fss = &mut *fss;
 
-    if check_cycle_update_graph(&mut fss.graph) == -1 {
+    if check_cycle_update_graph(&mut fss.graph, strict) == -1 {
         SCLogDebug!("Found flowbit dependencies that cannot be met at runtime");
         return -1;
     }
