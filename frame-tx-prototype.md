@@ -52,14 +52,21 @@ the legacy container:
 * **SMB**: `smb1.pdu`, `smb2.pdu` migrated; the `hdr`/`data` frames (SMB1/2/3),
   `smb3.pdu` and the NBSS frames stay legacy.
 
-**Not migrated** - all frames in the legacy container (2 protocols): NFS,
+**Not migrated** - all frames in the legacy container (3 protocols): IMAP, NFS,
 TELNET. TELNET has transactions in `main` now (the parser
 fills its tx list), so it is a normal frame-first candidate rather than the
 blocked case it was when this survey was first written; its frames are held in
 state-level fields, where the length does get set at the message end
 (`frame.set_len(consumed)`, `telnet.rs` 203, 208, 317, 321) but no transaction is
 ever named for them (`set_tx` appears nowhere in the parser), so migrating it
-needs a tx id at message end plus the attach (re-checked 2026-11-22).
+needs a tx id at message end plus the attach (re-checked 2026-11-22). IMAP
+arrived with the Rust rewrite of the parser on `main`, after this count was set
+at two (re-checked 2026-12-05): it is frame-first, and the only one of the three
+that already sets both the length and a 0-based tx id on its frames, so it needs
+nothing but the attach. Because its frames stay in the flow container, the model
+changes nothing for rules over `imap.pdu` - the frame pass inspects them as
+before, which is what `tests/firewall/ruletype-firewall-imap-fetch-streaming`
+pins.
 
 The generic `<proto>.stream` frame stays in the legacy container. The
 per-protocol POC notes below (SMB, TLS, SMTP, DNS, SIP) carry the rationale,
@@ -110,6 +117,7 @@ annotate the tx id later (frame-first).
 | WEBSOCKET | `Some(tx_id)`, now in the tx        | tx-known   |
 | DCERPC    | `None`, moved to the tx once the call id resolves it | frame-first → done |
 | HTTP/2    | `None`, moved once the stream resolves | frame-first → done |
+| IMAP      | `None`, tx id set when the command line makes its tx | frame-first |
 | LDAP      | `None`, moved to the tx at message end | frame-first → done |
 | MQTT      | `None`, moved to the tx per message | frame-first → done |
 | NFS       | `None`                              | frame-first |
@@ -129,14 +137,25 @@ annotate the tx id later (frame-first).
   Its progress getter (`rfb_tx_get_alstate_progress`) ignores the direction
   and returns `complete ? 1 : 0`, which is harmless only because nothing after
   the handshake is parsed - see the note below on its progress getter.
-* **frame-first (5)** - HTTP/2, LDAP, MQTT, NFS, TELNET. The
+* **frame-first (6)** - HTTP/2, IMAP, LDAP, MQTT, NFS, TELNET. The
   frame is created before the tx. A straight migration needs either a parser
   restructure (create the tx first, defer the frame) or a deferred-attach path
   (create the frame in the flow container, attach it to the tx once the tx is
   formed). LDAP, DCERPC and MQTT take the deferred-attach path (their POC
   sections below); TELNET's frames are held open in state fields and do get
   their length there at the message end, so what it owes is a tx id at that point
-  as well as the attach.
+  as well as the attach. IMAP joined `main` after this class held five: it cuts
+  `imap.pdu` with `Frame::new(flow, ..., None)` held open in
+  `request_frame` / `response_frame`, and closes it with `set_len(consumed)` plus
+  `set_tx(tx_id - 1)` when the command line (or the response) makes its
+  transaction - so it already has both the length and the 0-based tx id at the
+  point a migration would move the frame. That is one step past the other two
+  unmigrated parsers: TELNET sets its lengths at the message end but never names
+  a transaction, and NFS knows the length at the cut and does the same. For IMAP
+  the deferred-attach path is the whole of its migration. It is also the parser
+  that showed up in the load-time check of the fast-pattern follow-up below:
+  its frames stay in the flow container, so a hook rule over `imap.pdu` keeps
+  working.
 * **mixed (1)** - SIP. The Pdu is frame-first, the sub-frames (line / headers /
   body) are tx-known. SIP is the deferred-attach prototype (below).
 
@@ -1317,7 +1336,7 @@ not the other, fixed by cutting the frame that was never made.
   prototype (`AppLayerFrameAttachToTx`, see the tx-child contract section):
   the 4 tx-known parsers (ENIP, SSH, WEBSOCKET, RFB) are a simple reorder +
   `new_in_tx` swap, while the frame-first ones (LDAP, DCERPC, MQTT and HTTP/2
-  done; NFS and TELNET left) need either a strict restructure
+  done; IMAP, NFS and TELNET left) need either a strict restructure
   or the deferred attach - decide per parser. The promotion-time scope for these - which
   frame types stay flow-level at promotion and which migrate with it - is
   postponed for now (decided 2026-09-25); until they migrate, the remaining
