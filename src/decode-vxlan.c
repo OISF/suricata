@@ -261,6 +261,9 @@ static int DecodeVXLANtest01 (void)
     Packet *tp = PacketDequeueNoLock(&tv.decode_pq);
     FAIL_IF_NOT(PacketIsUDP(tp));
     FAIL_IF_NOT(tp->sp == 53);
+    /* tunnel packet data must point into the data of its root */
+    FAIL_IF_NOT(tp->flags & PKT_ZERO_COPY);
+    FAIL_IF_NOT(GET_PKT_DATA(tp) > raw_vxlan && GET_PKT_DATA(tp) < raw_vxlan + sizeof(raw_vxlan));
 
     FlowShutdown();
     PacketFree(p);
