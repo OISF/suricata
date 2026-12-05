@@ -8922,6 +8922,94 @@
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
+                        "cpu": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "available": {
+                                    "type": "integer",
+                                    "description": "CPUs Suricata may run on, from its CPU affinity at startup"
+                                },
+                                "busiest_worker": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "millicores": {
+                                            "type": "integer",
+                                            "description": "CPU use of the busiest packet thread since the previous stats write, in thousandths of a core"
+                                        },
+                                        "peak_millicores": {
+                                            "type": "integer",
+                                            "description": "Highest busiest_worker.millicores seen when the stats were written"
+                                        }
+                                    }
+                                },
+                                "cgroup": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "limit_millicores": {
+                                            "type": "integer",
+                                            "description": "The cgroup's cpu.max quota in thousandths of a core. Only logged when the cgroup has a quota"
+                                        },
+                                        "throttled_ms": {
+                                            "type": "integer",
+                                            "description": "Time the kernel throttled the cgroup for reaching its CPU quota, from cpu.stat"
+                                        },
+                                        "throttled_periods": {
+                                            "type": "integer",
+                                            "description": "Periods in which the kernel throttled the cgroup, from cpu.stat"
+                                        },
+                                        "usage_ms": {
+                                            "type": "integer",
+                                            "description": "CPU time used by the whole cgroup, from cpu.stat"
+                                        }
+                                    }
+                                },
+                                "time": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "system_ms": {
+                                            "type": "integer",
+                                            "description": "System CPU time used by Suricata since it started"
+                                        },
+                                        "user_ms": {
+                                            "type": "integer",
+                                            "description": "User CPU time used by Suricata since it started"
+                                        }
+                                    }
+                                },
+                                "used": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "millicores": {
+                                            "type": "integer",
+                                            "description": "Cores Suricata used since the previous stats write, in thousandths of a core"
+                                        },
+                                        "peak_millicores": {
+                                            "type": "integer",
+                                            "description": "Highest used.millicores seen when the stats were written"
+                                        }
+                                    }
+                                },
+                                "workers": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "cores": {
+                                            "type": "integer",
+                                            "description": "CPUs the packet threads may run on, each counted once"
+                                        },
+                                        "threads": {
+                                            "type": "integer",
+                                            "description": "Packet threads"
+                                        }
+                                    }
+                                }
+                            }
+                        },
                         "memory": {
                             "type": "object",
                             "additionalProperties": false,
