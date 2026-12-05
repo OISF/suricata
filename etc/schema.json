@@ -8940,6 +8940,16 @@
                                         }
                                     }
                                 },
+                                "heap": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "in_use": {
+                                            "type": "integer",
+                                            "description": "Bytes allocated through malloc and not yet freed, as reported by the allocator in use (glibc, jemalloc or tcmalloc). Not logged for other allocators"
+                                        }
+                                    }
+                                },
                                 "limit": {
                                     "type": "integer",
                                     "description": "Memory limit in bytes from resources.memory.limit, checked at startup. Only logged when set"
