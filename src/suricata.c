@@ -131,6 +131,7 @@
 #include "util-landlock.h"
 #include "util-macset.h"
 #include "util-flow-rate.h"
+#include "util-cpu-usage.h"
 #include "util-memory-limit.h"
 #include "util-misc.h"
 #include "util-mpm-hs.h"
@@ -2427,6 +2428,7 @@ void PreRunInit(const int runmode)
     ThresholdRegisterGlobalCounters();
     HttpRangeContainersInit();
     MemoryLimitRegisterGlobalCounters();
+    CpuUsageRegisterGlobalCounters();
 }
 
 /* tasks we need to run before packets start flowing,
@@ -2871,6 +2873,7 @@ int PostConfLoadedSetup(SCInstance *suri)
     MemoryLimitSample(MEMORY_SAMPLE_BASE);
     if (MemoryLimitConfigure() != 0)
         SCReturnInt(TM_ECODE_FAILED);
+    CpuUsageSetup();
 
     int cnf_firewall_enabled = 0;
     if (SCConfGetBool("firewall.enabled", &cnf_firewall_enabled) == 1) {
