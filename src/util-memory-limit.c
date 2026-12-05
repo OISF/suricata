@@ -64,7 +64,31 @@
 #include <sys/resource.h>
 #endif
 
+#ifdef HAVE_DLFCN_H
+#include <dlfcn.h>
+#endif
+
+/* mallinfo2() was added in glibc 2.33 */
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+#include <malloc.h>
+#define HAVE_MALLINFO2 1
+#endif
+
 extern uint32_t max_pending_packets;
+
+/** gperftools tcmalloc: MallocExtension_GetNumericProperty() */
+typedef int (*TcmallocGetPropertyFunc)(const char *, size_t *);
+/** jemalloc: mallctl() */
+typedef int (*JemallocCtlFunc)(const char *, void *, size_t *, void *, size_t);
+
+/** the allocator behind malloc(), found once at startup */
+static struct {
+    /** allocator name, NULL when its heap statistics can't be read */
+    const char *name;
+    TcmallocGetPropertyFunc tcmalloc_get;
+    JemallocCtlFunc jemalloc_ctl;
+    bool glibc;
+} heap;
 
 typedef struct MemoryLimitMemcap_ {
     /** configuration key, used as the name in reports */
@@ -195,6 +219,100 @@ uint64_t MemoryLimitGetRssPeak(void)
 #else
     return 0;
 #endif
+}
+
+#ifdef HAVE_DLFCN_H
+/** \brief true when both symbols are defined in the same loaded object */
+static bool SameObject(void *a, void *b)
+{
+    Dl_info ia, ib;
+    if (a == NULL || b == NULL)
+        return false;
+    if (dladdr(a, &ia) == 0 || dladdr(b, &ib) == 0)
+        return false;
+    return ia.dli_fbase == ib.dli_fbase;
+}
+#endif
+
+/**
+ * \brief find the allocator behind malloc() and how to read its heap use
+ *
+ * A preloaded or linked allocator replaces malloc() for the life of the
+ * process, so this runs once. An allocator's statistics function is used
+ * only when it is defined in the same object as malloc(): a library can be
+ * loaded without being the allocator in use, and glibc's mallinfo2()
+ * reports 0 when another allocator replaces malloc().
+ */
+static void HeapStatsSetup(void)
+{
+#ifdef HAVE_DLFCN_H
+    void *m = dlsym(RTLD_DEFAULT, "malloc");
+    void *f = dlsym(RTLD_DEFAULT, "MallocExtension_GetNumericProperty");
+    if (SameObject(m, f)) {
+        heap.tcmalloc_get = (TcmallocGetPropertyFunc)f;
+        heap.name = "tcmalloc";
+        return;
+    }
+    f = dlsym(RTLD_DEFAULT, "mallctl");
+    if (SameObject(m, f)) {
+        heap.jemalloc_ctl = (JemallocCtlFunc)f;
+        heap.name = "jemalloc";
+        return;
+    }
+#ifdef HAVE_MALLINFO2
+    f = dlsym(RTLD_DEFAULT, "mallinfo2");
+    if (SameObject(m, f)) {
+        heap.glibc = true;
+        heap.name = "glibc";
+        return;
+    }
+#endif
+#endif
+}
+
+uint64_t MemoryLimitGetHeapInUse(void);
+
+/** \brief find the allocator, then drop it if its statistics read as 0
+ *
+ *  A read of 0 means the statistics are unavailable, for example a jemalloc
+ *  built without statistics. This read also takes jemalloc's first refresh,
+ *  which its first mallctl() call does on its own. */
+static void HeapStatsInit(void)
+{
+    HeapStatsSetup();
+    if (heap.name != NULL && MemoryLimitGetHeapInUse() == 0) {
+        SCLogConfig("heap statistics from %s read as 0, not using them", heap.name);
+        memset(&heap, 0, sizeof(heap));
+    }
+}
+
+/** \brief bytes allocated through malloc() and not yet freed, 0 if unknown */
+uint64_t MemoryLimitGetHeapInUse(void)
+{
+    if (heap.tcmalloc_get != NULL) {
+        size_t v = 0;
+        if (heap.tcmalloc_get("generic.current_allocated_bytes", &v) == 0)
+            return 0;
+        return (uint64_t)v;
+    }
+    if (heap.jemalloc_ctl != NULL) {
+        /* jemalloc statistics are a snapshot that writing "epoch" refreshes */
+        uint64_t epoch = 1;
+        size_t sz = sizeof(epoch);
+        (void)heap.jemalloc_ctl("epoch", &epoch, &sz, &epoch, sz);
+        size_t v = 0;
+        sz = sizeof(v);
+        if (heap.jemalloc_ctl("stats.allocated", &v, &sz, NULL, 0) != 0)
+            return 0;
+        return (uint64_t)v;
+    }
+#ifdef HAVE_MALLINFO2
+    if (heap.glibc) {
+        struct mallinfo2 mi = mallinfo2();
+        return (uint64_t)mi.uordblks + (uint64_t)mi.hblkhd;
+    }
+#endif
+    return 0;
 }
 
 void MemoryLimitSample(enum MemoryLimitSamplePoint point)
@@ -485,6 +603,10 @@ int MemoryLimitReport(bool detailed)
         SCLogNotice("  %-45s %12s", "headroom", s1);
         FormatSize(estimate, s1, sizeof(s1));
         SCLogNotice("  %-45s %12s", "total", s1);
+        if (heap.name != NULL) {
+            FormatSize(MemoryLimitGetHeapInUse(), s1, sizeof(s1));
+            SCLogNotice("  heap in use now: %s (%s)", s1, heap.name);
+        }
         SCLogNotice("  not counted: per-thread detection contexts, capture buffers, "
                     "app-layer state for protocols without a memcap");
 
@@ -499,6 +621,11 @@ int MemoryLimitReport(bool detailed)
         json_object_set_new(js, "estimate", json_integer((json_int_t)estimate));
         json_object_set_new(
                 js, "fits", json_boolean(mlimit.limit == 0 || estimate <= mlimit.limit));
+        if (heap.name != NULL) {
+            json_object_set_new(js, "allocator", json_string(heap.name));
+            json_object_set_new(
+                    js, "heap_in_use", json_integer((json_int_t)MemoryLimitGetHeapInUse()));
+        }
         json_object_set_new(js, "workers", json_integer(workers));
         json_object_set_new(js, "max_pending_packets", json_integer(max_pending_packets));
         json_object_set_new(js, "packet_size", json_integer((json_int_t)SIZE_OF_PACKET));
@@ -570,6 +697,8 @@ static uint64_t CounterMemuseTotal(void)
 
 void MemoryLimitRegisterGlobalCounters(void)
 {
+    HeapStatsInit();
+
     /* a limit or headroom of 0 means none is set, so leave those out */
     if (mlimit.limit != 0)
         StatsRegisterGlobalCounter("resources.memory.limit", CounterLimit);
@@ -578,6 +707,12 @@ void MemoryLimitRegisterGlobalCounters(void)
         StatsRegisterGlobalCounter("resources.memory.estimate.headroom", CounterHeadroom);
     StatsRegisterGlobalCounter("resources.memory.rss.current", MemoryLimitGetRss);
     StatsRegisterGlobalCounter("resources.memory.rss.peak", MemoryLimitGetRssPeak);
+    if (heap.name != NULL) {
+        SCLogConfig("heap statistics from %s", heap.name);
+        StatsRegisterGlobalCounter("resources.memory.heap.in_use", MemoryLimitGetHeapInUse);
+    } else {
+        SCLogConfig("heap statistics not available for this allocator");
+    }
     StatsRegisterGlobalCounter("resources.memory.memcaps.in_use", CounterMemuseTotal);
     StatsRegisterGlobalCounter("resources.memory.memcaps.total", CounterMemcapTotal);
 }
