@@ -36,6 +36,10 @@ enum MemoryLimitSamplePoint {
     MEMORY_SAMPLE_RULES,
     /** after all threads finish their setup, before packets are processed */
     MEMORY_SAMPLE_THREADS,
+    /** before detect.delayed-detect loads the rules, with packets flowing */
+    MEMORY_SAMPLE_DELAYED_START,
+    /** after detect.delayed-detect loads the rules, with packets flowing */
+    MEMORY_SAMPLE_DELAYED_RULES,
     MEMORY_SAMPLE_MAX,
 };
 
@@ -56,6 +60,8 @@ void MemoryLimitRegisterGlobalCounters(void);
 
 int MemoryLimitCheckConfig(void);
 int MemoryLimitCheckInit(bool rules_loaded);
+void MemoryLimitDelayedRulesLoading(void);
+void MemoryLimitDelayedRulesLoaded(void);
 int MemoryLimitReport(bool detailed);
 
 #endif /* SURICATA_UTIL_MEMORY_LIMIT_H */
