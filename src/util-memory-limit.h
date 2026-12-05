@@ -41,6 +41,7 @@ bool MemoryLimitIsAnalysisMode(void);
 void MemoryLimitSample(enum MemoryLimitSamplePoint point);
 uint64_t MemoryLimitGetRss(void);
 uint64_t MemoryLimitGetRssPeak(void);
+uint64_t MemoryLimitGetHeapInUse(void);
 
 int MemoryLimitConfigure(void);
 void MemoryLimitRegisterGlobalCounters(void);
