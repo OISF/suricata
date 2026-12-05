@@ -2419,8 +2419,10 @@ void PreRunInit(const int runmode)
     OutputFilestoreRegisterGlobalCounters();
     ThresholdRegisterGlobalCounters();
     HttpRangeContainersInit();
-    MemoryLimitRegisterGlobalCounters();
-    CpuUsageRegisterGlobalCounters();
+    if (MemoryLimitStatsEnabled()) {
+        MemoryLimitRegisterGlobalCounters();
+        CpuUsageRegisterGlobalCounters();
+    }
 }
 
 /* tasks we need to run before packets start flowing,
@@ -2863,7 +2865,8 @@ int PostConfLoadedSetup(SCInstance *suri)
     MemoryLimitSample(MEMORY_SAMPLE_BASE);
     if (MemoryLimitConfigure() != 0)
         SCReturnInt(TM_ECODE_FAILED);
-    CpuUsageSetup();
+    if (MemoryLimitStatsEnabled())
+        CpuUsageSetup();
 
     int cnf_firewall_enabled = 0;
     if (SCConfGetBool("firewall.enabled", &cnf_firewall_enabled) == 1) {

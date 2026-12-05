@@ -52,6 +52,7 @@ void MemoryLimitCaptureSub(uint64_t bytes);
 uint64_t MemoryLimitCaptureGet(void);
 
 int MemoryLimitConfigure(void);
+bool MemoryLimitStatsEnabled(void);
 void MemoryLimitRegisterGlobalCounters(void);
 
 int MemoryLimitCheckConfig(void);

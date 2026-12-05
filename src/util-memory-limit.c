@@ -132,6 +132,10 @@ static struct {
     uint64_t headroom_bytes;
     bool report_only;
     bool analysis_mode;
+    /** resources.enabled: no, which leaves out every resources.* counter */
+    bool stats_disabled;
+    /** resources.memory.heap: yes, which adds the heap.* counters */
+    bool heap_stats;
     /** RSS, heap in use and the memcaps' memuse at each sample point */
     uint64_t sample_rss[MEMORY_SAMPLE_MAX];
     uint64_t sample_heap[MEMORY_SAMPLE_MAX];
@@ -419,8 +423,10 @@ void MemoryLimitSample(enum MemoryLimitSamplePoint point)
     mlimit.sample_heap[point] = MemoryLimitGetHeapInUse();
     mlimit.sample_memuse[point] = point == MEMORY_SAMPLE_BASE ? 0 : MemcapMemuseTotal();
     mlimit.sampled[point] = true;
-    /* after the sample, so the context built here isn't counted in it */
-    if (point == MEMORY_SAMPLE_THREADS)
+    /* after the sample, so the context built here isn't counted in it; only
+     * the limit check, the analysis and estimate.worst_case use it */
+    if (point == MEMORY_SAMPLE_THREADS &&
+            (mlimit.limit != 0 || mlimit.analysis_mode || !mlimit.stats_disabled))
         MeasureDetectThreadCtx();
 }
 
@@ -451,6 +457,12 @@ static void CgroupSetup(void)
     mlimit.cgroup_events_fd = CgroupOpen("memory.events");
 }
 
+/** \brief true unless resources.enabled is no */
+bool MemoryLimitStatsEnabled(void)
+{
+    return !mlimit.stats_disabled;
+}
+
 /**
  * \brief read resources.memory.* settings
  *
@@ -460,7 +472,14 @@ int MemoryLimitConfigure(void)
 {
     const char *str = NULL;
 
-    CgroupSetup();
+    int enabled = 1;
+    if (SCConfGetBool("resources.enabled", &enabled) == 1)
+        mlimit.stats_disabled = enabled == 0;
+    int heap_stats = 0;
+    if (SCConfGetBool("resources.memory.heap", &heap_stats) == 1)
+        mlimit.heap_stats = heap_stats != 0;
+    if (!mlimit.stats_disabled)
+        CgroupSetup();
 
     if (SCConfGetNonNull("resources.memory.limit", &str) == 1) {
         if (ParseSizeStringU64(str, &mlimit.limit) < 0) {
@@ -1162,6 +1181,11 @@ void MemoryLimitRegisterGlobalCounters(void)
     }
     if (heap.name != NULL) {
         SCLogConfig("heap statistics from %s", heap.name);
+    } else {
+        SCLogConfig("heap statistics not available for this allocator");
+    }
+    /* reading the heap is costly with glibc, so these are opt-in */
+    if (heap.name != NULL && mlimit.heap_stats) {
         StatsRegisterGlobalCounter("resources.memory.heap.in_use", StatsHeapInUse);
         if (checked) {
             StatsRegisterGlobalCounter("resources.memory.heap.startup", CounterHeapStartup);
@@ -1169,8 +1193,6 @@ void MemoryLimitRegisterGlobalCounters(void)
             StatsRegisterGlobalCounter(
                     "resources.memory.heap.uncapped_peak", CounterHeapUncappedPeak);
         }
-    } else {
-        SCLogConfig("heap statistics not available for this allocator");
     }
     StatsRegisterGlobalCounter("resources.memory.memcaps.in_use", MemcapMemuseTotal);
     StatsRegisterGlobalCounter("resources.memory.memcaps.peak", CounterMemcapsPeak);
