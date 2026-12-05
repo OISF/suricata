@@ -2749,9 +2749,11 @@ static void PostRunStartedDetectSetup(const SCInstance *suri)
     }
 #endif
     if (suri->delayed_detect) {
+        MemoryLimitDelayedRulesLoading();
         /* force 'reload', this will load the rules and swap engines */
         DetectEngineReload(suri);
         SCLogNotice("Signature(s) loaded, Detect thread(s) activated.");
+        MemoryLimitDelayedRulesLoaded();
 #ifndef OS_WIN32
         UtilSignalHandlerSetup(SIGUSR2, SignalHandlerSigusr2);
         UtilSignalUnblock(SIGUSR2);
