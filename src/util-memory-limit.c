@@ -54,14 +54,17 @@
 #include "flow.h"
 #include "host.h"
 #include "ippair.h"
+#include "runmodes.h"
 #include "stream-tcp-reassemble.h"
 #include "stream-tcp.h"
+#include "suricata.h"
 #include "threadvars.h"
 #include "tm-threads.h"
 #include "util-conf.h"
 #include "util-cpu.h"
 #include "util-debug.h"
 #include "util-byte.h"
+#include "util-cgroup.h"
 #include "util-misc.h"
 
 #ifdef HAVE_SYS_RESOURCE_H
@@ -97,6 +100,8 @@ static struct {
 typedef struct MemoryLimitMemcap_ {
     /** configuration key, used as the name in reports */
     const char *name;
+    /** name under resources.memory.memcaps in the stats */
+    const char *stats_name;
     uint64_t (*GetMemcap)(void);
     uint64_t (*GetMemuse)(void);
     /** a memcap of 0 means no limit, instead of nothing allowed */
@@ -104,18 +109,19 @@ typedef struct MemoryLimitMemcap_ {
 } MemoryLimitMemcap;
 
 static const MemoryLimitMemcap memcaps[] = {
-    { "flow.memcap", FlowGetMemcap, FlowGetMemuse, false },
-    { "stream.memcap", StreamTcpGetMemcap, StreamTcpMemuseCounter, true },
-    { "stream.reassembly.memcap", StreamTcpReassembleGetMemcap,
+    { "flow.memcap", "flow", FlowGetMemcap, FlowGetMemuse, false },
+    { "stream.memcap", "stream", StreamTcpGetMemcap, StreamTcpMemuseCounter, true },
+    { "stream.reassembly.memcap", "reassembly", StreamTcpReassembleGetMemcap,
             StreamTcpReassembleMemuseGlobalCounter, true },
-    { "defrag.memcap", DefragTrackerGetMemcap, DefragTrackerGetMemuse, false },
-    { "host.memcap", HostGetMemcap, HostGetMemuse, false },
-    { "ippair.memcap", IPPairGetMemcap, IPPairGetMemuse, false },
-    { "app-layer.protocols.http.memcap", HTPGetMemcap, HTPMemuseGlobalCounter, true },
-    { "app-layer.protocols.http.byterange.memcap", HTPByteRangeMemcapGlobalCounter,
-            HTPByteRangeMemuseGlobalCounter, false },
-    { "app-layer.protocols.ftp.memcap", FTPGetMemcap, FTPMemuseGlobalCounter, true },
-    { "detect.thresholds.memcap", ThresholdMemcapCounter, ThresholdMemuseCounter, false },
+    { "defrag.memcap", "defrag", DefragTrackerGetMemcap, DefragTrackerGetMemuse, false },
+    { "host.memcap", "host", HostGetMemcap, HostGetMemuse, false },
+    { "ippair.memcap", "ippair", IPPairGetMemcap, IPPairGetMemuse, false },
+    { "app-layer.protocols.http.memcap", "http", HTPGetMemcap, HTPMemuseGlobalCounter, true },
+    { "app-layer.protocols.http.byterange.memcap", "http_byterange",
+            HTPByteRangeMemcapGlobalCounter, HTPByteRangeMemuseGlobalCounter, false },
+    { "app-layer.protocols.ftp.memcap", "ftp", FTPGetMemcap, FTPMemuseGlobalCounter, true },
+    { "detect.thresholds.memcap", "thresholds", ThresholdMemcapCounter, ThresholdMemuseCounter,
+            false },
 };
 
 static struct {
@@ -133,13 +139,30 @@ static struct {
     bool sampled[MEMORY_SAMPLE_MAX];
     /** worst-case estimate from the check after thread setup, 0 until it runs */
     uint64_t estimate_init;
+    /** heap (or RSS) outside the memcaps at thread setup, set with estimate_init */
+    uint64_t startup_alloc;
+    /** the process's cgroup v2 memory.current and memory.peak, kept open
+     *  across the Landlock sandbox; -1 when not available */
+    int cgroup_current_fd;
+    int cgroup_peak_fd;
+    int cgroup_max_fd;
+    int cgroup_events_fd;
+    /** highest values seen when the stats were written */
+    uint64_t memcaps_peak;
+    uint64_t memcap_peak[16];
+    uint64_t uncapped_peak;
     /** headroom in bytes added by the most recent estimate */
     uint64_t headroom_used;
     /** size of one detection thread context and the number of flow workers,
      *  measured after thread setup */
     uint64_t detect_ctx_size;
     uint32_t detect_ctx_cnt;
-} mlimit;
+} mlimit = {
+    .cgroup_current_fd = -1,
+    .cgroup_peak_fd = -1,
+    .cgroup_max_fd = -1,
+    .cgroup_events_fd = -1,
+};
 
 /** capture buffers mapped by the capture threads, e.g. AF_PACKET rings */
 SC_ATOMIC_DECLARE(uint64_t, capture_bytes);
@@ -414,6 +437,20 @@ static void FormatSize(uint64_t bytes, char *out, size_t out_len)
         snprintf(out, out_len, "%" PRIu64 " B", bytes);
 }
 
+/** \brief open the process's cgroup v2 memory files
+ *
+ *  Runs once, from MemoryLimitConfigure, before the Landlock sandbox is
+ *  applied. In unix-socket mode the counters are registered again for every
+ *  pcap file, after the sandbox is in place, and reuse these files. */
+static void CgroupSetup(void)
+{
+    mlimit.cgroup_current_fd = CgroupOpen("memory.current");
+    /* memory.peak was added in Linux 5.19 */
+    mlimit.cgroup_peak_fd = CgroupOpen("memory.peak");
+    mlimit.cgroup_max_fd = CgroupOpen("memory.max");
+    mlimit.cgroup_events_fd = CgroupOpen("memory.events");
+}
+
 /**
  * \brief read resources.memory.* settings
  *
@@ -422,6 +459,8 @@ static void FormatSize(uint64_t bytes, char *out, size_t out_len)
 int MemoryLimitConfigure(void)
 {
     const char *str = NULL;
+
+    CgroupSetup();
 
     if (SCConfGetNonNull("resources.memory.limit", &str) == 1) {
         if (ParseSizeStringU64(str, &mlimit.limit) < 0) {
@@ -699,6 +738,9 @@ int MemoryLimitCheckInit(bool rules_loaded)
     ComputeEstimate(&e);
     mlimit.headroom_used = e.headroom;
     mlimit.estimate_init = e.total;
+    const uint64_t alloc = SampleMem(MEMORY_SAMPLE_THREADS);
+    const uint64_t memuse = mlimit.sample_memuse[MEMORY_SAMPLE_THREADS];
+    mlimit.startup_alloc = alloc > memuse ? alloc - memuse : 0;
 
     if (mlimit.limit == 0)
         return 0;
@@ -934,24 +976,219 @@ static uint64_t CounterMemcapTotal(void)
     return total;
 }
 
+/** a heap read is reused for this long, so the counters of one stats write
+ *  share it */
+#define HEAP_STATS_REUSE_NS 500000000ULL
+
+/**
+ * \brief heap in use, for the stats counters
+ *
+ * heap.in_use, heap.uncapped and heap.uncapped_peak are read in the same
+ * stats write. A glibc heap read walks the free memory of every malloc arena
+ * with the arena locked, and a jemalloc read refreshes the statistics of all
+ * arenas, so read the heap once per write and share the value.
+ */
+static uint64_t StatsHeapInUse(void)
+{
+    static uint64_t value;
+    static uint64_t read_ns;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return MemoryLimitGetHeapInUse();
+    const uint64_t now = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    if (read_ns == 0 || now - read_ns >= HEAP_STATS_REUSE_NS) {
+        value = MemoryLimitGetHeapInUse();
+        read_ns = now;
+    }
+    return value;
+}
+
+/** \brief heap allocated outside the memcaps by the time the threads
+ *         finished their setup; it doesn't grow with traffic */
+static uint64_t CounterHeapStartup(void)
+{
+    if (!mlimit.sampled[MEMORY_SAMPLE_THREADS])
+        return 0;
+    return mlimit.startup_alloc;
+}
+
+/** \brief heap growth outside the memcaps since the threads finished their
+ *         setup */
+static uint64_t CounterHeapUncapped(void)
+{
+    if (!mlimit.sampled[MEMORY_SAMPLE_THREADS])
+        return 0;
+    const uint64_t now = StatsHeapInUse();
+    const uint64_t bound = MemcapMemuseTotal() + mlimit.startup_alloc;
+    return now > bound ? now - bound : 0;
+}
+
+static uint64_t CgroupValue(int fd)
+{
+    uint64_t v = 0;
+    if (!CgroupReadValue(fd, &v) || v == CGROUP_NO_LIMIT)
+        return 0;
+    return v;
+}
+
+static uint64_t CounterCgroupCurrent(void)
+{
+    return CgroupValue(mlimit.cgroup_current_fd);
+}
+
+static uint64_t CounterCgroupPeak(void)
+{
+    return CgroupValue(mlimit.cgroup_peak_fd);
+}
+
+static uint64_t CounterCgroupLimit(void)
+{
+    return CgroupValue(mlimit.cgroup_max_fd);
+}
+
+/* memory.events: times the group went over memory.high, times it hit
+ * memory.max, and processes the kernel killed for running out of memory */
+static uint64_t CounterCgroupEventsHigh(void)
+{
+    return CgroupReadKey(mlimit.cgroup_events_fd, "high");
+}
+
+static uint64_t CounterCgroupEventsMax(void)
+{
+    return CgroupReadKey(mlimit.cgroup_events_fd, "max");
+}
+
+static uint64_t CounterCgroupEventsOomKill(void)
+{
+    return CgroupReadKey(mlimit.cgroup_events_fd, "oom_kill");
+}
+
+/** \brief highest memcaps.in_use seen when the stats were written */
+static uint64_t CounterMemcapsPeak(void)
+{
+    mlimit.memcaps_peak = MAX(mlimit.memcaps_peak, MemcapMemuseTotal());
+    return mlimit.memcaps_peak;
+}
+
+/** \brief highest heap.uncapped seen when the stats were written */
+static uint64_t CounterHeapUncappedPeak(void)
+{
+    mlimit.uncapped_peak = MAX(mlimit.uncapped_peak, CounterHeapUncapped());
+    return mlimit.uncapped_peak;
+}
+
+static uint64_t MemcapPeak(size_t i)
+{
+    mlimit.memcap_peak[i] = MAX(mlimit.memcap_peak[i], memcaps[i].GetMemuse());
+    return mlimit.memcap_peak[i];
+}
+
+/* stats counters take no argument, so each memcap's peak has its own
+ * function, in the order of memcaps[] */
+static uint64_t MemcapPeak0(void)
+{
+    return MemcapPeak(0);
+}
+static uint64_t MemcapPeak1(void)
+{
+    return MemcapPeak(1);
+}
+static uint64_t MemcapPeak2(void)
+{
+    return MemcapPeak(2);
+}
+static uint64_t MemcapPeak3(void)
+{
+    return MemcapPeak(3);
+}
+static uint64_t MemcapPeak4(void)
+{
+    return MemcapPeak(4);
+}
+static uint64_t MemcapPeak5(void)
+{
+    return MemcapPeak(5);
+}
+static uint64_t MemcapPeak6(void)
+{
+    return MemcapPeak(6);
+}
+static uint64_t MemcapPeak7(void)
+{
+    return MemcapPeak(7);
+}
+static uint64_t MemcapPeak8(void)
+{
+    return MemcapPeak(8);
+}
+static uint64_t MemcapPeak9(void)
+{
+    return MemcapPeak(9);
+}
+
+static uint64_t (*const memcap_peak_funcs[])(void) = { MemcapPeak0, MemcapPeak1, MemcapPeak2,
+    MemcapPeak3, MemcapPeak4, MemcapPeak5, MemcapPeak6, MemcapPeak7, MemcapPeak8, MemcapPeak9 };
+
 void MemoryLimitRegisterGlobalCounters(void)
 {
     HeapStatsInit();
 
+    /* unix-socket mode doesn't check the limit or compute the estimate, so
+     * the counters that come from them are left out */
+    const bool checked = SCRunmodeGet() != RUNMODE_UNIX_SOCKET;
+
     /* a limit or headroom of 0 means none is set, so leave those out */
-    if (mlimit.limit != 0)
+    if (checked && mlimit.limit != 0)
         StatsRegisterGlobalCounter("resources.memory.limit", CounterLimit);
-    StatsRegisterGlobalCounter("resources.memory.estimate.worst_case", CounterEstimateWorstCase);
-    if (mlimit.headroom_bytes != 0 || mlimit.headroom_pct != 0)
+    if (checked)
+        StatsRegisterGlobalCounter(
+                "resources.memory.estimate.worst_case", CounterEstimateWorstCase);
+    if (checked && (mlimit.headroom_bytes != 0 || mlimit.headroom_pct != 0))
         StatsRegisterGlobalCounter("resources.memory.estimate.headroom", CounterHeadroom);
     StatsRegisterGlobalCounter("resources.memory.rss.current", MemoryLimitGetRss);
     StatsRegisterGlobalCounter("resources.memory.rss.peak", MemoryLimitGetRssPeak);
+    if (mlimit.cgroup_current_fd >= 0)
+        StatsRegisterGlobalCounter("resources.memory.cgroup.current", CounterCgroupCurrent);
+    if (mlimit.cgroup_peak_fd >= 0)
+        StatsRegisterGlobalCounter("resources.memory.cgroup.peak", CounterCgroupPeak);
+    /* a memory.max of "max" means the group has no limit */
+    if (CounterCgroupLimit() != 0)
+        StatsRegisterGlobalCounter("resources.memory.cgroup.limit", CounterCgroupLimit);
+    if (mlimit.cgroup_events_fd >= 0) {
+        StatsRegisterGlobalCounter("resources.memory.cgroup.events.high", CounterCgroupEventsHigh);
+        StatsRegisterGlobalCounter("resources.memory.cgroup.events.max", CounterCgroupEventsMax);
+        StatsRegisterGlobalCounter(
+                "resources.memory.cgroup.events.oom_kill", CounterCgroupEventsOomKill);
+    }
     if (heap.name != NULL) {
         SCLogConfig("heap statistics from %s", heap.name);
-        StatsRegisterGlobalCounter("resources.memory.heap.in_use", MemoryLimitGetHeapInUse);
+        StatsRegisterGlobalCounter("resources.memory.heap.in_use", StatsHeapInUse);
+        if (checked) {
+            StatsRegisterGlobalCounter("resources.memory.heap.startup", CounterHeapStartup);
+            StatsRegisterGlobalCounter("resources.memory.heap.uncapped", CounterHeapUncapped);
+            StatsRegisterGlobalCounter(
+                    "resources.memory.heap.uncapped_peak", CounterHeapUncappedPeak);
+        }
     } else {
         SCLogConfig("heap statistics not available for this allocator");
     }
     StatsRegisterGlobalCounter("resources.memory.memcaps.in_use", MemcapMemuseTotal);
+    StatsRegisterGlobalCounter("resources.memory.memcaps.peak", CounterMemcapsPeak);
     StatsRegisterGlobalCounter("resources.memory.memcaps.total", CounterMemcapTotal);
+    BUG_ON(ARRAY_SIZE(memcap_peak_funcs) != ARRAY_SIZE(memcaps) ||
+            ARRAY_SIZE(memcaps) > ARRAY_SIZE(mlimit.memcap_peak));
+    /* the stats keep a pointer to each name, so the names live here */
+    static char names[ARRAY_SIZE(memcaps)][3][64];
+    for (size_t i = 0; i < ARRAY_SIZE(memcaps); i++) {
+        snprintf(names[i][0], sizeof(names[i][0]), "resources.memory.memcaps.%s.in_use",
+                memcaps[i].stats_name);
+        StatsRegisterGlobalCounter(names[i][0], memcaps[i].GetMemuse);
+        snprintf(names[i][1], sizeof(names[i][1]), "resources.memory.memcaps.%s.peak",
+                memcaps[i].stats_name);
+        StatsRegisterGlobalCounter(names[i][1], memcap_peak_funcs[i]);
+        snprintf(names[i][2], sizeof(names[i][2]), "resources.memory.memcaps.%s.total",
+                memcaps[i].stats_name);
+        StatsRegisterGlobalCounter(names[i][2], memcaps[i].GetMemcap);
+    }
+    StatsRegisterGlobalCounter("resources.memory.capture_buffers", MemoryLimitCaptureGet);
 }
