@@ -46,6 +46,7 @@
 #include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <fcntl.h>
 
 #include "output.h"
 #include "output-json.h"
@@ -98,6 +99,27 @@ typedef struct UnixCommand_ {
     TAILQ_HEAD(, Task_) tasks;
     TAILQ_HEAD(, UnixClient_) clients;
 } UnixCommand;
+
+/**
+ * \brief Self-pipe used to wake up the select() in UnixMain() early.
+ *
+ * The manager thread only looks at the pcap-file task queue when its
+ * select() times out (200 ms). UnixManagerWakeup() lets a packet thread
+ * that just finished a pcap-file task end that wait immediately, so the
+ * next queued file starts without the timeout delay.
+ */
+static int wakeup_pipe[2] = { -1, -1 };
+
+void UnixManagerWakeup(void)
+{
+    if (wakeup_pipe[1] != -1) {
+        const char b = 'w';
+        /* a single byte; EAGAIN (pipe already signalled) is harmless */
+        if (write(wakeup_pipe[1], &b, 1) != 1) {
+            /* best effort: the manager keeps its 200 ms polling fallback */
+        }
+    }
+}
 
 /**
  * \brief Create a command unix socket on system
@@ -206,6 +228,21 @@ static int UnixNew(UnixCommand * this)
     if (listen(this->socket, 1) == -1) {
         SCLogWarning("Command server: UNIX socket listen() error: %s", strerror(errno));
         return 0;
+    }
+
+    /* self-pipe for early wakeup of the select() in UnixMain(); on failure
+     * the manager keeps polling with its 200 ms timeout */
+    if (pipe(wakeup_pipe) == 0) {
+        int flags = fcntl(wakeup_pipe[0], F_GETFL, 0);
+        if (flags != -1)
+            fcntl(wakeup_pipe[0], F_SETFL, flags | O_NONBLOCK);
+        flags = fcntl(wakeup_pipe[1], F_GETFL, 0);
+        if (flags != -1)
+            fcntl(wakeup_pipe[1], F_SETFL, flags | O_NONBLOCK);
+    } else {
+        SCLogDebug("unable to create unix-manager wakeup pipe: %s", strerror(errno));
+        wakeup_pipe[0] = -1;
+        wakeup_pipe[1] = -1;
     }
     return 1;
 }
@@ -649,10 +686,16 @@ static int UnixMain(UnixCommand * this)
     TAILQ_FOREACH(uclient, &this->clients, next) {
         FD_SET(uclient->fd, &select_set);
     }
+    int max_fd = this->select_max;
+    if (wakeup_pipe[0] != -1) {
+        FD_SET(wakeup_pipe[0], &select_set);
+        if (wakeup_pipe[0] >= max_fd)
+            max_fd = wakeup_pipe[0] + 1;
+    }
 
     tv.tv_sec = 0;
     tv.tv_usec = 200 * 1000;
-    ret = select(this->select_max, &select_set, NULL, NULL, &tv);
+    ret = select(max_fd, &select_set, NULL, NULL, &tv);
 
     /* catch select() error */
     if (ret == -1) {
@@ -667,6 +710,13 @@ static int UnixMain(UnixCommand * this)
     /* timeout: continue */
     if (ret == 0) {
         return 1;
+    }
+
+    if (wakeup_pipe[0] != -1 && FD_ISSET(wakeup_pipe[0], &select_set)) {
+        /* drain the pipe so the next select() waits again */
+        char wbuf[64];
+        while (read(wakeup_pipe[0], wbuf, sizeof(wbuf)) > 0) {
+        }
     }
 
     TAILQ_FOREACH_SAFE(uclient, &this->clients, next, tclient) {
