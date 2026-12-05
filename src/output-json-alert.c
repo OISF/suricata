@@ -63,6 +63,7 @@
 #include "util-print.h"
 #include "util-buffer.h"
 #include "util-reference-config.h"
+#include "util-streaming-buffer.h"
 #include "util-validate.h"
 
 #include "action-globals.h"
@@ -102,6 +103,8 @@ typedef struct AlertJsonOutputCtx_ {
     HttpXFFCfg *xff_cfg;
     HttpXFFCfg *parent_xff_cfg;
     OutputJsonCtx *eve_ctx;
+    /* log the executable object for Windows PE files in the files array */
+    bool log_executable;
 } AlertJsonOutputCtx;
 
 typedef struct JsonAlertLogThread_ {
@@ -474,7 +477,8 @@ static void AlertAddAppLayer(const Packet *p, SCJsonBuilder *jb, const uint64_t 
     }
 }
 
-static void AlertAddFiles(const Packet *p, SCJsonBuilder *jb, const uint64_t tx_id)
+static void AlertAddFiles(
+        const Packet *p, SCJsonBuilder *jb, const uint64_t tx_id, const bool log_executable)
 {
     const uint8_t direction =
             (p->flowflags & FLOW_PKT_TOSERVER) ? STREAM_TOSERVER : STREAM_TOCLIENT;
@@ -496,6 +500,12 @@ static void AlertAddFiles(const Packet *p, SCJsonBuilder *jb, const uint64_t tx_
             }
             SCJbStartObject(jb);
             EveFileInfo(jb, file, tx_id, file->flags);
+
+            /* Log PE metadata if this file starts with MZ */
+            if (log_executable) {
+                EveFilePeMetadataLog(file, jb);
+            }
+
             SCJbClose(jb);
             file = file->next;
         }
@@ -788,7 +798,7 @@ static int AlertJson(ThreadVars *tv, JsonAlertLogThread *aft, const Packet *p)
                 }
                 /* including fileinfo data is configured by the metadata setting */
                 if (json_output_ctx->flags & LOG_JSON_RULE_METADATA) {
-                    AlertAddFiles(p, jb, pa->tx_id);
+                    AlertAddFiles(p, jb, pa->tx_id, json_output_ctx->log_executable);
                 }
             }
 
@@ -1035,6 +1045,8 @@ static void JsonAlertLogSetupMetadata(AlertJsonOutputCtx *json_output_ctx, SCCon
     uint32_t payload_buffer_size = JSON_STREAM_BUFFER_SIZE;
     uint16_t flags = METADATA_DEFAULTS;
 
+    json_output_ctx->log_executable = true;
+
     if (conf != NULL) {
         /* Check for metadata to enable/disable. */
         SCConfNode *metadata = SCConfNodeLookupChild(conf, "metadata");
@@ -1055,6 +1067,10 @@ static void JsonAlertLogSetupMetadata(AlertJsonOutputCtx *json_output_ctx, SCCon
         }
 
         /* Non-metadata toggles. */
+        const char *executable = SCConfNodeLookupChildValue(conf, "executable");
+        if (executable != NULL && SCConfValIsFalse(executable)) {
+            json_output_ctx->log_executable = false;
+        }
         SetFlag(conf, "payload", LOG_JSON_PAYLOAD_BASE64, &flags);
         SetFlag(conf, "packet", LOG_JSON_PACKET, &flags);
         SetFlag(conf, "tagged-packets", LOG_JSON_TAGGED_PACKETS, &flags);
@@ -1149,6 +1165,9 @@ static OutputInitResult JsonAlertLogInitCtxSub(SCConfNode *conf, OutputCtx *pare
     json_output_ctx->eve_ctx = ajt;
 
     JsonAlertLogSetupMetadata(json_output_ctx, conf);
+    if (json_output_ctx->log_executable) {
+        SCFileEnablePeCacheUpdate();
+    }
     json_output_ctx->xff_cfg = JsonAlertLogGetXffCfg(conf);
     if (json_output_ctx->xff_cfg == NULL) {
         json_output_ctx->parent_xff_cfg = ajt->xff_cfg;
