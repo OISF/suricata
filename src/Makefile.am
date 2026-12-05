@@ -461,6 +461,7 @@ noinst_HEADERS = \
 	util-bpf.h \
 	util-buffer.h \
 	util-byte.h \
+	util-cgroup.h \
 	util-checksum.h \
 	util-cidr.h \
 	util-classification-config.h \
@@ -1022,6 +1023,7 @@ libsuricata_c_a_SOURCES = \
 	util-bpf.c \
 	util-buffer.c \
 	util-byte.c \
+	util-cgroup.c \
 	util-checksum.c \
 	util-cidr.c \
 	util-classification-config.c \
