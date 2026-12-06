@@ -20,7 +20,6 @@ use crate::applayer::{self, *};
 use crate::core::{ALPROTO_UNKNOWN, IPPROTO_TCP};
 use crate::flow::Flow;
 use crate::frames::*;
-use nom8::IResult;
 use std;
 use std::ffi::CString;
 use suricata_sys::sys::{
@@ -142,12 +141,6 @@ impl TelnetState {
 
         // If there was gap, check we can sync up again.
         if self.request_gap {
-            if probe(input).is_err() {
-                // The parser now needs to decide what to do as we are not in sync.
-                // For this telnet, we'll just try again next time.
-                return AppLayerResult::ok();
-            }
-
             // It looks like we're in sync with a message header, clear gap
             // state and keep parsing.
             self.request_gap = false;
@@ -256,12 +249,6 @@ impl TelnetState {
         }
 
         if self.response_gap {
-            if probe(input).is_err() {
-                // The parser now needs to decide what to do as we are not in sync.
-                // For this telnet, we'll just try again next time.
-                return AppLayerResult::ok();
-            }
-
             // It looks like we're in sync with a message header, clear gap
             // state and keep parsing.
             self.response_gap = false;
@@ -384,11 +371,11 @@ impl TelnetState {
 
 /// Probe for a valid header.
 ///
-fn probe(input: &[u8]) -> IResult<&[u8], ()> {
+fn probe(input: &[u8]) -> (&[u8], ()) {
     // TODO see if we can implement something here. Ctl message is easy,
     // and 'login: ' is common, but we can have random text and possibly
     // other output as well. So for now data on port 23 is it.
-    Ok((input, ()))
+    (input, ())
 }
 
 // C exports.
@@ -400,10 +387,9 @@ unsafe extern "C" fn telnet_probing_parser(
     // Need at least 2 bytes.
     if input_len > 1 && !input.is_null() {
         let slice = build_slice!(input, input_len as usize);
-        if probe(slice).is_ok() {
-            SCLogDebug!("telnet detected");
-            return ALPROTO_TELNET;
-        }
+        let _ = probe(slice);
+        SCLogDebug!("telnet detected");
+        return ALPROTO_TELNET;
     }
     return ALPROTO_UNKNOWN;
 }
