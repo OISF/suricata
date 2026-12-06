@@ -97,8 +97,8 @@ fn parse_rpc_request_creds_gssapi(i: &[u8]) -> IResult<&[u8], RpcRequestCreds<'_
     Ok((i, creds))
 }
 
-fn parse_rpc_request_creds_unknown(i: &[u8]) -> IResult<&[u8], RpcRequestCreds<'_>> {
-    Ok((&[], RpcRequestCreds::Unknown(i)))
+fn parse_rpc_request_creds_unknown(i: &[u8]) -> (&[u8], RpcRequestCreds<'_>) {
+    (&[], RpcRequestCreds::Unknown(i))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -269,7 +269,7 @@ pub fn parse_rpc(start_i: &[u8], complete: bool) -> IResult<&[u8], RpcPacket<'_>
     let (_, creds) = match creds_flavor {
         1 => parse_rpc_request_creds_unix(creds_buf)?,
         6 => parse_rpc_request_creds_gssapi(creds_buf)?,
-        _ => parse_rpc_request_creds_unknown(creds_buf)?,
+        _ => parse_rpc_request_creds_unknown(creds_buf),
     };
 
     let (i, verifier_flavor) = be_u32(i)?;
@@ -385,7 +385,7 @@ pub fn parse_rpc_udp_request(i: &[u8]) -> IResult<&[u8], RpcPacket<'_>> {
     let (_, creds) = match creds_flavor {
         1 => parse_rpc_request_creds_unix(creds_buf)?,
         6 => parse_rpc_request_creds_gssapi(creds_buf)?,
-        _ => parse_rpc_request_creds_unknown(creds_buf)?,
+        _ => parse_rpc_request_creds_unknown(creds_buf),
     };
 
     let (i, verifier_flavor) = be_u32(i)?;
