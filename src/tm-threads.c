@@ -196,7 +196,29 @@ int TmThreadTimeoutLoop(ThreadVars *tv, TmSlot *s)
             if (TmThreadsCheckFlag(tv, THV_KILL)) {
                 break;
             }
-            SleepUsec(1);
+            /* Wait for a packet or THV_KILL. The timed wait turns a missed
+             * signal into a re-check after 100 ms instead of a hang. */
+            struct timespec abstime;
+#ifdef SCCOND_MONOTONIC
+            clock_gettime(CLOCK_MONOTONIC, &abstime);
+#else
+            clock_gettime(CLOCK_REALTIME, &abstime);
+#endif
+            abstime.tv_nsec += 100000000; /* 100 ms backstop */
+            if (abstime.tv_nsec >= 1000000000) {
+                abstime.tv_sec++;
+                abstime.tv_nsec -= 1000000000;
+            }
+            SCMutexLock(&tv->stream_pq->mutex_q);
+            while (tv->stream_pq->len == 0 && !TmThreadsCheckFlag(tv, THV_KILL)) {
+                int wrc =
+                        SCCondTimedwait(&tv->stream_pq->cond_q, &tv->stream_pq->mutex_q, &abstime);
+                if (wrc != 0) {
+                    break;
+                }
+            }
+            SCMutexUnlock(&tv->stream_pq->mutex_q);
+            SCLogDebug("flow end loop: timed wait on stream queue done");
         }
     }
     SCLogDebug("flow end loop complete");
@@ -250,6 +272,7 @@ static bool TmThreadsSlotPktAcqLoopInit(ThreadVars *tv)
             if (tv->stream_pq_local == NULL)
                 FatalError("failed to alloc PacketQueue");
             SCMutexInit(&tv->stream_pq_local->mutex_q, NULL);
+            SCCondInitMonotonic(&tv->stream_pq_local->cond_q);
             tv->stream_pq = tv->stream_pq_local;
             tv->tm_flowworker = slot;
             SCLogDebug("pre-stream packetqueue %p (local)", tv->stream_pq);
@@ -473,6 +496,7 @@ static void *TmThreadsSlotVar(void *td)
             if (tv->stream_pq_local == NULL)
                 FatalError("failed to alloc PacketQueue");
             SCMutexInit(&tv->stream_pq_local->mutex_q, NULL);
+            SCCondInitMonotonic(&tv->stream_pq_local->cond_q);
             tv->stream_pq = tv->stream_pq_local;
             tv->tm_flowworker = s;
             SCLogDebug("pre-stream packetqueue %p (local)", tv->stream_pq);
@@ -1282,6 +1306,15 @@ static int TmThreadKillThread(ThreadVars *tv)
             SCLogDebug("signalled tv->inq->id %" PRIu32 "", tv->inq->id);
         }
 
+        /* the flow end loop of a thread without an input queue waits on
+         * its local stream queue: wake it so it sees THV_KILL now rather
+         * than at the end of its timed wait */
+        if (tv->stream_pq_local != NULL) {
+            SCMutexLock(&tv->stream_pq_local->mutex_q);
+            SCCondSignal(&tv->stream_pq_local->cond_q);
+            SCMutexUnlock(&tv->stream_pq_local->mutex_q);
+        }
+
         if (tv->ctrl_cond != NULL ) {
             SCCtrlMutexLock(tv->ctrl_mutex);
             pthread_cond_broadcast(tv->ctrl_cond);
@@ -1585,6 +1618,15 @@ again:
             SCLogDebug("signalled tv->inq->id %" PRIu32 "", tv->inq->id);
         }
 
+        /* the flow end loop of a thread without an input queue waits on
+         * its local stream queue: wake it so it sees THV_KILL now rather
+         * than at the end of its timed wait */
+        if (tv->stream_pq_local != NULL) {
+            SCMutexLock(&tv->stream_pq_local->mutex_q);
+            SCCondSignal(&tv->stream_pq_local->cond_q);
+            SCMutexUnlock(&tv->stream_pq_local->mutex_q);
+        }
+
         /* wait for it to reach the expected state */
         if (!TmThreadsCheckFlag(tv, check)) {
             SCMutexUnlock(&tv_root_lock);
@@ -1667,6 +1709,7 @@ static void TmThreadFree(ThreadVars *tv)
 
     if (tv->stream_pq_local) {
         BUG_ON(tv->stream_pq_local->len);
+        SCCondDestroy(&tv->stream_pq_local->cond_q);
         SCMutexDestroy(&tv->stream_pq_local->mutex_q);
         SCFree(tv->stream_pq_local);
     }
