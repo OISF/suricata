@@ -495,16 +495,16 @@ fn nfs4_req_renew(i: &[u8]) -> IResult<&[u8], Nfs4RequestContent<'_>> {
     map(be_u64, Nfs4RequestContent::Renew)(i)
 }
 
-fn nfs4_req_getfh(i: &[u8]) -> IResult<&[u8], Nfs4RequestContent<'_>> {
-    Ok((i, Nfs4RequestContent::GetFH))
+fn nfs4_req_getfh(i: &[u8]) -> (&[u8], Nfs4RequestContent<'_>) {
+    (i, Nfs4RequestContent::GetFH)
 }
 
-fn nfs4_req_savefh(i: &[u8]) -> IResult<&[u8], Nfs4RequestContent<'_>> {
-    Ok((i, Nfs4RequestContent::SaveFH))
+fn nfs4_req_savefh(i: &[u8]) -> (&[u8], Nfs4RequestContent<'_>) {
+    (i, Nfs4RequestContent::SaveFH)
 }
 
-fn nfs4_req_putrootfh(i: &[u8]) -> IResult<&[u8], Nfs4RequestContent<'_>> {
-    Ok((i, Nfs4RequestContent::PutRootFH))
+fn nfs4_req_putrootfh(i: &[u8]) -> (&[u8], Nfs4RequestContent<'_>) {
+    (i, Nfs4RequestContent::PutRootFH)
 }
 
 fn nfs4_req_access(i: &[u8]) -> IResult<&[u8], Nfs4RequestContent<'_>> {
@@ -607,8 +607,8 @@ fn parse_request_compound_command(i: &[u8]) -> IResult<&[u8], Nfs4RequestContent
         NFSPROC4_PUTFH => nfs4_req_putfh(i)?,
         NFSPROC4_READ => nfs4_req_read(i)?,
         NFSPROC4_WRITE => nfs4_req_write(i)?,
-        NFSPROC4_GETFH => nfs4_req_getfh(i)?,
-        NFSPROC4_SAVEFH => nfs4_req_savefh(i)?,
+        NFSPROC4_GETFH => nfs4_req_getfh(i),
+        NFSPROC4_SAVEFH => nfs4_req_savefh(i),
         NFSPROC4_OPEN => nfs4_req_open(i)?,
         NFSPROC4_CLOSE => nfs4_req_close(i)?,
         NFSPROC4_LOOKUP => nfs4_req_lookup(i)?,
@@ -623,7 +623,7 @@ fn parse_request_compound_command(i: &[u8]) -> IResult<&[u8], Nfs4RequestContent
         NFSPROC4_CREATE => nfs4_req_create(i)?,
         NFSPROC4_DELEGRETURN => nfs4_req_delegreturn(i)?,
         NFSPROC4_SETATTR => nfs4_req_setattr(i)?,
-        NFSPROC4_PUTROOTFH => nfs4_req_putrootfh(i)?,
+        NFSPROC4_PUTROOTFH => nfs4_req_putrootfh(i),
         NFSPROC4_SETCLIENTID => nfs4_req_setclientid(i)?,
         NFSPROC4_SETCLIENTID_CONFIRM => nfs4_req_setclientid_confirm(i)?,
         NFSPROC4_SEQUENCE => nfs4_req_sequence(i)?,
