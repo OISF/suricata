@@ -239,16 +239,9 @@ static int DetectEngineContentInspectionInternal(DetectEngineThreadCtx *det_ctx,
                     }
                 }
 
-                if (cd->flags & DETECT_CONTENT_OFFSET_VAR) {
-                    if (det_ctx->byte_values[cd->offset].value > offset) {
-                        // This cast is wrong if a 64-bit value was extracted
-                        offset = (uint32_t)det_ctx->byte_values[cd->offset].value;
-                    }
-                } else {
-                    if (cd->offset > offset) {
-                        offset = cd->offset;
-                        SCLogDebug("setting offset %"PRIu32, offset);
-                    }
+                if (cd->offset > offset) {
+                    offset = cd->offset;
+                    SCLogDebug("setting offset %" PRIu32, offset);
                 }
             } else { /* implied no relative matches */
                 /* set depth */
