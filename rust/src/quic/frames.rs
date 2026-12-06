@@ -26,6 +26,7 @@ use nom8::number::complete::{be_u16, be_u32, be_u8, le_u16, le_u32};
 use nom8::sequence::pair;
 use nom8::{IResult, Parser};
 use num_traits::FromPrimitive;
+use sha2::{Digest, Sha256};
 use std::fmt;
 use tls_parser::TlsMessage::Handshake;
 use tls_parser::TlsMessageHandshake::{ClientHello, ServerHello};
@@ -135,6 +136,7 @@ pub(crate) struct Ack {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Crypto {
     pub ciphers: Vec<TlsCipherSuiteID>,
+    pub client_hello_hash: Option<[u8; 32]>,
     // We remap the Vec<TlsExtension> from tls_parser::parse_tls_extensions because of
     // the lifetime of TlsExtension due to references to the slice used for parsing
     pub extv: Vec<QuicTlsExtension>,
@@ -316,7 +318,7 @@ fn quic_get_tls_extensions(
     return extv;
 }
 
-fn parse_quic_handshake(msg: TlsMessage) -> Option<Frame> {
+fn parse_quic_handshake(msg: TlsMessage, data: &[u8]) -> Option<Frame> {
     if let Handshake(hs) = msg {
         match hs {
             ClientHello(ch) => {
@@ -342,6 +344,7 @@ fn parse_quic_handshake(msg: TlsMessage) -> Option<Frame> {
                 let extv = quic_get_tls_extensions(ch.ext, &mut ja3, Some(&mut hs), true);
                 return Some(Frame::Crypto(Crypto {
                     ciphers,
+                    client_hello_hash: Some(Sha256::digest(data).into()),
                     extv,
                     ja3: if cfg!(feature = "ja3") {
                         Some(ja3)
@@ -365,6 +368,7 @@ fn parse_quic_handshake(msg: TlsMessage) -> Option<Frame> {
                 let extv = quic_get_tls_extensions(sh.ext, &mut ja3, None, false);
                 return Some(Frame::Crypto(Crypto {
                     ciphers,
+                    client_hello_hash: None,
                     extv,
                     ja3: if cfg!(feature = "ja3") {
                         Some(ja3)
@@ -397,8 +401,8 @@ fn parse_crypto_frame(input: &[u8]) -> IResult<&[u8], Frame, QuicError> {
     }
     // if we have offset 0, try quick path : parse directly
     match parse_tls_message_handshake(data) {
-        Ok((_, msg)) => {
-            if let Some(c) = parse_quic_handshake(msg) {
+        Ok((remaining, msg)) => {
+            if let Some(c) = parse_quic_handshake(msg, &data[..data.len() - remaining.len()]) {
                 return Ok((rest, c));
             }
         }
@@ -583,8 +587,9 @@ impl Frame {
             // check that we have enough data, some new data, and data for the first byte
             if crypto_total_size + past_fraglen as u64 >= crypto_max_size && crypto_total_size > 0 {
                 match parse_tls_message_handshake(&d) {
-                    Ok((_, msg)) => {
-                        if let Some(c) = parse_quic_handshake(msg) {
+                    Ok((remaining, msg)) => {
+                        if let Some(c) = parse_quic_handshake(msg, &d[..d.len() - remaining.len()])
+                        {
                             // add a parsed crypto frame
                             frames.push(c);
                         }

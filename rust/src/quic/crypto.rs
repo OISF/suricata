@@ -155,8 +155,8 @@ fn hkdf_expand_label(hk: &Hkdf<Sha256>, label: &[u8], okm: &mut [u8], olen: u16)
     hk.expand_multi_info(info, okm).unwrap();
 }
 
-pub fn quic_keys_initial(version: u32, client_dst_connection_id: &[u8]) -> Option<QuicKeys> {
-    let salt = match version {
+pub(super) fn initial_salt(version: u32) -> Option<&'static [u8; 20]> {
+    Some(match version {
         0x51303530 => &[
             0x50, 0x45, 0x74, 0xEF, 0xD0, 0x66, 0xFE, 0x2F, 0x9D, 0x94, 0x5C, 0xFC, 0xDB, 0xD3,
             0xA7, 0xF0, 0xD3, 0xB5, 0x6B, 0x45,
@@ -184,7 +184,11 @@ pub fn quic_keys_initial(version: u32, client_dst_connection_id: &[u8]) -> Optio
         _ => {
             return None;
         }
-    };
+    })
+}
+
+pub fn quic_keys_initial(version: u32, client_dst_connection_id: &[u8]) -> Option<QuicKeys> {
+    let salt = initial_salt(version)?;
     let hk = Hkdf::<Sha256>::new(Some(salt), client_dst_connection_id);
     let mut client_secret = [0u8; 32];
     hkdf_expand_label(&hk, b"client in", &mut client_secret, 32);
