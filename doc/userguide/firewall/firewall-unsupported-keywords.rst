@@ -19,7 +19,6 @@ Unsupported Keywords
 Firewall Mode
 ~~~~~~~~~~~~~
 
-* Bypass
 * Replace
 
 Firewall Rules
@@ -39,4 +38,5 @@ See :doc:`../rules/thresholding`.
 Threat Detection Rules
 ~~~~~~~~~~~~~~~~~~~~~~
 
+* Bypass
 * Config (both the ``config`` keyword and the ``config`` action)

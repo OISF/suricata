@@ -14,6 +14,23 @@ Statistics counters for the firewall mode cover:
 These will be present in the stats logs if the engine is run in firewall mode,
 only.
 
+Bypassed packets
+================
+
+As the firewall bypass does not happen as the primary action in a firewall
+policy/rule, the stats counters for bypassed packets continue to be the ones
+that already exist. The packet that matched the bypass rule will be counted as
+an ``accepted`` packet in firewall stats (it will not show in ``ips.accepted``
+stats). With local bypass, later packets are accounted for in
+``flow_bypassed.local_pkts``.
+Capture-bypassed packets never reach Suricata, so no stats are seen, as usual.
+
+.. note:: For tunnelled traffic, stats are counted on the outer packet: the
+  packet that matched the bypass rule shows in ``ips.accepted``, and locally
+  bypassed packets are counted as ``accepted`` in addition to
+  ``flow_bypassed.local_pkts``
+  (cf. https://redmine.openinfosecfoundation.org/issues/7216).
+
 Drop reasons
 ============
 
