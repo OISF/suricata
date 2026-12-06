@@ -661,6 +661,29 @@ static int RestoreIfaceOffloadingBSD(LiveDevice *ldev)
 #endif
 
 /**
+ * \brief check if RX VLAN offload (hardware 802.1Q stripping) is on.
+ * The tag is gone from the frame and AF_XDP descriptors carry no VLAN
+ * metadata, so a verdict would leave untagged.
+ *
+ * \retval 1 if enabled, 0 if disabled or unknown
+ */
+int GetIfaceRxVlanOffload(const char *dev)
+{
+#if defined HAVE_LINUX_ETHTOOL_H && defined SIOCETHTOOL && defined ETHTOOL_GFLAGS
+    /* ETH_FLAG_RXVLAN is an enumerator, not a macro: do not test it with
+     * defined(), that compiles the check away without a warning */
+    uint32_t value = 0;
+
+    if (GetEthtoolValue(dev, ETHTOOL_GFLAGS, &value) == 0) {
+        return (value & ETH_FLAG_RXVLAN) ? 1 : 0;
+    }
+#else
+    (void)dev;
+#endif
+    return 0;
+}
+
+/**
  * \brief output offloading status of the link
  *
  * Test interface for offloading features. If one of them is
