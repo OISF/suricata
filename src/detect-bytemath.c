@@ -82,6 +82,9 @@ void DetectBytemathRegister(void)
 
 static inline bool DetectByteMathValidateNbytesOnly(const DetectByteMathData *data, int32_t nbytes)
 {
+    /* The Rust byte_math parser rejects literal nbytes outside [1, 10] for every
+     * mode, so a per-base string maximum from ByteExtractStringMaxChars() is
+     * non-binding here: 10 is below the smallest of them (hex 16). */
     return nbytes >= 1 &&
            (((data->flags & DETECT_BYTEMATH_FLAG_STRING) && nbytes <= 10) || (nbytes <= 4));
 }
@@ -227,6 +230,16 @@ static DetectByteMathData *DetectByteMathParse(
     if ((bmd = SCByteMathParse(arg)) == NULL) {
         SCLogError("invalid bytemath values");
         return NULL;
+    }
+
+    /* The Rust parser accepts a literal count up to 10 in every mode, while
+     * DetectByteMathValidateNbytesOnly() rejects everything above 4 without
+     * "string" at match time. Reject such a rule at load instead of letting it
+     * load and never alert. A count from a variable is checked at match time. */
+    if (bmd->nbytes_str == NULL && !(bmd->flags & DETECT_BYTEMATH_FLAG_STRING) && bmd->nbytes > 4) {
+        SCLogError("byte_math can't process more than 4 bytes without \"string\": %" PRIu8,
+                bmd->nbytes);
+        goto error;
     }
 
     if (bmd->nbytes_str) {
@@ -1048,6 +1061,55 @@ static int DetectByteMathParseTest17(void)
     PASS;
 }
 
+/**
+ * \test DetectByteMathParseTest18 is a test for the string nbytes maximum
+ */
+static int DetectByteMathParseTest18(void)
+{
+    DetectByteMathData *bmd = DetectByteMathParse(NULL,
+            "bytes 10, offset 2, oper +, "
+            "rvalue 39, result bar, string dec",
+            NULL, NULL);
+    FAIL_IF_NULL(bmd);
+    FAIL_IF_NOT(bmd->nbytes == 10);
+    FAIL_IF_NOT(bmd->flags & DETECT_BYTEMATH_FLAG_STRING);
+    FAIL_IF_NOT(bmd->base == BaseDec);
+
+    DetectByteMathFree(NULL, bmd);
+
+    PASS;
+}
+
+/**
+ * \test DetectByteMathParseTest19 is a test for rejecting a literal count above
+ *       4 when "string" is not used, as such a rule can never match
+ */
+static int DetectByteMathParseTest19(void)
+{
+    DetectByteMathData *bmd = DetectByteMathParse(
+            NULL, "bytes 5, offset 2, oper +, rvalue 39, result bar", NULL, NULL);
+    FAIL_IF_NOT_NULL(bmd);
+
+    PASS;
+}
+
+/**
+ * \test DetectByteMathParseTest20 is a test for accepting a count above 4 when
+ *       "string" is used
+ */
+static int DetectByteMathParseTest20(void)
+{
+    DetectByteMathData *bmd = DetectByteMathParse(
+            NULL, "bytes 5, offset 2, oper +, rvalue 39, result bar, string dec", NULL, NULL);
+    FAIL_IF_NULL(bmd);
+    FAIL_IF_NOT(bmd->nbytes == 5);
+    FAIL_IF_NOT(bmd->flags & DETECT_BYTEMATH_FLAG_STRING);
+
+    DetectByteMathFree(NULL, bmd);
+
+    PASS;
+}
+
 static int DetectByteMathContext01(void)
 {
     DetectEngineCtx *de_ctx = NULL;
@@ -1119,6 +1181,9 @@ static void DetectByteMathRegisterTests(void)
     UtRegisterTest("DetectByteMathParseTest15", DetectByteMathParseTest15);
     UtRegisterTest("DetectByteMathParseTest16", DetectByteMathParseTest16);
     UtRegisterTest("DetectByteMathParseTest17", DetectByteMathParseTest17);
+    UtRegisterTest("DetectByteMathParseTest18", DetectByteMathParseTest18);
+    UtRegisterTest("DetectByteMathParseTest19", DetectByteMathParseTest19);
+    UtRegisterTest("DetectByteMathParseTest20", DetectByteMathParseTest20);
     UtRegisterTest("DetectByteMathPacket01", DetectByteMathPacket01);
     UtRegisterTest("DetectByteMathPacket02", DetectByteMathPacket02);
     UtRegisterTest("DetectByteMathPacket03", DetectByteMathPacket03);
