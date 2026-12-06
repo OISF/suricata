@@ -18,19 +18,38 @@ jobs:
       - run: sudo apt update && sudo apt -y install jq curl
       - name: Parse repo and branch information
         env:
-          # We fetch the actual pull request to get the latest body as
-          # github.event.pull_request.body has the body from the
-          # initial pull request.
+          # The event carries the body as it was when the event fired, so a
+          # re-run after a body edit would read a stale copy. The API has the
+          # current one, but this lookup is best effort: GitHub throttles it
+          # (403) and a missing override is not worth a red run.
           PR_HREF: ${{ github.event.pull_request._links.self.href }}
+          PR_BODY: ${{ github.event.pull_request.body }}
           # Unauthenticated calls get 60 requests/hour per runner's egress IP.
           # Authenticating moves the limit to 1000+ requests/hour per repo.
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eo pipefail
           if test "${PR_HREF}"; then
-              body=$(curl --silent --show-error --fail \
-                  --header "Authorization: Bearer ${GH_TOKEN}" \
-                  "${PR_HREF}" | jq -r '.body' | tr -d '\r')
+              body=""
+              # Best effort: the body from the event is good enough, it only
+              # misses an edit made after the last push. Do not retry a
+              # failure either: curl does not honour Retry-After on a 403, and
+              # GitHub asks not to retry before it.
+              if resp=$(curl --silent --show-error --fail --max-time 30 \
+                      --header "Authorization: Bearer ${GH_TOKEN}" \
+                      "${PR_HREF}"); then
+                  body=$(printf '%s' "${resp}" | jq -r '.body // ""' | tr -d '\r')
+              else
+                  echo "::warning::GET ${PR_HREF} failed, using the body from the event"
+                  # Ask again without --fail, so the reason survives: the
+                  # status, the headers and the body separate a rate limit
+                  # from a permission error, and --fail throws them away.
+                  curl --silent --show-error --max-time 30 \
+                      --header "Authorization: Bearer ${GH_TOKEN}" \
+                      --dump-header - --write-out '\nHTTP %{http_code}\n' \
+                      "${PR_HREF}" || true
+                  body=$(printf '%s' "${PR_BODY}" | tr -d '\r')
+              fi
 
               echo "Parsing branch and PR info from:"
               echo "${body}"
