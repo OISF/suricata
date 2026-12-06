@@ -74,7 +74,7 @@ typedef struct StatsCounter_ {
     const char *name;
     const char *short_name;
 
-    /* the next perfcounter for this tv's tm instance */
+    /* the next counter of this context */
     struct StatsCounter_ *next;
 } StatsCounter;
 
@@ -103,9 +103,14 @@ typedef struct StatsPublicThreadContext_ {
      * the StatsLocalCounter array as they are not updated in the thread directly. */
     uint16_t derive_id;
 
+    /* slots allocated for pc_array and copy_of_private, when the thread
+     * registered. Counters registered later are not in those arrays. */
+    uint16_t array_size;
+
     /* array of pointers to the StatsCounters in `head` above, indexed by the per
      * thread counter id.
-     * Size is `curr_id + 1` after all counters have been registered.
+     * Size is `array_size`: `curr_id + derive_id + 1` at registration, with the
+     * derive counters appended after the regular slots.
      * Ownership of counters is with `head` above. */
     const StatsCounter **pc_array;
 
