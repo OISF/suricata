@@ -245,8 +245,8 @@ static int DetectEngineContentInspectionInternal(DetectEngineThreadCtx *det_ctx,
             } else { /* implied no relative matches */
                 /* set depth */
                 if (cd->flags & DETECT_CONTENT_DEPTH_VAR) {
-                    // This cast is wrong if a 64-bit value was extracted
-                    depth = (uint32_t)det_ctx->byte_values[cd->depth].value;
+                    // Saturate depth into a u32
+                    depth = DetectByteValueToU32(det_ctx->byte_values[cd->depth].value);
                 } else {
                     if (cd->depth != 0) {
                         depth = cd->depth;
