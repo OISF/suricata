@@ -31,18 +31,6 @@ use std::string::String;
 use suricata_sys::sys::SCConfNode;
 use uuid;
 
-#[cfg(not(feature = "debug"))]
-fn debug_add_progress(_js: &mut JsonBuilder, _tx: &SMBTransaction) -> Result<(), JsonError> {
-    Ok(())
-}
-
-#[cfg(feature = "debug")]
-fn debug_add_progress(jsb: &mut JsonBuilder, tx: &SMBTransaction) -> Result<(), JsonError> {
-    jsb.set_bool("request_done", tx.request_done)?;
-    jsb.set_bool("response_done", tx.response_done)?;
-    Ok(())
-}
-
 /// take in a file GUID (16 bytes) or FID (2 bytes). Also deal
 /// with our frankenFID (2 bytes + 4 user_id)
 fn fuid_to_string(fuid: &[u8]) -> String {
@@ -175,7 +163,10 @@ fn smb_common_header(
     jsb.set_uint("session_id", tx.hdr.ssn_id)?;
     jsb.set_uint("tree_id", tx.hdr.tree_id as u64)?;
 
-    debug_add_progress(jsb, tx)?;
+    #[cfg(feature = "debug")]
+    jsb.set_bool("request_done", tx.request_done)?;
+    #[cfg(feature = "debug")]
+    jsb.set_bool("response_done", tx.response_done)?;
 
     match tx.type_data {
         Some(SMBTransactionTypeData::SESSIONSETUP(ref x)) => {
