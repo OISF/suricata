@@ -26,5 +26,6 @@
 
 void CpuUsageSetup(void);
 void CpuUsageRegisterGlobalCounters(void);
+void CpuUsageCheckWorkers(void);
 
 #endif /* SURICATA_UTIL_CPU_USAGE_H */
