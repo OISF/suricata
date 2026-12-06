@@ -266,7 +266,14 @@ static int DetectEngineContentInspectionInternal(DetectEngineThreadCtx *det_ctx,
 
                 /* set offset */
                 if (cd->flags & DETECT_CONTENT_OFFSET_VAR) {
-                    // This cast is wrong if a 64-bit value was extracted
+                    if (det_ctx->byte_values[cd->offset].value > UINT32_MAX) {
+                        // A too big offset can never match
+                        if (cd->flags & DETECT_CONTENT_NEGATED) {
+                            goto match;
+                        } else {
+                            goto no_match;
+                        }
+                    }
                     offset = (uint32_t)det_ctx->byte_values[cd->offset].value;
                 } else {
                     offset = cd->offset;
