@@ -544,7 +544,9 @@ static int DetectEngineContentInspectionInternal(DetectEngineThreadCtx *det_ctx,
         int32_t nbytes;
 
         if (bjflags & DETECT_BYTEJUMP_OFFSET_VAR) {
-            // This cast is wrong if a 64-bit value was extracted
+            if (det_ctx->byte_values[offset].value > INT32_MAX) {
+                goto no_match;
+            }
             offset = (int32_t)det_ctx->byte_values[offset].value;
             SCLogDebug("[BJ] using offset value %d", offset);
         }
