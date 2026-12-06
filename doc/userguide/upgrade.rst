@@ -40,13 +40,8 @@ Upgrading to 9.0.0
 
 Major Changes
 ~~~~~~~~~~~~~
-- Encrypted quic traffic bypass is now independently controlled through
-  ``app-layer.protocols.quic.encryption-handling`` setting. The setting can either
-  be ``bypass``, ``track-only`` or ``full``. The default ``track-only`` setting
-  keeps QUIC parsing enabled for later connections on the same UDP flow and
-  stops raw payload inspection after both Hellos. ``full`` retains raw payload
-  inspection. ``bypass`` applies to the entire UDP flow after both Hellos,
-  including any later connections on that flow.
+- QUIC ``track-only`` now continues checking later QUIC connections on the same
+  UDP flow. See :ref:`quic-encryption-handling` for the behavior of each mode.
 - Default value for ``stream.reassembly.depth`` when the value is not specified in
   suricata.yaml is now 1 MiB instead of 0/unlimited.
 - LLMNR protocol parser, logger and sticky buffers are implemented.

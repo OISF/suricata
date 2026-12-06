@@ -1283,7 +1283,8 @@ app-layer:
 
     quic:
       enabled: yes
-      # see tls for the different values
+      # track-only keeps QUIC parsing active, full also keeps raw payload
+      # inspection, and bypass stops inspecting the UDP flow after both Hellos.
       #encryption-handling: track-only
 
     dhcp:
