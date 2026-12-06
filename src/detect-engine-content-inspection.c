@@ -511,6 +511,9 @@ static int DetectEngineContentInspectionInternal(DetectEngineThreadCtx *det_ctx,
         uint64_t value = btd->value;
         int32_t nbytes = btd->nbytes;
         if (btflags & DETECT_BYTETEST_OFFSET_VAR) {
+            if (det_ctx->byte_values[offset].value > INT32_MAX) {
+                goto no_match;
+            }
             offset = (int32_t)det_ctx->byte_values[offset].value;
         }
         if (btflags & DETECT_BYTETEST_VALUE_VAR) {
