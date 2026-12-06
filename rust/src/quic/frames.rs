@@ -163,7 +163,7 @@ pub(crate) enum Frame {
     Unknown(Vec<u8>),
 }
 
-fn parse_padding_frame(input: &[u8]) -> IResult<&[u8], Frame, QuicError> {
+fn parse_padding_frame(input: &[u8]) -> (&[u8], Frame) {
     // nom take_while: cannot infer type for type parameter `Error` declared on the function `take_while`
     let mut offset = 0;
     while offset < input.len() {
@@ -172,7 +172,7 @@ fn parse_padding_frame(input: &[u8]) -> IResult<&[u8], Frame, QuicError> {
         }
         offset += 1;
     }
-    return Ok((&input[offset..], Frame::Padding));
+    (&input[offset..], Frame::Padding)
 }
 
 fn parse_ack_frame(input: &[u8]) -> IResult<&[u8], Frame, QuicError> {
@@ -540,7 +540,7 @@ impl Frame {
             parse_stream_frame(rest, frame_ty)?
         } else {
             match frame_ty {
-                0x00 => parse_padding_frame(rest)?,
+                0x00 => parse_padding_frame(rest),
                 0x01 => (rest, Frame::Ping),
                 0x02 => parse_ack_frame(rest)?,
                 0x03 => parse_ack3_frame(rest)?,
