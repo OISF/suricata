@@ -2345,8 +2345,11 @@ objects:
         name: filename
         size: 65536
         len_field: filename_size
+      # A response that only reports the status of the transfer ends the
+      # object after the file name: no data size and no data.
       - type: uint16
         name: data_size
+        optional: true
       - type: dynchararray
         name: data
         size: 65536
