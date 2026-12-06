@@ -550,7 +550,9 @@ static int DetectEngineContentInspectionInternal(DetectEngineThreadCtx *det_ctx,
         }
 
         if (bjflags & DETECT_BYTEJUMP_NBYTES_VAR) {
-            // This cast is wrong if a 64-bit value was extracted
+            if (det_ctx->byte_values[bjd->nbytes].value > INT32_MAX) {
+                goto no_match;
+            }
             nbytes = (int32_t)det_ctx->byte_values[bjd->nbytes].value;
             SCLogDebug("[BJ] using nbytes value %d [index %d]", nbytes, bjd->nbytes);
         } else {
