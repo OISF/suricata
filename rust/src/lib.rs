@@ -51,6 +51,8 @@
 // Allow unknown lints, our MSRV doesn't know them all, for
 // example static_mut_refs.
 #![allow(unknown_lints)]
+// Deny unnecessary wraps, like function always returning Some.
+#![deny(clippy::unnecessary_wraps)]
 
 #[macro_use]
 extern crate suricata_ffi;
