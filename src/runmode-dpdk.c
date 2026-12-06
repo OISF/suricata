@@ -47,6 +47,7 @@
 #include "util-dpdk-ice.h"
 #include "util-dpdk-ixgbe.h"
 #include "util-dpdk-rss.h"
+#include "util-dpdk-rte-flow.h"
 #include "util-conf.h"
 #include "suricata.h"
 #include "util-affinity.h"
@@ -104,6 +105,8 @@ static int DeviceConfigureQueues(DPDKIfaceConfig *iconf, const struct rte_eth_de
         const struct rte_eth_conf *port_conf);
 static int DeviceValidateOutIfaceConfig(DPDKIfaceConfig *iconf);
 static int DeviceConfigureIPS(DPDKIfaceConfig *iconf);
+static int DeviceConfigureDynamicBypass(
+        DPDKIfaceConfig *iconf, const struct rte_eth_dev_info *dev_info);
 static int DeviceConfigure(DPDKIfaceConfig *iconf);
 static void *ParseDpdkConfigAndConfigureDevice(const char *iface);
 static void DPDKDerefConfig(void *conf);
@@ -125,6 +128,7 @@ static void DPDKDerefConfig(void *conf);
 #define DPDK_CONFIG_DEFAULT_LINKUP_TIMEOUT              0
 #define DPDK_CONFIG_DEFAULT_COPY_MODE                   "none"
 #define DPDK_CONFIG_DEFAULT_COPY_INTERFACE              "none"
+#define DPDK_CONFIG_DEFAULT_CAPTURE_BYPASS              0
 
 DPDKIfaceConfigAttributes dpdk_yaml = {
     .threads = "threads",
@@ -144,21 +148,9 @@ DPDKIfaceConfigAttributes dpdk_yaml = {
     .tx_descriptors = "tx-descriptors",
     .copy_mode = "copy-mode",
     .copy_iface = "copy-iface",
+    .capture_bypass = "capture-bypass",
+    .resource_id = "resource-id",
 };
-
-/**
- * \brief Input is a number of which we want to find the greatest divisor up to max_num (inclusive).
- * The divisor is returned.
- */
-static uint32_t GreatestDivisorUpTo(uint32_t num, uint32_t max_num)
-{
-    for (uint32_t i = max_num; i >= 2; i--) {
-        if (num % i == 0) {
-            return i;
-        }
-    }
-    return 1;
-}
 
 /**
  * \brief Input is a number of which we want to find the greatest power of 2 up to num. The power of
@@ -340,7 +332,7 @@ static void DPDKDerefConfig(void *conf)
     DPDKIfaceConfig *iconf = (DPDKIfaceConfig *)conf;
 
     if (SC_ATOMIC_SUB(iconf->ref, 1) == 1) {
-        DPDKDeviceResourcesDeinit(&iconf->pkt_mempools);
+        DPDKDeviceResourcesDeinit(&iconf->dpdk_dev_resources);
         SCFree(iconf);
     }
     SCReturn;
@@ -355,6 +347,7 @@ static void ConfigInit(DPDKIfaceConfig **iconf)
         FatalError("Could not allocate memory for DPDKIfaceConfig");
 
     ptr->out_port_id = UINT16_MAX; // make sure no port is set
+    ptr->resource_id = DPDK_RESOURCE_ID_UNSET; // no user-defined NIC identity
     SC_ATOMIC_INIT(ptr->ref);
     (void)SC_ATOMIC_ADD(ptr->ref, 1);
     ptr->DerefFunc = DPDKDerefConfig;
@@ -636,15 +629,6 @@ static int ConfigSetMempoolSize(
     SCReturnInt(0);
 }
 
-static uint32_t MempoolCacheSizeCalculate(uint32_t mp_sz)
-{
-    // It is advised to have mempool cache size lower or equal to:
-    //   RTE_MEMPOOL_CACHE_MAX_SIZE (by default 512) and "mempool-size / 1.5"
-    // and at the same time "mempool-size modulo cache_size == 0".
-    uint32_t max_cache_size = MIN(RTE_MEMPOOL_CACHE_MAX_SIZE, (uint32_t)(mp_sz / 1.5));
-    return GreatestDivisorUpTo(mp_sz, max_cache_size);
-}
-
 static int ConfigSetMempoolCacheSize(DPDKIfaceConfig *iconf, const char *entry_str)
 {
     SCEnter();
@@ -835,6 +819,20 @@ static void ConfigSetTxSegmentedMbufs(DPDKIfaceConfig *iconf, int entry_bool)
     SCEnter();
     iconf->tx_segmented_mbufs = entry_bool;
     SCReturn;
+}
+
+static int ConfigSetCaptureBypass(DPDKIfaceConfig *iconf, int entry_bool)
+{
+    SCEnter();
+#if RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0)
+    if (entry_bool) {
+        SCLogError("%s: capture-bypass requires DPDK 21.11 or newer, running %s", iconf->iface,
+                rte_version());
+        SCReturnInt(-ENOTSUP);
+    }
+#endif /* RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0) */
+    iconf->capture_bypass_enabled = entry_bool;
+    SCReturnInt(0);
 }
 
 static int ConfigSetCopyIface(DPDKIfaceConfig *iconf, const char *entry_str)
@@ -1084,6 +1082,24 @@ static int ConfigLoad(DPDKIfaceConfig *iconf, const char *iface)
     retval = ConfigSetCopyIfaceSettings(iconf, copy_iface_str, copy_mode_str);
     if (retval < 0)
         SCReturnInt(retval);
+
+    retval = SCConfGetChildValueBoolWithDefault(
+            if_root, if_default, dpdk_yaml.capture_bypass, &entry_bool);
+    if (retval != 1) {
+        retval = ConfigSetCaptureBypass(iconf, DPDK_CONFIG_DEFAULT_CAPTURE_BYPASS);
+    } else {
+        retval = ConfigSetCaptureBypass(iconf, entry_bool);
+    }
+    if (retval < 0)
+        SCReturnInt(retval);
+
+    retval = SCConfGetChildValueIntWithDefault(
+            if_root, if_default, dpdk_yaml.resource_id, &entry_int);
+    if (retval == 1) {
+        retval = ConfigSetResourceId(iconf, entry_int);
+        if (retval < 0)
+            SCReturnInt(retval);
+    }
 
     SCReturnInt(0);
 }
@@ -1516,11 +1532,11 @@ static int DeviceConfigureQueues(DPDKIfaceConfig *iconf, const struct rte_eth_de
     struct rte_eth_rxconf rxq_conf;
     struct rte_eth_txconf txq_conf;
 
-    retval = DPDKDeviceResourcesInit(&(iconf->pkt_mempools), iconf->nb_rx_queues);
+    retval = DPDKDeviceResourcesInit(&(iconf->dpdk_dev_resources), iconf->nb_rx_queues);
     if (retval < 0) {
         goto cleanup;
     }
-
+    iconf->dpdk_dev_resources->port_id = iconf->port_id;
     // two VLAN headers (QinQ), as accounted for by the NIC drivers
     uint16_t mtu_size = iconf->mtu + RTE_ETHER_CRC_LEN + RTE_ETHER_HDR_LEN + 2 * RTE_VLAN_HLEN;
     uint16_t mbuf_size = ROUNDUP(mtu_size, 1024) + RTE_PKTMBUF_HEADROOM;
@@ -1532,9 +1548,9 @@ static int DeviceConfigureQueues(DPDKIfaceConfig *iconf, const struct rte_eth_de
     for (int i = 0; i < iconf->nb_rx_queues; i++) {
         char mempool_name[64];
         snprintf(mempool_name, sizeof(mempool_name), "mp_%d_%.20s", i, iconf->iface);
-        iconf->pkt_mempools->pkt_mp[i] = rte_pktmbuf_pool_create(mempool_name,
+        iconf->dpdk_dev_resources->pkt_mp[i] = rte_pktmbuf_pool_create(mempool_name,
                 iconf->queue_mempool_size, q_mp_cache_sz, 0, mbuf_size, (int)iconf->socket_id);
-        if (iconf->pkt_mempools->pkt_mp[i] == NULL) {
+        if (iconf->dpdk_dev_resources->pkt_mp[i] == NULL) {
             retval = -rte_errno;
             SCLogError("%s: rte_pktmbuf_pool_create failed with code %d (mempool: %s) - %s",
                     iconf->iface, rte_errno, mempool_name, rte_strerror(rte_errno));
@@ -1558,7 +1574,8 @@ static int DeviceConfigureQueues(DPDKIfaceConfig *iconf, const struct rte_eth_de
                 rxq_conf.rx_free_thresh, rxq_conf.rx_drop_en);
 
         retval = rte_eth_rx_queue_setup(iconf->port_id, queue_id, iconf->nb_rx_desc,
-                (unsigned int)iconf->socket_id, &rxq_conf, iconf->pkt_mempools->pkt_mp[queue_id]);
+                (unsigned int)iconf->socket_id, &rxq_conf,
+                iconf->dpdk_dev_resources->pkt_mp[queue_id]);
         if (retval < 0) {
             SCLogError("%s: failed to setup RX queue %u: %s", iconf->iface, queue_id,
                     rte_strerror(-retval));
@@ -1589,7 +1606,7 @@ static int DeviceConfigureQueues(DPDKIfaceConfig *iconf, const struct rte_eth_de
     SCReturnInt(0);
 
 cleanup:
-    DPDKDeviceResourcesDeinit(&iconf->pkt_mempools);
+    DPDKDeviceResourcesDeinit(&iconf->dpdk_dev_resources);
     SCReturnInt(retval);
 }
 
@@ -1685,6 +1702,62 @@ static int DeviceConfigureIPS(DPDKIfaceConfig *iconf)
     SCReturnInt(0);
 }
 
+static int DeviceConfigureDynamicBypass(
+        DPDKIfaceConfig *iconf, const struct rte_eth_dev_info *dev_info)
+{
+    SCEnter();
+    int retval = 0;
+    static bool found_dev_tracking = false;
+    static int live_devs_entered = 0;
+
+    if (!(iconf->flags & DPDK_BYPASS_DEV_COUNTED)) {
+        live_devs_entered++;
+        iconf->flags |= DPDK_BYPASS_DEV_COUNTED;
+    }
+
+    if (iconf->capture_bypass_enabled) {
+        const char *driver_name = dev_info->driver_name;
+        if (strcmp(dev_info->driver_name, "net_bonding") == 0) {
+            driver_name = BondingDeviceDriverGet(iconf->port_id);
+        }
+
+        if (!(strcmp(driver_name, "mlx5_pci") == 0)) {
+            SCLogError("%s: rte_flow capture bypass is not supported for driver %s", iconf->iface,
+                    driver_name);
+            SCReturnInt(-ENOTSUP);
+        }
+
+        int dev_tracking;
+        if (!found_dev_tracking && SCConfGetBool("livedev.use-for-tracking", &dev_tracking) == 1 &&
+                !dev_tracking) {
+            SCLogWarning("%s: rte_flow capture bypass is not supported with "
+                         "livedev.use-for-tracking disabled",
+                    iconf->iface);
+            SCReturnInt(-EINVAL);
+        } else {
+            found_dev_tracking = true;
+        }
+
+        if (iconf->copy_mode != DPDK_COPY_MODE_NONE) {
+            SCLogError("%s: rte_flow capture bypass is supported only in IDS mode", iconf->iface);
+            SCReturnInt(-EINVAL);
+        }
+
+        if (!(iconf->flags & DPDK_BYPASS_DEV_CONFIGURED)) {
+            retval = RteBypassRegister(iconf, driver_name);
+            if (retval != 0) {
+                SCLogError("%s: rte_flow capture bypass initialization failed", iconf->iface);
+                SCReturnInt(retval);
+            }
+            iconf->flags |= DPDK_BYPASS_DEV_CONFIGURED;
+        }
+    }
+
+    if (live_devs_entered == LiveGetDeviceCount()) {
+        retval = RteBypassFinalize();
+    }
+    SCReturnInt(retval);
+}
 /**
  * Function verifies changes in e.g. device info after configuration has
  * happened. Sometimes (e.g. DPDK Bond PMD with Intel NICs i40e/ixgbe) change
@@ -1906,6 +1979,10 @@ static int DeviceConfigure(DPDKIfaceConfig *iconf)
         SCReturnInt(retval);
     }
 
+    retval = DeviceConfigureDynamicBypass(iconf, &dev_info);
+    if (retval < 0) {
+        SCReturnInt(retval);
+    }
     SCReturnInt(0);
 }
 
@@ -1955,8 +2032,8 @@ static void *ParseDpdkConfigAndConfigureDevice(const char *iface)
     if (ldev_instance == NULL) {
         FatalError("Device %s is not registered as a live device", iface);
     }
-    ldev_instance->dpdk_vars = iconf->pkt_mempools;
-    iconf->pkt_mempools = NULL;
+    ldev_instance->dpdk_vars = iconf->dpdk_dev_resources;
+    iconf->dpdk_dev_resources = NULL;
     return iconf;
 }
 

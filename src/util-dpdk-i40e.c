@@ -286,10 +286,10 @@ static int i40eDeviceSetRSSWithFlows(int port_id, const char *port_name, int nb_
     retval |= i40eDeviceSetRSSFlowIPv4(port_id, port_name, rss_action_conf);
     retval |= i40eDeviceSetRSSFlowIPv6(port_id, port_name, rss_action_conf);
     if (retval != 0) {
-        retval = rte_flow_flush(port_id, &flush_error);
-        if (retval != 0) {
+        int flush_retval = rte_flow_flush(port_id, &flush_error);
+        if (flush_retval != 0) {
             SCLogError("%s: unable to flush rte_flow rules: %s Flush error msg: %s", port_name,
-                    rte_strerror(-retval), flush_error.message);
+                    rte_strerror(-flush_retval), flush_error.message);
         }
         return retval;
     }
