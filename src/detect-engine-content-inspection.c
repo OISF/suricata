@@ -153,10 +153,17 @@ static int DetectEngineContentInspectionInternal(DetectEngineThreadCtx *det_ctx,
                 SCLogDebug("det_ctx->buffer_offset %" PRIu32, det_ctx->buffer_offset);
                 offset = prev_buffer_offset;
 
-                int distance = cd->distance;
+                int32_t distance = cd->distance;
                 if (cd->flags & DETECT_CONTENT_DISTANCE) {
                     if (cd->flags & DETECT_CONTENT_DISTANCE_VAR) {
-                        // This cast is wrong if a 64-bit value was extracted
+                        if (det_ctx->byte_values[cd->distance].value > INT32_MAX) {
+                            // A too big distance can never match
+                            if (cd->flags & DETECT_CONTENT_NEGATED) {
+                                goto match;
+                            } else {
+                                goto no_match;
+                            }
+                        }
                         distance = (uint32_t)det_ctx->byte_values[cd->distance].value;
                     }
                     if (distance < 0 && (uint32_t)(abs(distance)) > offset)
