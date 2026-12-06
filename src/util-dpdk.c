@@ -120,7 +120,11 @@ int32_t DPDKDeviceNameSetSocketID(char *iface_name, int32_t *socket_id)
 const char *DPDKGetPortNameByPortID(uint16_t pid)
 {
     static char dev_name[RTE_ETH_NAME_MAX_LEN];
+#if RTE_VERSION >= RTE_VERSION_NUM(26, 11, 0, 0)
+    int32_t ret = rte_eth_dev_get_name_by_port(pid, dev_name, sizeof(dev_name));
+#else
     int32_t ret = rte_eth_dev_get_name_by_port(pid, dev_name);
+#endif
     if (ret < 0) {
         FatalError("Port %d: Failed to obtain port name (err: %s)", pid, rte_strerror(-ret));
     }
