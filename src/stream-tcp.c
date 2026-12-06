@@ -6094,6 +6094,13 @@ static bool TcpSessionReuseDoneEnoughSynAck(const Packet *p, const Flow *f, cons
             SCLogDebug("stream starter packet %" PRIu64 ", ssn %p state == TCP_NONE (%u). Reuse.",
                     PcapPacketCntGet(p), ssn, ssn->state);
             return true;
+        } else if (ssn->state == TCP_FIN_WAIT1 && (ssn->flags & STREAMTCP_FLAG_ASYNC)) {
+            /* only one side seen, and it has closed: the other side's FIN and
+             * ACKs will never be seen, so the session can not progress */
+            SCLogDebug("stream starter packet %" PRIu64
+                       ", ssn %p async and state == TCP_FIN_WAIT1 (%u). Reuse.",
+                    PcapPacketCntGet(p), ssn, ssn->state);
+            return true;
         } else { // < TCP_LAST_ACK
             SCLogDebug("stream starter packet %" PRIu64
                        ", ssn %p state < TCP_LAST_ACK (%u). Don't reuse.",
