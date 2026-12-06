@@ -511,14 +511,15 @@ static int DetectEngineContentInspectionInternal(DetectEngineThreadCtx *det_ctx,
         uint64_t value = btd->value;
         int32_t nbytes = btd->nbytes;
         if (btflags & DETECT_BYTETEST_OFFSET_VAR) {
-            // This cast is wrong if a 64-bit value was extracted
             offset = (int32_t)det_ctx->byte_values[offset].value;
         }
         if (btflags & DETECT_BYTETEST_VALUE_VAR) {
             value = det_ctx->byte_values[value].value;
         }
         if (btflags & DETECT_BYTETEST_NBYTES_VAR) {
-            // This cast is wrong if a 64-bit value was extracted
+            if (det_ctx->byte_values[nbytes].value > INT32_MAX) {
+                goto no_match;
+            }
             nbytes = (int32_t)det_ctx->byte_values[nbytes].value;
         }
 
