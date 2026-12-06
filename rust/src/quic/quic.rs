@@ -16,7 +16,7 @@
  */
 
 use super::{
-    crypto::{quic_keys_initial, QuicKeys, AES128_KEY_LEN},
+    crypto::{initial_salt, quic_keys_initial, QuicKeys, AES128_KEY_LEN},
     cyu::Cyu,
     frames::{Frame, QuicTlsExtension, StreamTag},
     parser::{quic_pkt_num, QuicData, QuicHeader, QuicType},
@@ -50,6 +50,7 @@ static mut ENCRYPTION_BYPASS_ENABLED: EncryptionHandling =
 
 const DEFAULT_DCID_LEN: usize = 16;
 const PKT_NUM_BUF_MAX_LEN: usize = 4;
+const MIN_PROTECTED_INITIAL_LEN: usize = PKT_NUM_BUF_MAX_LEN + AES128_KEY_LEN;
 pub(super) const QUIC_MAX_CRYPTO_FRAG_LEN: u64 = 65535;
 
 #[derive(FromPrimitive, Debug, AppLayerEvent)]
@@ -125,6 +126,23 @@ struct RetiredInitial {
     client_scid: Vec<u8>,
     initial_dcid: Vec<u8>,
     server_scid: Option<Vec<u8>>,
+    client_hello_hash: Option<[u8; 32]>,
+}
+
+struct PendingClientHello {
+    version: u32,
+    scid: Vec<u8>,
+    dcid: Vec<u8>,
+    data: Vec<u8>,
+    received: u32,
+}
+
+impl PendingClientHello {
+    fn matches(&self, header: &QuicHeader) -> bool {
+        self.version == u32::from(header.version)
+            && self.scid == header.scid
+            && self.dcid == header.dcid
+    }
 }
 
 impl RetiredInitial {
@@ -157,7 +175,9 @@ pub struct QuicState {
     client_initial_dcid: Option<Vec<u8>>,
     server_scid: Option<Vec<u8>>,
     initial_version: u32,
+    client_hello_hash: Option<[u8; 32]>,
     retired_initial: Option<RetiredInitial>,
+    pending_client_hello: Option<PendingClientHello>,
     pending_retry_dcid: Option<Vec<u8>>,
     has_retried: bool,
     transactions: VecDeque<QuicTransaction>,
@@ -179,7 +199,9 @@ impl Default for QuicState {
             client_initial_dcid: None,
             server_scid: None,
             initial_version: 0,
+            client_hello_hash: None,
             retired_initial: None,
+            pending_client_hello: None,
             pending_retry_dcid: None,
             has_retried: false,
             transactions: VecDeque::new(),
@@ -215,6 +237,7 @@ impl QuicState {
                     client_scid,
                     initial_dcid,
                     server_scid: self.server_scid.take(),
+                    client_hello_hash: self.client_hello_hash,
                 });
             }
         }
@@ -228,7 +251,37 @@ impl QuicState {
         self.crypto_fraglen_ts = 0;
         self.hello_tc = false;
         self.hello_ts = false;
+        self.client_hello_hash = None;
+        self.pending_client_hello = None;
         self.has_retried = after_retry;
+    }
+
+    fn confirms_reused_client_initial(&mut self, header: &QuicHeader, data: &QuicData) -> bool {
+        if let Some(hash) = data.frames.iter().find_map(|frame| match frame {
+            Frame::Crypto(crypto) => crypto.client_hello_hash,
+            _ => None,
+        }) {
+            self.pending_client_hello = None;
+            return self.client_hello_hash != Some(hash)
+                && !self.retired_initial.as_ref().is_some_and(|retired| {
+                    retired.matches(header) && retired.client_hello_hash == Some(hash)
+                });
+        }
+
+        // Keep ambiguous fragments separate from the active connection until
+        // a complete ClientHello can be checked for retransmission.
+        if let Some(Frame::CryptoFrag(frag)) = data.frames.last() {
+            if frag.length < QUIC_MAX_CRYPTO_FRAG_LEN {
+                self.pending_client_hello = Some(PendingClientHello {
+                    version: header.version.into(),
+                    scid: header.scid.clone(),
+                    dcid: header.dcid.clone(),
+                    data: frag.data.clone(),
+                    received: frag.offset as u32,
+                });
+            }
+        }
+        false
     }
 
     // Free a transaction by ID.
@@ -269,7 +322,7 @@ impl QuicState {
         } else {
             &keys.local.header
         };
-        if framebuf.len() < PKT_NUM_BUF_MAX_LEN + AES128_KEY_LEN {
+        if framebuf.len() < MIN_PROTECTED_INITIAL_LEN {
             return Err(());
         }
         let h2len = hlen + usize::from(header.length);
@@ -383,6 +436,9 @@ impl QuicState {
                     extv.extend_from_slice(&c.extv);
                     if to_server {
                         self.hello_ts = true;
+                        if self.client_hello_hash.is_none() {
+                            self.client_hello_hash = c.client_hello_hash;
+                        }
                     } else {
                         self.hello_tc = true;
                     }
@@ -413,6 +469,7 @@ impl QuicState {
     fn parse(&mut self, input: &[u8], to_server: bool, pstate: *mut AppLayerParserState) -> bool {
         // so as to loop over multiple quic headers in one packet
         let mut buf = input;
+        let mut tried_candidate_keys = false;
         while !buf.is_empty() {
             match QuicHeader::from_bytes(buf, DEFAULT_DCID_LEN) {
                 Ok((rest, header)) => {
@@ -436,36 +493,26 @@ impl QuicState {
                         buf = next_buf;
                         continue;
                     }
-                    let new_client_initial = to_server
-                        && header.ty == QuicType::Initial
-                        && self.is_new_client_initial(&header);
-                    if new_client_initial
+                    let client_initial = to_server && header.ty == QuicType::Initial;
+                    let new_client_initial = client_initial && self.is_new_client_initial(&header);
+                    let matches_retired = new_client_initial
                         && self
                             .retired_initial
                             .as_ref()
-                            .is_some_and(|ids| ids.matches(&header))
-                    {
+                            .is_some_and(|ids| ids.matches(&header));
+                    let matches_completed = client_initial && !new_client_initial && self.hello_ts;
+                    let reused_ids = matches_retired || matches_completed;
+                    if reused_ids && !(self.hello_tc && self.hello_ts && self.keys.is_some()) {
                         buf = next_buf;
                         continue;
                     }
-                    let candidate_keys = if new_client_initial {
-                        quic_keys_initial(u32::from(header.version), &header.dcid)
-                    } else {
-                        None
-                    };
                     if ((to_server && self.hello_ts) || (!to_server && self.hello_tc))
-                        && candidate_keys.is_none()
+                        && !client_initial
                     {
-                        // payload is encrypted, stop parsing here
+                        // Payload is encrypted after the Hello.
                         return true;
                     }
-                    // unprotect/decrypt packet
-                    if self.keys.is_none()
-                        && header.ty == QuicType::Initial
-                        && candidate_keys.is_none()
-                    {
-                        self.keys = quic_keys_initial(u32::from(header.version), &header.dcid);
-                    } else if !to_server
+                    if !to_server
                         && self.keys.is_some()
                         && header.ty == QuicType::Retry
                         && !self.has_retried
@@ -492,112 +539,151 @@ impl QuicState {
                         continue;
                     }
                     let hlen = buf.len() - rest.len();
-                    let mut output;
-                    let mut use_candidate = false;
-                    if self.keys.is_some() || candidate_keys.is_some() {
-                        output = Vec::with_capacity(framebuf.len() + 4);
-                        // If the server Initial was missed, a changed DCID can still
-                        // be the server CID of the active connection.
-                        let may_be_active = !new_client_initial
-                            || (self.server_scid.is_none()
-                                && self.pending_retry_dcid.as_deref()
-                                    != Some(header.dcid.as_slice())
-                                && self.initial_version == u32::from(header.version)
-                                && self.client_scid.as_deref() == Some(header.scid.as_slice()));
-                        let mut decrypt_result = Err(());
-                        if let Some(keys) = self.keys.as_ref().filter(|_| may_be_active) {
-                            decrypt_result = Self::decrypt(
-                                keys,
-                                to_server,
-                                &header,
-                                framebuf,
-                                buf,
-                                hlen,
-                                &mut output,
-                            );
+                    let version = u32::from(header.version);
+                    let protected = initial_salt(version).is_some();
+                    let initial_dcid_matches =
+                        self.client_initial_dcid.as_deref() == Some(header.dcid.as_slice());
+                    let may_use_candidate = protected
+                        && (new_client_initial || (matches_completed && !initial_dcid_matches));
+                    let ambiguous_initial = reused_ids
+                        || (self.client_scid.is_some()
+                            && (new_client_initial || (!to_server && self.server_scid.is_none())));
+
+                    let mut output = Vec::new();
+                    let mut candidate_keys = None;
+                    if protected || self.keys.is_some() {
+                        if new_client_initial && tried_candidate_keys {
+                            buf = next_buf;
+                            continue;
                         }
-                        if let Some(keys) =
-                            candidate_keys.as_ref().filter(|_| decrypt_result.is_err())
-                        {
-                            output.clear();
-                            decrypt_result = Self::decrypt(
-                                keys,
-                                to_server,
-                                &header,
-                                framebuf,
-                                buf,
-                                hlen,
-                                &mut output,
-                            );
-                            use_candidate = decrypt_result.is_ok();
-                        }
-                        if let Ok(dlen) = decrypt_result {
-                            output.resize(dlen, 0);
-                        } else {
-                            if self.client_scid.is_some()
-                                && (new_client_initial
-                                    || (!to_server && self.server_scid.is_none()))
-                            {
-                                // Authentication failed without a definite match to the active connection.
+                        if framebuf.len() < MIN_PROTECTED_INITIAL_LEN {
+                            if ambiguous_initial {
                                 buf = next_buf;
                                 continue;
                             }
                             self.set_event_notx(QuicEvent::FailedDecrypt, header, to_server);
                             return false;
                         }
+                        if self.keys.is_none() && !to_server {
+                            self.keys = quic_keys_initial(version, &header.dcid);
+                        }
+
+                        // If the server Initial was missed, the active connection
+                        // can use a new destination CID with its original keys.
+                        let may_be_active = !new_client_initial
+                            || (!matches_retired
+                                && self.server_scid.is_none()
+                                && self.pending_retry_dcid.as_deref()
+                                    != Some(header.dcid.as_slice())
+                                && self.initial_version == version
+                                && self.client_scid.as_deref() == Some(header.scid.as_slice()));
+                        let mut decrypted = Err(());
+                        if let Some(keys) = self.keys.as_ref().filter(|_| may_be_active) {
+                            decrypted = Self::decrypt(
+                                keys,
+                                to_server,
+                                &header,
+                                framebuf,
+                                buf,
+                                hlen,
+                                &mut output,
+                            );
+                        }
+                        if decrypted.is_err() && may_use_candidate && !tried_candidate_keys {
+                            // Only derive one set of candidate keys per datagram.
+                            // Known Initials can still be processed with cached keys.
+                            tried_candidate_keys = true;
+                            if let Some(keys) = quic_keys_initial(version, &header.dcid) {
+                                output.clear();
+                                decrypted = Self::decrypt(
+                                    &keys,
+                                    to_server,
+                                    &header,
+                                    framebuf,
+                                    buf,
+                                    hlen,
+                                    &mut output,
+                                );
+                                if decrypted.is_ok() {
+                                    candidate_keys = Some(keys);
+                                }
+                            }
+                        }
+                        match decrypted {
+                            Ok(length) => output.truncate(length),
+                            Err(_) if ambiguous_initial => {
+                                // Authentication failed without a definite match to
+                                // a connection whose Hello is still being parsed.
+                                buf = next_buf;
+                                continue;
+                            }
+                            Err(_) => {
+                                self.set_event_notx(QuicEvent::FailedDecrypt, header, to_server);
+                                return false;
+                            }
+                        }
                         framebuf = &output;
                     }
                     buf = next_buf;
 
-                    if new_client_initial && !use_candidate && candidate_keys.is_some() {
-                        // Only the active keys authenticated this Initial.
+                    let use_candidate = candidate_keys.is_some();
+                    if matches_completed && !initial_dcid_matches && !use_candidate {
+                        // The packet used the active keys with the server CID.
+                        continue;
+                    }
+                    if new_client_initial && !use_candidate && self.keys.is_some() && self.hello_ts
+                    {
                         self.server_scid = Some(header.dcid.clone());
-                        if self.hello_ts {
-                            continue;
-                        }
+                        continue;
                     }
 
-                    let mut frag = Vec::new();
-                    // take the current fragment and reset it in the state
-                    let past_frag = if use_candidate {
-                        &frag
+                    let (past_frag, past_fraglen) = if reused_ids {
+                        self.pending_client_hello
+                            .as_ref()
+                            .filter(|pending| pending.matches(&header))
+                            .map_or((&[][..], 0), |pending| {
+                                (pending.data.as_slice(), pending.received)
+                            })
+                    } else if use_candidate {
+                        (&[][..], 0)
                     } else if to_server {
-                        std::mem::swap(&mut self.crypto_frag_ts, &mut frag);
-                        &frag
+                        (&self.crypto_frag_ts[..], self.crypto_fraglen_ts)
                     } else {
-                        std::mem::swap(&mut self.crypto_frag_tc, &mut frag);
-                        &frag
+                        (&self.crypto_frag_tc[..], self.crypto_fraglen_tc)
                     };
-                    let past_fraglen = if use_candidate {
-                        0
-                    } else if to_server {
-                        self.crypto_fraglen_ts
-                    } else {
-                        self.crypto_fraglen_tc
-                    };
-                    if !use_candidate {
-                        if to_server {
-                            self.crypto_fraglen_ts = 0
-                        } else {
-                            self.crypto_fraglen_tc = 0
-                        }
-                    }
+
                     match QuicData::from_bytes(framebuf, past_frag, past_fraglen) {
                         Ok(data) => {
-                            if use_candidate {
+                            if reused_ids && !self.confirms_reused_client_initial(&header, &data) {
+                                continue;
+                            }
+                            if use_candidate || reused_ids {
                                 self.reset_for_new_client_initial(&header);
-                                self.keys = candidate_keys;
-                            } else if new_client_initial && self.keys.is_none() {
-                                self.client_scid = Some(header.scid.clone());
-                                self.client_initial_dcid = Some(header.dcid.clone());
-                                self.initial_version = header.version.into();
+                                if use_candidate {
+                                    self.keys = candidate_keys;
+                                }
+                            } else if new_client_initial {
+                                if self.keys.is_some() {
+                                    self.server_scid = Some(header.dcid.clone());
+                                } else {
+                                    self.client_scid = Some(header.scid.clone());
+                                    self.client_initial_dcid = Some(header.dcid.clone());
+                                    self.initial_version = version;
+                                }
                             } else if !to_server && self.keys.is_some() {
                                 self.server_scid = Some(header.scid.clone());
+                            }
+                            if to_server {
+                                self.crypto_frag_ts.clear();
+                                self.crypto_fraglen_ts = 0;
+                            } else {
+                                self.crypto_frag_tc.clear();
+                                self.crypto_fraglen_tc = 0;
                             }
                             self.handle_frames(data, header, to_server, pstate);
                         }
                         Err(_e) => {
-                            if use_candidate && self.client_scid.is_some() {
+                            if reused_ids || (use_candidate && self.client_scid.is_some()) {
                                 continue;
                             }
                             self.set_event_notx(QuicEvent::ErrorOnData, header, to_server);
@@ -618,6 +704,46 @@ impl QuicState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quic::{
+        frames::Crypto,
+        parser::{PublicFlags, QuicVersion},
+    };
+
+    #[test]
+    fn reused_ids_distinguish_new_client_hellos_from_retransmissions() {
+        let header = QuicHeader::new(
+            PublicFlags::new(0xc0),
+            QuicType::Initial,
+            QuicVersion(1),
+            vec![1],
+            vec![2],
+        );
+        let mut state = QuicState {
+            client_hello_hash: Some([1; 32]),
+            retired_initial: Some(RetiredInitial {
+                version: header.version.into(),
+                client_scid: header.scid.clone(),
+                initial_dcid: header.dcid.clone(),
+                server_scid: None,
+                client_hello_hash: Some([2; 32]),
+            }),
+            ..QuicState::default()
+        };
+        let client_hello = |hash| QuicData {
+            frames: vec![Frame::Crypto(Crypto {
+                ciphers: Vec::new(),
+                client_hello_hash: Some(hash),
+                extv: Vec::new(),
+                ja3: None,
+                hs: None,
+            })],
+        };
+
+        assert!(!state.confirms_reused_client_initial(&header, &client_hello([1; 32])));
+        assert!(!state.confirms_reused_client_initial(&header, &client_hello([2; 32])));
+        assert!(state.confirms_reused_client_initial(&header, &client_hello([3; 32])));
+        assert_eq!(state.client_hello_hash, Some([1; 32]));
+    }
 
     #[test]
     fn encryption_modes_keep_distinct_parser_policies() {
