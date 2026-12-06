@@ -256,7 +256,7 @@ fn http2_frame_header_static(n: u64, dyn_headers: &HTTP2DynTable) -> HTTP2FrameH
                 error: HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIndex0,
                 sizeupdate: 0,
             };
-        } else if dyn_headers.table.len() + HTTP2_STATIC_HEADERS_NUMBER < n as usize {
+        } else if n > (dyn_headers.table.len() + HTTP2_STATIC_HEADERS_NUMBER) as u64 {
             return HTTP2FrameHeaderBlock {
                 name: Rc::new(Vec::new()),
                 value: Rc::new(Vec::new()),
