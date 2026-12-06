@@ -76,6 +76,11 @@ struct DetectEngineContentInspectionCtx {
     } recursion;
 };
 
+static inline uint32_t DetectByteValueToU32(uint64_t value)
+{
+    return value > UINT32_MAX ? UINT32_MAX : (uint32_t)value;
+}
+
 /**
  * \brief Run the actual payload match functions
  *
@@ -178,12 +183,25 @@ static int DetectEngineContentInspectionInternal(DetectEngineThreadCtx *det_ctx,
 
                 if (cd->flags & DETECT_CONTENT_WITHIN) {
                     if (cd->flags & DETECT_CONTENT_WITHIN_VAR) {
-                        // This cast is wrong if a 64-bit value was extracted for within
-                        if ((int32_t)depth >
-                                (int32_t)(prev_buffer_offset +
-                                          det_ctx->byte_values[cd->within].value + distance)) {
-                            depth = prev_buffer_offset +
-                                    (uint32_t)det_ctx->byte_values[cd->within].value + distance;
+                        const uint32_t within =
+                                DetectByteValueToU32(det_ctx->byte_values[cd->within].value);
+                        // Compute within_end as a u64 and then saturate it into depth as a u32
+                        uint64_t within_end = (uint64_t)prev_buffer_offset + within;
+                        if (distance >= 0) {
+                            within_end += (uint64_t)distance;
+                        } else {
+                            const uint64_t negative_distance = (uint64_t)(-distance);
+                            if (negative_distance > within_end) {
+                                within_end = 0;
+                            } else {
+                                within_end -= negative_distance;
+                            }
+                        }
+                        if (within_end > UINT32_MAX) {
+                            within_end = UINT32_MAX;
+                        }
+                        if (depth > within_end) {
+                            depth = (uint32_t)within_end;
                         }
                     } else {
                         if ((int32_t)depth > (int32_t)(prev_buffer_offset + cd->within + distance)) {
