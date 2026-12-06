@@ -8926,6 +8926,398 @@
                         }
                     }
                 },
+                "resources": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "cpu": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "available": {
+                                    "type": "integer",
+                                    "description": "CPUs Suricata may run on, from its CPU affinity at startup"
+                                },
+                                "busiest_worker": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "millicores": {
+                                            "type": "integer",
+                                            "description": "CPU use of the busiest packet thread since the previous stats write, in thousandths of a core"
+                                        },
+                                        "peak_millicores": {
+                                            "type": "integer",
+                                            "description": "Highest busiest_worker.millicores seen when the stats were written"
+                                        }
+                                    }
+                                },
+                                "cgroup": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "limit_millicores": {
+                                            "type": "integer",
+                                            "description": "The cgroup's cpu.max quota in thousandths of a core. Only logged when the cgroup has a quota"
+                                        },
+                                        "throttled_ms": {
+                                            "type": "integer",
+                                            "description": "Time the kernel throttled the cgroup for reaching its CPU quota, from cpu.stat"
+                                        },
+                                        "throttled_periods": {
+                                            "type": "integer",
+                                            "description": "Periods in which the kernel throttled the cgroup, from cpu.stat"
+                                        },
+                                        "usage_ms": {
+                                            "type": "integer",
+                                            "description": "CPU time used by the whole cgroup, from cpu.stat"
+                                        }
+                                    }
+                                },
+                                "time": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "system_ms": {
+                                            "type": "integer",
+                                            "description": "System CPU time used by Suricata since it started"
+                                        },
+                                        "user_ms": {
+                                            "type": "integer",
+                                            "description": "User CPU time used by Suricata since it started"
+                                        }
+                                    }
+                                },
+                                "used": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "millicores": {
+                                            "type": "integer",
+                                            "description": "Cores Suricata used since the previous stats write, in thousandths of a core"
+                                        },
+                                        "peak_millicores": {
+                                            "type": "integer",
+                                            "description": "Highest used.millicores seen when the stats were written"
+                                        }
+                                    }
+                                },
+                                "workers": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "cores": {
+                                            "type": "integer",
+                                            "description": "CPUs the packet threads may run on, each counted once"
+                                        },
+                                        "threads": {
+                                            "type": "integer",
+                                            "description": "Packet threads"
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "memory": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "capture_buffers": {
+                                    "type": "integer",
+                                    "description": "Capture buffers mapped by the capture threads, such as AF_PACKET rings, in bytes"
+                                },
+                                "cgroup": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "current": {
+                                            "type": "integer",
+                                            "description": "Memory the kernel charges to the process's cgroup v2 group, including page cache and kernel memory. Only logged when the group has memory files"
+                                        },
+                                        "events": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "high": {
+                                                    "type": "integer",
+                                                    "description": "Times the cgroup went over memory.high, from memory.events"
+                                                },
+                                                "max": {
+                                                    "type": "integer",
+                                                    "description": "Times the cgroup reached memory.max, from memory.events"
+                                                },
+                                                "oom_kill": {
+                                                    "type": "integer",
+                                                    "description": "Processes in the cgroup the kernel killed for running out of memory, from memory.events"
+                                                }
+                                            }
+                                        },
+                                        "limit": {
+                                            "type": "integer",
+                                            "description": "The cgroup's memory.max in bytes. Only logged when the cgroup has a limit"
+                                        },
+                                        "peak": {
+                                            "type": "integer",
+                                            "description": "Highest memory charged to the process's cgroup v2 group. Only logged when the kernel provides memory.peak"
+                                        }
+                                    }
+                                },
+                                "estimate": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "headroom": {
+                                            "type": "integer",
+                                            "description": "Headroom in bytes added to the most recent estimate. Only logged when resources.memory.headroom is set"
+                                        },
+                                        "worst_case": {
+                                            "type": "integer",
+                                            "description": "Worst-case memory estimate in bytes from the check after thread setup: every memcap full, two detection engines during a rule reload, plus headroom"
+                                        }
+                                    }
+                                },
+                                "heap": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "in_use": {
+                                            "type": "integer",
+                                            "description": "Bytes allocated through malloc and not yet freed, as reported by the allocator in use (glibc, jemalloc or tcmalloc). in_use is startup plus memcaps.in_use plus uncapped"
+                                        },
+                                        "startup": {
+                                            "type": "integer",
+                                            "description": "Heap allocated outside the memcaps by the time the threads finished their setup. Doesn't grow with traffic"
+                                        },
+                                        "uncapped": {
+                                            "type": "integer",
+                                            "description": "Heap growth outside the memcaps since the threads finished their setup: app-layer state without a memcap, per-thread buffer growth, a second detection engine during a reload"
+                                        },
+                                        "uncapped_peak": {
+                                            "type": "integer",
+                                            "description": "Highest heap.uncapped seen when the stats were written"
+                                        }
+                                    }
+                                },
+                                "limit": {
+                                    "type": "integer",
+                                    "description": "Memory limit in bytes from resources.memory.limit, checked at startup. Only logged when set"
+                                },
+                                "memcaps": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "defrag": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "in_use": {
+                                                    "type": "integer",
+                                                    "description": "Memory in use under the defrag memcap, in bytes"
+                                                },
+                                                "peak": {
+                                                    "type": "integer",
+                                                    "description": "Highest in_use seen when the stats were written"
+                                                },
+                                                "total": {
+                                                    "type": "integer",
+                                                    "description": "The defrag memcap in bytes; 0 means no limit for stream, reassembly, http and ftp"
+                                                }
+                                            }
+                                        },
+                                        "flow": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "in_use": {
+                                                    "type": "integer",
+                                                    "description": "Memory in use under the flow memcap, in bytes"
+                                                },
+                                                "peak": {
+                                                    "type": "integer",
+                                                    "description": "Highest in_use seen when the stats were written"
+                                                },
+                                                "total": {
+                                                    "type": "integer",
+                                                    "description": "The flow memcap in bytes; 0 means no limit for stream, reassembly, http and ftp"
+                                                }
+                                            }
+                                        },
+                                        "ftp": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "in_use": {
+                                                    "type": "integer",
+                                                    "description": "Memory in use under the ftp memcap, in bytes"
+                                                },
+                                                "peak": {
+                                                    "type": "integer",
+                                                    "description": "Highest in_use seen when the stats were written"
+                                                },
+                                                "total": {
+                                                    "type": "integer",
+                                                    "description": "The ftp memcap in bytes; 0 means no limit for stream, reassembly, http and ftp"
+                                                }
+                                            }
+                                        },
+                                        "host": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "in_use": {
+                                                    "type": "integer",
+                                                    "description": "Memory in use under the host memcap, in bytes"
+                                                },
+                                                "peak": {
+                                                    "type": "integer",
+                                                    "description": "Highest in_use seen when the stats were written"
+                                                },
+                                                "total": {
+                                                    "type": "integer",
+                                                    "description": "The host memcap in bytes; 0 means no limit for stream, reassembly, http and ftp"
+                                                }
+                                            }
+                                        },
+                                        "http": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "in_use": {
+                                                    "type": "integer",
+                                                    "description": "Memory in use under the http memcap, in bytes"
+                                                },
+                                                "peak": {
+                                                    "type": "integer",
+                                                    "description": "Highest in_use seen when the stats were written"
+                                                },
+                                                "total": {
+                                                    "type": "integer",
+                                                    "description": "The http memcap in bytes; 0 means no limit for stream, reassembly, http and ftp"
+                                                }
+                                            }
+                                        },
+                                        "http_byterange": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "in_use": {
+                                                    "type": "integer",
+                                                    "description": "Memory in use under the http_byterange memcap, in bytes"
+                                                },
+                                                "peak": {
+                                                    "type": "integer",
+                                                    "description": "Highest in_use seen when the stats were written"
+                                                },
+                                                "total": {
+                                                    "type": "integer",
+                                                    "description": "The http_byterange memcap in bytes; 0 means no limit for stream, reassembly, http and ftp"
+                                                }
+                                            }
+                                        },
+                                        "in_use": {
+                                            "type": "integer",
+                                            "description": "Memory allocated under the memcaps, in bytes. Can't grow past total"
+                                        },
+                                        "ippair": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "in_use": {
+                                                    "type": "integer",
+                                                    "description": "Memory in use under the ippair memcap, in bytes"
+                                                },
+                                                "peak": {
+                                                    "type": "integer",
+                                                    "description": "Highest in_use seen when the stats were written"
+                                                },
+                                                "total": {
+                                                    "type": "integer",
+                                                    "description": "The ippair memcap in bytes; 0 means no limit for stream, reassembly, http and ftp"
+                                                }
+                                            }
+                                        },
+                                        "peak": {
+                                            "type": "integer",
+                                            "description": "Highest memcaps.in_use seen when the stats were written"
+                                        },
+                                        "reassembly": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "in_use": {
+                                                    "type": "integer",
+                                                    "description": "Memory in use under the reassembly memcap, in bytes"
+                                                },
+                                                "peak": {
+                                                    "type": "integer",
+                                                    "description": "Highest in_use seen when the stats were written"
+                                                },
+                                                "total": {
+                                                    "type": "integer",
+                                                    "description": "The reassembly memcap in bytes; 0 means no limit for stream, reassembly, http and ftp"
+                                                }
+                                            }
+                                        },
+                                        "stream": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "in_use": {
+                                                    "type": "integer",
+                                                    "description": "Memory in use under the stream memcap, in bytes"
+                                                },
+                                                "peak": {
+                                                    "type": "integer",
+                                                    "description": "Highest in_use seen when the stats were written"
+                                                },
+                                                "total": {
+                                                    "type": "integer",
+                                                    "description": "The stream memcap in bytes; 0 means no limit for stream, reassembly, http and ftp"
+                                                }
+                                            }
+                                        },
+                                        "thresholds": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "in_use": {
+                                                    "type": "integer",
+                                                    "description": "Memory in use under the thresholds memcap, in bytes"
+                                                },
+                                                "peak": {
+                                                    "type": "integer",
+                                                    "description": "Highest in_use seen when the stats were written"
+                                                },
+                                                "total": {
+                                                    "type": "integer",
+                                                    "description": "The thresholds memcap in bytes; 0 means no limit for stream, reassembly, http and ftp"
+                                                }
+                                            }
+                                        },
+                                        "total": {
+                                            "type": "integer",
+                                            "description": "Sum of the configured memcaps in bytes"
+                                        }
+                                    }
+                                },
+                                "rss": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "current": {
+                                            "type": "integer",
+                                            "description": "Resident set size of the process in bytes"
+                                        },
+                                        "peak": {
+                                            "type": "integer",
+                                            "description": "Largest resident set size the process has reached, in bytes"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
                 "sctp": {
                     "type": "object",
                     "description": "Statistics on SCTP chunk types",

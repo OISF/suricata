@@ -1,4 +1,4 @@
-/* Copyright (C) 2013-2024 Open Information Security Foundation
+/* Copyright (C) 2013-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -116,6 +116,7 @@
 #include "decode-vntag.h"
 #include "decode-vxlan.h"
 #include "decode-pppoe.h"
+#include "source-af-packet.h"
 #include "source-pcap-file-helper.h"
 
 #include "output-json-stats.h"
@@ -218,6 +219,9 @@ static void RegisterUnittests(void)
     MacSetRegisterTests();
     FlowRateRegisterTests();
     SourcePcapFileHelperRegisterTests();
+#ifdef HAVE_AF_PACKET
+    SourceAFPRegisterTests();
+#endif
 #ifdef OS_WIN32
     Win32SyscallRegisterTests();
 #endif

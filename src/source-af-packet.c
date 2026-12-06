@@ -1,4 +1,4 @@
-/* Copyright (C) 2011-2021 Open Information Security Foundation
+/* Copyright (C) 2011-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -51,6 +51,8 @@
 #include "util-privs.h"
 #include "util-checksum.h"
 #include "util-ioctl.h"
+#include "util-memory-limit.h"
+#include "util-unittest.h"
 #include "util-host-info.h"
 #include "tmqh-packetpool.h"
 #include "source-af-packet.h"
@@ -300,6 +302,8 @@ typedef struct AFPThreadVars_
     /* handle state */
     uint8_t afp_state;
     uint8_t copy_mode;
+    /** ring_buflen is counted in the memory limit's capture buffers */
+    bool ring_counted;
     unsigned int flags;
 
     /* IPS peer */
@@ -1128,6 +1132,15 @@ static int AFPDerefSocket(AFPPeer* peer)
     return 1;
 }
 
+/** \brief remove this thread's ring from the memory limit's capture buffers */
+static void AFPRingUncount(AFPThreadVars *ptv)
+{
+    if (ptv->ring_counted) {
+        MemoryLimitCaptureSub(ptv->ring_buflen);
+        ptv->ring_counted = false;
+    }
+}
+
 static void AFPCloseSocket(AFPThreadVars *ptv)
 {
     if (ptv->mpeer != NULL)
@@ -1148,6 +1161,7 @@ static void AFPCloseSocket(AFPThreadVars *ptv)
     if (ptv->socket != -1) {
         SCLogDebug("Cleaning socket connected to '%s'", ptv->iface);
         munmap(ptv->ring_buf, ptv->ring_buflen);
+        AFPRingUncount(ptv);
         close(ptv->socket);
         ptv->socket = -1;
     }
@@ -1709,6 +1723,34 @@ static int AFPComputeRingParamsV3(AFPThreadVars *ptv)
     return 1;
 }
 
+/**
+ * \brief count this thread's ring in the memory limit's capture buffers
+ *
+ * The socket and its ring are set up when the capture loop starts, after the
+ * startup memory check, so the ring size is computed here from the same
+ * parameters. AFPSetupRing replaces this count with the size of the ring it
+ * maps.
+ */
+static void AFPRingCountExpected(AFPThreadVars *ptv)
+{
+    int r;
+    if (ptv->flags & AFP_TPACKET_V3)
+        r = AFPComputeRingParamsV3(ptv);
+    else if (ptv->v2_block_size)
+        r = AFPComputeRingParamsWithBlockSize(ptv, ptv->v2_block_size);
+    else
+        r = AFPComputeRingParams(ptv, AFP_BLOCK_SIZE_DEFAULT_ORDER);
+    if (r != 1)
+        return;
+
+    if (ptv->flags & AFP_TPACKET_V3)
+        ptv->ring_buflen = ptv->req.v3.tp_block_nr * ptv->req.v3.tp_block_size;
+    else
+        ptv->ring_buflen = ptv->req.v2.tp_block_nr * ptv->req.v2.tp_block_size;
+    MemoryLimitCaptureAdd(ptv->ring_buflen);
+    ptv->ring_counted = true;
+}
+
 static int AFPSetupRing(AFPThreadVars *ptv, char *devname)
 {
     int val;
@@ -1828,6 +1870,7 @@ static int AFPSetupRing(AFPThreadVars *ptv, char *devname)
     }
 
     /* Allocate the Ring */
+    AFPRingUncount(ptv);
     if (ptv->flags & AFP_TPACKET_V3) {
         ptv->ring_buflen = ptv->req.v3.tp_block_nr * ptv->req.v3.tp_block_size;
     } else {
@@ -1842,6 +1885,8 @@ static int AFPSetupRing(AFPThreadVars *ptv, char *devname)
         SCLogError("%s: failed to mmap: %s", devname, strerror(errno));
         goto mmap_err;
     }
+    MemoryLimitCaptureAdd(ptv->ring_buflen);
+    ptv->ring_counted = true;
     if (ptv->flags & AFP_TPACKET_V3) {
         ptv->ring.v3 = SCMalloc(ptv->req.v3.tp_block_nr * sizeof(*ptv->ring.v3));
         if (!ptv->ring.v3) {
@@ -1876,6 +1921,7 @@ static int AFPSetupRing(AFPThreadVars *ptv, char *devname)
 
 postmmap_err:
     munmap(ptv->ring_buf, ptv->ring_buflen);
+    AFPRingUncount(ptv);
     if (ptv->ring.v2)
         SCFree(ptv->ring.v2);
     if (ptv->ring.v3)
@@ -2657,6 +2703,8 @@ TmEcode ReceiveAFPThreadInit(ThreadVars *tv, const void *initdata, void **data)
         ptv->flags |= AFP_VLAN_IN_HEADER;
     }
 
+    AFPRingCountExpected(ptv);
+
     SCReturnInt(TM_ECODE_OK);
 }
 
@@ -2790,6 +2838,64 @@ TmEcode DecodeAFPThreadDeinit(ThreadVars *tv, void *data)
     if (data != NULL)
         DecodeThreadVarsFree(tv, data);
     SCReturnInt(TM_ECODE_OK);
+}
+
+#ifdef UNITTESTS
+static int AFPRingCountCheck(unsigned int flags, int v2_block_size)
+{
+    AFPThreadVars ptv;
+    memset(&ptv, 0, sizeof(ptv));
+    strlcpy(ptv.iface, "test", sizeof(ptv.iface));
+    ptv.flags = flags;
+    ptv.block_size = 32768;
+    ptv.v2_block_size = v2_block_size;
+    ptv.ring_size = 2048;
+
+    const uint64_t before = MemoryLimitCaptureGet();
+    AFPRingCountExpected(&ptv);
+    FAIL_IF_NOT(ptv.ring_counted);
+    /* the block size AFPSetupRing would use for this configuration */
+    if (flags & AFP_TPACKET_V3)
+        FAIL_IF_NOT(ptv.req.v3.tp_block_size == (unsigned int)ptv.block_size);
+    else if (v2_block_size)
+        FAIL_IF_NOT(ptv.req.v2.tp_block_size == (unsigned int)v2_block_size);
+    else {
+        const unsigned int def = (unsigned int)getpagesize() << AFP_BLOCK_SIZE_DEFAULT_ORDER;
+        FAIL_IF_NOT(ptv.req.v2.tp_block_size == def);
+    }
+    /* the ring holds ring_size packets of default_packet_size bytes */
+    FAIL_IF(ptv.ring_buflen < (uint64_t)ptv.ring_size * default_packet_size);
+    FAIL_IF_NOT(MemoryLimitCaptureGet() - before == ptv.ring_buflen);
+
+    AFPRingUncount(&ptv);
+    FAIL_IF(ptv.ring_counted);
+    FAIL_IF_NOT(MemoryLimitCaptureGet() == before);
+    /* the mmap error path and the socket cleanup can both uncount the ring */
+    AFPRingUncount(&ptv);
+    FAIL_IF_NOT(MemoryLimitCaptureGet() == before);
+    PASS;
+}
+
+/** \test the ring is counted at thread setup and uncounted once */
+static int AFPRingCountTest01(void)
+{
+    const uint32_t saved = default_packet_size;
+    default_packet_size = 1514;
+    int r = AFPRingCountCheck(AFP_TPACKET_V3, 0);
+    if (r == 1)
+        r = AFPRingCountCheck(0, 131072);
+    if (r == 1)
+        r = AFPRingCountCheck(0, 0);
+    default_packet_size = saved;
+    return r;
+}
+#endif /* UNITTESTS */
+
+void SourceAFPRegisterTests(void)
+{
+#ifdef UNITTESTS
+    UtRegisterTest("AFPRingCountTest01", AFPRingCountTest01);
+#endif
 }
 
 #endif /* HAVE_AF_PACKET */
