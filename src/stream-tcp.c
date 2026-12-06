@@ -3470,13 +3470,20 @@ static int StreamTcpPacketStateEstablished(
         if (PKT_IS_TOSERVER(p)) {
             StreamTcpCloseSsnWithReset(p, ssn);
 
-            ssn->server.next_seq = ack;
+            /* Only use the ack value if the ACK flag is set and the value
+             * is valid. A RST without ACK usually has an ack value of 0.
+             * Like for other packets, next_seq is only moved forward, for
+             * the case where we missed the packets being ACK'd. */
+            const bool ack_valid =
+                    (tcph->th_flags & TH_ACK) && StreamTcpValidateAck(ssn, &ssn->server, p) == 0;
+            if (ack_valid && SEQ_LT(ssn->server.next_seq, ack))
+                ssn->server.next_seq = ack;
             ssn->client.next_seq = seq + p->payload_len;
             SCLogDebug("ssn %p: ssn->server.next_seq %" PRIu32 "", ssn,
                     ssn->server.next_seq);
             ssn->client.window = window << ssn->client.wscale;
 
-            if ((tcph->th_flags & TH_ACK) && StreamTcpValidateAck(ssn, &ssn->server, p) == 0)
+            if (ack_valid)
                 StreamTcpUpdateLastAck(ssn, &ssn->server, ack);
 
             StreamTcpUpdateLastAck(ssn, &ssn->client, seq);
@@ -3496,14 +3503,18 @@ static int StreamTcpPacketStateEstablished(
         } else {
             StreamTcpCloseSsnWithReset(p, ssn);
 
+            /* see the comment in the to server case above */
+            const bool ack_valid =
+                    (tcph->th_flags & TH_ACK) && StreamTcpValidateAck(ssn, &ssn->client, p) == 0;
             ssn->server.next_seq = seq + p->payload_len + 1;
-            ssn->client.next_seq = ack;
+            if (ack_valid && SEQ_LT(ssn->client.next_seq, ack))
+                ssn->client.next_seq = ack;
 
             SCLogDebug("ssn %p: ssn->server.next_seq %" PRIu32 "", ssn,
                     ssn->server.next_seq);
             ssn->server.window = window << ssn->server.wscale;
 
-            if ((tcph->th_flags & TH_ACK) && StreamTcpValidateAck(ssn, &ssn->client, p) == 0)
+            if (ack_valid)
                 StreamTcpUpdateLastAck(ssn, &ssn->client, ack);
 
             StreamTcpUpdateLastAck(ssn, &ssn->server, seq);
@@ -3710,8 +3721,9 @@ static int StreamTcpHandleFin(ThreadVars *tv, StreamTcpThread *stt, TcpSession *
         }
 
         /* Update the next_seq, in case if we have missed the client packet
-           and server has already received and acked it */
-        if (SEQ_LT(ssn->server.next_seq, ack))
+           and server has already received and acked it. Only if
+           the ACK flag is set, otherwise the ack value is not valid. */
+        if ((tcph->th_flags & TH_ACK) && SEQ_LT(ssn->server.next_seq, ack))
             ssn->server.next_seq = ack;
 
         if (tcph->th_flags & TH_ACK)
@@ -3761,8 +3773,9 @@ static int StreamTcpHandleFin(ThreadVars *tv, StreamTcpThread *stt, TcpSession *
         }
 
         /* Update the next_seq, in case if we have missed the client packet
-           and server has already received and acked it */
-        if (SEQ_LT(ssn->client.next_seq, ack))
+           and server has already received and acked it. Only if
+           the ACK flag is set, otherwise the ack value is not valid. */
+        if ((tcph->th_flags & TH_ACK) && SEQ_LT(ssn->client.next_seq, ack))
             ssn->client.next_seq = ack;
 
         if (tcph->th_flags & TH_ACK)
@@ -3992,8 +4005,9 @@ static int StreamTcpPacketStateFinWait1(
             }
 
             /* Update the next_seq, in case if we have missed the client
-               packet and server has already received and acked it */
-            if (SEQ_LT(ssn->server.next_seq - 1, ack))
+               packet and server has already received and acked it. Only if
+               the ACK flag is set, otherwise the ack value is not valid. */
+            if ((tcph->th_flags & TH_ACK) && SEQ_LT(ssn->server.next_seq - 1, ack))
                 ssn->server.next_seq = ack;
 
             if (SEQ_EQ(ssn->client.next_seq - 1, seq)) {
@@ -4047,8 +4061,9 @@ static int StreamTcpPacketStateFinWait1(
             }
 
             /* Update the next_seq, in case if we have missed the client
-               packet and server has already received and acked it */
-            if (SEQ_LT(ssn->client.next_seq - 1, ack))
+               packet and server has already received and acked it. Only if
+               the ACK flag is set, otherwise the ack value is not valid. */
+            if ((tcph->th_flags & TH_ACK) && SEQ_LT(ssn->client.next_seq - 1, ack))
                 ssn->client.next_seq = ack;
 
             if (SEQ_EQ(ssn->server.next_seq - 1, seq)) {
@@ -4323,8 +4338,9 @@ static int StreamTcpPacketStateFinWait2(
             }
 
             /* Update the next_seq, in case if we have missed the client
-               packet and server has already received and acked it */
-            if (SEQ_LT(ssn->server.next_seq, ack))
+               packet and server has already received and acked it. Only if
+               the ACK flag is set, otherwise the ack value is not valid. */
+            if ((tcph->th_flags & TH_ACK) && SEQ_LT(ssn->server.next_seq, ack))
                 ssn->server.next_seq = ack;
 
             if (tcph->th_flags & TH_ACK)
@@ -4377,8 +4393,9 @@ static int StreamTcpPacketStateFinWait2(
             }
 
             /* Update the next_seq, in case if we have missed the client
-               packet and server has already received and acked it */
-            if (SEQ_LT(ssn->client.next_seq, ack))
+               packet and server has already received and acked it. Only if
+               the ACK flag is set, otherwise the ack value is not valid. */
+            if ((tcph->th_flags & TH_ACK) && SEQ_LT(ssn->client.next_seq, ack))
                 ssn->client.next_seq = ack;
 
             if (tcph->th_flags & TH_ACK)
@@ -4787,8 +4804,9 @@ static int StreamTcpPacketStateCloseWait(
             }
 
             /* Update the next_seq, in case if we have missed the client
-               packet and server has already received and acked it */
-            if (SEQ_LT(ssn->server.next_seq, ack))
+               packet and server has already received and acked it. Only if
+               the ACK flag is set, otherwise the ack value is not valid. */
+            if ((tcph->th_flags & TH_ACK) && SEQ_LT(ssn->server.next_seq, ack))
                 ssn->server.next_seq = ack;
 
             if (tcph->th_flags & TH_ACK)
@@ -4839,8 +4857,9 @@ static int StreamTcpPacketStateCloseWait(
             }
 
             /* Update the next_seq, in case if we have missed the client
-               packet and server has already received and acked it */
-            if (SEQ_LT(ssn->client.next_seq, ack))
+               packet and server has already received and acked it. Only if
+               the ACK flag is set, otherwise the ack value is not valid. */
+            if ((tcph->th_flags & TH_ACK) && SEQ_LT(ssn->client.next_seq, ack))
                 ssn->client.next_seq = ack;
 
             if (tcph->th_flags & TH_ACK)
