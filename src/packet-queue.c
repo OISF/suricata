@@ -224,7 +224,9 @@ PacketQueue *PacketQueueAlloc(void)
     if (pq == NULL)
         return NULL;
     SCMutexInit(&pq->mutex_q, NULL);
-    SCCondInit(&pq->cond_q, NULL);
+    /* Monotonic: this cond's timed waits (the flow-end backstop in
+     * TmThreadTimeoutLoop) must not shift under a clock step. */
+    SCCondInitMonotonic(&pq->cond_q);
     return pq;
 }
 
