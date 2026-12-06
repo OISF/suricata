@@ -3330,6 +3330,8 @@ void SuricataPostInit(void)
                    "aborting...");
     }
 
+    CpuUsageCheckWorkers();
+
     /* threads have allocated their memory but not processed any packets yet */
     if (MemoryLimitIsAnalysisMode()) {
         MemoryLimitSample(MEMORY_SAMPLE_THREADS);

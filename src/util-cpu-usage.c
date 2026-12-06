@@ -28,6 +28,8 @@
 #include "util-cpu-usage.h"
 
 #include "counters.h"
+#include "runmodes.h"
+#include "suricata.h"
 #include "threadvars.h"
 #include "tm-threads.h"
 #include "util-cgroup.h"
@@ -224,6 +226,51 @@ static uint64_t CounterWorkerCores(void)
 #else
     return 0;
 #endif
+}
+
+/** \brief worker threads, and the CPUs they may run on, counted once each;
+ *         the autofp receive threads and the IPS verdict threads are left out,
+ *         since they're expected to share CPUs with the workers */
+static void WorkerCpus(uint64_t *threads, uint64_t *cpus)
+{
+    *threads = 0;
+    *cpus = 0;
+#ifdef OS_LINUX
+    const size_t len = strlen(thread_name_workers);
+    cpu_set_t all;
+    CPU_ZERO(&all);
+    SCMutexLock(&tv_root_lock);
+    for (ThreadVars *tv = tv_root[TVT_PPT]; tv != NULL; tv = tv->next) {
+        if (!ThreadIsLive(tv) || strncmp(tv->name, thread_name_workers, len) != 0)
+            continue;
+        cpu_set_t set;
+        if (pthread_getaffinity_np(tv->t, sizeof(set), &set) != 0)
+            continue;
+        CPU_OR(&all, &all, &set);
+        (*threads)++;
+    }
+    SCMutexUnlock(&tv_root_lock);
+    *cpus = (uint64_t)CPU_COUNT(&all);
+#endif
+}
+
+/**
+ * \brief warn when there are more worker threads than CPUs they may run on
+ *
+ * Runs once, after the threads finish their setup. Offline runs can't drop
+ * packets, so they're skipped.
+ */
+void CpuUsageCheckWorkers(void)
+{
+    if (SCRunmodeGet() == RUNMODE_UNIX_SOCKET || IsRunModeOffline(SCRunmodeGet()))
+        return;
+    uint64_t threads, cpus;
+    WorkerCpus(&threads, &cpus);
+    if (cpus > 0 && threads > cpus)
+        SCLogWarning("%" PRIu64 " worker threads can run on only %" PRIu64
+                     " CPU%s, so threads will share CPUs and may drop packets. Give "
+                     "worker-cpu-set more CPUs or set fewer threads.",
+                threads, cpus, cpus == 1 ? "" : "s");
 }
 
 static uint64_t CounterUserMs(void)
