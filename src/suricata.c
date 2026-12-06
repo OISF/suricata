@@ -2626,9 +2626,12 @@ static int ConfigGetCaptureValue(SCInstance *suri)
         int strip_trailing_plus = 0;
         switch (suri->run_mode) {
             case RUNMODE_AFP_DEV:
-                /* For AF_PACKET we delay setting the
-                 * default-packet-size until we know more about the
-                 * configuration. */
+                /* AF_PACKET does zero copy so the data embedded in the
+                 * Packet is never used for the packets coming from the
+                 * wire. Only keep the room needed to build the pseudo
+                 * packets without an allocation. The ring setup
+                 * selects its own frame size. */
+                default_packet_size = PSEUDO_PACKET_DATA_SIZE;
                 break;
 #ifdef WINDIVERT
             case RUNMODE_WINDIVERT: {
