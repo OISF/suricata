@@ -284,7 +284,11 @@ static int DetectEngineContentInspectionInternal(DetectEngineThreadCtx *det_ctx,
              * to the offset value.
              */
             if (cd->flags & (DETECT_CONTENT_OFFSET_VAR | DETECT_CONTENT_DEPTH_VAR)) {
-                depth += offset;
+                if (UINT32_MAX - depth < offset) {
+                    depth = UINT32_MAX;
+                } else {
+                    depth += offset;
+                }
             }
 
             /* update offset with prev_offset if we're searching for
