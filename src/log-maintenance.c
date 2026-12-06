@@ -65,6 +65,9 @@ static void *LogMaintenanceThread(void *arg)
     const int flush_wait_count =
             output_flush_interval > 0 ? (1000 * output_flush_interval) / maintenance_sleep_time : 0;
 
+    /* Slice length used by the killable sleep below. */
+    const int sleep_slice_msec = 50;
+
     ThreadVars *tv_local = (ThreadVars *)arg;
     SCSetThreadName(tv_local->name);
 
@@ -92,7 +95,16 @@ static void *LogMaintenanceThread(void *arg)
             break;
         }
 
-        SleepMsec(maintenance_sleep_time);
+        /* Sleep in short slices, returning early when the thread is
+         * killed (THV_KILL). A single long uninterruptible sleep delays
+         * engine shutdown: in unix socket mode this thread is stopped and
+         * restarted for every processed pcap file, and the fixed sleep
+         * would add its full duration to each file's shutdown. */
+        for (int slept_ms = 0;
+                slept_ms < maintenance_sleep_time && !TmThreadsCheckFlag(tv_local, THV_KILL);
+                slept_ms += sleep_slice_msec) {
+            SleepMsec(MIN(sleep_slice_msec, maintenance_sleep_time - slept_ms));
+        }
 
         /* Check rotation every 1 second */
         if (++rotation_counter >= rotation_wait_count) {
