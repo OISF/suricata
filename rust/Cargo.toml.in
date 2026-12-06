@@ -45,7 +45,7 @@ serde = { version = "1.0.219", default-features = false, features = ["std", "der
 serde_json = { version = "1.0.140", default-features = false, features = ["std"] }
 suricata-sys = { path = "sys", version = "@PACKAGE_VERSION@" }
 time = "=0.3.41"
-zstd = { version = "~0.13.3", default-features = false, features = ["arrays", "zdict_builder"] }
+zstd = { version = "~0.14.3", default-features = false, features = ["arrays", "zdict_builder"] }
 
 [lib]
 crate-type = ["staticlib", "rlib"]
@@ -70,10 +70,8 @@ uuid = { version = "~0.8.2", features = ["serde"] }
 crc = "~1.8.1"
 lzma-rs.workspace = true
 memchr = "~2.7.4"
-num = "~0.2.1"
 num-derive = "~0.4.2"
 num-traits = "~0.2.19"
-widestring = "~0.4.3"
 flate2.workspace = true
 brotli.workspace = true
 zstd.workspace = true

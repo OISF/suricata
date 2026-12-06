@@ -906,12 +906,26 @@ static inline uint8_t DetectRulePacketRules(ThreadVars *const tv,
                     *r++ = match_array[x];
                     SCLogDebug("appended %u", match_array[x]->id);
                 }
-                /* append the prefilter results, then sort it */
+                /* Append the prefilter results, then sort it. The iids are
+                 * sorted, so duplicates are adjacent: the engines can report the
+                 * same rule for more than one queued item, and det_ctx->replace
+                 * only has room for the total number of rules. */
+                SigIntId previous_id = (SigIntId)-1;
                 for (uint32_t x = 0; x < det_ctx->pmq.rule_id_array_cnt; x++) {
-                    SCLogDebug("adding iid %u", det_ctx->pmq.rule_id_array[x]);
-                    Signature *ts = de_ctx->sig_array[det_ctx->pmq.rule_id_array[x]];
+                    const SigIntId iid = det_ctx->pmq.rule_id_array[x];
+                    SCLogDebug("adding iid %u", iid);
+                    if (iid == previous_id) {
+                        continue;
+                    }
+                    previous_id = iid;
+                    Signature *ts = de_ctx->sig_array[iid];
                     SCLogDebug("adding id %u", ts->id);
                     if (ts->app_inspect == NULL) {
+                        /* det_ctx->replace has one slot per rule: a result that
+                         * is already in the list would be written past its end. */
+                        if (unlikely(match_cnt >= de_ctx->sig_array_len)) {
+                            break;
+                        }
                         *r++ = ts;
                         match_cnt++;
                     }
@@ -938,9 +952,12 @@ static inline uint8_t DetectRulePacketRules(ThreadVars *const tv,
                 next_s = *match_array++;
                 next_sflags = next_s->flags;
                 SCLogDebug("%u rules added", det_ctx->pmq.rule_id_array_cnt);
-                det_ctx->post_rule_work_queue.len = 0;
-                PMQ_RESET(&det_ctx->pmq);
             }
+            /* Consume the queue in all cases: a rule group without post-rule
+             * match engines leaves pmq empty, and then the work of earlier
+             * packets would pile up until it no longer fits. */
+            det_ctx->post_rule_work_queue.len = 0;
+            PMQ_RESET(&det_ctx->pmq);
         }
 
         /* firewall logic in the packet:filter table:
@@ -1039,9 +1056,12 @@ static DetectRunScratchpad DetectRunSetup(const DetectEngineCtx *de_ctx,
     det_ctx->raw_stream_progress = 0;
     det_ctx->match_array_cnt = 0;
     det_ctx->json_content_len = 0;
+    /* a fresh (zeroed) context has byte_values_max == 0, which would
+     * walk a bogus slot 0 in the per-run clear: start with none written */
+    det_ctx->byte_values_max = -1;
 
     det_ctx->alert_queue_size = 0;
-    p->alerts.drop.action = 0;
+    PacketAlertDropReset(p);
     p->alerts.firewall_discarded = 0;
 
 #ifdef DEBUG
@@ -1157,11 +1177,36 @@ static inline void DetectRunPostRules(ThreadVars *tv, const DetectEngineCtx *de_
     }
 }
 
+static void DetectByteValuesClear(DetectEngineThreadCtx *det_ctx)
+{
+    /* clear the "written this run" marker of the byte_extract slots
+     * this run wrote, so the next run's scripts read them as unset;
+     * the value itself persists - the content modifiers (depth,
+     * offset, ...) read it without the marker, as before the marker
+     * existed. Only slots up to the run's highest written index are
+     * walked, and only set slots are touched. A set slot without a
+     * writer means a write site is buggy. NULL: stub multi-tenant
+     * thread contexts never allocate the array (and never run
+     * extractors). */
+    if (det_ctx->byte_values != NULL && det_ctx->byte_values_max >= 0) {
+        for (int32_t i = 0; i <= det_ctx->byte_values_max; i++) {
+            if (det_ctx->byte_values[i].set) {
+                DEBUG_VALIDATE_BUG_ON(det_ctx->byte_values[i].writer == NULL);
+                det_ctx->byte_values[i].set = 0;
+                det_ctx->byte_values[i].writer = NULL;
+            }
+        }
+        det_ctx->byte_values_max = -1;
+    }
+}
+
 static void DetectRunCleanup(DetectEngineThreadCtx *det_ctx,
         Packet *p, Flow * const pflow)
 {
     PACKET_PROFILING_DETECT_START(p, PROF_DETECT_CLEANUP);
     InspectionBufferClean(det_ctx);
+
+    DetectByteValuesClear(det_ctx);
 
     if (pflow != NULL) {
         /* update inspected tracker for raw reassembly */
@@ -1334,6 +1379,10 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
          * this candidate, so skip repeating it */
         if (!can->fw_lte_header_ok && DetectRunInspectRuleHeader(p, f, s, s->flags) == false) {
             TRACE_SID_TXS(s->id, tx, "DetectRunInspectRuleHeader() no match");
+            return -1;
+        }
+        if (PKT_IS_PSEUDOPKT(p) && (s->mask & SIG_MASK_REQUIRE_REAL_PKT)) {
+            TRACE_SID_TXS(s->id, tx, "skip packet-dependent signature on pseudo packet");
             return -1;
         }
         if (!DetectEnginePktInspectionRun(tv, det_ctx, s, f, p, NULL)) {
@@ -2556,6 +2605,16 @@ static void DetectRunTxFirewallRuleStatefulReApplyMatch(DetectEngineThreadCtx *d
     }
 }
 
+/** \brief Called on every way out of an inspected transaction.
+ */
+static inline void DetectRunTxClearInspected(DetectEngineThreadCtx *det_ctx)
+{
+    det_ctx->tx_id = 0;
+    det_ctx->tx_id_set = false;
+    det_ctx->tx_data = NULL;
+    det_ctx->p = NULL;
+}
+
 static void DetectRunTx(ThreadVars *tv,
                     DetectEngineCtx *de_ctx,
                     DetectEngineThreadCtx *det_ctx,
@@ -2607,6 +2666,7 @@ static void DetectRunTx(ThreadVars *tv,
 
         det_ctx->tx_id = tx.tx_id;
         det_ctx->tx_id_set = true;
+        det_ctx->tx_data = tx.tx_data_ptr;
         det_ctx->p = p;
 
         bool do_sort = false; // do we need to sort the tx candidate list?
@@ -2744,6 +2804,7 @@ static void DetectRunTx(ThreadVars *tv,
                     det_ctx, p, f, &tx, alproto, flow_flags, array_idx);
             if (r == 1) {
                 SCLogDebug("done");
+                DetectRunTxClearInspected(det_ctx);
                 return;
             } else if (r == 2) {
                 goto next_tx_fw; /* next tx, need to clean up buffers */
@@ -2869,6 +2930,7 @@ static void DetectRunTx(ThreadVars *tv,
                 if ((s->flags & SIG_FLAG_FIREWALL) != 0 &&
                         DetectRunTxFirewallRuleNoMatch(det_ctx, s, &tx, &fw_state, p, flow_flags) ==
                                 1) {
+                    DetectRunTxClearInspected(det_ctx);
                     return;
                 }
             } /* r == -2: no match, but not final: the rule is revisited, so a
@@ -2924,10 +2986,6 @@ static void DetectRunTx(ThreadVars *tv,
             }
         }
 
-        det_ctx->tx_id = 0;
-        det_ctx->tx_id_set = false;
-        det_ctx->p = NULL;
-
         /* see if we have any updated state to store in the tx */
 
         /* this side of the tx is done */
@@ -2953,6 +3011,7 @@ static void DetectRunTx(ThreadVars *tv,
             StoreDetectProgress(&tx, flow_flags, tx.detect_progress);
         }
     next_tx_fw:
+        DetectRunTxClearInspected(det_ctx);
         InspectionBufferClean(det_ctx);
 
     next:

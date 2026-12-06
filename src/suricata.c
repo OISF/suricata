@@ -453,6 +453,7 @@ void GlobalsDestroy(void)
     TmModuleRunDeInit();
     ParseSizeDeinit();
     DatalinkTableDeinit();
+    DecodeGlobalConfigDeinit();
 
 #ifdef HAVE_DPDK
     DPDKCleanupEAL();
@@ -2832,7 +2833,6 @@ int PostConfLoadedSetup(SCInstance *suri)
         }
     }
     if (suri->is_firewall) {
-        SCLogWarning("firewall mode is EXPERIMENTAL and subject to change");
         EngineModeSetFirewall(g_engine_host_mode);
     }
 
@@ -3040,6 +3040,23 @@ void SuricataMainLoop(void)
 
         TmThreadCheckThreadState();
 
+#ifdef OS_WIN32
+        /* Service control requests are handled like their signal equivalents,
+         * SC_SERVICE_REQUEST_RELOAD_RULES like SIGUSR2 and
+         * SC_SERVICE_REQUEST_REOPEN_LOG_FILES like SIGHUP. */
+        uint32_t requests = SCServiceTakeRequests();
+        if (requests & SC_SERVICE_REQUEST_REOPEN_LOG_FILES) {
+            SCLogNotice("Reopen of log files requested by service control");
+            sighup_count = 1;
+        }
+        if (requests & SC_SERVICE_REQUEST_RELOAD_RULES) {
+            SCLogNotice("Rule reload requested by service control");
+            if (DetectEngineEnabled() && sigusr2_count < 2) {
+                sigusr2_count++;
+            }
+        }
+#endif
+
         if (sighup_count > 0) {
             OutputNotifyFileRotation();
             sighup_count--;
@@ -3179,6 +3196,13 @@ void SuricataInit(void)
 
     SCOnLoggingReady();
 
+#ifdef SYSTEMD_NOTIFY
+    /* Connect now: the readiness notification is sent once the sandbox is
+     * in place, which may not allow connecting to the socket anymore. */
+    if (SystemDNotifyConnect() < 0) {
+        SCLogWarning("failed to connect to systemd notify socket");
+    }
+#endif
     LandlockSandboxing(&suricata);
 
     PostConfLoadedDetectSetup(&suricata);

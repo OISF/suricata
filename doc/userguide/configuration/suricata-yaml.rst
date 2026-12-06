@@ -1566,6 +1566,49 @@ control messages only, not FTP data (file transfers).
       # Maximum line length for control messages before they will be truncated.
       #max-line-length: 4kb
 
+      # Maximum number of preliminary (1xx) responses kept per transaction.
+      #max-preliminary-responses: 16
+
+``memcap`` limits the memory that FTP counts for control-channel transactions,
+requests and replies, and for FTP-DATA file buffering. It defaults to 64 MiB
+and is shared by all FTP flows. Once it is reached, new FTP allocations fail:
+affected flows stop being parsed and file extraction can be truncated. A value
+of ``0`` removes the limit.
+
+A transaction keeps at most ``max-preliminary-responses`` preliminary
+(``1xx``) responses, 16 by default. Further preliminary responses for the same
+command are not stored or logged, and the
+``ftp.too_many_preliminary_responses`` event is raised on the transaction.
+``max-preliminary-responses`` must be greater than 0; an invalid value keeps
+the default.
+
+.. _suricata-yaml-configure-imap:
+
+IMAP
+~~~~
+
+The IMAP application layer parser is enabled by default. It replaces the
+detection-only support of earlier releases: IMAP flows are parsed, logged as
+``imap`` EVE records and can be matched with the sticky buffers described in
+:doc:`../rules/imap-keywords`.
+
+  ::
+
+    imap:
+      enabled: yes
+      # Stream reassembly size for IMAP. By default, track it completely.
+      # stream-depth: 0
+      # max-tx: 256
+      # Maximum number of responses per IMAP transaction
+      # max-responses: 4096
+
+With ``enabled: yes``, IMAP streams are reassembled completely
+(``stream-depth: 0``), regardless of ``stream.reassembly.depth``. Set
+``stream-depth`` to limit the reassembly.
+
+With ``enabled: detection-only``, the protocol is only detected: flows are not
+parsed or logged, and the global ``stream.reassembly.depth`` applies.
+
 .. _suricata-yaml-configure-libhtp:
 
 Configure HTTP (libhtp)
@@ -1910,6 +1953,7 @@ order file data.
       enabled: yes
       max-read-size: 16mb
       max-write-size: 16mb
+      max-metadata-size: 16mb
 
       max-read-queue-size: 64mb
       max-read-queue-cnt: 64
@@ -1924,6 +1968,12 @@ much data. A value of 0 disables the checks.
 The `max-write-size` option can be set to control the max size of accepted
 WRITE request records. Events will be raised if a WRITE request claims too
 much data. A value of 0 disables the checks.
+
+The `max-metadata-size` option can be set to control how much of a partial
+NFSv3 LOOKUP, READDIRPLUS or CREATE reply may be buffered towards the size its
+RPC record claims, so the file handle to filename mapping is kept. A value of 0
+falls back to the default of 16mb: this limit cannot be disabled. It is
+separate from `max-read-size`, which only bounds READ data.
 
 For file tracking the parser queues up out of order file data per file
 transaction. To avoid using too much memory the parser allows for limiting
@@ -1968,7 +2018,7 @@ of analysis and the resource consumption.
 Its default value is 4096 bytes, but it can be set to any uint32 by a flow.
 
 `http2.max-streams` refers to `SETTINGS_MAX_CONCURRENT_STREAMS` from rfc 7540 section 6.5.2.
-Its default value is unlimited.
+Its default value is 256.
 
 SSL/TLS
 ~~~~~~~
@@ -2120,7 +2170,7 @@ incompatible with ``decode-mime``. If both are enabled,
 Maximum transactions
 ~~~~~~~~~~~~~~~~~~~~
 
-SMTP, MQTT, FTP, PGSQL, SMB, DCERPC, HTTP1, ENIP and NFS have each a `max-tx`
+SMTP, IMAP, MQTT, FTP, PGSQL, SMB, DCERPC, HTTP1, ENIP and NFS have each a `max-tx`
 parameter that can be customized.
 `max-tx` refers to the maximum number of live transactions for each flow.
 An app-layer event `protocol.too_many_transactions` is triggered when this value is reached.
@@ -2131,6 +2181,10 @@ When this threshold is reached, a new transaction will not be allocated,
 and the flow will be put in error state, as it would become too expensive
 in terms of CPU for Suricata to continue processing it.
 
+.. note:: For IMAP, MQTT and PGSQL, reaching the threshold completes the oldest
+   open transaction instead, with the `too_many_transactions` event, and parsing
+   goes on.
+
 For HTTP2, this parameter is named `max-streams` as an HTTP2 stream will get translated
 into one Suricata transaction. This configuration parameter is used whatever the
 value of `SETTINGS_MAX_CONCURRENT_STREAMS` negotiated between a client and a server
@@ -2139,13 +2193,16 @@ in a specific flow is.
 Maximum Responses
 ~~~~~~~~~~~~~~~~~
 
-LDAP and PGSQL each have a `max-responses` parameter that can be customized.
+IMAP, LDAP and PGSQL each have a `max-responses` parameter that can be customized.
 `max-responses` refers to the maximum number of responses a single protocol
 transaction can hold. An app-layer event `protocol.too_many_responses` is triggered when this value is reached.
 As with `max-transactions` the point of this setting is to find a balance between visibility and resource consumption.
 When this cap is reached, new responses to the same transaction will not be pushed nor logged, but the parser will keep inspecting further transactions normally.
 
-.. note:: For PGSQL, the `too_many_responses` event is issued only once per transaction.
+.. note:: For IMAP and PGSQL, the `too_many_responses` event is issued only once per transaction.
+
+.. note:: For IMAP, each response line counts as a response, and the tagged reply that
+   completes the command is kept even when the limit is reached.
 
 Engine Logging
 --------------
@@ -2393,6 +2450,7 @@ encapsulates 2 main subnodes, and those are eal-params and interfaces.
           tx-descriptors: auto
           copy-mode: none
           copy-iface: none # or PCIe address of the second interface
+          tx-segmented-mbufs: false
 
 
 The `DPDK arguments
@@ -2428,9 +2486,24 @@ must undergo the process of initialization.
 As a result, there are extra configuration options (how NICs can be
 configured) in the items (interfaces) of the ``dpdk.interfaces`` list.
 At the start of the configuration process, all NIC offloads are disabled to
-prevent any packet modification. According to the configuration, checksum
-validation offload can be enabled to drop invalid packets. Other offloads can
-not currently be enabled.
+prevent any packet modification. Suricata then enables only the following
+offloads, each only when the NIC supports it:
+
+- checksum validation, with ``checksum-checks`` and ``checksum-checks-offload``
+  enabled;
+- VLAN stripping, with ``vlan-strip-offload`` enabled;
+- RX scatter, only on interfaces whose MTU cannot be set, to receive packets
+  larger than one mbuf, see :ref:`dpdk-segmented-mbufs`;
+- multi-segment TX, in the copy modes with ``tx-segmented-mbufs`` enabled, see
+  :ref:`dpdk-segmented-mbufs`;
+- ``MBUF_FAST_FREE`` (faster release of transmitted mbufs), unless
+  ``tx-segmented-mbufs`` is enabled in the copy modes.
+
+With DPDK older than 21.11, an ``mtu`` above 1518 additionally requires the
+jumbo frame offload, which Suricata then enables.
+
+Other offloads cannot be enabled.
+
 Additionally, the list items in ``dpdk.interfaces`` contain DPDK specific
 settings such as ``mempool-size`` or ``rx-descriptors``. These settings adjust
 individual parameters of EAL. One of the entries in ``dpdk.interfaces`` is
@@ -2696,6 +2769,82 @@ firewall at rule number 5500:
 
 .. image:: suricata-yaml/ipfw_reinjection.png
 
+Divert socket receive buffer
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Each divert port given with ``-d`` gets its own divert socket. The
+kernel queues diverted packets in that socket's receive buffer until
+Suricata reads them, and drops a packet that doesn't fit. Suricata never
+sees these packets, so its counters don't show the drops, and FreeBSD's
+divert statistics don't count them either. FreeBSD's default receive
+buffer is 65636 bytes, about 43 full-size packets, which is less than a
+millisecond of traffic at 1 Gbit/s. A short stall of a receive thread is
+then enough to drop packets, and TCP reacts to the losses by slowing
+down, so a single fast flow can be throttled well below the link speed.
+The same applies to packets diverted by pf ``divert-to`` rules.
+
+``buffer-size`` sets the receive buffer of every divert socket. It takes
+a size from 64kb to 64mb:
+
+.. code-block:: yaml
+
+  ipfw:
+    buffer-size: 4mb
+
+If ``buffer-size`` is not set, or is 0, the kernel default is kept. An
+invalid or out-of-range value logs a warning and keeps the kernel
+default.
+
+The ``kern.ipc.maxsockbuf`` sysctl limits the buffer in two ways. The
+kernel refuses a buffer larger than about 8/9 of it, and it also caps the
+mbuf memory a buffer may hold. A full-size packet from a 1500 MTU
+interface uses about 1.7 times its length in mbuf memory when the driver
+receives into 2 KB mbuf clusters, and about 3 times with the 4 KB
+clusters some drivers use, so set ``kern.ipc.maxsockbuf`` to at least
+twice ``buffer-size``, and more for such drivers; otherwise the buffer
+can fill before it holds ``buffer-size`` bytes. Packets that are small
+relative to the cluster they were received into use more mbuf memory per
+byte: small packets in general, and standard-size packets on an
+interface configured for a jumbo MTU. So some traffic needs more.
+``kern.ipc.maxsockbuf`` defaults to 2 MB on FreeBSD 14 and 8 MB on
+FreeBSD 15 (``SB_MAX``), and distributions may set their own. For a 4mb
+buffer that is at least 8 MB; the once-only warning described below
+fires only below that. Raise it further if packets are still dropped.
+(KB and MB here are binary units, 1024 and 1048576 bytes.)
+
+For example, to set 16 MB:
+
+.. code-block:: console
+
+  # sysctl kern.ipc.maxsockbuf=16777216
+
+Add the same setting to ``/etc/sysctl.conf`` to keep it across reboots,
+and restart Suricata: a socket keeps the limits it got when the buffer
+was set. If the kernel refuses the size, Suricata logs a warning that
+names the ``kern.ipc.maxsockbuf`` value to set, and runs with the
+default buffer. The other cause is the ``sbsize`` resource limit, which
+counts the buffers of every socket owned by the user Suricata runs as.
+Suricata also logs a warning, once, when ``kern.ipc.maxsockbuf`` is below
+twice ``buffer-size``.
+
+The larger buffer raises throughput in the ``workers`` runmode. In
+``autofp``, the default runmode for IPFW, throughput stays limited for a
+separate reason, so use ``--runmode workers`` on the command line, or
+``runmode: workers`` in the configuration file.
+
+The buffer is a limit, not an allocation: memory is only used while
+packets are queued. While Suricata can't keep up, each socket can hold
+mbufs up to the smaller of 8 times ``buffer-size`` and
+``kern.ipc.maxsockbuf``. That applies to each ``-d`` listener, and comes
+from the same mbuf pool the network interfaces receive into (see
+``netstat -m``). Anyone who can send traffic through the firewall can
+cause this with a flood that Suricata can't inspect fast enough, so keep
+``kern.ipc.maxsockbuf`` no larger than needed: the number of listeners
+times its value bounds that memory. A full buffer also adds delay to
+every flow queued on it: 4 MB drained at 1 Gbit/s is about 34 ms, and
+longer at the rate Suricata can actually keep up with. Use the smallest
+size that stops the drops.
+
 Rules
 -----
 
@@ -2873,8 +3022,8 @@ use of.
     vista: []
     windows2k3: []
 
-Suricata as a Firewall options (experimental)
----------------------------------------------
+Suricata as a Firewall options
+------------------------------
 
 It is possible to run Suricata as a firewall.
 Please read :ref:`Firewall Mode Design <firewall mode design>` before using this.
@@ -3200,6 +3349,44 @@ default.
 Using this default setting, flows will be associated only if the compared packet
 headers are encapsulated in the same number of headers.
 
+.. _tunnels:
+
+Tunnels
+~~~~~~~
+
+If your packets sources are multiple tunnels encapsulating the traffic,
+you can configure the ``decoder.tunnels`` section to assign a tunnel
+identifier to each of these tunnels. Such tunnel traffic is
+unidirectional from a sender (like a switch doing traffic mirroring) to
+the ip address where Suricata is listening.
+
+.. note:: This setting is thus not meant for firewall nor IPS mode.
+
+These tunnel identifiers are used in flow hashing to be able to distinguish
+the same-looking flow (same 5-tuple) from different tunnels, meaning it
+is in fact a different subnetwork (like a VLAN identifier).
+
+Valid tunnel ids range from 1 to 32767.
+
+The supported tunnel types are:
+
+- vxlan
+- erspan2
+- erspan3
+
+This section is a list of tunnels with the following parameters:
+::
+
+    - id: 1
+      type: erspan2 # or erspan3 or vxlan
+      src: 192.168.1.1
+      dst: 192.168.1.3 # ip address where suricata is receiving the traffic
+      session: 123 # erspan span id or vxlan vni
+
+Only IPv4 addresses are supported for now.
+
+These tunnel identifiers can be used for multi-tenancy.
+
 Advanced Options
 ----------------
 
@@ -3260,7 +3447,13 @@ Suricata 7.0 default:
        # Allow Lua rules. Enabled by default.
        #allow-rules: true
 
-       # Upper bound of allocations by a Lua rule before it will fail
+       # Upper bound of live memory a sandboxed Lua state may grow
+       # beyond its setup-time footprint (the loaded libs, the script
+       # chunk and the values thread_init() stored). Per-call working
+       # memory and memory the script retains between calls (module
+       # variables, upvalues, cached handles) count against it; the
+       # setup-time footprint and the call's own inputs (the inspected
+       # buffer and args) do not.
        #max-bytes: 500000 
 
        # Upper bound of lua instructions by a Lua rule before it will fail

@@ -10,10 +10,9 @@ readme = "README.md"
 [[bin]]
 name = "suricatasc"
 
-[dependencies]
+# suricatasc is a stub on Windows, so the whole tree is unix-only
+[target.'cfg(unix)'.dependencies]
 clap.workspace = true
-
-once_cell.workspace = true
 
 # Held at 14 to support Rust 1.75.0.
 rustyline = { version = "14.0.0" }

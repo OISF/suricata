@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 autobins = false
-license-file = "LICENSE"
+license = "BSD-3-Clause"
 description = "Security Aware HTP Protocol parsing library"
 readme = "README.md"
 repository = "https://github.com/OISF/suricata"
@@ -23,7 +23,7 @@ crate-type = ["staticlib", "rlib", "cdylib"]
 
 [dependencies]
 base64.workspace = true
-bstr = "1.12.0"
+bstr = { version = "1.12.0", default-features = false, features = ["std"] }
 libc.workspace = true
 nom8.workspace = true
 lzma-rs.workspace = true
@@ -35,6 +35,3 @@ time.workspace = true
 
 [dev-dependencies]
 rstest = "0.17.0"
-
-[build-dependencies]
-cdylib-link-lines = "0.1.5"

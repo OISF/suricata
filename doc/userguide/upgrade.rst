@@ -44,7 +44,17 @@ Major Changes
   UDP flow. See :ref:`quic-encryption-handling` for the behavior of each mode.
 - Default value for ``stream.reassembly.depth`` when the value is not specified in
   suricata.yaml is now 1 MiB instead of 0/unlimited.
+- Default value for ``app-layer.protocols.ftp.memcap`` when the value is not
+  specified in suricata.yaml is now 64 MiB instead of 0/unlimited. The limit
+  also covers FTP-DATA file buffering. An invalid value also keeps the 64 MiB
+  default. Set it to ``0`` to remove the limit.
 - LLMNR protocol parser, logger and sticky buffers are implemented.
+- ERSPAN Type III (GRE protocol type ``0x22EB``) is now decoded. Only
+  Ethernet frames are supported; other frame types set the
+  ``erspan.unsupported_encapsulation`` decoder event.
+- IMAP is now parsed and logged by default, with unlimited reassembly unless
+  ``app-layer.protocols.imap.stream-depth`` is set. Configurations that keep
+  ``enabled: detection-only`` are unchanged. See :ref:`suricata-yaml-configure-imap`.
 - ``pgsql`` is no longer enabled by default. Previously, if the
   ``app-layer.protocols.pgsql`` section was absent from suricata.yaml, the
   parser would be enabled. It's now disabled by default. Simply enabling its EVE
@@ -126,6 +136,11 @@ Logging Changes
   ``client_hello_done`` is now ``client_hello``). See
   :doc:`firewall/tls-state-migration` for the old-to-new mapping.
 
+- NFS eve records are now logged in the flow direction, like SMB, HTTP and
+  DNS records: a record completed on a reply carries the client as
+  ``src_ip``/``src_port`` where 8.x logged the packet's addresses. Filters
+  that matched responses on ``src_port 2049`` need ``dest_port 2049`` now.
+
 Removals
 ~~~~~~~~
 
@@ -140,6 +155,12 @@ Keyword Changes
   being split per direction. This means that some rules should match sooner,
   some rules will have less false negatives, and some rules will trigger once per transaction
   instead of twice (one time for each direction)
+- Thresholding is restricted in firewall mode. The ``threshold`` and
+  ``detection_filter`` keywords are rejected in firewall rules, and
+  ``threshold.config`` entries (``threshold``, ``event_filter``, ``suppress``,
+  ``rate_filter``) may no longer name a firewall rule's signature id. Wildcard
+  ``threshold.config`` entries skip firewall rules. Threat Detection rules are
+  unaffected.
 
 - The SSH app-layer state hooks have been reworked and renamed:
   the hooks are now ``request_banner``, ``request_kex`` and
@@ -155,6 +176,29 @@ Keyword Changes
   See :doc:`rules/ssh-keywords` for the full state and failure
   semantics.
 
+- ``flowint`` addition and subtraction no longer wrap around; results
+  are capped at 4294967295 and floored at 0. See :ref:`flowint`.
+
+- Packet keywords such as ``dsize`` are no longer accepted in app-hook rules.
+
+Default Changes
+~~~~~~~~~~~~~~~
+- ``dnp3`` has reduced the maximum number of open transactions from
+  500 down to 32, the maximum number of points per message from
+  unbounded to 16384, and the maximum number of objects per message
+  from unbounded to 2048. Configuration options, ``max-tx``,
+  ``max-points``, and ``max-objects`` have been added for users who
+  may need to change these defaults.
+- An absent configuration value for ``stream.reassembly.urgent.policy`` is now treated as ``oob`` instead of ``inline``.
+- An absent configuration value for ``stream.reassembly.urgent.oob-limit-policy`` is now treated as ``drop`` instead of ``inline``.
+- ``ldap`` has bound the maximum number of responses per transaction
+  to 1024 by default.
+- ``http2`` default value for max-streams is now 256 (instead of 4096).
+- ``ftp`` keeps at most 16 preliminary (``1xx``) responses per transaction
+  by default, set with ``max-preliminary-responses``. Past the limit, the
+  ``ftp.too_many_preliminary_responses`` event is raised. See
+  :ref:`suricata-yaml-configure-ftp`.
+
 Other Changes
 ~~~~~~~~~~~~~
 - ``engine-analysis`` output has been changed for keywords that now use the generic integers framework
@@ -164,12 +208,10 @@ Other Changes
   - tcp.seq
   - tcp.window
 
-- ``dnp3`` has reduced the maximum number of open transactions from
-  500 down to 32, the maximum number of points per message from
-  unbounded to 16384, and the maximum number of objects per message
-  from unbounded to 2048. Configuration options, ``max-tx``,
-  ``max-points``, and ``max-objects`` have been added for users who
-  may need to change these defaults.
+- ``dnp3`` now recovers from TCP gaps. A gap no longer ends DNP3 parsing
+  for the rest of the flow: the partial frame is dropped, open transactions
+  in that direction are closed, and the parser resynchronizes on the next
+  link-layer start bytes.
 - Hyperscan caching (`detect.sgh-mpm-caching`), when enabled, prunes
   cache files that have not been used in the last 7 days by default.
   See :ref:`Hyperscan caching configuration
@@ -186,8 +228,10 @@ Other Changes
 
 - `alert pkthdr` is now only available for decoder event rules. Previously it acted
   like `alert ip`.
-- ``ldap`` has bound the maximum number of responses per transaction
-  to 1024 by default.
+- With Landlock enabled, recent kernels also restrict TCP connect/bind and
+  connecting to external Unix sockets. Allow the needed ports, such as the
+  Redis output one, and sockets under ``security.landlock``. See
+  :ref:`landlock`.
 
 Changes for Library Users and Plugin Developers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

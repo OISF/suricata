@@ -100,8 +100,9 @@ enum {
     TCP_INVALID_OPTLEN, /**< invalid len in tcp options */
 
     /* TCP OPTIONS */
-    TCP_OPT_INVALID_LEN, /**< tcp option with invalid len */
-    TCP_OPT_DUPLICATE,   /**< duplicated tcp option */
+    TCP_OPT_INVALID_LEN,     /**< tcp option with invalid len */
+    TCP_OPT_DUPLICATE,       /**< duplicated tcp option */
+    TCP_OPT_WSCALE_OVER_MAX, /**< wscale option greater than maximum */
 
     /* UDP EVENTS */
     UDP_PKT_TOO_SMALL,  /**< udp packet smaller than minimum size */
@@ -220,7 +221,8 @@ enum {
     /* ERSPAN events */
     ERSPAN_HEADER_TOO_SMALL,
     ERSPAN_UNSUPPORTED_VERSION,
-    ERSPAN_TOO_MANY_VLAN_LAYERS,
+    ERSPAN_TOO_MANY_VLAN_LAYERS, /**< no longer set, kept so that older rule files still load */
+    ERSPAN_UNSUPPORTED_ENCAPSULATION,
 
     /* Cisco Fabric Path/DCE events. */
     DCE_PKT_TOO_SMALL,

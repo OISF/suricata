@@ -37,7 +37,6 @@ noinst_HEADERS = \
 	app-layer-htp.h \
 	app-layer-http2.h \
 	app-layer-ike.h \
-	app-layer-imap.h \
 	app-layer-modbus.h \
 	app-layer-nfs-tcp.h \
 	app-layer-nfs-udp.h \
@@ -343,7 +342,6 @@ noinst_HEADERS = \
 	log-stats.h \
 	log-tcp-data.h \
 	log-tlsstore.h \
-	output-eve-bindgen.h \
 	output-eve-null.h \
 	output-eve-stream.h \
 	output-eve-syslog.h \
@@ -386,6 +384,7 @@ noinst_HEADERS = \
 	output-streaming.h \
 	output-tx.h \
 	output.h \
+	packet-bindgen.h \
 	packet-queue.h \
 	packet.h \
 	pkt-var.h \
@@ -615,7 +614,6 @@ libsuricata_c_a_SOURCES = \
 	app-layer-htp.c \
 	app-layer-http2.c \
 	app-layer-ike.c \
-	app-layer-imap.c \
 	app-layer-modbus.c \
 	app-layer-nfs-tcp.c \
 	app-layer-nfs-udp.c \
@@ -1182,6 +1180,7 @@ EXTRA_DIST = \
 	tests/detect-engine-content-inspection.c \
 	tests/detect-icmpv4hdr.c \
 	tests/detect-parse.c \
+	tests/util-plugin.c \
 	tests/stream-tcp-reassemble.c \
 	tests/detect-file-data.c \
 	tests/detect-http-client-body.c \

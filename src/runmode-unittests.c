@@ -27,6 +27,7 @@
 #ifdef UNITTESTS
 #include "detect-parse.h"
 #include "detect-engine.h"
+#include "util-plugin.h"
 #include "detect-engine-alert.h"
 #include "detect-engine-address.h"
 #include "detect-engine-proto.h"
@@ -103,6 +104,7 @@
 
 #include "util-streaming-buffer.h"
 #include "util-lua.h"
+#include "util-lua-common.h"
 #include "tm-modules.h"
 #include "tmqh-packetpool.h"
 #include "decode-chdlc.h"
@@ -199,6 +201,7 @@ static void RegisterUnittests(void)
     DeStateRegisterTests();
     MemcmpRegisterTests();
     DetectEngineRegisterTests();
+    UtilPluginRegisterTests();
     SCLogRegisterTests();
     MagicRegisterTests();
     UtilMiscRegisterTests();
@@ -210,6 +213,7 @@ static void RegisterUnittests(void)
     DetectEngineAlertRegisterTests();
     SCAtomicRegisterTests();
     AppLayerUnittestsRegister();
+    SCLuaCommonRegisterTests();
     StreamingBufferRegisterTests();
     MacSetRegisterTests();
     FlowRateRegisterTests();

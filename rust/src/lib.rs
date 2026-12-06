@@ -62,7 +62,6 @@ extern crate lru;
 extern crate memchr;
 #[macro_use]
 extern crate num_derive;
-extern crate widestring;
 
 extern crate der_parser;
 extern crate kerberos_parser;
@@ -78,6 +77,8 @@ pub mod core;
 
 #[macro_use]
 pub mod debug;
+
+pub mod decode;
 
 pub mod common;
 pub mod conf;
@@ -140,6 +141,7 @@ pub mod util;
 pub mod websocket;
 pub mod x509;
 pub use suricata_ffi::direction;
+pub mod imap;
 pub mod llmnr;
 
 #[allow(unused_imports)]

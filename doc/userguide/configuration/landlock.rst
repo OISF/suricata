@@ -38,6 +38,80 @@ Following your running configuration you may have to add some directories.
 There are two lists you can use, ``write`` to add directories where write is needed
 and ``read`` for directories where read access is needed.
 
+On Linux 6.10+ (Landlock ABI 5), ``ioctl`` commands on devices are also
+restricted. They are allowed on devices in the ``write`` directories. Capture
+methods opening a device after the sandbox is in place, such as DPDK with VFIO
+or netmap, need the directory holding the device (for example ``/dev/vfio/``)
+in both the ``read`` and ``write`` lists, as the device is opened for reading
+and writing.
+
+On Linux 6.7+ (Landlock ABI 4), TCP ``bind`` and ``connect`` are also
+restricted and no port is allowed by default. Ports used to connect to a
+remote service, for example the Redis EVE output (``filetype: redis``,
+port 6379 by default), or by a plugin, have to be allowed in the
+``network`` section:
+
+::
+
+  landlock:
+    enabled: yes
+    network:
+      connect:
+        tcp:
+          - 6379
+      bind:
+        tcp:
+          - 8080
+
+Values are TCP port numbers between 1 and 65535. Other protocols such as UDP
+are not restricted. The section is ignored on kernels without Landlock
+network support.
+
+On Linux 7.1+ (Landlock ABI 9), connecting to a pathname Unix socket that was
+created outside of Suricata is also restricted. This affects for example EVE
+``unix_stream``/``unix_dgram`` outputs and Redis over a Unix socket, which need
+to connect or reconnect after the sandbox is in place. List such sockets (or a
+directory containing them) in ``unix-sockets``. Listing the directory is
+preferred, as a socket recreated by its server, for example on restart, is a
+new file that a rule on the old socket doesn't cover:
+
+::
+
+  landlock:
+    enabled: yes
+    unix-sockets:
+      - /run/redis/redis.sock
+      - /var/run/eve/
+
+The socket or directory must exist when Suricata starts.
+
+Syslog outputs (the ``syslog`` logging output, ``alert-syslog`` and EVE with
+``filetype: syslog``) connect to the syslog socket during startup, before the
+sandbox is in place, so they need no entry. But if the syslog daemon recreates
+its socket while Suricata is running, for example when rsyslog or syslog-ng is
+restarted, the C library can't reconnect to it and the following messages are
+lost. In unix socket runmode (``--unix-socket``), the outputs are also set up
+again for each pcap file, after the sandbox is in place, so ``alert-syslog``
+and EVE syslog outputs reconnect to the socket for each pcap file. To avoid
+losing messages in these cases, list the directory holding the socket:
+``/dev/`` for a socket created as ``/dev/log``, or ``/run/systemd/journal/``
+when ``/dev/log`` is a symbolic link to the systemd journal socket.
+
+The ``state`` file of a dataset defined in the YAML configuration can be
+located outside of the write directories. In unix socket runmode
+(``--unix-socket``), datasets are set up after the sandbox is in place, so such
+a ``state`` file can't be written: put it in a write directory.
+
+With the DPDK capture method, DPDK sets up its runtime directory after the
+sandbox is in place and Suricata creates it and grants access to it. The
+location is the one used by DPDK: ``$RUNTIME_DIRECTORY/dpdk/<file-prefix>``
+when the variable is set, for example by the systemd ``RuntimeDirectory=``
+option (DPDK 22.03 and later), ``/var/run/dpdk/<file-prefix>`` when running as
+root, and ``$XDG_RUNTIME_DIR/dpdk/<file-prefix>`` or
+``/tmp/dpdk/<file-prefix>`` otherwise. Nothing is granted when the shared
+configuration files and the telemetry socket are both disabled, with the
+``in-memory`` or ``no-shconf`` EAL parameter and the ``no-telemetry`` one.
+
 Landlock is not active in some distributions and you may need to activate it
 at boot by adding ``lsm=landock`` to the Linux command line. For example,
 on a Debian distribution with at least a linux 5.13, you can edit ``/etc/default/grub``

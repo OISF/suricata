@@ -1,4 +1,4 @@
-/* Copyright (C) 2022 Open Information Security Foundation
+/* Copyright (C) 2022,2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -22,9 +22,12 @@
  */
 
 #include "suricata.h"
+#include "datasets.h"
 #include "detect-engine.h"
 #include "feature.h"
+#include "util-byte.h"
 #include "util-conf.h"
+#include "util-dpdk-common.h"
 #include "util-file.h"
 #include "util-landlock.h"
 #include "util-path.h"
@@ -36,13 +39,37 @@ void LandlockSandboxing(SCInstance *suri)
 {
 }
 
+void SCLandlockGrantReadPath(void *ruleset, const char *path)
+{
+}
+
+void SCLandlockGrantWritePath(void *ruleset, const char *path)
+{
+}
+
+void SCLandlockGrantUnixSocket(void *ruleset, const char *path)
+{
+}
+
+void SCLandlockGrantNetBindTCP(void *ruleset, uint16_t port)
+{
+}
+
+void SCLandlockGrantNetConnectTCP(void *ruleset, uint16_t port)
+{
+}
+
+void SCLandlockGrantTruncateFile(void *ruleset, const char *path)
+{
+}
+
 #else /* HAVE_LINUX_LANDLOCK_H */
 
 #include <linux/landlock.h>
 
 #ifndef landlock_create_ruleset
 static inline int landlock_create_ruleset(
-        const struct landlock_ruleset_attr *const attr, const size_t size, const __u32 flags)
+        const void *const attr, const size_t size, const __u32 flags)
 {
     long r = syscall(__NR_landlock_create_ruleset, attr, size, flags);
     DEBUG_VALIDATE_BUG_ON(r > INT_MAX);
@@ -73,23 +100,77 @@ static inline int landlock_restrict_self(const int ruleset_fd, const __u32 flags
 #define LANDLOCK_ACCESS_FS_REFER (1ULL << 13)
 #endif
 
+#ifndef LANDLOCK_ACCESS_FS_TRUNCATE
+#define LANDLOCK_ACCESS_FS_TRUNCATE (1ULL << 14)
+#endif
+
+#ifndef LANDLOCK_ACCESS_FS_IOCTL_DEV
+#define LANDLOCK_ACCESS_FS_IOCTL_DEV (1ULL << 15)
+#endif
+
+#ifndef LANDLOCK_ACCESS_FS_RESOLVE_UNIX
+#define LANDLOCK_ACCESS_FS_RESOLVE_UNIX (1ULL << 16)
+#endif
+
+#ifndef LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
+#define LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET (1ULL << 0)
+#endif
+
+#ifndef LANDLOCK_SCOPE_SIGNAL
+#define LANDLOCK_SCOPE_SIGNAL (1ULL << 1)
+#endif
+
 #define _LANDLOCK_ACCESS_FS_WRITE                                                                  \
     (LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_REMOVE_DIR |                               \
             LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_MAKE_CHAR |                        \
             LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG |                            \
             LANDLOCK_ACCESS_FS_MAKE_SOCK | LANDLOCK_ACCESS_FS_MAKE_FIFO |                          \
             LANDLOCK_ACCESS_FS_MAKE_BLOCK | LANDLOCK_ACCESS_FS_MAKE_SYM |                          \
-            LANDLOCK_ACCESS_FS_REFER)
+            LANDLOCK_ACCESS_FS_REFER | LANDLOCK_ACCESS_FS_TRUNCATE |                               \
+            LANDLOCK_ACCESS_FS_IOCTL_DEV | LANDLOCK_ACCESS_FS_RESOLVE_UNIX)
 
 #define _LANDLOCK_ACCESS_FS_READ (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR)
 
+/* IOCTL_DEV only applies to device files, it allows devices listed in the
+ * write directories (DPDK VFIO, netmap) to be configured after sandboxing.
+ * TRUNCATE is granted along with REMOVE_FILE: truncating a file in a write
+ * directory gives nothing more than removing it. Handling it still prevents
+ * truncating files outside of the write directories. */
 #define _LANDLOCK_SURI_ACCESS_FS_WRITE                                                             \
     (LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG |   \
-            LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_MAKE_SOCK)
+            LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_MAKE_SOCK |                        \
+            LANDLOCK_ACCESS_FS_TRUNCATE | LANDLOCK_ACCESS_FS_IOCTL_DEV)
+
+#ifndef LANDLOCK_ACCESS_NET_BIND_TCP
+#define LANDLOCK_ACCESS_NET_BIND_TCP (1ULL << 0)
+#endif
+#ifndef LANDLOCK_ACCESS_NET_CONNECT_TCP
+#define LANDLOCK_ACCESS_NET_CONNECT_TCP (1ULL << 1)
+#endif
+#define _LANDLOCK_ACCESS_NET      (LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP)
+
+/* Copies of the kernel uapi structures of linux/landlock.h, so that the
+ * features of the running kernel are used whatever the version of the kernel
+ * headers used for the build. Their layout is part of the kernel ABI: fields
+ * are only appended, and the size given to the kernel tells it which fields
+ * are used. The fields unknown to an older kernel must be zero. */
+struct SCLandlockRulesetAttr {
+    __u64 handled_access_fs;
+    __u64 handled_access_net; /* Landlock ABI 4 */
+    __u64 scoped;             /* Landlock ABI 6 */
+};
+
+struct SCLandlockNetPortAttr {
+    __u64 allowed_access;
+    __u64 port;
+};
+
+/* LANDLOCK_RULE_NET_PORT of enum landlock_rule_type, Landlock ABI 4 */
+#define SC_LANDLOCK_RULE_NET_PORT 2
 
 struct landlock_ruleset {
     int fd;
-    struct landlock_ruleset_attr attr;
+    struct SCLandlockRulesetAttr attr;
 };
 
 static inline struct landlock_ruleset *LandlockCreateRuleset(void)
@@ -102,20 +183,43 @@ static inline struct landlock_ruleset *LandlockCreateRuleset(void)
 
     ruleset->attr.handled_access_fs =
             _LANDLOCK_ACCESS_FS_READ | _LANDLOCK_ACCESS_FS_WRITE | LANDLOCK_ACCESS_FS_EXECUTE;
+    ruleset->attr.handled_access_net = _LANDLOCK_ACCESS_NET;
 
     int abi = landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
     if (abi < 0) {
         SCFree(ruleset);
         return NULL;
     }
-    if (abi < 2) {
-        if (SCRequiresFeature(FEATURE_OUTPUT_FILESTORE)) {
-            SCLogError("Landlock disabled: need Linux 5.19+ for file store support");
-            SCFree(ruleset);
-            return NULL;
-        } else {
-            ruleset->attr.handled_access_fs &= ~LANDLOCK_ACCESS_FS_REFER;
-        }
+    switch (abi) {
+        case 1:
+            /* Refer is only available from ABI 2 */
+            if (SCRequiresFeature(FEATURE_OUTPUT_FILESTORE)) {
+                SCLogError("Landlock disabled: need Linux 5.19+ for file store support");
+                SCFree(ruleset);
+                return NULL;
+            } else {
+                ruleset->attr.handled_access_fs &= ~LANDLOCK_ACCESS_FS_REFER;
+            }
+            __attribute__((fallthrough));
+        case 2:
+            /* Truncate is only available from ABI 3 */
+            ruleset->attr.handled_access_fs &= ~LANDLOCK_ACCESS_FS_TRUNCATE;
+            __attribute__((fallthrough));
+        case 3:
+            /* Network access is only available from ABI 4 */
+            ruleset->attr.handled_access_net &= ~_LANDLOCK_ACCESS_NET;
+            __attribute__((fallthrough));
+        case 4:
+            /* Device ioctl is only available from ABI 5 */
+            ruleset->attr.handled_access_fs &= ~LANDLOCK_ACCESS_FS_IOCTL_DEV;
+            __attribute__((fallthrough));
+        case 5:
+            /* Scoping is only available from ABI 6 */
+            ruleset->attr.scoped &= ~(LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL);
+            __attribute__((fallthrough));
+        case 6 ... 8:
+            /* Unix socket resolution is only available from ABI 9 */
+            ruleset->attr.handled_access_fs &= ~LANDLOCK_ACCESS_FS_RESOLVE_UNIX;
     }
 
     ruleset->fd = landlock_create_ruleset(&ruleset->attr, sizeof(ruleset->attr), 0);
@@ -162,21 +266,249 @@ static int LandlockSandboxingAddRule(
     return 0;
 }
 
-static inline void LandlockSandboxingWritePath(
-        struct landlock_ruleset *ruleset, const char *directory)
+void SCLandlockGrantWritePath(void *vruleset, const char *directory)
 {
+    struct landlock_ruleset *ruleset = vruleset;
+    if (ruleset == NULL || directory == NULL)
+        return;
     if (LandlockSandboxingAddRule(ruleset, directory, _LANDLOCK_SURI_ACCESS_FS_WRITE) == 0) {
         SCLogConfig("Added write permission to '%s'", directory);
     }
 }
 
-static inline void LandlockSandboxingReadPath(
-        struct landlock_ruleset *ruleset, const char *directory)
+void SCLandlockGrantReadPath(void *vruleset, const char *directory)
 {
+    struct landlock_ruleset *ruleset = vruleset;
+    if (ruleset == NULL || directory == NULL)
+        return;
     if (LandlockSandboxingAddRule(ruleset, directory, _LANDLOCK_ACCESS_FS_READ) == 0) {
         SCLogConfig("Added read permission to '%s'", directory);
     }
 }
+
+/**
+ * \brief Grant write and truncate permission on a single existing file
+ *
+ * Used for files that are rewritten with fopen("w") such as dataset state
+ * files. The file has to exist when the rule is added.
+ *
+ * \param vruleset opaque landlock ruleset
+ * \param path path of the regular file
+ */
+void SCLandlockGrantTruncateFile(void *vruleset, const char *path)
+{
+    struct landlock_ruleset *ruleset = vruleset;
+    if (ruleset == NULL || path == NULL)
+        return;
+
+    int fd = open(path, O_PATH | O_CLOEXEC);
+    if (fd == -1) {
+        SCLogWarning("Can't open %s to grant truncate permission: %s", path, strerror(errno));
+        return;
+    }
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        SCLogWarning("Not granting truncate permission to '%s': not a regular file", path);
+        close(fd);
+        return;
+    }
+    struct landlock_path_beneath_attr path_beneath = {
+        .allowed_access = (LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE) &
+                          ruleset->attr.handled_access_fs,
+        .parent_fd = fd,
+    };
+    if (landlock_add_rule(ruleset->fd, LANDLOCK_RULE_PATH_BENEATH, &path_beneath, 0)) {
+        SCLogError("Can't add truncate rule for %s: %s", path, strerror(errno));
+        close(fd);
+        return;
+    }
+    close(fd);
+    SCLogConfig("Added write and truncate permission to '%s'", path);
+}
+
+static void LandlockGrantNetPort(
+        struct landlock_ruleset *ruleset, uint16_t port, uint64_t access, const char *access_name)
+{
+    if (ruleset == NULL)
+        return;
+    if ((ruleset->attr.handled_access_net & access) == 0) {
+        SCLogInfo("Landlock network access %s not available; skipping port %u", access_name, port);
+        return;
+    }
+    struct SCLandlockNetPortAttr net_port = {
+        .allowed_access = access,
+        .port = port,
+    };
+    if (landlock_add_rule(
+                ruleset->fd, (enum landlock_rule_type)SC_LANDLOCK_RULE_NET_PORT, &net_port, 0)) {
+        SCLogError("Can't add net rule (%s, port %u): %s", access_name, port, strerror(errno));
+        return;
+    }
+    SCLogConfig("Added net %s permission on port %u", access_name, port);
+}
+
+/**
+ * \brief Grant TCP bind permission on the given port
+ *
+ * Silently no-op when running on a kernel where landlock network support is
+ * not available.
+ *
+ * \param vruleset opaque landlock ruleset
+ * \param port TCP port to allow bind() on
+ */
+void SCLandlockGrantNetBindTCP(void *vruleset, uint16_t port)
+{
+    LandlockGrantNetPort(
+            (struct landlock_ruleset *)vruleset, port, LANDLOCK_ACCESS_NET_BIND_TCP, "bind-tcp");
+}
+
+/**
+ * \brief Grant TCP connect permission on the given port
+ *
+ * Silently no-op when running on a kernel where landlock network support is
+ * not available.
+ *
+ * \param vruleset opaque landlock ruleset
+ * \param port TCP port to allow connect() on
+ */
+void SCLandlockGrantNetConnectTCP(void *vruleset, uint16_t port)
+{
+    LandlockGrantNetPort((struct landlock_ruleset *)vruleset, port, LANDLOCK_ACCESS_NET_CONNECT_TCP,
+            "connect-tcp");
+}
+
+/**
+ * \brief Grant connect permission on a pathname unix socket
+ *
+ * RESOLVE_UNIX is a file access right: the rule can target the socket
+ * itself, or a directory to cover every socket beneath it. Silently no-op
+ * when running on a kernel where it is not available (ABI < 9).
+ *
+ * \param vruleset opaque landlock ruleset
+ * \param path unix socket path or directory containing sockets
+ */
+void SCLandlockGrantUnixSocket(void *vruleset, const char *path)
+{
+    struct landlock_ruleset *ruleset = vruleset;
+    if (ruleset == NULL || path == NULL)
+        return;
+    if ((ruleset->attr.handled_access_fs & LANDLOCK_ACCESS_FS_RESOLVE_UNIX) == 0)
+        return;
+    struct landlock_path_beneath_attr path_beneath = {
+        .allowed_access = LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
+    };
+    path_beneath.parent_fd = open(path, O_PATH | O_CLOEXEC);
+    if (path_beneath.parent_fd == -1) {
+        SCLogError("Can't open unix socket %s: %s", path, strerror(errno));
+        return;
+    }
+    if (landlock_add_rule(ruleset->fd, LANDLOCK_RULE_PATH_BENEATH, &path_beneath, 0)) {
+        SCLogError("Can't add unix socket rule for %s: %s", path, strerror(errno));
+    } else {
+        SCLogConfig("Added unix socket connect permission to '%s'", path);
+    }
+    close(path_beneath.parent_fd);
+}
+
+static void LandlockSandboxingApplyNetPorts(
+        void *v_ruleset, const char *conf_key, void (*grant)(void *, uint16_t))
+{
+    struct landlock_ruleset *ruleset = v_ruleset;
+    SCConfNode *ports = SCConfGetNode(conf_key);
+    if (ports == NULL)
+        return;
+    if (!SCConfNodeIsSequence(ports)) {
+        SCLogWarning(
+                "Invalid %s configuration section: expected a list of port numbers.", conf_key);
+        return;
+    }
+    SCConfNode *port_node;
+    TAILQ_FOREACH (port_node, &ports->head, next) {
+        if (port_node->val == NULL)
+            continue;
+        uint16_t port = 0;
+        if (StringParseUint16(&port, 10, 0, port_node->val) < 0 || port == 0) {
+            SCLogWarning("Invalid port '%s' in %s: expected a value in [1, 65535].", port_node->val,
+                    conf_key);
+            continue;
+        }
+        grant(ruleset, port);
+    }
+}
+
+#ifdef HAVE_DPDK
+/**
+ * \brief Allow DPDK to use its runtime directory
+ *
+ * rte_eal_init() runs after the sandbox is in place and creates its shared
+ * configuration files and its telemetry socket in the runtime directory. The
+ * directory is created here as a rule can only be added on an existing
+ * directory.
+ *
+ * The location is the one computed by DPDK in eal_create_runtime_dir():
+ * <base>/dpdk/<file-prefix>, <base> being $RUNTIME_DIRECTORY when set (DPDK
+ * 22.03+, set by systemd RuntimeDirectory=), /var/run for root, and
+ * $XDG_RUNTIME_DIR or /tmp otherwise.
+ */
+static void LandlockGrantDpdkRuntimeDir(struct landlock_ruleset *ruleset)
+{
+    const SCConfNode *eal_params = SCConfGetNode("dpdk.eal-params");
+    if (eal_params == NULL)
+        return;
+    /* The runtime directory holds the shared configuration files and the
+     * telemetry socket. It is not needed only when both are disabled: DPDK
+     * still tries to create it, but ignores the error with no-shconf. */
+    if ((SCConfNodeLookupChild(eal_params, "in-memory") != NULL ||
+                SCConfNodeLookupChild(eal_params, "no-shconf") != NULL) &&
+            SCConfNodeLookupChild(eal_params, "no-telemetry") != NULL)
+        return;
+
+    const char *prefix = SCConfNodeLookupChildValue(eal_params, "file-prefix");
+    if (prefix == NULL || prefix[0] == '\0')
+        prefix = "rte";
+    if (strchr(prefix, '/') != NULL || strcmp(prefix, "..") == 0) {
+        SCLogWarning("Invalid dpdk.eal-params.file-prefix '%s': not granting landlock "
+                     "permission on the DPDK runtime directory",
+                prefix);
+        return;
+    }
+
+    const char *base = NULL;
+#if RTE_VERSION >= RTE_VERSION_NUM(22, 3, 0, 0)
+    base = getenv("RUNTIME_DIRECTORY");
+#endif
+    if (base == NULL) {
+        if (getuid() == 0) {
+            base = "/var/run";
+        } else {
+            base = getenv("XDG_RUNTIME_DIR");
+            if (base == NULL)
+                base = "/tmp";
+        }
+    }
+
+    char dir[PATH_MAX];
+    int r = snprintf(dir, sizeof(dir), "%s/dpdk", base);
+    if (r < 0 || (size_t)r >= sizeof(dir))
+        return;
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+        SCLogWarning("Can't create DPDK runtime directory %s: %s", dir, strerror(errno));
+        return;
+    }
+    r = snprintf(dir, sizeof(dir), "%s/dpdk/%s", base, prefix);
+    if (r < 0 || (size_t)r >= sizeof(dir))
+        return;
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+        SCLogWarning("Can't create DPDK runtime directory %s: %s", dir, strerror(errno));
+        return;
+    }
+
+    if (LandlockSandboxingAddRule(
+                ruleset, dir, _LANDLOCK_SURI_ACCESS_FS_WRITE | _LANDLOCK_ACCESS_FS_READ) == 0) {
+        SCLogConfig("Added write permission to DPDK runtime directory '%s'", dir);
+    }
+}
+#endif /* HAVE_DPDK */
 
 void LandlockSandboxing(SCInstance *suri)
 {
@@ -195,16 +527,24 @@ void LandlockSandboxing(SCInstance *suri)
         return;
     }
 
-    LandlockSandboxingWritePath(ruleset, SCConfigGetLogDirectory());
+    SCLandlockGrantWritePath(ruleset, SCConfigGetLogDirectory());
     struct stat sb;
     if (stat(ConfigGetDataDirectory(), &sb) == 0) {
         LandlockSandboxingAddRule(ruleset, ConfigGetDataDirectory(),
                 _LANDLOCK_SURI_ACCESS_FS_WRITE | _LANDLOCK_ACCESS_FS_READ);
     }
+    /* YAML datasets can have their state file outside of the write
+     * directories, grant write on these files. */
+    DatasetsLandlockGrant(ruleset);
     if (DetectEngineMpmCachingEnabled() && stat(DetectEngineMpmCachingGetPath(), &sb) == 0) {
         LandlockSandboxingAddRule(ruleset, DetectEngineMpmCachingGetPath(),
                 _LANDLOCK_SURI_ACCESS_FS_WRITE | _LANDLOCK_ACCESS_FS_READ);
     }
+#ifdef HAVE_DPDK
+    if (suri->run_mode == RUNMODE_DPDK) {
+        LandlockGrantDpdkRuntimeDir(ruleset);
+    }
+#endif
     if (suri->run_mode == RUNMODE_PCAP_FILE) {
         const char *pcap_file;
         if (SCConfGetNonNull("pcap-file.file", &pcap_file) == 1) {
@@ -213,9 +553,9 @@ void LandlockSandboxing(SCInstance *suri)
                 struct stat statbuf;
                 if (stat(file_name, &statbuf) != -1) {
                     if (S_ISDIR(statbuf.st_mode)) {
-                        LandlockSandboxingReadPath(ruleset, file_name);
+                        SCLandlockGrantReadPath(ruleset, file_name);
                     } else {
-                        LandlockSandboxingReadPath(ruleset, dirname(file_name));
+                        SCLandlockGrantReadPath(ruleset, dirname(file_name));
                     }
                 } else {
                     SCLogError("Can't open pcap file");
@@ -227,14 +567,14 @@ void LandlockSandboxing(SCInstance *suri)
     if (suri->sig_file) {
         char *file_name = SCStrdup(suri->sig_file);
         if (file_name != NULL) {
-            LandlockSandboxingReadPath(ruleset, dirname(file_name));
+            SCLandlockGrantReadPath(ruleset, dirname(file_name));
             SCFree(file_name);
         }
     }
     if (suri->pid_filename) {
         char *file_name = SCStrdup(suri->pid_filename);
         if (file_name != NULL) {
-            LandlockSandboxingWritePath(ruleset, dirname(file_name));
+            SCLandlockGrantWritePath(ruleset, dirname(file_name));
             SCFree(file_name);
         }
     }
@@ -244,20 +584,20 @@ void LandlockSandboxing(SCInstance *suri)
             if (PathIsAbsolute(socketname)) {
                 char *file_name = SCStrdup(socketname);
                 if (file_name != NULL) {
-                    LandlockSandboxingWritePath(ruleset, dirname(file_name));
+                    SCLandlockGrantWritePath(ruleset, dirname(file_name));
                     SCFree(file_name);
                 }
             } else {
-                LandlockSandboxingWritePath(ruleset, LOCAL_STATE_DIR "/run/suricata/");
+                SCLandlockGrantWritePath(ruleset, LOCAL_STATE_DIR "/run/suricata/");
             }
         } else {
-            LandlockSandboxingWritePath(ruleset, LOCAL_STATE_DIR "/run/suricata/");
+            SCLandlockGrantWritePath(ruleset, LOCAL_STATE_DIR "/run/suricata/");
         }
     }
     if (!suri->sig_file_exclusive) {
         const char *rule_path;
         if (SCConfGetNonNull("default-rule-path", &rule_path) == 1 && rule_path) {
-            LandlockSandboxingReadPath(ruleset, rule_path);
+            SCLandlockGrantReadPath(ruleset, rule_path);
         }
     }
 
@@ -269,7 +609,7 @@ void LandlockSandboxing(SCInstance *suri)
         } else {
             SCConfNode *directory;
             TAILQ_FOREACH (directory, &read_dirs->head, next) {
-                LandlockSandboxingReadPath(ruleset, directory->val);
+                SCLandlockGrantReadPath(ruleset, directory->val);
             }
         }
     }
@@ -281,10 +621,29 @@ void LandlockSandboxing(SCInstance *suri)
         } else {
             SCConfNode *directory;
             TAILQ_FOREACH (directory, &write_dirs->head, next) {
-                LandlockSandboxingWritePath(ruleset, directory->val);
+                SCLandlockGrantWritePath(ruleset, directory->val);
             }
         }
     }
+
+    SCConfNode *unix_sockets = SCConfGetNode("security.landlock.unix-sockets");
+    if (unix_sockets) {
+        if (!SCConfNodeIsSequence(unix_sockets)) {
+            SCLogWarning("Invalid security.landlock.unix-sockets configuration section: "
+                         "expected a list of unix socket paths.");
+        } else {
+            SCConfNode *sock;
+            TAILQ_FOREACH (sock, &unix_sockets->head, next) {
+                SCLandlockGrantUnixSocket(ruleset, sock->val);
+            }
+        }
+    }
+
+    LandlockSandboxingApplyNetPorts(
+            ruleset, "security.landlock.network.connect.tcp", SCLandlockGrantNetConnectTCP);
+    LandlockSandboxingApplyNetPorts(
+            ruleset, "security.landlock.network.bind.tcp", SCLandlockGrantNetBindTCP);
+
     LandlockEnforceRuleset(ruleset);
     SCFree(ruleset);
 }

@@ -885,7 +885,7 @@ static AppLayerResult HTPHandleResponseData(Flow *f, void *htp_state, AppLayerPa
                         dp = (uint16_t)htp_tx_request_port_number(tx);
                     }
                     consumed = (uint32_t)htp_connp_response_data_consumed(hstate->connp);
-                    if (bstr_cmp_c(htp_header_value(h), "h2c") == 0) {
+                    if (bstr_cmp_c_nocase(htp_header_value(h), "h2c")) {
                         if (AppLayerProtoDetectGetProtoName(ALPROTO_HTTP2) == NULL) {
                             // if HTTP2 is disabled, keep the HTP_STREAM_STATE_TUNNEL mode
                             break;
@@ -1817,7 +1817,7 @@ static int HTPCallbackResponseComplete(const htp_connp_t *connp, htp_tx_t *tx)
         /* any 2XX status response implies that the connection will become
            a tunnel immediately after this packet (RFC 7230, 3.3.3). */
         if ((htp_tx_response_status_number(tx) >= 200) &&
-                (htp_tx_response_status_number(tx) < 300) && (hstate->transaction_cnt == 1)) {
+                (htp_tx_response_status_number(tx) < 300)) {
             uint16_t dp = 0;
             if (htp_tx_request_port_number(tx) != -1) {
                 dp = (uint16_t)htp_tx_request_port_number(tx);

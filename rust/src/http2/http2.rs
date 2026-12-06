@@ -35,10 +35,12 @@ use crate::dns::dns::{dns_parse_request, dns_parse_response, DNSTransaction};
 
 use nom7::Err;
 use std;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fmt;
 use std::io;
+use std::rc::Rc;
 use suricata_sys::sys::AppProtoEnum::ALPROTO_HTTP1;
 use suricata_sys::sys::{
     AppLayerParserState, AppProto, HttpRangeContainerBlock, SCAppLayerForceProtocolChange,
@@ -53,6 +55,8 @@ static mut ALPROTO_DOH2: AppProto = ALPROTO_UNKNOWN;
 const HTTP2_DEFAULT_MAX_FRAME_SIZE: u32 = 16384;
 const HTTP2_MAX_HANDLED_FRAME_SIZE: usize = 65536;
 const HTTP2_MIN_HANDLED_FRAME_SIZE: usize = 256;
+const HTTP2_MAX_REPEATED_HEADERS_SIZE: usize = 4096;
+const HTTP2_MAX_REPEATED_HEADER_NAME_LEN: usize = 32;
 
 pub static mut SURICATA_HTTP2_FILE_CONFIG: Option<&'static SuricataFileContext> = None;
 
@@ -79,7 +83,7 @@ const HTTP2_FRAME_WINDOWUPDATE_LEN: usize = 4;
 pub static mut HTTP2_MAX_TABLESIZE: u32 = 65536; // 0x10000
                                                  // maximum size of reassembly for header + continuation
 static mut HTTP2_MAX_REASS: usize = 102400;
-static mut HTTP2_MAX_STREAMS: usize = 4096; // 0x1000
+static mut HTTP2_MAX_STREAMS: usize = 256; // 0x100
 static mut HTTP2_MAX_FRAMES: usize = 65536;
 pub(super) static mut HTTP2_COMPRESSION_BOMB_LIMIT: u64 = 1_048_576;
 
@@ -290,6 +294,11 @@ pub struct HTTP2Transaction {
     to_drop: bool,
     child_stream_id: u32,
 
+    // keep these to raise AuthorityHostMismatch
+    // in case these headers come in 2 different frames
+    last_authority: Rc<Vec<u8>>,
+    last_host: Rc<Vec<u8>>,
+
     pub frames_tc: Vec<HTTP2Frame>,
     pub frames_ts: Vec<HTTP2Frame>,
 
@@ -299,9 +308,6 @@ pub struct HTTP2Transaction {
     pub tx_data: AppLayerTxData,
     pub ft_tc: FileTransferTracker,
     pub ft_ts: FileTransferTracker,
-
-    pub req_line: Vec<u8>,
-    pub resp_line: Vec<u8>,
 
     pub doh: Option<DohHttp2Tx>,
 }
@@ -328,13 +334,13 @@ impl HTTP2Transaction {
             to_drop: false,
             frames_tc: Vec::new(),
             frames_ts: Vec::new(),
+            last_authority: Rc::new(Vec::new()),
+            last_host: Rc::new(Vec::new()),
             decoder: decompression::HTTP2Decoder::new(),
             file_range: std::ptr::null_mut(),
             tx_data: AppLayerTxData::new(),
             ft_tc: FileTransferTracker::new(),
             ft_ts: FileTransferTracker::new(),
-            req_line: Vec::new(),
-            resp_line: Vec::new(),
             doh: None,
         }
     }
@@ -367,10 +373,12 @@ impl HTTP2Transaction {
     fn handle_headers(
         &mut self, blocks: &[parser::HTTP2FrameHeaderBlock], dir: Direction,
     ) -> Option<Vec<u8>> {
-        let mut authority = None;
+        let mut authority: Option<Rc<Vec<u8>>> = None;
         let mut path = None;
         let mut doh = false;
-        let mut host = None;
+        let mut host: Option<Rc<Vec<u8>>> = None;
+        let mut already_checked_hosts = HashSet::<usize>::new();
+        let mut already_checked_auth = HashSet::<usize>::new();
         for block in blocks {
             if block.name.as_ref() == b"content-encoding" {
                 self.decoder.http2_encoding_fromvec(&block.value, dir);
@@ -391,26 +399,63 @@ impl HTTP2Transaction {
                 }
             } else if block.name.as_ref() == b":path" {
                 path = Some(&block.value);
-            } else if block.name.eq_ignore_ascii_case(b":authority") {
-                authority = Some(&block.value);
+            } else if block.name.eq_ignore_ascii_case(b":authority") && dir == Direction::ToServer {
+                if let Some(ref a) = authority {
+                    if Rc::strong_count(&block.value) > 1
+                        && !already_checked_auth.insert(Rc::as_ptr(&block.value) as usize)
+                    {
+                        continue;
+                    }
+                    if !a.eq_ignore_ascii_case(&block.value) {
+                        self.set_event(HTTP2Event::DifferentAuthorities);
+                    }
+                }
+                authority = Some(block.value.clone());
                 if block.value.contains(&b'@') {
                     // it is forbidden by RFC 9113 to have userinfo in this field
                     // when in HTTP1 we can have user:password@domain.com
                     self.set_event(HTTP2Event::UserinfoInUri);
                 }
-            } else if block.name.eq_ignore_ascii_case(b"host") {
-                host = Some(&block.value);
+            } else if block.name.eq_ignore_ascii_case(b"host") && dir == Direction::ToServer {
+                if let Some(ref h) = host {
+                    if Rc::strong_count(&block.value) > 1
+                        && !already_checked_hosts.insert(Rc::as_ptr(&block.value) as usize)
+                    {
+                        continue;
+                    }
+                    if !h.eq_ignore_ascii_case(&block.value) {
+                        self.set_event(HTTP2Event::DifferentHosts);
+                    }
+                }
+                host = Some(block.value.clone());
             }
         }
-        if let Some(a) = authority {
-            if let Some(h) = host {
+        if let Some(ref a) = authority {
+            if let Some(ref h) = host {
                 if !a.eq_ignore_ascii_case(h) {
-                    // The event is triggered only if both headers
-                    // are in the same frame to avoid excessive
-                    // complexity at runtime.
                     self.set_event(HTTP2Event::AuthorityHostMismatch);
                 }
+            } else if !self.last_host.is_empty() && !a.eq_ignore_ascii_case(&self.last_host) {
+                self.set_event(HTTP2Event::AuthorityHostMismatch);
             }
+        }
+        if let Some(ref h) = host {
+            if authority.is_none()
+                && !self.last_authority.is_empty()
+                && !h.eq_ignore_ascii_case(&self.last_authority)
+            {
+                self.set_event(HTTP2Event::AuthorityHostMismatch);
+            }
+            if !self.last_host.is_empty() && !h.eq_ignore_ascii_case(&self.last_host) {
+                self.set_event(HTTP2Event::DifferentHosts);
+            }
+            self.last_host = h.clone();
+        }
+        if let Some(a) = authority {
+            if !self.last_authority.is_empty() && !a.eq_ignore_ascii_case(&self.last_authority) {
+                self.set_event(HTTP2Event::DifferentAuthorities);
+            }
+            self.last_authority = a.clone();
         }
         if doh && unsafe { ALPROTO_DOH2 } != ALPROTO_UNKNOWN {
             if let Some(p) = path {
@@ -440,7 +485,7 @@ impl HTTP2Transaction {
                 // we are now sure that new_chunk will open a file
                 // even if it may close it right afterwards
                 self.tx_data.incr_files_opened();
-                if let Ok(value) = detect::http2_frames_get_header_value_vec(
+                if let Ok(value) = detect::http2_frames_get_header_first_value(
                     self,
                     Direction::ToClient,
                     "content-range",
@@ -712,6 +757,9 @@ pub enum HTTP2Event {
     TooManyFrames,
     CompressionBomb,
     ContinuationWithoutHeaders,
+    TooLongRepeatedHeaders,
+    DifferentHosts,
+    DifferentAuthorities,
 }
 
 pub struct HTTP2DynTable {
@@ -735,6 +783,43 @@ impl HTTP2DynTable {
             max_size: 4096, //default value
             overflow: 0,
         }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct HTTP2RepeatedHeaders {
+    pub names: HashSet<usize>,
+    pub values: HashSet<usize>,
+    pub size: usize,
+}
+
+impl HTTP2RepeatedHeaders {
+    pub fn add(&mut self, block: &parser::HTTP2FrameHeaderBlock) -> bool {
+        if Rc::strong_count(&block.name) <= 2 {
+            return false;
+        }
+        // more than one reference in headers table + current headers
+        let ptr = Rc::as_ptr(&block.name) as usize;
+        if self.names.insert(ptr) {
+            // was not already in self.names : first time we see this name in the tx
+            if Rc::strong_count(&block.value) > 2 {
+                // still insert the value if an indexed one, but we will return false anyways
+                _ = self.values.insert(Rc::as_ptr(&block.value) as usize);
+            }
+            return false;
+        }
+        self.size += block.name.len();
+        if Rc::strong_count(&block.value) > 2
+            && !self.values.insert(Rc::as_ptr(&block.value) as usize)
+        {
+            self.size += block.value.len();
+            // same name+value
+            return true;
+        }
+        // always keep headers whose name is <= HTTP2_MAX_REPEATED_HEADER_NAME_LEN
+        // and drop bigger ones only when total size reached the threshold
+        return self.size > HTTP2_MAX_REPEATED_HEADERS_SIZE
+            && block.name.len() > HTTP2_MAX_REPEATED_HEADER_NAME_LEN;
     }
 }
 
@@ -834,36 +919,30 @@ impl HTTP2State {
 
     // Free a transaction by ID.
     fn free_tx(&mut self, tx_id: u64) {
-        let len = self.transactions.len();
-        let mut found = false;
-        let mut index = 0;
-        for i in 0..len {
-            let tx = &mut self.transactions[i];
-            if tx.tx_id == tx_id + 1 {
-                found = true;
-                index = i;
-                // this should be in HTTP2Transaction::free
-                // but we need state's file container cf https://redmine.openinfosecfoundation.org/issues/4444
-                if !tx.file_range.is_null() {
-                    if let Some(sfcm) = unsafe { SURICATA_HTTP2_FILE_CONFIG } {
-                        unsafe {
-                            SCHTPFileCloseHandleRange(
-                                sfcm.files_sbcfg,
-                                &mut tx.ft_tc.file,
-                                0,
-                                tx.file_range,
-                                std::ptr::null_mut(),
-                                0,
-                            );
-                            SCHttpRangeFreeBlock(tx.file_range);
-                        }
-                        tx.file_range = std::ptr::null_mut();
+        if let Some(index) = self
+            .transactions
+            .iter()
+            .position(|tx| tx.tx_id == tx_id + 1)
+        {
+            let tx = &mut self.transactions[index];
+            // this should be in HTTP2Transaction::free
+            // but we need state's file container cf https://redmine.openinfosecfoundation.org/issues/4444
+            if !tx.file_range.is_null() {
+                if let Some(sfcm) = unsafe { SURICATA_HTTP2_FILE_CONFIG } {
+                    unsafe {
+                        SCHTPFileCloseHandleRange(
+                            sfcm.files_sbcfg,
+                            &mut tx.ft_tc.file,
+                            0,
+                            tx.file_range,
+                            std::ptr::null_mut(),
+                            0,
+                        );
+                        SCHttpRangeFreeBlock(tx.file_range);
                     }
+                    tx.file_range = std::ptr::null_mut();
                 }
-                break;
             }
-        }
-        if found {
             self.transactions.remove(index);
         }
     }
@@ -1012,6 +1091,8 @@ impl HTTP2State {
         &mut self, blocks: &Vec<parser::HTTP2FrameHeaderBlock>, dir: Direction,
     ) -> Vec<HTTP2Event> {
         let mut events = Vec::new();
+        let mut repeated = HTTP2RepeatedHeaders::default();
+        let mut has_repeated = false;
         for block in blocks {
             if block.error >= parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeError {
                 events.push(HTTP2Event::InvalidHeader);
@@ -1019,6 +1100,13 @@ impl HTTP2State {
                 == parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIntegerOverflow
             {
                 events.push(HTTP2Event::HeaderIntegerOverflow);
+            }
+            if !has_repeated
+                && repeated.add(block)
+                && repeated.size > HTTP2_MAX_REPEATED_HEADERS_SIZE
+            {
+                events.push(HTTP2Event::TooLongRepeatedHeaders);
+                has_repeated = true;
             }
         }
         let dyn_headers = if dir == Direction::ToClient {
@@ -1041,7 +1129,7 @@ impl HTTP2State {
         let ftype = head.ftype;
         let hflags = head.flags;
         let mut events = Vec::new();
-        match num::FromPrimitive::from_u8(ftype) {
+        match num_traits::FromPrimitive::from_u8(ftype) {
             Some(parser::HTTP2FrameType::GoAway) => {
                 if input.len() < HTTP2_FRAME_GOAWAY_LEN {
                     events.push(HTTP2Event::InvalidFrameLength);
@@ -1902,6 +1990,14 @@ pub unsafe extern "C" fn SCRegisterHttp2Parser() {
                 HTTP2_COMPRESSION_BOMB_LIMIT = v;
             } else {
                 SCLogWarning!("Invalid value for http2.compression-bomb-limit");
+            }
+        }
+        if let Some(val) = conf_get("app-layer.protocols.http2.brotli-memcap") {
+            if let Ok(v) = get_memval(val) {
+                decompression::HTTP2_BROTLI_MEMCAP
+                    .store(v as usize, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                SCLogWarning!("Invalid value for http2.brotli-memcap");
             }
         }
         SCAppLayerParserRegisterLogger(IPPROTO_TCP, ALPROTO_HTTP2);

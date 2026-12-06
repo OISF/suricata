@@ -287,7 +287,7 @@
             CFLAGS="${CFLAGS} -DOS_WIN32"
             WINDOWS_PATH="yes"
             AC_DEFINE([HAVE_NON_POSIX_MKDIR], [1], [mkdir is not POSIX compliant: single arg])
-            RUST_LDADD=" -lws2_32 -liphlpapi -lwbemuuid -lOle32 -lOleAut32 -lUuid -luserenv -lshell32 -ladvapi32 -lgcc_eh -lbcrypt -lntdll"
+            RUST_LDADD=" -lws2_32 -liphlpapi -lwbemuuid -lOle32 -lOleAut32 -lUuid -luserenv -lshell32 -ladvapi32 -lgcc_eh -lbcrypt -lntdll -lsynchronization"
             TRY_WPCAP="yes"
             ;;
         *-*-cygwin)
@@ -2084,9 +2084,15 @@ fi
         RUSTDOC="rustdoc"
     fi
     AC_PATH_PROG(RUSTDOC, $RUSTDOC, "no")
-    if test "$RUSTDOC" = "no"; then
-        AC_MSG_ERROR([rustdoc required])
-    fi
+
+    AC_ARG_ENABLE(rustdoc,
+           AS_HELP_STRING([--disable-rustdoc], [Build without Rustdoc. Incompatible with `check` and `doc` make targets]),[enable_rustdoc=$enableval],[enable_rustdoc=yes])
+    AS_IF([test "x$enable_rustdoc" = "xyes"], [
+        if test "$RUSTDOC" = "no"; then
+            AC_MSG_ERROR([rustdoc required])
+        fi
+    ])
+    AM_CONDITIONAL(HAVE_RUSTDOC,[test "x$enable_rustdoc" != "xno"])
 
     AC_DEFINE([HAVE_RUST],[1],[Enable Rust language])
     AM_CONDITIONAL([HAVE_RUST],true)

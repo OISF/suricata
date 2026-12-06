@@ -5,10 +5,12 @@ SUBDIRS =	derive \
 		suricatasc \
 		suricatactl
 
-EXTRA_DIST =	.cargo/config.toml.in \
+EXTRA_DIST =	.cargo/audit.toml \
+		.cargo/config.toml.in \
 		Cargo.lock \
 		Cargo.toml \
 		cbindgen.toml \
+		deny.toml \
 		derive \
 		derive/Cargo.toml \
 		dist/htp/htp_rs.h \
@@ -70,7 +72,7 @@ CARGO_ENV +=	LOCALSTATEDIR=$(e_localstatedir)
 # To pass specific CFLAGS to Lua.
 CARGO_ENV +=	SURICATA_LUA_SYS_CFLAGS="$(SURICATA_LUA_SYS_CFLAGS)"
 
-all-local: Cargo.toml ffi/Cargo.toml
+all-local: Cargo.toml Cargo.lock ffi/Cargo.toml
 	mkdir -p $(abs_top_builddir)/rust/gen
 	cd $(abs_top_srcdir)/rust && \
 		CC="$(CC)" AR="$(AR)" RANLIB="$(RANLIB)"\
@@ -89,7 +91,7 @@ all-local: Cargo.toml ffi/Cargo.toml
 	$(MAKE) gen/rust-ffi.h
 	$(MAKE) gen/htp/htp_rs.h
 	if test -e Cargo.lock.in; then \
-		cp Cargo.lock Cargo.lock.in; \
+		cp -p Cargo.lock Cargo.lock.in; \
 	fi
 
 install-exec-local:
@@ -130,10 +132,15 @@ else
 endif
 
 check:
+if HAVE_RUSTDOC
 	cd $(abs_top_srcdir)/rust && \
 		$(CARGO_ENV) \
 		$(CARGO) test --workspace $(RELEASE) --features "$(RUST_FEATURES)"
 	$(MAKE) check-bindgen-bindings
+else
+	@echo "error: --enable-rustdoc not configured, can't perform self-tests"
+	exit 1
+endif
 
 vendor:
 	$(CARGO_ENV) $(CARGO) vendor
@@ -158,6 +165,8 @@ if HAVE_BINDGEN
 		--allowlist-function 'SC.*' \
 		--allowlist-var 'SC.*' \
 		--allowlist-var 'SIGMATCH.*' \
+		--allowlist-type 'DetectSigmatchListEnum' \
+		--allowlist-type 'PacketL3Types' \
 		--opaque-type 'SCConfNode' \
 		--allowlist-type 'ThreadVars.?' \
 		--opaque-type 'ThreadVars.?' \
@@ -200,7 +209,12 @@ gen/rust-ffi.h:
 endif
 
 doc:
+if HAVE_RUSTDOC
 	$(CARGO_ENV) $(CARGO) doc --all-features --no-deps
+else
+	@echo "error: --enable-rustdoc not configured, can't build documentation"
+	exit 1
+endif
 
 if HAVE_CBINDGEN
 dist/rust-bindings.h:

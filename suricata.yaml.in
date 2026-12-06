@@ -347,6 +347,7 @@ outputs:
         - pop3
         - llmnr
         #- modbus
+        - imap
         - arp:
             enabled: no        # Many events can be logged. Disabled by default
         - dhcp:
@@ -843,6 +844,9 @@ dpdk:
       # - ips: the same as tap mode but it also drops packets that are flagged by rules to be dropped
       copy-mode: none
       copy-iface: none # or PCIe address of the second interface
+      # tap/ips: forward segmented mbufs that cannot be merged into one mbuf
+      # instead of dropping them; this can select a slower TX path on some NICs
+      tx-segmented-mbufs: false
 
     - interface: default
       threads: auto
@@ -860,6 +864,7 @@ dpdk:
       tx-descriptors: auto
       copy-mode: none
       copy-iface: none
+      tx-segmented-mbufs: false
 
 
 # Cross platform libpcap capture support
@@ -1009,6 +1014,8 @@ app-layer:
       enabled: yes
       # memcap: 64 MiB
       # max-tx: 1024
+      # Maximum number of preliminary (1xx) responses kept per transaction.
+      # max-preliminary-responses: 16
     websocket:
       #enabled: yes
       # Maximum used payload size, the rest is skipped
@@ -1033,7 +1040,7 @@ app-layer:
     http2:
       enabled: yes
       # Maximum number of live HTTP2 streams in a flow
-      #max-streams: 4096
+      #max-streams: 256
       # Maximum headers table size
       #max-table-size: 65536
       # Maximum reassembly size for header + continuation frames
@@ -1082,7 +1089,12 @@ app-layer:
         content-inspect-min-size: 32768
         content-inspect-window: 4096
     imap:
-      enabled: detection-only
+      enabled: yes
+      # Stream reassembly size for IMAP. By default, track it completely.
+      # stream-depth: 0
+      # max-tx: 256
+      # Maximum number of responses per IMAP transaction
+      # max-responses: 4096
     pop3:
       enabled: yes
       detection-ports:
@@ -1377,6 +1389,19 @@ security:
         - /usr/
         - /etc/
         - @e_sysconfdir@
+    # Unix sockets (or directories of sockets) Suricata connects to, such
+    # as EVE unix_stream/unix_dgram or Redis over a unix socket.
+    #unix-sockets:
+    #  - /run/redis/redis.sock
+    # On Linux 6.7+, TCP connect and bind are denied unless the port is
+    # listed here. Needed for example to connect to a Redis server.
+    #network:
+    #  connect:
+    #    tcp:
+    #      - 6379
+    #  bind:
+    #    tcp:
+    #      - 8080
 
   lua:
     # Allow Lua rules. Enabled by default.
@@ -1822,6 +1847,14 @@ decoder:
   # has put the headers on, like when using netmap driver pickup.
   recursion-level:
     use-for-tracking: true
+  # If your packets sources are tunnels encapsulating the traffic,
+  # you can list here these tunnels and assign identifiers to them.
+  # tunnels:
+  #  - id: 1
+  #    type: erspan2 # or erspan3 or vxlan
+  #    src: 192.168.1.1
+  #    dst: 192.168.1.3
+  #    session: 123
 
 ##
 ## Performance tuning and profiling
@@ -2274,6 +2307,13 @@ ipfw:
   #
   # ipfw-reinjection-rule-number: 5500
 
+  # Size of the receive buffer of each divert socket, 64kb to 64mb. The
+  # kernel drops diverted packets that don't fit, and Suricata never sees
+  # them. FreeBSD's default of 65636 bytes holds about 43 full-size
+  # packets, which can throttle fast flows. Set the kern.ipc.maxsockbuf
+  # sysctl to at least twice this size. Unset or 0 keeps the kernel
+  # default. It helps in the workers runmode; see the user guide.
+  #buffer-size: 4mb
 
 napatech:
     # When use_all_streams is set to "yes" the initialization code will query
@@ -2384,7 +2424,7 @@ reference-config-file: @e_sysconfdir@reference.config
 # threshold-file: @e_sysconfdir@threshold.config
 
 ##
-## Suricata as a Firewall options (experimental)
+## Suricata as a Firewall options
 ##
 firewall:
   # toggle to enable firewall mode

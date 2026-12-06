@@ -265,6 +265,10 @@ const struct DecodeEvents_ DEvents[] = {
             "decoder.tcp.opt_duplicate",
             TCP_OPT_DUPLICATE,
     },
+    {
+            "decoder.tcp.opt_wscale_over_max",
+            TCP_OPT_WSCALE_OVER_MAX,
+    },
 
     /* UDP EVENTS */
     {
@@ -602,6 +606,10 @@ const struct DecodeEvents_ DEvents[] = {
     {
             "decoder.erspan.too_many_vlan_layers",
             ERSPAN_TOO_MANY_VLAN_LAYERS,
+    },
+    {
+            "decoder.erspan.unsupported_encapsulation",
+            ERSPAN_UNSUPPORTED_ENCAPSULATION,
     },
 
     /* Cisco Fabric Path/DCE events. */

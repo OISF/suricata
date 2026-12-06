@@ -650,7 +650,7 @@ void StreamTcpInitConfig(bool quiet)
             FatalError("stream.reassembly.urgent.policy: invalid value '%s'", temp_urgpol);
         }
     } else {
-        stream_config.urgent_policy = TCP_STREAM_URGENT_DEFAULT;
+        stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
     }
     if (!quiet) {
         SCLogConfig("stream.reassembly.urgent.policy\": %s", UrgentPolicyToString(stream_config.urgent_policy));
@@ -669,7 +669,7 @@ void StreamTcpInitConfig(bool quiet)
                 FatalError("stream.reassembly.urgent.oob-limit-policy: invalid value '%s'", temp_urgoobpol);
             }
         } else {
-            stream_config.urgent_oob_limit_policy = TCP_STREAM_URGENT_DEFAULT;
+            stream_config.urgent_oob_limit_policy = TCP_STREAM_URGENT_DROP;
         }
         if (!quiet) {
             SCLogConfig("stream.reassembly.urgent.oob-limit-policy\": %s", UrgentPolicyToString(stream_config.urgent_oob_limit_policy));
@@ -1202,6 +1202,16 @@ static int StreamTcpPacketIsRetransmission(TcpStream *stream, Packet *p)
     SCReturnInt(0);
 }
 
+static void StreamTcpAsymmetricSessionsIncr(ThreadVars *tv, StreamTcpThread *stt, TcpSession *ssn)
+{
+    /* We want to track asymmetric traffic session stats regardless of
+     * enabling the setting */
+    if ((ssn->flags & STREAMTCP_FLAG_ASYMMETRIC) == 0) {
+        StatsCounterIncr(&tv->stats, stt->counter_tcp_asymmetric_sessions);
+        ssn->flags |= STREAMTCP_FLAG_ASYMMETRIC;
+    }
+}
+
 /**
  *  \internal
  *  \brief  Function to handle the TCP_CLOSED or NONE state. The function handles
@@ -1264,6 +1274,7 @@ static int StreamTcpPacketStateNone(
             SCLogDebug("ssn %p: =~ ASYNC", ssn);
             ssn->flags |= STREAMTCP_FLAG_ASYNC;
         }
+        StreamTcpAsymmetricSessionsIncr(tv, stt, ssn);
 
         /** window scaling for midstream pickups, we can't do much other
          *  than assume that it's set to the max value: 14 */
@@ -1364,6 +1375,7 @@ static int StreamTcpPacketStateNone(
             SCLogDebug("ssn %p: =~ ASYNC", ssn);
             ssn->flags |= STREAMTCP_FLAG_ASYNC;
         }
+        StreamTcpAsymmetricSessionsIncr(tv, stt, ssn);
 
         /* sequence number & window */
         ssn->server.isn = TCP_GET_RAW_SEQ(tcph);
@@ -1533,6 +1545,7 @@ static int StreamTcpPacketStateNone(
             SCLogDebug("ssn %p: =~ ASYNC", ssn);
             ssn->flags |= STREAMTCP_FLAG_ASYNC;
         }
+        StreamTcpAsymmetricSessionsIncr(tv, stt, ssn);
 
         /** window scaling for midstream pickups, we can't do much other
          *  than assume that it's set to the max value: 14 */
@@ -2422,8 +2435,13 @@ static int StreamTcpPacketStateSynSent(
         /* Handle the asynchronous stream, when we receive a SYN packet
            and now instead of receiving a SYN/ACK we receive a ACK from the
            same host, which sent the SYN, this suggests the ASYNC streams.*/
-        if (!stream_config.async_oneside)
+        const bool one_sided = PKT_IS_TOSERVER(p) && ssn->server.tcp_flags == 0;
+        if (!stream_config.async_oneside) {
+            if (one_sided) {
+                StreamTcpAsymmetricSessionsIncr(tv, stt, ssn);
+            }
             return 0;
+        }
 
         /* we are in ASYNC (one side) mode now. */
 
@@ -2439,6 +2457,9 @@ static int StreamTcpPacketStateSynSent(
         }
 
         ssn->flags |= STREAMTCP_FLAG_ASYNC;
+        if (one_sided) {
+            StreamTcpAsymmetricSessionsIncr(tv, stt, ssn);
+        }
         StreamTcpPacketSetState(p, ssn, TCP_ESTABLISHED);
         SCLogDebug("ssn %p: =~ ssn state is now TCP_ESTABLISHED", ssn);
         StreamTcp3wsFreeQueue(ssn);
@@ -5721,12 +5742,18 @@ int StreamTcpPacket (ThreadVars *tv, Packet *p, StreamTcpThread *stt,
             ssn->server.tcp_flags |= tcph->th_flags;
 
         /* check if we need to unset the ASYNC flag */
-        if (ssn->flags & STREAMTCP_FLAG_ASYNC &&
-            ssn->client.tcp_flags != 0 &&
-            ssn->server.tcp_flags != 0)
-        {
-            SCLogDebug("ssn %p: removing ASYNC flag as we have packets on both sides", ssn);
-            ssn->flags &= ~STREAMTCP_FLAG_ASYNC;
+        if (ssn->client.tcp_flags != 0 && ssn->server.tcp_flags != 0) {
+            if (ssn->flags & STREAMTCP_FLAG_ASYNC) {
+                SCLogDebug("ssn %p: removing ASYNC flag as we have packets on both sides", ssn);
+                ssn->flags &= ~STREAMTCP_FLAG_ASYNC;
+            }
+            /* since the session isn't really asymmetric, decrease the counter.
+             * We keep this outside the STREAMTCP_FLAG_ASYNC check because this would
+             * only be still set if the engine is tracking async_oneside */
+            if (ssn->flags & STREAMTCP_FLAG_ASYMMETRIC) {
+                StatsCounterDecr(&tv->stats, stt->counter_tcp_asymmetric_sessions);
+                ssn->flags &= ~STREAMTCP_FLAG_ASYMMETRIC;
+            }
         }
     }
 
@@ -6210,6 +6237,8 @@ TmEcode StreamTcpThreadInit(ThreadVars *tv, void *initdata, void **data)
 
     stt->counter_tcp_wrong_thread = StatsRegisterCounter("tcp.pkt_on_wrong_thread", &tv->stats);
     stt->counter_tcp_ack_unseen_data = StatsRegisterCounter("tcp.ack_unseen_data", &tv->stats);
+    stt->counter_tcp_asymmetric_sessions =
+            StatsRegisterCounter("tcp.asymmetric_sessions", &tv->stats);
 
     /* init reassembly ctx */
     stt->ra_ctx = StreamTcpReassembleInitThreadCtx(tv);
@@ -6573,19 +6602,16 @@ static int StreamTcpValidateTimestamp (TcpSession *ssn, Packet *p)
         }
 
         if (check_ts) {
-            int32_t result = 0;
-
-            SCLogDebug("ts %"PRIu32", last_ts %"PRIu32"", ts, last_ts);
-
+            /* Linux, and every policy when stream.liberal-timestamps is enabled (the
+             * default), accepts a TSval one tick behind the stream timestamp. */
+            uint32_t tolerance = 0;
             if (receiver_stream->os_policy == OS_POLICY_LINUX || stream_config.liberal_timestamps) {
-                /* Linux accepts TS which are off by one.*/
-                result = (int32_t) ((ts - last_ts) + 1);
-            } else {
-                result = (int32_t) (ts - last_ts);
+                tolerance = 1;
             }
 
-            SCLogDebug("result %" PRIi32 ", p->ts(secs) %" PRIuMAX "", result,
-                    (uintmax_t)SCTIME_SECS(p->ts));
+            SCLogDebug("ts %" PRIu32 ", last_ts %" PRIu32 ", tolerance %" PRIu32
+                       ", p->ts(secs) %" PRIuMAX "",
+                    ts, last_ts, tolerance, (uintmax_t)SCTIME_SECS(p->ts));
 
             if (last_pkt_ts == 0 &&
                     (ssn->flags & STREAMTCP_FLAG_MIDSTREAM))
@@ -6593,10 +6619,10 @@ static int StreamTcpValidateTimestamp (TcpSession *ssn, Packet *p)
                 last_pkt_ts = (uint32_t)SCTIME_SECS(p->ts);
             }
 
-            if (result < 0) {
+            if (TS_LT(ts, last_ts - tolerance)) {
                 SCLogDebug("timestamp is not valid last_ts "
-                           "%" PRIu32 " p->tcpvars->ts %" PRIu32 " result "
-                           "%" PRId32 "", last_ts, ts, result);
+                           "%" PRIu32 " p->tcpvars->ts %" PRIu32 "",
+                        last_ts, ts);
                 /* candidate for rejection */
                 ret = 0;
             } else if ((sender_stream->last_ts != 0) &&
@@ -6717,19 +6743,16 @@ static int StreamTcpHandleTimestamp (TcpSession *ssn, Packet *p)
         }
 
         if (check_ts) {
-            int32_t result = 0;
-
-            SCLogDebug("ts %"PRIu32", last_ts %"PRIu32"", ts, sender_stream->last_ts);
-
+            /* Linux, and every policy when stream.liberal-timestamps is enabled (the
+             * default), accepts a TSval one tick behind the stream timestamp. */
+            uint32_t tolerance = 0;
             if (receiver_stream->os_policy == OS_POLICY_LINUX || stream_config.liberal_timestamps) {
-                /* Linux accepts TS which are off by one.*/
-                result = (int32_t) ((ts - sender_stream->last_ts) + 1);
-            } else {
-                result = (int32_t) (ts - sender_stream->last_ts);
+                tolerance = 1;
             }
 
-            SCLogDebug("result %" PRIi32 ", p->ts(sec) %" PRIuMAX "", result,
-                    (uintmax_t)SCTIME_SECS(p->ts));
+            SCLogDebug("ts %" PRIu32 ", last_ts %" PRIu32 ", tolerance %" PRIu32
+                       ", p->ts(sec) %" PRIuMAX "",
+                    ts, sender_stream->last_ts, tolerance, (uintmax_t)SCTIME_SECS(p->ts));
 
             if (sender_stream->last_pkt_ts == 0 &&
                     (ssn->flags & STREAMTCP_FLAG_MIDSTREAM))
@@ -6737,10 +6760,10 @@ static int StreamTcpHandleTimestamp (TcpSession *ssn, Packet *p)
                 sender_stream->last_pkt_ts = (uint32_t)SCTIME_SECS(p->ts);
             }
 
-            if (result < 0) {
+            if (TS_LT(ts, sender_stream->last_ts - tolerance)) {
                 SCLogDebug("timestamp is not valid sender_stream->last_ts "
-                           "%" PRIu32 " p->tcpvars->ts %" PRIu32 " result "
-                           "%" PRId32 "", sender_stream->last_ts, ts, result);
+                           "%" PRIu32 " p->tcpvars->ts %" PRIu32 "",
+                        sender_stream->last_ts, ts);
                 /* candidate for rejection */
                 ret = 0;
             } else if ((sender_stream->last_ts != 0) &&
@@ -6754,10 +6777,17 @@ static int StreamTcpHandleTimestamp (TcpSession *ssn, Packet *p)
             }
 
             if (ret == 1) {
-                /* Update the timestamp and last seen packet time for this
-                 * stream */
-                if (SEQ_EQ(sender_stream->next_seq, seq))
+                /* RFC 7323, section 5.3, rule R3: an acceptable segment at or before the
+                 * last acknowledged sequence with a timestamp at or after the stream
+                 * timestamp (TS.Recent) updates it. Acceptability also requires the
+                 * segment to reach the last acknowledged sequence (end_seq >= last_ack).
+                 * Like Linux, skip the update when the ACK goes backwards. */
+                if (SEQ_LEQ(seq, sender_stream->last_ack) && TS_GEQ(ts, sender_stream->last_ts) &&
+                        SEQ_GEQ(seq + p->payload_len, sender_stream->last_ack) &&
+                        (tcph->th_flags & TH_ACK) &&
+                        SEQ_GEQ(TCP_GET_RAW_ACK(tcph), receiver_stream->last_ack)) {
                     sender_stream->last_ts = ts;
+                }
 
                 sender_stream->last_pkt_ts = (uint32_t)SCTIME_SECS(p->ts);
 
@@ -6958,6 +6988,7 @@ static void StreamTcpPseudoPacketCreateDetectLogFlush(ThreadVars *tv,
     memcpy(&np->vlan_id[0], &f->vlan_id[0], sizeof(np->vlan_id));
     np->vlan_idx = f->vlan_idx;
     np->livedev_id = f->livedev_id;
+    np->tunnel_id = f->tunnel_id;
 
     if (parent->flags & PKT_NOPACKET_INSPECTION) {
         DecodeSetNoPacketInspectionFlag(np);

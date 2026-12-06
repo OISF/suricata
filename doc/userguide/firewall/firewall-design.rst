@@ -3,7 +3,7 @@
 Firewall Mode Design
 ********************
 
-.. note:: In Suricata 8 the firewall mode is experimental and subject to change.
+.. note:: Suricata firewall mode features and behavior are still subject to change.
 
 The firewall mode in Suricata allows the use of a ruleset that has different
 properties than the default "threat detection" rulesets:
@@ -36,7 +36,8 @@ Tables
 
 A ``table`` is a collection of rules with different properties. These tables are built-in.
 No custom tables can be created. Tables are available within the scope of packet layer
-and application layer (if available). Each rule can define its own :ref:`action scope<ips_action_scopes>`.
+and application layer (if available). Each rule can define its own
+:ref:`action scope<ips_action_scopes>`.
 
 Packet layer tables
 ~~~~~~~~~~~~~~~~~~~
@@ -188,6 +189,10 @@ In the firewall case it will be::
     accept:hook http1:request_line ... http.uri; ...
 
 All available applayer hooks are available via commandline option ``--list-app-layer-hooks``.
+
+.. note::
+
+  Rules using app-layer hooks cannot use packet keywords such as ``dsize``
 
 general
 ^^^^^^^
