@@ -284,7 +284,7 @@ Packet *PacketGetFromAlloc(void)
         SCFree(p);
         return NULL;
     }
-    p->ReleasePacket = PacketFree;
+    p->ReleasePacket = PacketFreeOrRelease;
 
     SCLogDebug("allocated a new packet only using alloc...");
 
@@ -295,11 +295,11 @@ Packet *PacketGetFromAlloc(void)
 /**
  * \brief Return a packet to where it was allocated.
  */
-void PacketFreeOrRelease(Packet *p)
+void PacketFreeOrRelease(ThreadVars *tv, Packet *p)
 {
     if (likely(p->pool != NULL)) {
         p->ReleasePacket = PacketPoolReturnPacket;
-        PacketPoolReturnPacket(p);
+        PacketPoolReturnPacket(tv, p);
     } else {
         PacketFree(p);
     }
@@ -550,7 +550,7 @@ Packet *PacketDefragPktSetup(Packet *parent, const uint8_t *pkt, uint32_t len, u
     if (!p->ext_pkt) {
         p->ext_pkt = SCMalloc(MAX_PAYLOAD_SIZE);
         if (unlikely(p->ext_pkt == NULL)) {
-            PacketFreeOrRelease(p);
+            PacketFreeOrRelease(tv, p);
             return NULL;
         }
     }

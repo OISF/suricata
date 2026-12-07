@@ -264,7 +264,7 @@ static int DecodeVXLANtest01 (void)
 
     FlowShutdown();
     PacketFree(p);
-    PacketFreeOrRelease(tp);
+    PacketFreeOrRelease(&tv, tp);
     PASS;
 }
 
@@ -358,7 +358,7 @@ decoder:\n\
 
     FlowShutdown();
     PacketFree(p);
-    PacketFreeOrRelease(tp);
+    PacketFreeOrRelease(&tv, tp);
     SCConfDeInit();
     SCConfRestoreContextBackup();
     PASS;
@@ -415,7 +415,7 @@ decoder:\n\
 
     FlowShutdown();
     PacketFree(p);
-    PacketFreeOrRelease(tp);
+    PacketFreeOrRelease(&tv, tp);
     SCConfDeInit();
     SCConfRestoreContextBackup();
     PASS;
@@ -527,7 +527,7 @@ decoder:\n\
 
     FlowShutdown();
     PacketFree(p);
-    PacketFreeOrRelease(tp);
+    PacketFreeOrRelease(&tv, tp);
     SCConfDeInit();
     SCConfRestoreContextBackup();
     PASS;

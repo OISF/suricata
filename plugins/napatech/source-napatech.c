@@ -658,7 +658,7 @@ TmEcode NapatechStreamThreadInit(ThreadVars *tv, const void *initdata, void **da
  * \param p Packet to return to the system.
  *
  */
-static void NapatechReleasePacket(struct Packet_ *p)
+static void NapatechReleasePacket(ThreadVars *tv, struct Packet_ *p)
 {
     /*
      * If the packet is to be dropped we need to set the wirelength
@@ -681,7 +681,7 @@ static void NapatechReleasePacket(struct Packet_ *p)
 #endif
 
     NT_NetRxRelease(ntpv->rx_stream, ntpv->nt_packet_buf);
-    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(tv, p);
 }
 
 /**

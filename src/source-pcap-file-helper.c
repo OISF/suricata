@@ -40,17 +40,17 @@ static PcapFileFileVars *pcap_current_pfv = NULL;
 
 static void PcapFileCallbackLoop(char *user, struct pcap_pkthdr *h, u_char *pkt);
 
-static void PcapFileReleasePacket(Packet *p)
+static void PcapFileReleasePacket(ThreadVars *tv, Packet *p)
 {
     PcapFileFileVars *pfv = p->pcap_v.pfv;
     if (pfv != NULL) {
         PcapFileFinalizePacket(pfv);
     }
 
-    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(tv, p);
 }
 
-void PcapFileReleasePseudoPacket(Packet *p)
+void PcapFileReleasePseudoPacket(ThreadVars *tv, Packet *p)
 {
     PcapFileFileVars *pfv = p->pcap_v.pfv;
     /* Alerts are counted in PacketAlertFinalize via PcapFileAddAlertCount, so
@@ -61,7 +61,7 @@ void PcapFileReleasePseudoPacket(Packet *p)
             CleanupPcapFileFileVars(pfv);
         }
     }
-    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(tv, p);
 }
 
 void CleanupPcapFileFileVars(PcapFileFileVars *pfv)
@@ -908,7 +908,7 @@ static int SourcePcapFileHelperTest11(void)
     p->pcap_v.pfv = &pfv;
 
     /* Call release and ensure ref count decremented by 1 */
-    PcapFileReleasePseudoPacket(p);
+    PcapFileReleasePseudoPacket(NULL, p);
     FAIL_IF_NOT(SC_ATOMIC_GET(pfv.ref_cnt) == 1);
 
     PASS;
@@ -1017,7 +1017,7 @@ static int SourcePcapFileHelperTest15(void)
     FAIL_IF_NOT(SC_ATOMIC_GET(pfv->alerts_count) == 3);
 
     /* Cleanup */
-    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(NULL, p);
     CleanupPcapFileFileVars(pfv);
     PASS;
 }

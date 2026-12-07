@@ -66,7 +66,7 @@ struct WorkerArgs {
  * such as forwarding the packet, or triggering some other mechanism
  * to forward the packet.
  */
-static void ReleasePacket(Packet *p)
+static void ReleasePacket(ThreadVars *tv, Packet *p)
 {
     if (PacketCheckAction(p, ACTION_DROP)) {
         SCLogNotice("Dropping packet!");
@@ -74,7 +74,7 @@ static void ReleasePacket(Packet *p)
 
     /* As we overode the default release function, we must release or
      * free the packet. */
-    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(tv, p);
 }
 
 /**

@@ -353,7 +353,7 @@ error_remove_tracker:
     tracker->remove = 1;
     DefragTrackerFreeFrags(tracker);
     if (rp != NULL)
-        PacketFreeOrRelease(rp);
+        PacketFreeOrRelease(tv, rp);
     return NULL;
 }
 
@@ -518,7 +518,7 @@ error_remove_tracker:
     tracker->remove = 1;
     DefragTrackerFreeFrags(tracker);
     if (rp != NULL)
-        PacketFreeOrRelease(rp);
+        PacketFreeOrRelease(tv, rp);
     return NULL;
 }
 

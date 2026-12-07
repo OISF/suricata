@@ -625,7 +625,7 @@ typedef struct Packet_
     };
 
     /** The release function for packet structure and data */
-    void (*ReleasePacket)(struct Packet_ *);
+    void (*ReleasePacket)(ThreadVars *, struct Packet_ *);
     /** The function triggering bypass the flow in the capture method.
      * Return 1 for success and 0 on error */
     int (*BypassPacketsFlow)(struct Packet_ *);
@@ -1176,7 +1176,7 @@ void PacketDecodeFinalize(ThreadVars *tv, DecodeThreadVars *dtv, Packet *p);
 void PacketUpdateEngineEventCounters(ThreadVars *tv,
         DecodeThreadVars *dtv, Packet *p);
 void PacketFree(Packet *p);
-void PacketFreeOrRelease(Packet *p);
+void PacketFreeOrRelease(ThreadVars *tv, Packet *p);
 int PacketCallocExtPkt(Packet *p, int datalen);
 int PacketCopyData(Packet *p, const uint8_t *pktdata, uint32_t pktlen);
 int PacketSetData(Packet *p, const uint8_t *pktdata, uint32_t pktlen);
