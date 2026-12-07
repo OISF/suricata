@@ -1994,8 +1994,12 @@ pub unsafe extern "C" fn SCRegisterHttp2Parser() {
         }
         if let Some(val) = conf_get("app-layer.protocols.http2.brotli-memcap") {
             if let Ok(v) = get_memval(val) {
-                decompression::HTTP2_BROTLI_MEMCAP
-                    .store(v as usize, std::sync::atomic::Ordering::Relaxed);
+                if v > usize::MAX as u64 {
+                    SCLogWarning!("Too big value for http2.brotli-memcap");
+                } else {
+                    decompression::HTTP2_BROTLI_MEMCAP
+                        .store(v as usize, std::sync::atomic::Ordering::Relaxed);
+                }
             } else {
                 SCLogWarning!("Invalid value for http2.brotli-memcap");
             }
