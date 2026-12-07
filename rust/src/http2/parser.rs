@@ -486,7 +486,10 @@ fn http2_parse_headers_block_dynamic_size<'a>(
         ))))(input)
     }
     let (i2, maxsize) = parser(input)?;
-    let (i3, maxsize2) = http2_parse_var_uint(i2, maxsize.1 as u64, 0x1F)?;
+    let (i3, mut maxsize2) = http2_parse_var_uint(i2, maxsize.1 as u64, 0x1F)?;
+    if maxsize2 > u32::MAX as u64 {
+        maxsize2 = u32::MAX as u64;
+    }
     if (maxsize2 as usize) < dyn_headers.max_size {
         //dyn_headers.max_size is updated later with all headers
         //may evict entries
