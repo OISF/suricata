@@ -93,8 +93,20 @@ fn is_header_name(b: u8) -> bool {
     is_token_char(b)
 }
 
+#[inline]
 fn is_header_value(b: u8) -> bool {
-    is_token_char(b) || b"\"#$&(),/;:<=>?@[]{}()^|~\\\t\n\r ".contains(&b)
+    b.is_ascii_graphic() || !b.is_ascii() || matches!(b, b' ' | b'\t')
+}
+
+/**
+ * Chars that can follow a backslash in a quoted-pair, as defined in RFC3261:
+ * https://www.rfc-editor.org/rfc/rfc3261#section-25.1
+ * A quoted-pair is accepted anywhere in a header value, not only in a
+ * quoted-string or in a comment.
+ */
+#[inline]
+fn is_quoted_pair_char(b: u8) -> bool {
+    matches!(b, 0x00..=0x09 | 0x0B..=0x0C | 0x0E..=0x7F)
 }
 
 fn expand_header_name(h: &str) -> &str {
@@ -307,6 +319,13 @@ fn parse_header_value(buf: &[u8]) -> IResult<&[u8], &[u8]> {
                 trail_spaces += 1;
             }
             b'\r' => {}
+            b'\\' => {
+                trail_spaces = 0;
+                if idx + 1 < buf.len() && is_quoted_pair_char(buf[idx + 1]) {
+                    idx += 1;
+                }
+                end_pos = idx + 1;
+            }
             b => {
                 trail_spaces = 0;
                 if !is_header_value(b) {
@@ -365,6 +384,39 @@ mod tests {
                           \r\n";
 
         assert!(matches!(parse_request(buf), Err(Err::Error(_))));
+    }
+
+    #[test]
+    fn test_parse_header_value_quoted_pair() {
+        let valid: [(&[u8], &[u8]); 5] = [
+            // a quoted-pair can escape a control char or a backslash
+            (b"\"a\\\x00\\\x7f\\\\\"\r\nX", b"\"a\\\x00\\\x7f\\\\\""),
+            // an escaped trailing space is part of the value
+            (b"a\\ \r\nX", b"a\\ "),
+            // a backslash does not escape CR, LF or a non-ASCII byte
+            (b"C:\\\r\nX", b"C:\\"),
+            (b"C:\\\nX", b"C:\\"),
+            (b"C:\\\xc3\xa9\r\nX", b"C:\\\xc3\xa9"),
+        ];
+        for (i, val) in valid {
+            let (rem, v) = parse_header_value(i).expect("parsing failed");
+            assert_eq!(v, val);
+            assert_eq!(rem, &i[val.len()..]);
+        }
+
+        // control chars that are not escaped are rejected
+        for bad in [
+            &b"\"a\\\\\x00\"\r\nX"[..],
+            &b"a\x01\r\nX"[..],
+            &b"a\x7f\r\nX"[..],
+        ] {
+            assert!(matches!(parse_header_value(bad), Err(Err::Error(_))));
+        }
+
+        // non-ASCII bytes must be valid UTF-8
+        assert!(header_value(b"caf\xc3\xa9\r\nX").is_ok());
+        assert!(matches!(header_value(b"caf\xe9\r\nX"), Err(Err::Error(_))));
+        assert!(matches!(header_value(b"a\\\xff\r\nX"), Err(Err::Error(_))));
     }
 
     #[test]
