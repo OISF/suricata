@@ -190,7 +190,7 @@ void PacketDestructor(Packet *p)
     PACKET_PROFILING_RESET(p);
 }
 
-inline void SCPacketSetReleasePacket(Packet *p, void (*ReleasePacket)(Packet *p))
+inline void SCPacketSetReleasePacket(Packet *p, void (*ReleasePacket)(ThreadVars *tv, Packet *p))
 {
     p->ReleasePacket = ReleasePacket;
 }

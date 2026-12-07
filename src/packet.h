@@ -46,7 +46,7 @@ void PacketDestructor(Packet *p);
  *
  * Its also where IPS actions may be done.
  */
-void SCPacketSetReleasePacket(Packet *p, void (*ReleasePacket)(Packet *p));
+void SCPacketSetReleasePacket(Packet *p, void (*ReleasePacket)(ThreadVars *tv, Packet *p));
 
 /** \brief Set a packets live device. */
 void SCPacketSetLiveDevice(Packet *p, LiveDevice *device);

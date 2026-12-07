@@ -270,7 +270,7 @@ static int DecodeVLANtest04(void)
 
     /* Hand the packet back to the pool it came from and take a packet out
      * again: the very same slot is recycled. */
-    PacketPoolReturnPacket(p);
+    PacketPoolReturnPacket(&tv, p);
     Packet *recycled = PacketPoolGetPacket();
     FAIL_IF_NULL(recycled);
     FAIL_IF(recycled != p);
@@ -295,7 +295,7 @@ static int DecodeVLANtest04(void)
     FAIL_IF(recycled_hash != fresh_hash);
 
     PacketFree(fresh);
-    PacketPoolReturnPacket(recycled);
+    PacketPoolReturnPacket(&tv, recycled);
     PASS;
 }
 #endif /* UNITTESTS */

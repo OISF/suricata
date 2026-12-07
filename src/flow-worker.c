@@ -127,7 +127,7 @@ static int FlowFinish(ThreadVars *tv, Flow *f, FlowWorkerThreadData *fw, void *d
                 p->flowflags |= FLOW_PKT_LAST_PSEUDO;
             }
             FlowWorkerFlowTimeout(tv, p, fw, detect_thread);
-            PacketPoolReturnPacket(p);
+            PacketPoolReturnPacket(tv, p);
             cnt++;
         }
     }
@@ -139,7 +139,7 @@ static int FlowFinish(ThreadVars *tv, Flow *f, FlowWorkerThreadData *fw, void *d
             PKT_SET_SRC(p, PKT_SRC_FFR);
             p->flowflags |= FLOW_PKT_LAST_PSEUDO;
             FlowWorkerFlowTimeout(tv, p, fw, detect_thread);
-            PacketPoolReturnPacket(p);
+            PacketPoolReturnPacket(tv, p);
             f->flags |= FLOW_TIMEOUT_REASSEMBLY_DONE;
             cnt++;
         }
@@ -422,7 +422,7 @@ static inline void FlowWorkerStreamTCPUpdate(ThreadVars *tv, FlowWorkerThreadDat
         /* no further work to do for this pseudo packet, so we can return
          * it to the pool immediately. */
         if (timeout) {
-            PacketPoolReturnPacket(x);
+            PacketPoolReturnPacket(tv, x);
         } else {
             /* to support IPS verdict logic, in the non-timeout case we need to do a bit more */
             TmqhOutputPacketpool(tv, x);

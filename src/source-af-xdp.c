@@ -543,12 +543,12 @@ sock_err:
  * \param pointer to Packet
  * \retval: None
  */
-static void AFXDPReleasePacket(Packet *p)
+static void AFXDPReleasePacket(ThreadVars *tv, Packet *p)
 {
     *xsk_ring_prod__fill_addr((struct xsk_ring_prod *)p->afxdp_v.fq, p->afxdp_v.fq_idx) =
             p->afxdp_v.orig;
 
-    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(tv, p);
 }
 
 static inline int DumpStatsEverySecond(AFXDPThreadVars *ptv, time_t *last_dump)

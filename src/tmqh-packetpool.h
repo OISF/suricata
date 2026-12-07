@@ -78,7 +78,7 @@ void TmqhReleasePacketsToPacketPool(PacketQueue *);
 void TmqhPacketpoolRegister(void);
 Packet *PacketPoolGetPacket(void);
 void PacketPoolWait(void);
-void PacketPoolReturnPacket(Packet *p);
+void PacketPoolReturnPacket(ThreadVars *, Packet *p);
 void PacketPoolInit(void);
 void PacketPoolDestroy(void);
 void PacketPoolPostRunmodes(void);
