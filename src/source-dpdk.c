@@ -395,7 +395,7 @@ static inline void DPDKMbufWriteBack(Packet *p)
     }
 }
 
-static void DPDKReleasePacket(Packet *p)
+static void DPDKReleasePacket(ThreadVars *tv, Packet *p)
 {
     int retval;
     /* Need to be in copy mode and need to detect early release
@@ -415,7 +415,7 @@ static void DPDKReleasePacket(Packet *p)
         if (unlikely((p->flags & PKT_STREAM_MODIFIED) && !(p->flags & PKT_ZERO_COPY))) {
             if (unlikely(!DPDKMbufIsPrivate(p->dpdk_v.mbuf))) {
                 DPDKMbufSharedDrop(p);
-                PacketFreeOrRelease(p);
+                PacketFreeOrRelease(tv, p);
                 return;
             }
             DPDKMbufWriteBack(p);
@@ -442,7 +442,7 @@ static void DPDKReleasePacket(Packet *p)
         p->dpdk_v.mbuf = NULL;
     }
 
-    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(tv, p);
 }
 
 /**

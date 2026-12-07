@@ -708,7 +708,7 @@ static void AFPReleaseDataFromRing(Packet *p)
     AFPV_CLEANUP(&p->afp_v);
 }
 
-static void AFPReleasePacketV3(Packet *p)
+static void AFPReleasePacketV3(ThreadVars *tv, Packet *p)
 {
     DEBUG_VALIDATE_BUG_ON(PKT_IS_PSEUDOPKT(p));
 
@@ -717,13 +717,13 @@ static void AFPReleasePacketV3(Packet *p)
     if (p->afp_v.copy_mode != AFP_COPY_MODE_NONE) {
         AFPWritePacket(p, TPACKET_V3);
     }
-    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(tv, p);
 }
 
-static void AFPReleasePacket(Packet *p)
+static void AFPReleasePacket(ThreadVars *tv, Packet *p)
 {
     AFPReleaseDataFromRing(p);
-    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(tv, p);
 }
 
 /** \internal

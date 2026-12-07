@@ -665,7 +665,7 @@ try_write:
  * \brief Packet release routine.
  * \param p Packet.
  */
-static void NetmapReleasePacket(Packet *p)
+static void NetmapReleasePacket(ThreadVars *tv, Packet *p)
 {
     NetmapThreadVars *ntv = (NetmapThreadVars *)p->netmap_v.ntv;
 
@@ -673,7 +673,7 @@ static void NetmapReleasePacket(Packet *p)
         NetmapWritePacket(ntv, p);
     }
 
-    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(tv, p);
 }
 
 /* force_copy is set for packets joined in ntv->coalesce_buf. that buffer is

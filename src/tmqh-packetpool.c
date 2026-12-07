@@ -94,7 +94,7 @@ static void PacketPoolStorePacket(Packet *p)
 {
     p->pool = GetThreadPacketPool();
     p->ReleasePacket = PacketPoolReturnPacket;
-    PacketPoolReturnPacket(p);
+    PacketPoolReturnPacket(NULL, p);
 }
 
 static void PacketPoolGetReturnedPackets(PktPool *pool)
@@ -165,7 +165,7 @@ Packet *PacketPoolGetPacket(void)
 /** \brief Return packet to Packet pool
  *
  */
-void PacketPoolReturnPacket(Packet *p)
+void PacketPoolReturnPacket(ThreadVars *tv, Packet *p)
 {
     PktPool *my_pool = GetThreadPacketPool();
     PktPool *pool = p->pool;
@@ -393,14 +393,14 @@ void TmqhOutputPacketpool(ThreadVars *t, Packet *p)
         SCLogDebug("getting rid of root pkt... alloc'd %s", BOOL2STR(p->root->pool == NULL));
 
         PacketReleaseRefs(p->root);
-        p->root->ReleasePacket(p->root);
+        p->root->ReleasePacket(t, p->root);
         p->root = NULL;
     }
 
     PACKET_PROFILING_END(p);
 
     PacketReleaseRefs(p);
-    p->ReleasePacket(p);
+    p->ReleasePacket(t, p);
 
     SCReturn;
 }
