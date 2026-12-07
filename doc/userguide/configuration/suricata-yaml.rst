@@ -2163,6 +2163,26 @@ sooner.
         max-rcpt-size: 64KiB
         max-rcpt: 1000
 
+Configure WebSocket
+~~~~~~~~~~~~~~~~~~~
+
+``max-payload-size`` defines up to how many bytes of a WebSocket PDU
+Suricata will handle (especially for the ``websocket.payload`` keyword).
+This maximum applies to PDUs sent without compression, and for the
+decompressed content of a compressed PDU.
+
+``max-ratio`` defines a max decompression ratio.
+Its max value is 1032 as the deflate algorithm cannot have higher ratios.
+When a flow (not a single tx) in a direction has too big a ratio,
+and has seen at least ``max-payload-size`` decompressed bytes:
+
+- ``websocket.decompression_bomb`` anomaly is raised
+- decompression stops for that direction for the rest of the flow
+
+Alerts output also has a websocket-specific configuration:
+``websocket-payload`` and ``websocket-payload-printable`` enable dumping of WebSocket
+payloads in alert events.
+
 Maximum transactions
 ~~~~~~~~~~~~~~~~~~~~
 
