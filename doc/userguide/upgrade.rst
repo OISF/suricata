@@ -68,6 +68,12 @@ Other Changes
   for the rest of the flow: the partial frame is dropped, open transactions
   in that direction are closed, and the parser resynchronizes on the next
   link-layer start bytes.
+- With AF_PACKET ``bypass`` enabled, Suricata now checks the flow tables
+  in the eBPF or XDP filter file at startup and exits if it can't use
+  them, for example when ``use-percpu-hash`` is false but the XDP filter
+  file was built with ``USE_PERCPU_HASH`` set to 1, the default in
+  ``ebpf/xdp_filter.c``. Pinned flow tables that fail the check are
+  replaced by the filter file's tables.
 
 Changes for Plugin Developers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
