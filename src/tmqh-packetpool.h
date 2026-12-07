@@ -36,18 +36,16 @@ typedef struct PktPoolLockedStack_{
 } __attribute__((aligned(CLS))) PktPoolLockedStack;
 
 typedef struct PktPool_ {
+    /* link listed of free packets local to this thread.
+     * No mutex is needed. Accessed only by the owner thread.
+     */
+    Packet *head;
+
     /* Thread that initialized the pool. It owns the local stack, and is the
      * only thread that may take packets from the pool. Written once at init
-     * and read by every thread returning a packet, so it lives on its own
-     * read-mostly cache line, away from the owner's hot head.
+     * and read by every thread returning a packet.
      */
     pthread_t owner;
-
-    /* link listed of free packets local to this thread.
-     * No mutex is needed. Accessed only by the owner thread, so it starts
-     * its own cache line.
-     */
-    Packet *head __attribute__((aligned(CLS)));
 
     /* Return stack, where other threads put packets that they free that belong
      * to this thread. Aligned to its own cache line.
