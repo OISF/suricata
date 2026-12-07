@@ -487,6 +487,21 @@ fn http2_parse_headers_block_dynamic_size<'a>(
     }
     let (i2, maxsize) = parser(input)?;
     let (i3, maxsize2) = http2_parse_var_uint(i2, maxsize.1 as u64, 0x1F)?;
+    if maxsize2 > u32::MAX as u64 {
+        // do not accept size update bigger than u32::max
+        // RFC 7541 section 6.3 says this size must be lower than
+        // the one from the SETTINGS frame which is a u32
+        // so return an HTTP2FrameHeaderBlock indicating the error HTTP2HeaderDecodeIntegerOverflow
+        return Ok((
+            i3,
+            HTTP2FrameHeaderBlock {
+                name: Rc::new(Vec::new()),
+                value: Rc::new(Vec::new()),
+                error: HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIntegerOverflow,
+                sizeupdate: maxsize2,
+            },
+        ));
+    }
     if (maxsize2 as usize) < dyn_headers.max_size {
         //dyn_headers.max_size is updated later with all headers
         //may evict entries
