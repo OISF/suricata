@@ -53,6 +53,10 @@ Major Changes
   (``max-rcpt-size``, ``max-rcpt``); recipients past either limit are not
   logged or matched. See :ref:`suricata-yaml-configure-smtp`.
 - LLMNR protocol parser, logger and sticky buffers are implemented.
+- A rule reload now also reloads the IP reputation categories file, and
+  applies changes to the ``reputation-categories-file``,
+  ``reputation-files`` and ``default-reputation-path`` settings. These
+  used to need a restart.
 - ERSPAN Type III (GRE protocol type ``0x22EB``) is now decoded. Only
   Ethernet frames are supported; other frame types set the
   ``erspan.unsupported_encapsulation`` decoder event.
