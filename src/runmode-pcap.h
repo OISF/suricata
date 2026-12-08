@@ -23,8 +23,8 @@
 #ifndef SURICATA_RUNMODE_PCAP_H
 #define SURICATA_RUNMODE_PCAP_H
 
-int RunModeIdsPcapSingle(void);
-int RunModeIdsPcapAutoFp(void);
+int RunModeIdsPcapSingle(SCInstance *suri);
+int RunModeIdsPcapAutoFp(SCInstance *suri);
 void RunModeIdsPcapRegister(void);
 const char *RunModeIdsGetDefaultMode(void);
 

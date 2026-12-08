@@ -58,7 +58,7 @@ int DetectLoadersSync(void);
 void DetectLoadersInit(void);
 
 void TmThreadContinueDetectLoaderThreads(void);
-void DetectLoaderThreadSpawn(void);
+void DetectLoaderThreadSpawn(SCInstance *suri);
 void TmModuleDetectLoaderRegister (void);
 
 #endif /* SURICATA_DETECT_ENGINE_LOADER_H */

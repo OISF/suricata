@@ -313,7 +313,7 @@ static uint16_t AFXDPConfigGetThreadsCount(void *conf)
 /**
  * \brief Single thread version of the AF_XDP processing.
  */
-int RunModeIdsAFXDPSingle(void)
+int RunModeIdsAFXDPSingle(SCInstance *suri)
 {
     SCEnter();
 
@@ -329,8 +329,8 @@ int RunModeIdsAFXDPSingle(void)
         FatalError("Unable to init AF_XDP queue protection.");
     }
 
-    ret = RunModeSetLiveCaptureSingle(ParseAFXDPConfig, AFXDPConfigGetThreadsCount, "ReceiveAFXDP",
-            "DecodeAFXDP", thread_name_single, live_dev);
+    ret = RunModeSetLiveCaptureSingle(suri, ParseAFXDPConfig, AFXDPConfigGetThreadsCount,
+            "ReceiveAFXDP", "DecodeAFXDP", thread_name_single, live_dev);
     if (ret != 0) {
         FatalError("Unable to start runmode");
     }
@@ -347,7 +347,7 @@ int RunModeIdsAFXDPSingle(void)
  * Start N threads with each thread doing all the work.
  *
  */
-int RunModeIdsAFXDPWorkers(void)
+int RunModeIdsAFXDPWorkers(SCInstance *suri)
 {
     SCEnter();
 
@@ -363,8 +363,8 @@ int RunModeIdsAFXDPWorkers(void)
         FatalError("Unable to init AF_XDP queue protection.");
     }
 
-    ret = RunModeSetLiveCaptureWorkers(ParseAFXDPConfig, AFXDPConfigGetThreadsCount, "ReceiveAFXDP",
-            "DecodeAFXDP", thread_name_workers, live_dev);
+    ret = RunModeSetLiveCaptureWorkers(suri, ParseAFXDPConfig, AFXDPConfigGetThreadsCount,
+            "ReceiveAFXDP", "DecodeAFXDP", thread_name_workers, live_dev);
     if (ret != 0) {
         FatalError("Unable to start runmode");
     }

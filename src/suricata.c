@@ -2723,7 +2723,7 @@ void PostConfLoadedDetectSetup(SCInstance *suri)
         int default_tenant = 0;
         if (mt_enabled)
             (void)SCConfGetBool("multi-detect.default", &default_tenant);
-        if (DetectEngineMultiTenantSetup(suri->unix_socket_enabled) == -1) {
+        if (DetectEngineMultiTenantSetup(suri, suri->unix_socket_enabled) == -1) {
             FatalError("initializing multi-detect "
                        "detection engine contexts failed.");
         }
@@ -3220,9 +3220,9 @@ void SuricataInit(SCInstance *suri)
 
     SCSetStartTime(suri);
     if (suri->run_mode != RUNMODE_UNIX_SOCKET) {
-        UnixManagerThreadSpawnNonRunmode(suri->unix_socket_enabled);
+        UnixManagerThreadSpawnNonRunmode(suri, suri->unix_socket_enabled);
     }
-    RunModeDispatch(suri->run_mode, suri->runmode_custom_mode, suri->capture_plugin_name,
+    RunModeDispatch(suri, suri->run_mode, suri->runmode_custom_mode, suri->capture_plugin_name,
             suri->capture_plugin_args);
     return;
 

@@ -206,7 +206,7 @@ static uint16_t NapatechGetThreadsCount(void *conf __attribute__((unused)))
     return 1;
 }
 
-static int NapatechInit(int runmode)
+static int NapatechInit(SCInstance *suri, int runmode)
 {
     int status;
 
@@ -245,12 +245,13 @@ static int NapatechInit(int runmode)
     }
 
     /* Start a thread to process the statistics */
-    NapatechStartStats();
+    NapatechStartStats(suri);
 
     switch (runmode) {
         case NT_RUNMODE_WORKERS:
-            status = RunModeSetLiveCaptureWorkers(NapatechConfigParser, NapatechGetThreadsCount,
-                    "NapatechStream", "NapatechDecode", thread_name_workers, NULL);
+            status = RunModeSetLiveCaptureWorkers(suri, NapatechConfigParser,
+                    NapatechGetThreadsCount, "NapatechStream", "NapatechDecode",
+                    thread_name_workers, NULL);
             break;
         default:
             status = -1;
@@ -262,7 +263,7 @@ static int NapatechInit(int runmode)
     return 0;
 }
 
-int RunModeNapatechWorkers(void)
+int RunModeNapatechWorkers(SCInstance *suri)
 {
-    return NapatechInit(NT_RUNMODE_WORKERS);
+    return NapatechInit(suri, NT_RUNMODE_WORKERS);
 }

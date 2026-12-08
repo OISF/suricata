@@ -84,7 +84,7 @@ typedef struct RunMode_ {
     const char *name;
     const char *description;
     /* runmode function */
-    int (*RunModeFunc)(void);
+    int (*RunModeFunc)(SCInstance *);
     int (*RunModeIsIPSEnabled)(void);
 } RunMode;
 
@@ -401,8 +401,8 @@ int RunModeEngineIsIPS(int capture_mode, const char *runmode, const char *captur
 
 /**
  */
-void RunModeDispatch(int runmode, const char *custom_mode, const char *capture_plugin_name,
-        const char *capture_plugin_args)
+void RunModeDispatch(SCInstance *suri, int runmode, const char *custom_mode,
+        const char *capture_plugin_name, const char *capture_plugin_args)
 {
     if (custom_mode == NULL) {
         custom_mode = RunModeGetConfOrDefault(runmode, capture_plugin_name);
@@ -432,20 +432,20 @@ void RunModeDispatch(int runmode, const char *custom_mode, const char *capture_p
         TmqhFlowPrintAutofpHandler();
     }
 
-    mode->RunModeFunc();
+    mode->RunModeFunc(suri);
 
     /* Check if the alloted queues have at least 1 reader and writer */
     TmValidateQueueState();
 
     if (runmode != RUNMODE_UNIX_SOCKET) {
         /* spawn management threads */
-        FlowManagerThreadSpawn();
-        FlowRecyclerThreadSpawn();
+        FlowManagerThreadSpawn(suri);
+        FlowRecyclerThreadSpawn(suri);
         if (RunModeNeedsBypassManager()) {
-            BypassedFlowManagerThreadSpawn();
+            BypassedFlowManagerThreadSpawn(suri);
         }
-        StatsSpawnThreads();
-        LogMaintenanceThreadSpawn();
+        StatsSpawnThreads(suri);
+        LogMaintenanceThreadSpawn(suri);
         TmThreadsSealThreads();
     }
 }
@@ -474,7 +474,7 @@ int RunModeNeedsBypassManager(void)
  * \param RunModeFunc The function to be run for this runmode.
  */
 void RunModeRegisterNewRunMode(enum SCRunModes runmode, const char *name, const char *description,
-        int (*RunModeFunc)(void), int (*RunModeIsIPSEnabled)(void))
+        int (*RunModeFunc)(SCInstance *), int (*RunModeIsIPSEnabled)(void))
 {
     if (RunModeGetCustomMode(runmode, name) != NULL) {
         FatalError("runmode '%s' has already "

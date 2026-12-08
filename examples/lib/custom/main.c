@@ -163,12 +163,12 @@ static uint8_t RateFilterCallback(const Packet *p, const uint32_t sid, const uin
  * pcap-file) where threads are registered during the runmode
  * callback.
  */
-static int AppRunModeSetup(void)
+static int AppRunModeSetup(SCInstance *suri)
 {
     /* This example uses pcap files, so set time mode to offline. */
     TimeModeSetOffline();
 
-    g_worker_tv = SCRunModeLibCreateThreadVars(worker_id++);
+    g_worker_tv = SCRunModeLibCreateThreadVars(suri, worker_id++);
     if (!g_worker_tv) {
         SCLogError("Failed to create ThreadVars");
         return -1;

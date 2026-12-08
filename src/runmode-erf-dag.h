@@ -23,9 +23,9 @@
 #ifndef SURICATA_RUNMODE_ERF_DAG_H
 #define SURICATA_RUNMODE_ERF_DAG_H
 
-int RunModeIdsErfDagAutoFp(void);
-int RunModeIdsErfDagSingle(void);
-int RunModeIdsErfDagWorkers(void);
+int RunModeIdsErfDagAutoFp(SCInstance *suri);
+int RunModeIdsErfDagSingle(SCInstance *suri);
+int RunModeIdsErfDagWorkers(SCInstance *suri);
 void RunModeErfDagRegister(void);
 const char *RunModeErfDagGetDefaultMode(void);
 

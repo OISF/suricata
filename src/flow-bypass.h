@@ -39,7 +39,7 @@ typedef int (*BypassedCheckFuncInit)(ThreadVars *th_v,
                                      struct timespec *curtime, void *data);
 typedef int (*BypassedUpdateFunc)(Flow *f, Packet *p, void *data);
 
-void BypassedFlowManagerThreadSpawn(void);
+void BypassedFlowManagerThreadSpawn(SCInstance *suri);
 void TmModuleBypassedFlowManagerRegister(void);
 
 int BypassedFlowManagerRegisterCheckFunc(BypassedCheckFunc CheckFunc,

@@ -23,8 +23,8 @@
 #ifndef SURICATA_RUNMODE_NFQ_H
 #define SURICATA_RUNMODE_NFQ_H
 
-int RunModeIpsNFQAutoFp(void);
-int RunModeIpsNFQWorker(void);
+int RunModeIpsNFQAutoFp(SCInstance *suri);
+int RunModeIpsNFQWorker(SCInstance *suri);
 void RunModeIpsNFQRegister(void);
 const char *RunModeIpsNFQGetDefaultMode(void);
 

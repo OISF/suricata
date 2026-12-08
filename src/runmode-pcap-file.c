@@ -49,7 +49,7 @@ void RunModeFilePcapRegister(void)
 /**
  * \brief Single thread version of the Pcap file processing.
  */
-int RunModeFilePcapSingle(void)
+int RunModeFilePcapSingle(SCInstance *suri)
 {
     const char *file = NULL;
     char tname[TM_THREAD_NAME_MAX];
@@ -65,10 +65,8 @@ int RunModeFilePcapSingle(void)
     snprintf(tname, sizeof(tname), "%s#01", thread_name_single);
 
     /* create the threads */
-    ThreadVars *tv = TmThreadCreatePacketHandler(tname,
-                                                 "packetpool", "packetpool",
-                                                 "packetpool", "packetpool",
-                                                 "pktacqloop");
+    ThreadVars *tv = TmThreadCreatePacketHandler(
+            suri, tname, "packetpool", "packetpool", "packetpool", "packetpool", "pktacqloop");
     if (tv == NULL) {
         FatalError("threading setup failed");
     }
@@ -114,7 +112,7 @@ int RunModeFilePcapSingle(void)
  * \retval 0 If all goes well. (If any problem is detected the engine will
  *           exit()).
  */
-int RunModeFilePcapAutoFp(void)
+int RunModeFilePcapAutoFp(SCInstance *suri)
 {
     SCEnter();
     char tname[TM_THREAD_NAME_MAX];
@@ -158,11 +156,8 @@ int RunModeFilePcapAutoFp(void)
     snprintf(tname, sizeof(tname), "%s#01", thread_name_autofp);
 
     /* create the threads */
-    ThreadVars *tv_receivepcap =
-        TmThreadCreatePacketHandler(tname,
-                                    "packetpool", "packetpool",
-                                    queues, "flow",
-                                    "pktacqloop");
+    ThreadVars *tv_receivepcap = TmThreadCreatePacketHandler(
+            suri, tname, "packetpool", "packetpool", queues, "flow", "pktacqloop");
     SCFree(queues);
 
     if (tv_receivepcap == NULL) {
@@ -193,11 +188,8 @@ int RunModeFilePcapAutoFp(void)
         SCLogDebug("tname %s, qname %s", tname, qname);
         SCLogDebug("Assigning %s affinity to cpu %u", tname, cpu);
 
-        ThreadVars *tv_detect_ncpu =
-            TmThreadCreatePacketHandler(tname,
-                                        qname, "flow",
-                                        "packetpool", "packetpool",
-                                        "varslot");
+        ThreadVars *tv_detect_ncpu = TmThreadCreatePacketHandler(
+                suri, tname, qname, "flow", "packetpool", "packetpool", "varslot");
         if (tv_detect_ncpu == NULL) {
             FatalError("TmThreadsCreate failed");
         }

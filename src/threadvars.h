@@ -85,6 +85,9 @@ typedef struct ThreadVars_ {
     /** local id */
     int id;
 
+    /** the instance this thread is part of */
+    SCInstance *instance;
+
     /** incoming queue and handler */
     Tmq *inq;
     struct Packet_ * (*tmqh_in)(struct ThreadVars_ *);

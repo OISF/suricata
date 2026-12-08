@@ -52,7 +52,7 @@ void RunModeIpsNFQRegister(void)
             "Multi queue NFQ IPS mode with one thread per queue", RunModeIpsNFQWorker, NULL);
 }
 
-int RunModeIpsNFQAutoFp(void)
+int RunModeIpsNFQAutoFp(SCInstance *suri)
 {
     SCEnter();
     int ret = 0;
@@ -62,15 +62,12 @@ int RunModeIpsNFQAutoFp(void)
 
     LiveDeviceHasNoStats();
 
-    ret = RunModeSetIPSAutoFp(NFQGetThread,
-            "ReceiveNFQ",
-            "VerdictNFQ",
-            "DecodeNFQ");
+    ret = RunModeSetIPSAutoFp(suri, NFQGetThread, "ReceiveNFQ", "VerdictNFQ", "DecodeNFQ");
 #endif /* NFQ */
     return ret;
 }
 
-int RunModeIpsNFQWorker(void)
+int RunModeIpsNFQWorker(SCInstance *suri)
 {
     SCEnter();
     int ret = 0;
@@ -80,10 +77,7 @@ int RunModeIpsNFQWorker(void)
 
     LiveDeviceHasNoStats();
 
-    ret = RunModeSetIPSWorker(NFQGetThread,
-            "ReceiveNFQ",
-            "VerdictNFQ",
-            "DecodeNFQ");
+    ret = RunModeSetIPSWorker(suri, NFQGetThread, "ReceiveNFQ", "VerdictNFQ", "DecodeNFQ");
 #endif /* NFQ */
     return ret;
 }

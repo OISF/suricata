@@ -186,13 +186,13 @@ int BypassedFlowManagerRegisterUpdateFunc(BypassedUpdateFunc UpdateFunc,
 #endif
 
 /** \brief spawn the flow bypass manager thread */
-void BypassedFlowManagerThreadSpawn(void)
+void BypassedFlowManagerThreadSpawn(SCInstance *suri)
 {
 #ifdef CAPTURE_OFFLOAD_MANAGER
 
     ThreadVars *tv_flowmgr = NULL;
-    tv_flowmgr = TmThreadCreateMgmtThreadByName(thread_name_flow_bypass,
-            "BypassedFlowManager", 0);
+    tv_flowmgr =
+            TmThreadCreateMgmtThreadByName(suri, thread_name_flow_bypass, "BypassedFlowManager", 0);
     BUG_ON(tv_flowmgr == NULL);
 
     if (tv_flowmgr == NULL) {

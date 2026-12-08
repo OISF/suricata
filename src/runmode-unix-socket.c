@@ -71,6 +71,7 @@ typedef struct PcapFiles_ {
 } PcapFiles;
 
 typedef struct PcapCommand_ {
+    SCInstance *instance;
     TAILQ_HEAD(, PcapFiles_) files;
     int running;
     PcapFiles *current_file;
@@ -125,7 +126,7 @@ float MemcapsGetPressure(void)
 
 #ifdef BUILD_UNIX_SOCKET
 
-static int RunModeUnixSocketMaster(void);
+static int RunModeUnixSocketMaster(SCInstance *suri);
 static int unix_manager_pcap_task_running = 0;
 static int unix_manager_pcap_task_failed = 0;
 static int unix_manager_pcap_task_interrupted = 0;
@@ -543,7 +544,7 @@ static TmEcode UnixSocketPcapFilesCheck(void *data)
 
     PreRunInit(RUNMODE_PCAP_FILE);
     PreRunPostPrivsDropInit(RUNMODE_PCAP_FILE);
-    RunModeDispatch(RUNMODE_PCAP_FILE, NULL, NULL, NULL);
+    RunModeDispatch(this->instance, RUNMODE_PCAP_FILE, NULL, NULL, NULL);
 
     /* Un-pause all the paused threads */
     TmThreadWaitOnThreadInit();
@@ -1762,7 +1763,7 @@ TmEcode UnixSocketGetFlowStatsById(json_t *cmd, json_t *answer, void *data)
 /**
  * \brief Single thread version of the Pcap file processing.
  */
-static int RunModeUnixSocketMaster(void)
+static int RunModeUnixSocketMaster(SCInstance *suri)
 {
     if (UnixManagerInit() != 0)
         return 1;
@@ -1772,6 +1773,7 @@ static int RunModeUnixSocketMaster(void)
         SCLogError("Can not allocate pcap command");
         return 1;
     }
+    pcapcmd->instance = suri;
     TAILQ_INIT(&pcapcmd->files);
     pcapcmd->running = 0;
     pcapcmd->current_file = NULL;
@@ -1790,7 +1792,7 @@ static int RunModeUnixSocketMaster(void)
 
     UnixManagerRegisterBackgroundTask(UnixSocketPcapFilesCheck, pcapcmd);
 
-    UnixManagerThreadSpawn(1);
+    UnixManagerThreadSpawn(suri, 1);
     unix_socket_mode_is_running = 1;
 
     return 0;

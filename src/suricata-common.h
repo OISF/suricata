@@ -526,6 +526,9 @@ typedef enum LoggerId {
  * exported Lua functions don't fail the build. */
 typedef struct lua_State lua_State;
 
+/* The instance is defined in suricata.h. */
+typedef struct SCInstance_ SCInstance;
+
 #include "tm-threads-common.h"
 #include "util-optimize.h"
 #include "util-time.h"

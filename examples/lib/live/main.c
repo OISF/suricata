@@ -194,10 +194,10 @@ static uint8_t RateFilterCallback(const Packet *p, const uint32_t sid, const uin
  * sealing. This follows the pattern used by other runmodes where
  * threads are registered during the runmode callback.
  */
-static int AppRunModeSetup(void)
+static int AppRunModeSetup(SCInstance *suri)
 {
     for (int i = 0; i < g_interface_count; i++) {
-        g_worker_tvs[i] = SCRunModeLibCreateThreadVars(worker_id++);
+        g_worker_tvs[i] = SCRunModeLibCreateThreadVars(suri, worker_id++);
         if (!g_worker_tvs[i]) {
             SCLogError("Failed to create ThreadVars for interface %s", g_interfaces[i]);
             return -1;

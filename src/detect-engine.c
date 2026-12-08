@@ -4778,7 +4778,7 @@ error:
  *  Tenants and mappings are optional, and can also dynamically be added
  *  and removed from the unix socket.
  */
-int DetectEngineMultiTenantSetup(const bool unix_socket)
+int DetectEngineMultiTenantSetup(SCInstance *suri, const bool unix_socket)
 {
     enum DetectEngineTenantSelectors tenant_selector = TENANT_SELECTOR_UNKNOWN;
     DetectEngineMasterCtx *master = &g_master_de_ctx;
@@ -4790,7 +4790,7 @@ int DetectEngineMultiTenantSetup(const bool unix_socket)
     if (enabled == 1) {
         DetectLoadersInit();
         TmModuleDetectLoaderRegister();
-        DetectLoaderThreadSpawn();
+        DetectLoaderThreadSpawn(suri);
         TmThreadContinueDetectLoaderThreads();
 
         SCMutexLock(&master->lock);

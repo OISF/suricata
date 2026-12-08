@@ -46,7 +46,7 @@ void RunModeErfFileRegister(void)
             RunModeErfFileAutoFp, NULL);
 }
 
-int RunModeErfFileSingle(void)
+int RunModeErfFileSingle(SCInstance *suri)
 {
     const char *file;
 
@@ -60,10 +60,8 @@ int RunModeErfFileSingle(void)
 
     /* Basically the same setup as PCAP files. */
 
-    ThreadVars *tv = TmThreadCreatePacketHandler(thread_name_single,
-        "packetpool", "packetpool",
-        "packetpool", "packetpool",
-        "pktacqloop");
+    ThreadVars *tv = TmThreadCreatePacketHandler(suri, thread_name_single, "packetpool",
+            "packetpool", "packetpool", "packetpool", "pktacqloop");
     if (tv == NULL) {
         printf("ERROR: TmThreadsCreate failed\n");
         exit(EXIT_FAILURE);
@@ -99,7 +97,7 @@ int RunModeErfFileSingle(void)
     SCReturnInt(0);
 }
 
-int RunModeErfFileAutoFp(void)
+int RunModeErfFileAutoFp(SCInstance *suri)
 {
     SCEnter();
     char tname[TM_THREAD_NAME_MAX];
@@ -138,11 +136,8 @@ int RunModeErfFileAutoFp(void)
     }
 
     /* create the threads */
-    ThreadVars *tv =
-        TmThreadCreatePacketHandler(thread_name_autofp,
-                                    "packetpool", "packetpool",
-                                    queues, "flow",
-                                    "pktacqloop");
+    ThreadVars *tv = TmThreadCreatePacketHandler(
+            suri, thread_name_autofp, "packetpool", "packetpool", queues, "flow", "pktacqloop");
     SCFree(queues);
 
     if (tv == NULL) {
@@ -182,11 +177,8 @@ int RunModeErfFileAutoFp(void)
 
         SCLogDebug("Assigning %s affinity to cpu %u", tname, cpu);
 
-        ThreadVars *tv_detect_ncpu =
-            TmThreadCreatePacketHandler(tname,
-                                        qname, "flow",
-                                        "packetpool", "packetpool",
-                                        "varslot");
+        ThreadVars *tv_detect_ncpu = TmThreadCreatePacketHandler(
+                suri, tname, qname, "flow", "packetpool", "packetpool", "varslot");
         if (tv_detect_ncpu == NULL) {
             printf("ERROR: TmThreadsCreate failed\n");
             exit(EXIT_FAILURE);

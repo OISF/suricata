@@ -25,9 +25,9 @@
 
 #include "suricata-common.h"
 
-int RunModeIdsPfringAutoFp(void);
-int RunModeIdsPfringSingle(void);
-int RunModeIdsPfringWorkers(void);
+int RunModeIdsPfringAutoFp(SCInstance *suri);
+int RunModeIdsPfringSingle(SCInstance *suri);
+int RunModeIdsPfringWorkers(SCInstance *suri);
 void RunModeIdsPfringRegister(int plugin_slot);
 const char *RunModeIdsPfringGetDefaultMode(void);
 

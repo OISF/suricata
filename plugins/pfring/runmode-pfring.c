@@ -438,7 +438,7 @@ static int GetDevAndParser(const char **live_dev, ConfigIfaceParserFunc *parser)
     return 0;
 }
 
-int RunModeIdsPfringAutoFp(void)
+int RunModeIdsPfringAutoFp(SCInstance *suri)
 {
     SCEnter();
 
@@ -454,7 +454,7 @@ int RunModeIdsPfringAutoFp(void)
         FatalError("Unable to get parser and interface params");
     }
 
-    ret = RunModeSetLiveCaptureAutoFp(tparser, PfringConfigGetThreadsCount, "ReceivePfring",
+    ret = RunModeSetLiveCaptureAutoFp(suri, tparser, PfringConfigGetThreadsCount, "ReceivePfring",
             "DecodePfring", thread_name_autofp, live_dev);
     if (ret != 0) {
         FatalError("Runmode start failed");
@@ -465,7 +465,7 @@ int RunModeIdsPfringAutoFp(void)
     return 0;
 }
 
-int RunModeIdsPfringSingle(void)
+int RunModeIdsPfringSingle(SCInstance *suri)
 {
     SCEnter();
 
@@ -481,7 +481,7 @@ int RunModeIdsPfringSingle(void)
         FatalError("Unable to get parser and interface params");
     }
 
-    ret = RunModeSetLiveCaptureSingle(tparser, PfringConfigGetThreadsCount, "ReceivePfring",
+    ret = RunModeSetLiveCaptureSingle(suri, tparser, PfringConfigGetThreadsCount, "ReceivePfring",
             "DecodePfring", thread_name_single, live_dev);
     if (ret != 0) {
         FatalError("Runmode start failed");
@@ -492,7 +492,7 @@ int RunModeIdsPfringSingle(void)
     return 0;
 }
 
-int RunModeIdsPfringWorkers(void)
+int RunModeIdsPfringWorkers(SCInstance *suri)
 {
     SCEnter();
 
@@ -508,7 +508,7 @@ int RunModeIdsPfringWorkers(void)
         FatalError("Unable to get parser and interface params");
     }
 
-    ret = RunModeSetLiveCaptureWorkers(tparser, PfringConfigGetThreadsCount, "ReceivePfring",
+    ret = RunModeSetLiveCaptureWorkers(suri, tparser, PfringConfigGetThreadsCount, "ReceivePfring",
             "DecodePfring", thread_name_workers, live_dev);
     if (ret != 0) {
         FatalError("Runmode start failed");

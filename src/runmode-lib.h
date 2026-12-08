@@ -33,11 +33,12 @@
  * Unlike other runmodes, this does not spawn a thread, as the threads
  * are controlled by the application using Suricata as a library.
  *
+ * \param suri the instance the ThreadVars is created for
  * \param worker_id an ID to give this ThreadVars instance
  *
  * \return Pointer to allocated ThreadVars or NULL on failure
  */
-ThreadVars *SCRunModeLibCreateThreadVars(int worker_id);
+ThreadVars *SCRunModeLibCreateThreadVars(SCInstance *suri, int worker_id);
 
 /** \brief start the "fake" worker.
  *

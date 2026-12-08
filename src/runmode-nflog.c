@@ -145,14 +145,14 @@ static uint16_t NflogConfigGeThreadsCount(void *conf)
 }
 #endif
 
-static int RunModeIdsNflogAutoFp(void)
+static int RunModeIdsNflogAutoFp(SCInstance *suri)
 {
     SCEnter();
 
 #ifdef HAVE_NFLOG
     TimeModeSetLive();
 
-    int ret = RunModeSetLiveCaptureAutoFp(ParseNflogConfig, NflogConfigGeThreadsCount,
+    int ret = RunModeSetLiveCaptureAutoFp(suri, ParseNflogConfig, NflogConfigGeThreadsCount,
             "ReceiveNFLOG", "DecodeNFLOG", thread_name_autofp, NULL);
     if (ret != 0) {
         FatalError("Unable to start runmode");
@@ -164,14 +164,14 @@ static int RunModeIdsNflogAutoFp(void)
     SCReturnInt(0);
 }
 
-static int RunModeIdsNflogSingle(void)
+static int RunModeIdsNflogSingle(SCInstance *suri)
 {
     SCEnter();
 
 #ifdef HAVE_NFLOG
     TimeModeSetLive();
 
-    int ret = RunModeSetLiveCaptureSingle(ParseNflogConfig, NflogConfigGeThreadsCount,
+    int ret = RunModeSetLiveCaptureSingle(suri, ParseNflogConfig, NflogConfigGeThreadsCount,
             "ReceiveNFLOG", "DecodeNFLOG", thread_name_single, NULL);
     if (ret != 0) {
         FatalError("Unable to start runmode");
@@ -183,14 +183,14 @@ static int RunModeIdsNflogSingle(void)
     SCReturnInt(0);
 }
 
-static int RunModeIdsNflogWorkers(void)
+static int RunModeIdsNflogWorkers(SCInstance *suri)
 {
     SCEnter();
 
 #ifdef HAVE_NFLOG
     TimeModeSetLive();
 
-    int ret = RunModeSetLiveCaptureWorkers(ParseNflogConfig, NflogConfigGeThreadsCount,
+    int ret = RunModeSetLiveCaptureWorkers(suri, ParseNflogConfig, NflogConfigGeThreadsCount,
             "ReceiveNFLOG", "DecodeNFLOG", thread_name_workers, NULL);
     if (ret != 0) {
         FatalError("Unable to start runmode");

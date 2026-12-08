@@ -23,8 +23,8 @@
 #ifndef SURICATA_RUNMODE_IPFW_H
 #define SURICATA_RUNMODE_IPFW_H
 
-int RunModeIpsIPFWAutoFp(void);
-int RunModeIpsIPFWWorker(void);
+int RunModeIpsIPFWAutoFp(SCInstance *suri);
+int RunModeIpsIPFWWorker(SCInstance *suri);
 void RunModeIpsIPFWRegister(void);
 const char *RunModeIpsIPFWGetDefaultMode(void);
 

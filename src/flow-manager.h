@@ -30,9 +30,9 @@ void FlowWakeupFlowRecyclerThread(void);
 #define FlowTimeoutsReset() FlowTimeoutsInit()
 void FlowTimeoutsInit(void);
 void FlowTimeoutsEmergency(void);
-void FlowManagerThreadSpawn(void);
+void FlowManagerThreadSpawn(SCInstance *suri);
 void FlowDisableFlowManagerThread(void);
-void FlowRecyclerThreadSpawn(void);
+void FlowRecyclerThreadSpawn(SCInstance *suri);
 void FlowDisableFlowRecyclerThread(void);
 void TmModuleFlowManagerRegister (void);
 void TmModuleFlowRecyclerRegister (void);

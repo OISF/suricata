@@ -60,10 +60,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         TimeModeSetOffline();
         PcapFileGlobalInit();
 
-        tv = TmThreadCreatePacketHandler("fuzz",
-                                         "packetpool", "packetpool",
-                                         "packetpool", "packetpool",
-                                         "pktacqloop");
+        tv = TmThreadCreatePacketHandler(&surifuzz, "fuzz", "packetpool", "packetpool",
+                "packetpool", "packetpool", "pktacqloop");
         if (tv == NULL) {
             return 0;
         }

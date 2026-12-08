@@ -33,29 +33,23 @@ int RunModeSetLiveCaptureAuto(ConfigIfaceParserFunc configparser,
                               const char *decode_mod_name, const char *thread_name,
                               const char *live_dev);
 
-int RunModeSetLiveCaptureAutoFp(ConfigIfaceParserFunc configparser,
+int RunModeSetLiveCaptureAutoFp(SCInstance *suri, ConfigIfaceParserFunc configparser,
         ConfigIfaceThreadsCountFunc ModThreadsCount, const char *recv_mod_name,
         const char *decode_mod_name, const char *thread_name, const char *live_dev);
 
-int RunModeSetLiveCaptureSingle(ConfigIfaceParserFunc configparser,
-                              ConfigIfaceThreadsCountFunc ModThreadsCount,
-                              const char *recv_mod_name,
-                              const char *decode_mod_name, const char *thread_name,
-                              const char *live_dev);
-
-int RunModeSetLiveCaptureWorkers(ConfigIfaceParserFunc configparser,
+int RunModeSetLiveCaptureSingle(SCInstance *suri, ConfigIfaceParserFunc configparser,
         ConfigIfaceThreadsCountFunc ModThreadsCount, const char *recv_mod_name,
         const char *decode_mod_name, const char *thread_name, const char *live_dev);
 
-int RunModeSetIPSAutoFp(ConfigIPSParserFunc ConfigParser,
-                        const char *recv_mod_name,
-                        const char *verdict_mod_name,
-                        const char *decode_mod_name);
+int RunModeSetLiveCaptureWorkers(SCInstance *suri, ConfigIfaceParserFunc configparser,
+        ConfigIfaceThreadsCountFunc ModThreadsCount, const char *recv_mod_name,
+        const char *decode_mod_name, const char *thread_name, const char *live_dev);
 
-int RunModeSetIPSWorker(ConfigIPSParserFunc ConfigParser,
-                        const char *recv_mod_name,
-                        const char *verdict_mod_name,
-                        const char *decode_mod_name);
+int RunModeSetIPSAutoFp(SCInstance *suri, ConfigIPSParserFunc ConfigParser,
+        const char *recv_mod_name, const char *verdict_mod_name, const char *decode_mod_name);
+
+int RunModeSetIPSWorker(SCInstance *suri, ConfigIPSParserFunc ConfigParser,
+        const char *recv_mod_name, const char *verdict_mod_name, const char *decode_mod_name);
 
 char *RunmodeAutoFpCreatePickupQueuesString(int n);
 

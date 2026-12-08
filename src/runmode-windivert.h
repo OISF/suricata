@@ -25,7 +25,7 @@
 #ifndef SURICATA_RUNMODE_WINDIVERT_H
 #define SURICATA_RUNMODE_WINDIVERT_H
 
-int RunModeIpsWinDivertAutoFp(void);
+int RunModeIpsWinDivertAutoFp(SCInstance *suri);
 void RunModeIpsWinDivertRegister(void);
 const char *RunModeIpsWinDivertGetDefaultMode(void);
 
