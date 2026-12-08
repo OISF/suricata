@@ -4,3 +4,4 @@
 #
 alert sip any any -> any any (msg:"SURICATA SIP invalid data"; app-layer-event:sip.invalid_data; classtype:protocol-command-decode; sid:2280001; rev:1;)
 alert sip any any -> any any (msg:"SURICATA SIP headers too long"; app-layer-event:sip.headers_too_long; classtype:protocol-command-decode; sid:2280002; rev:1;)
+alert sip any any -> any any (msg:"SURICATA SIP invalid header value"; app-layer-event:sip.invalid_header_value; classtype:protocol-command-decode; sid:2280003; rev:1;)
