@@ -169,6 +169,44 @@ static int SRepTest08(void)
     PASS;
 }
 
+#ifndef OS_WIN32
+/** \test a rule reload without reputation settings and a tenant, with or
+ *        without them, use the global ones */
+static int SRepTest09(void)
+{
+    SCConfCreateContextBackup();
+    SCConfInit();
+    SRepResetVersion();
+
+    FAIL_IF(SCConfSet("reputation-categories-file", "/dev/null") != 1);
+    FAIL_IF(SCConfSet("reputation-files.0", "/dev/null") != 1);
+
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    FAIL_IF(de_ctx->srep_version != 1);
+
+    DetectEngineCtx *prefixed = DetectEngineCtxInitWithPrefix("srep-test", 0);
+    FAIL_IF_NULL(prefixed);
+    /* reputation is not disabled for the prefixed engine */
+    FAIL_IF(prefixed->srep_version != 2);
+
+    /* settings of a tenant's own are not used */
+    FAIL_IF(SCConfSet("srep-tenant.default-reputation-path", "/nonexistent") != 1);
+    DetectEngineCtx *tenant = DetectEngineCtxInitWithPrefix("srep-tenant", 1);
+    FAIL_IF_NULL(tenant);
+    FAIL_IF(tenant->srep_version != 3);
+    FAIL_IF_NOT_NULL(SRepConfGetNode(tenant, "default-reputation-path"));
+
+    DetectEngineCtxFree(tenant);
+    DetectEngineCtxFree(prefixed);
+    DetectEngineCtxFree(de_ctx);
+    SRepResetVersion();
+    SCConfDeInit();
+    SCConfRestoreContextBackup();
+    PASS;
+}
+#endif
+
 /** Register the following unittests for the Reputation module */
 void SCReputationRegisterTests(void)
 {
@@ -180,4 +218,7 @@ void SCReputationRegisterTests(void)
     UtRegisterTest("SRepTest06", SRepTest06);
     UtRegisterTest("SRepTest07", SRepTest07);
     UtRegisterTest("SRepTest08", SRepTest08);
+#ifndef OS_WIN32
+    UtRegisterTest("SRepTest09", SRepTest09);
+#endif
 }
