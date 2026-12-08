@@ -224,11 +224,6 @@ SystemHugepageSnapshot *prerun_snap = NULL;
 /** add per-proto app-layer error counters for exception policies stats? disabled by default */
 bool g_stats_eps_per_app_proto_errors = false;
 
-/** The instance of the application, as passed to InitGlobal(). It is only to
- *  be used by the functions below that are not passed an instance, and is to
- *  be removed once their callers have one to pass. */
-static SCInstance *g_instance = NULL;
-
 int EngineModeIsUnknown(void)
 {
     return (g_engine_mode == ENGINE_MODE_UNKNOWN);
@@ -289,21 +284,22 @@ bool EngineHostModeIsBridge(void)
 #ifdef UNITTESTS
 int RunmodeIsUnittests(void)
 {
-    if (g_instance->run_mode == RUNMODE_UNITTEST)
+    const SCInstance *suri = UtGetInstance();
+    if (suri != NULL && suri->run_mode == RUNMODE_UNITTEST)
         return 1;
 
     return 0;
 }
 #endif
 
-SCRunMode SCRunmodeGet(void)
+SCRunMode SCRunmodeGet(const SCInstance *suri)
 {
-    return g_instance->run_mode;
+    return suri->run_mode;
 }
 
-void SCRunmodeSet(SCRunMode run_mode)
+void SCRunmodeSet(SCInstance *suri, SCRunMode run_mode)
 {
-    g_instance->run_mode = run_mode;
+    suri->run_mode = run_mode;
 }
 
 void SCEnableDefaultSignalHandlers(SCInstance *suri)
@@ -3078,10 +3074,8 @@ void SuricataMainLoop(SCInstance *suri)
  * This can be used by fuzz targets.
  */
 
-int InitGlobal(SCInstance *suri)
+int InitGlobal(void)
 {
-    g_instance = suri;
-
     SC_ATOMIC_INIT(engine_stage);
 
     /* initialize the logging subsys */
@@ -3122,7 +3116,7 @@ void SuricataPreInit(SCInstance *suri, const char *progname)
 
     SCInstanceInit(suri, progname);
 
-    if (InitGlobal(suri) != 0) {
+    if (InitGlobal() != 0) {
         exit(EXIT_FAILURE);
     }
 }

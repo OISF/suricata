@@ -262,7 +262,7 @@ int main(int argc, char **argv)
 
     /* Set the runmode to library mode. Perhaps in the future this
      * should be done in some library bootstrap function. */
-    SCRunmodeSet(RUNMODE_LIB);
+    SCRunmodeSet(&suri, RUNMODE_LIB);
 
     /* Validate/finalize the runmode. */
     if (SCFinalizeRunMode(&suri, suricata_argc) != TM_ECODE_OK) {

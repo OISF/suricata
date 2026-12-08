@@ -34,10 +34,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         setenv("SC_LOG_OP_IFACE", "file", 0);
         setenv("SC_LOG_FILE", "/dev/null", 0);
 
-        InitGlobal(&surifuzz);
+        InitGlobal();
         rule_engine_analysis_set = true;
         GlobalsInitPreConfig();
-        SCRunmodeSet(RUNMODE_ENGINE_ANALYSIS);
+        SCRunmodeSet(&surifuzz, RUNMODE_ENGINE_ANALYSIS);
         ConfigSetLogDirectory("/tmp/");
         // disables checksums validation for fuzzing
         if (SCConfYamlLoadString(configNoChecksum, strlen(configNoChecksum)) != 0) {

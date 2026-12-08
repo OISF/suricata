@@ -23,8 +23,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 AppLayerProtoDetectThreadCtx *alpd_tctx = NULL;
 SC_ATOMIC_EXTERN(unsigned int, engine_stage);
 
-SCInstance surifuzz;
-
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     Flow *f;
@@ -33,8 +31,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     if (alpd_tctx == NULL) {
         //global init
-        InitGlobal(&surifuzz);
-        SCRunmodeSet(RUNMODE_UNITTEST);
+        InitGlobal();
         if (SCConfYamlLoadString(configNoChecksum, strlen(configNoChecksum)) != 0) {
             abort();
         }

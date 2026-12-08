@@ -207,20 +207,14 @@ int RunmodeIsUnittests(void);
 #endif
 
 /**
- * \brief Get the current run mode.
- *
- * This is the run mode of the instance passed to InitGlobal().
+ * \brief Get the run mode of an instance.
  */
-SCRunMode SCRunmodeGet(void);
+SCRunMode SCRunmodeGet(const SCInstance *suri);
 
 /**
- * \brief Set the current run mode.
- *
- * This sets the run mode of the instance passed to InitGlobal().
- *
- * Mainly exposed outside of suricata.c as a unit-test helper.
+ * \brief Set the run mode of an instance.
  */
-void SCRunmodeSet(SCRunMode run_mode);
+void SCRunmodeSet(SCInstance *suri, SCRunMode run_mode);
 
 /**
  * \brief Enable default signal handlers.
@@ -238,7 +232,7 @@ void SuricataInit(SCInstance *suri);
 void SuricataPostInit(SCInstance *suri);
 void SuricataMainLoop(SCInstance *suri);
 void SuricataShutdown(SCInstance *suri);
-int InitGlobal(SCInstance *suri);
+int InitGlobal(void);
 void GlobalsDestroy(SCInstance *suri);
 int PostConfLoadedSetup(SCInstance *suri);
 void PostConfLoadedDetectSetup(SCInstance *suri);
