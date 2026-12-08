@@ -58,6 +58,7 @@ pub enum SIPEvent {
     IncompleteData,
     InvalidData,
     HeadersTooLong,
+    InvalidHeaderValue,
 }
 
 #[derive(Default)]
@@ -144,6 +145,9 @@ impl SIPState {
         match parse_request(input) {
             Ok((_, request)) => {
                 let mut tx = self.new_tx(Direction::ToServer);
+                if request.invalid_header_value {
+                    tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
+                }
                 sip_frames_ts(flow, &stream_slice, &request, tx.id);
                 tx.request = Some(request);
                 if let Ok((_, req_line)) = sip_take_line(input) {
@@ -225,6 +229,9 @@ impl SIPState {
             match parse_request(start) {
                 Ok((rem, request)) => {
                     let mut tx = self.new_tx(Direction::ToServer);
+                    if request.invalid_header_value {
+                        tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
+                    }
                     let tx_id = tx.id;
                     sip_frames_ts(flow, &stream_slice, &request, tx_id);
                     tx.request = Some(request);
@@ -281,6 +288,9 @@ impl SIPState {
         match parse_response(input) {
             Ok((_, response)) => {
                 let mut tx = self.new_tx(Direction::ToClient);
+                if response.invalid_header_value {
+                    tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
+                }
                 sip_frames_tc(flow, &stream_slice, &response, tx.id);
                 tx.response = Some(response);
                 if let Ok((_, resp_line)) = sip_take_line(input) {
@@ -327,6 +337,9 @@ impl SIPState {
             match parse_response(start) {
                 Ok((rem, response)) => {
                     let mut tx = self.new_tx(Direction::ToClient);
+                    if response.invalid_header_value {
+                        tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
+                    }
                     let tx_id = tx.id;
                     sip_frames_tc(flow, &stream_slice, &response, tx_id);
                     tx.response = Some(response);
