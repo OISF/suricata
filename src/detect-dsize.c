@@ -348,7 +348,8 @@ void SigParseApplyDsizeToContent(Signature *s)
                 continue;
             }
 
-            if (cd->depth == 0 || cd->depth >= dsize) {
+            if ((cd->depth == 0 || cd->depth >= dsize) &&
+                    (cd->flags & DETECT_CONTENT_DEPTH_VAR) == 0) {
                 cd->flags |= DETECT_CONTENT_DEPTH;
                 cd->depth = (uint16_t)dsize;
                 SCLogDebug("updated %u, content %u to have depth %u "
