@@ -241,7 +241,7 @@ unsafe extern "C" fn sip_response_line_get(
 
 fn sip_get_header_value<'a>(
     tx: &'a SIPTransaction, i: u32, direction: Direction, s: &str,
-) -> Option<&'a str> {
+) -> Option<&'a [u8]> {
     let headers = match direction {
         Direction::ToServer => tx.request.as_ref().map(|r| &r.headers),
         Direction::ToClient => tx.response.as_ref().map(|r| &r.headers),
