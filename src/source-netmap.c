@@ -106,7 +106,13 @@ void TmModuleDecodeNetmapRegister (void)
 #define POLL_EVENTS (POLLHUP|POLLERR|POLLNVAL)
 #endif
 
-enum { NETMAP_FLAG_ZERO_COPY = 1, NETMAP_FLAG_EXCL_RING_ACCESS = 2 };
+enum {
+    NETMAP_FLAG_ZERO_COPY = 1,
+    NETMAP_FLAG_EXCL_RING_ACCESS = 2,
+    /* packets are written out by the thread that read them, so the tx ring
+     * can be synced once per batch rather than per packet */
+    NETMAP_FLAG_TX_SYNC_BATCH = 4,
+};
 
 /**
  * \brief Netmap device instance. Each ring for each device gets its own
@@ -546,6 +552,9 @@ static TmEcode ReceiveNetmapThreadInit(ThreadVars *tv, const void *initdata, voi
     } else if (strcmp("autofp", active_runmode) == 0) {
         ntv->flags |= NETMAP_FLAG_EXCL_RING_ACCESS;
     }
+    if (!(ntv->flags & NETMAP_FLAG_EXCL_RING_ACCESS)) {
+        ntv->flags |= NETMAP_FLAG_TX_SYNC_BATCH;
+    }
 
     /* Need to insure open of ring 0 conveys requested ring count for open */
     bool soft = aconf->in.sw_ring || aconf->out.sw_ring;
@@ -653,8 +662,11 @@ try_write:
     SCLogDebug("sent successfully: %s(%d)->%s(%d) (%u)", ntv->ifsrc->ifname, ntv->ifsrc->ring,
             ntv->ifdst->ifname, ntv->ifdst->ring, GET_PKT_LEN(p));
 
-    /* Instruct netmap to push the data on the TX ring on the destination port */
-    (void)ioctl(ntv->ifdst->nmd->fd, NIOCTXSYNC, 0);
+    /* Instruct netmap to push the data on the TX ring on the destination port,
+     * unless the reading thread does that once it has handled its batch */
+    if (!(ntv->flags & NETMAP_FLAG_TX_SYNC_BATCH)) {
+        (void)ioctl(ntv->ifdst->nmd->fd, NIOCTXSYNC, 0);
+    }
     if (ntv->flags & NETMAP_FLAG_EXCL_RING_ACCESS) {
         SCMutexUnlock(&ntv->ifdst->netmap_dev_lock);
     }
@@ -827,6 +839,18 @@ static TmEcode NetmapReadPackets(struct nmport_d *d, int cnt, NetmapThreadVars *
 }
 
 /**
+ * \brief Push out the packets written to the tx ring since the last sync, when
+ *        that is left to the reading thread.
+ * \param ntv Thread local variables.
+ */
+static inline void NetmapSyncTx(NetmapThreadVars *ntv)
+{
+    if ((ntv->flags & NETMAP_FLAG_TX_SYNC_BATCH) && ntv->copy_mode != NETMAP_COPY_MODE_NONE) {
+        (void)ioctl(ntv->ifdst->nmd->fd, NIOCTXSYNC, 0);
+    }
+}
+
+/**
  *  \brief Main netmap reading loop function
  */
 static TmEcode ReceiveNetmapLoop(ThreadVars *tv, void *data, void *slot)
@@ -865,6 +889,10 @@ static TmEcode ReceiveNetmapLoop(ThreadVars *tv, void *data, void *slot)
 
         } else if (r == 0) {
             /* no events, timeout */
+            /* push out anything still waiting, should a packet have been
+             * written after its batch was synced */
+            NetmapSyncTx(ntv);
+
             /* sync counters */
             NetmapDumpCounters(ntv);
             StatsSyncCountersIfSignalled(&tv->stats);
@@ -887,6 +915,8 @@ static TmEcode ReceiveNetmapLoop(ThreadVars *tv, void *data, void *slot)
         if (likely(fds.revents & POLLIN)) {
             /* have data on RX ring, so copy to Packet for processing */
             NetmapReadPackets(ntv->ifsrc->nmd, -1, ntv);
+            /* and send the batch the packets were written to */
+            NetmapSyncTx(ntv);
         }
 
         NetmapDumpCounters(ntv);
