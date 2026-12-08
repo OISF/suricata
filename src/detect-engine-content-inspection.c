@@ -142,7 +142,8 @@ static int DetectEngineContentInspectionInternal(DetectEngineThreadCtx *det_ctx,
 
         /* rule parsers should take care of this */
 #ifdef DEBUG
-        BUG_ON(cd->depth != 0 && cd->depth <= cd->offset);
+        BUG_ON(cd->depth != 0 && cd->depth <= cd->offset &&
+                (cd->flags & (DETECT_CONTENT_OFFSET_VAR | DETECT_CONTENT_DEPTH_VAR)) == 0);
 #endif
 
         /* search for our pattern, checking the matches recursively.
