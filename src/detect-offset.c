@@ -106,7 +106,7 @@ int DetectOffsetSetup (DetectEngineCtx *de_ctx, Signature *s, const char *offset
             SCLogError("invalid value for offset: %s.", str);
             return -1;
         }
-        if (cd->depth != 0) {
+        if (cd->depth != 0 && (cd->flags & DETECT_CONTENT_DEPTH_VAR) == 0) {
             if (cd->depth < cd->content_len) {
                 SCLogDebug("depth increased to %"PRIu32" to match pattern len",
                            cd->content_len);
