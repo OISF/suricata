@@ -31,7 +31,7 @@
 extern SCCtrlCondT unix_manager_ctrl_cond;
 extern SCCtrlMutex unix_manager_ctrl_mutex;
 
-int UnixManagerInit(void);
+int UnixManagerInit(SCInstance *suri);
 void UnixManagerThreadSpawn(SCInstance *suri, int mode);
 void UnixSocketKillSocketThread(void);
 

@@ -47,6 +47,9 @@ static pcre2_match_data *parse_regex_match;
 
 static UtTest *ut_list;
 
+/** the instance the unit tests run in */
+static SCInstance *ut_instance;
+
 int unittests_fatal = 0;
 
 /**
@@ -251,6 +254,25 @@ uint32_t UtRunTests(const char *regex_arg)
     pcre2_match_data_free(parse_regex_match);
     return bad;
 }
+/**
+ * \brief Set the instance the unit tests run in
+ *
+ * Unit tests create detection engines and thread vars without being passed an
+ * instance, so the one of the test runner is kept here for them.
+ */
+void UtSetInstance(SCInstance *suri)
+{
+    ut_instance = suri;
+}
+
+/**
+ * \brief Get the instance the unit tests run in
+ */
+SCInstance *UtGetInstance(void)
+{
+    return ut_instance;
+}
+
 /**
  * \brief Initialize unit test list
  */

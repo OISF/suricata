@@ -250,9 +250,11 @@ static void RegisterUnittests(void)
  * This function is terminal and will call exit after being called.
  */
 
-void RunUnittests(int list_unittests, const char *regex_arg)
+void RunUnittests(SCInstance *suri, int list_unittests, const char *regex_arg)
 {
 #ifdef UNITTESTS
+    UtSetInstance(suri);
+
     /* Initializations for global vars, queues, etc (memsets, mutex init..) */
     GlobalsInitPreConfig();
     EngineModeSetIDS();

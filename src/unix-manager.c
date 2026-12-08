@@ -1109,7 +1109,7 @@ TmEcode UnixManagerRegisterBackgroundTask(TmEcode (*Func)(void *),
     SCReturnInt(TM_ECODE_OK);
 }
 
-int UnixManagerInit(void)
+int UnixManagerInit(SCInstance *suri)
 {
     if (UnixNew(&command) == 0) {
         int failure_fatal = 0;
@@ -1147,12 +1147,16 @@ int UnixManagerInit(void)
     UnixManagerRegisterCommand(
             "ruleset-profile-stop", UnixManagerRulesetProfileStopCommand, NULL, 0);
 #endif
-    UnixManagerRegisterCommand("register-tenant-handler", UnixSocketRegisterTenantHandler, &command, UNIX_CMD_TAKE_ARGS);
-    UnixManagerRegisterCommand("unregister-tenant-handler", UnixSocketUnregisterTenantHandler, &command, UNIX_CMD_TAKE_ARGS);
-    UnixManagerRegisterCommand("register-tenant", UnixSocketRegisterTenant, &command, UNIX_CMD_TAKE_ARGS);
-    UnixManagerRegisterCommand("reload-tenant", UnixSocketReloadTenant, &command, UNIX_CMD_TAKE_ARGS);
-    UnixManagerRegisterCommand("reload-tenants", UnixSocketReloadTenants, &command, 0);
-    UnixManagerRegisterCommand("unregister-tenant", UnixSocketUnregisterTenant, &command, UNIX_CMD_TAKE_ARGS);
+    UnixManagerRegisterCommand(
+            "register-tenant-handler", UnixSocketRegisterTenantHandler, suri, UNIX_CMD_TAKE_ARGS);
+    UnixManagerRegisterCommand("unregister-tenant-handler", UnixSocketUnregisterTenantHandler, suri,
+            UNIX_CMD_TAKE_ARGS);
+    UnixManagerRegisterCommand(
+            "register-tenant", UnixSocketRegisterTenant, suri, UNIX_CMD_TAKE_ARGS);
+    UnixManagerRegisterCommand("reload-tenant", UnixSocketReloadTenant, suri, UNIX_CMD_TAKE_ARGS);
+    UnixManagerRegisterCommand("reload-tenants", UnixSocketReloadTenants, suri, 0);
+    UnixManagerRegisterCommand(
+            "unregister-tenant", UnixSocketUnregisterTenant, suri, UNIX_CMD_TAKE_ARGS);
     UnixManagerRegisterCommand("add-hostbit", UnixSocketHostbitAdd, &command, UNIX_CMD_TAKE_ARGS);
     UnixManagerRegisterCommand("remove-hostbit", UnixSocketHostbitRemove, &command, UNIX_CMD_TAKE_ARGS);
     UnixManagerRegisterCommand("list-hostbit", UnixSocketHostbitList, &command, UNIX_CMD_TAKE_ARGS);
@@ -1279,7 +1283,7 @@ void UnixManagerThreadSpawnNonRunmode(SCInstance *suri, const bool unix_socket)
 {
     /* Spawn the unix socket manager thread */
     if (unix_socket) {
-        if (UnixManagerInit() == 0) {
+        if (UnixManagerInit(suri) == 0) {
             UnixManagerRegisterCommand("iface-stat", LiveDeviceIfaceStat, NULL,
                     UNIX_CMD_TAKE_ARGS);
             UnixManagerRegisterCommand("iface-list", LiveDeviceIfaceList, NULL, 0);

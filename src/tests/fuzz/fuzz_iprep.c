@@ -82,7 +82,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
      * Per-iteration setup, mirroring DetectIPRepTest01
      * ------------------------------------------------------------------ */
 
-    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    DetectEngineCtx *de_ctx = DetectEngineCtxInitWithInstance(&surifuzz);
     de_ctx->flags |= DE_QUIET;
     DetectEngineThreadCtx *det_ctx = NULL;
     DetectEngineThreadCtxInit(th_v, (void *)de_ctx, (void *)&det_ctx);

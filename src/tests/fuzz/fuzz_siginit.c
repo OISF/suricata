@@ -56,7 +56,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         initialized = 1;
     }
     if (de_ctx == NULL) {
-        de_ctx = DetectEngineCtxInit();
+        de_ctx = DetectEngineCtxInitWithInstance(&surifuzz);
         BUG_ON(de_ctx == NULL);
         de_ctx->rule_file = (char *)"fuzzer";
         SetupEngineAnalysis(de_ctx, &fp_engine_analysis_set, &rule_engine_analysis_set);

@@ -47,6 +47,8 @@ typedef struct UtTest_
 void UtRegisterTest(const char *name, int(*TestFn)(void));
 uint32_t UtRunTests(const char *regex_arg);
 void UtInitialize(void);
+void UtSetInstance(SCInstance *suri);
+SCInstance *UtGetInstance(void);
 void UtCleanup(void);
 int UtRunSelftest (const char *regex_arg);
 void UtListTests(const char *regex_arg);

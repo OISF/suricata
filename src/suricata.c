@@ -2505,9 +2505,9 @@ int SCStartInternalRunMode(SCInstance *suri, int argc, char **argv)
             RunModeListRunmodes();
             return TM_ECODE_DONE;
         case RUNMODE_LIST_UNITTEST:
-            RunUnittests(1, suri->regex_arg);
+            RunUnittests(suri, 1, suri->regex_arg);
         case RUNMODE_UNITTEST:
-            RunUnittests(0, suri->regex_arg);
+            RunUnittests(suri, 0, suri->regex_arg);
 #ifdef OS_WIN32
         case RUNMODE_INSTALL_SERVICE:
             if (SCServiceInstall(argc, argv)) {
@@ -2728,11 +2728,11 @@ void PostConfLoadedDetectSetup(SCInstance *suri)
                        "detection engine contexts failed.");
         }
         if (suri->delayed_detect && suri->run_mode != RUNMODE_CONF_TEST) {
-            de_ctx = DetectEngineCtxInitStubForDD();
+            de_ctx = DetectEngineCtxInitStubForDD(suri);
         } else if (mt_enabled && !default_tenant && suri->run_mode != RUNMODE_CONF_TEST) {
-            de_ctx = DetectEngineCtxInitStubForMT();
+            de_ctx = DetectEngineCtxInitStubForMT(suri);
         } else {
-            de_ctx = DetectEngineCtxInit();
+            de_ctx = DetectEngineCtxInitWithInstance(suri);
         }
         if (de_ctx == NULL) {
             FatalError("initializing detection engine failed.");
