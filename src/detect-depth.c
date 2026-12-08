@@ -127,8 +127,10 @@ static int DetectDepthSetup (DetectEngineCtx *de_ctx, Signature *s, const char *
                     cd->depth, cd->content_len);
             return -1;
         }
-        /* Now update the real limit, as depth is relative to the offset */
-        cd->depth += cd->offset;
+        if ((cd->flags & DETECT_CONTENT_OFFSET_VAR) == 0) {
+            /* Now update the real limit, as depth is relative to the offset */
+            cd->depth += cd->offset;
+        }
     }
     cd->flags |= DETECT_CONTENT_DEPTH;
 
