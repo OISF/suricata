@@ -1080,6 +1080,9 @@ static TcpSession *StreamTcpNewSession(ThreadVars *tv, StreamTcpThread *stt, Pac
         StreamingBuffer x = STREAMING_BUFFER_INITIALIZER;
         ssn->client.sb = x;
         ssn->server.sb = x;
+        /* the main region is a region, so a flow that never splits reports 1 */
+        ssn->max_regions.client = 1;
+        ssn->max_regions.server = 1;
 
         if (PKT_IS_TOSERVER(p)) {
             ssn->client.tcp_flags = tcph->th_flags;

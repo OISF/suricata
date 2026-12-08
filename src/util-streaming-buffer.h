@@ -114,8 +114,6 @@ typedef struct StreamingBuffer_ {
     uint32_t sbb_size;          /**< data size covered by sbbs */
     uint32_t defer;             /**< bytes the main region consumed but has not
                                  *   physically compacted yet */
-    uint16_t regions;
-    uint16_t max_regions;
 #ifdef DEBUG
     uint32_t buf_size_max;
 #endif
@@ -153,8 +151,6 @@ static inline uint64_t StreamingBufferGetOffset(const StreamingBuffer *sb)
         .sbb_tree = { NULL },                                                                      \
         .head = NULL,                                                                              \
         .sbb_size = 0,                                                                             \
-        .regions = 1,                                                                              \
-        .max_regions = 1,                                                                          \
     };
 
 typedef struct StreamingBufferSegment_ {
@@ -174,6 +170,13 @@ int StreamingBufferAppend(StreamingBuffer *sb, const StreamingBufferConfig *cfg,
 int StreamingBufferAppendNoTrack(StreamingBuffer *sb, const StreamingBufferConfig *cfg,
         const uint8_t *data, uint32_t data_len) WARN_UNUSED;
 bool StreamingBufferLastInsertRegionSizeCapped(void);
+
+/** \brief whether the previous insert created a region */
+bool StreamingBufferLastInsertCreatedRegion(void);
+
+/** \brief number of regions in the list */
+uint32_t StreamingBufferRegionCount(const StreamingBuffer *sb);
+
 void StreamingBufferResetLastInsertRegionSizeCapped(void);
 int StreamingBufferInsertAt(StreamingBuffer *sb, const StreamingBufferConfig *cfg,
         StreamingBufferSegment *seg, const uint8_t *data, uint32_t data_len,

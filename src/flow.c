@@ -228,6 +228,7 @@ static inline void TcpStreamFlowSwap(Flow *f)
 {
     TcpSession *ssn = f->protoctx;
     SWAP_VARS(TcpStream, ssn->server, ssn->client);
+    SWAP_VARS(uint16_t, ssn->max_regions.server, ssn->max_regions.client);
     StreamTcpUrgSessionSwapped(ssn);
     if (ssn->data_first_seen_dir & STREAM_TOSERVER) {
         ssn->data_first_seen_dir = STREAM_TOCLIENT;

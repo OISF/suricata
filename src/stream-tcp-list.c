@@ -74,7 +74,7 @@ int TcpSegmentCompare(struct TcpSegment *a, struct TcpSegment *b)
  *  \return SC_ENOMEM on error (memory allocation error)
  */
 static inline int InsertSegmentDataCustom(
-        TcpStream *stream, TcpSegment *seg, const uint8_t *data, uint16_t data_len)
+        TcpStream *stream, TcpSegment *seg, const uint8_t *data, uint16_t data_len, TcpSession *ssn)
 {
     uint64_t stream_offset;
     uint32_t data_offset;
@@ -101,6 +101,15 @@ static inline int InsertSegmentDataCustom(
             data + data_offset, data_len - data_offset, stream_offset);
     if (ret != SC_OK) {
         SCReturnInt(ret);
+    }
+    if (ssn != NULL && StreamingBufferLastInsertCreatedRegion()) {
+        const uint32_t cnt = StreamingBufferRegionCount(&stream->sb);
+        uint16_t *peak = (stream == &ssn->client)   ? &ssn->max_regions.client
+                         : (stream == &ssn->server) ? &ssn->max_regions.server
+                                                    : NULL;
+        if (peak != NULL && cnt > *peak) {
+            *peak = (uint16_t)cnt;
+        }
     }
 #ifdef DEBUG
     {
@@ -559,7 +568,8 @@ static int DoHandleData(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx, TcpStrea
 
     /* insert the temp buffer now that we've (possibly) updated
      * it to account for the overlap policies */
-    int res = InsertSegmentDataCustom(stream, handle, buf, map->len);
+    int res = InsertSegmentDataCustom(stream, handle, buf, map->len,
+            p->flow != NULL ? (TcpSession *)p->flow->protoctx : NULL);
     if (res != SC_OK) {
         if (res == SC_ENOMEM) {
             StatsIncr(tv, ra_ctx->counter_tcp_segment_memcap);
@@ -673,7 +683,8 @@ int StreamTcpReassembleInsertSegment(ThreadVars *tv, TcpReassemblyThreadCtx *ra_
 
     if (likely(r == 0)) {
         /* no overlap, straight data insert */
-        int res = InsertSegmentDataCustom(stream, seg, map->data, map->len);
+        int res = InsertSegmentDataCustom(stream, seg, map->data, map->len,
+                p->flow != NULL ? (TcpSession *)p->flow->protoctx : NULL);
         if (res != SC_OK) {
             StatsIncr(tv, ra_ctx->counter_tcp_reass_data_normal_fail);
             if (StreamingBufferLastInsertRegionSizeCapped()) {
