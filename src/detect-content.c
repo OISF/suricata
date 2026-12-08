@@ -698,11 +698,13 @@ static void PropagateLimits(Signature *s, SigMatch *sm_head)
             switch (sm->type) {
                 case DETECT_CONTENT: {
                     DetectContentData *cd = (DetectContentData *)sm->ctx;
-                    if (cd->depth == 0)
-                        cd->depth = ends_with_depth;
-                    cd->depth = MIN(ends_with_depth, cd->depth);
-                    if (cd->depth)
-                        cd->flags |= DETECT_CONTENT_DEPTH;
+                    if ((cd->flags & DETECT_CONTENT_DEPTH_VAR) == 0) {
+                        if (cd->depth == 0)
+                            cd->depth = ends_with_depth;
+                        cd->depth = MIN(ends_with_depth, cd->depth);
+                        if (cd->depth)
+                            cd->flags |= DETECT_CONTENT_DEPTH;
+                    }
                     break;
                 }
             }
