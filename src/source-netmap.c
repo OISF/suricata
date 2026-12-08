@@ -112,6 +112,9 @@ enum {
     /* packets are written out by the thread that read them, so the tx ring
      * can be synced once per batch rather than per packet */
     NETMAP_FLAG_TX_SYNC_BATCH = 4,
+    /* the source and destination ports share netmap memory, so a packet read
+     * zero-copy can be sent by handing its buffer to the tx ring */
+    NETMAP_FLAG_ZERO_COPY_TX = 8,
 };
 
 /**
@@ -568,6 +571,11 @@ static TmEcode ReceiveNetmapThreadInit(ThreadVars *tv, const void *initdata, voi
                     soft) != 0) {
             goto error_src;
         }
+        /* buffers can only change hands between ports using the same memory */
+        if ((ntv->flags & NETMAP_FLAG_ZERO_COPY) && ntv->ifsrc->nmd->mem == ntv->ifdst->nmd->mem) {
+            ntv->flags |= NETMAP_FLAG_ZERO_COPY_TX;
+            SCLogDebug("%s: zero copy forwarding to %s", aconf->in.iface, aconf->out.iface);
+        }
     }
 
     /* basic counters */
@@ -618,6 +626,39 @@ error:
 }
 
 /**
+ * \brief Send the packet in a rx slot by handing its buffer to a free slot on
+ *        one of the port's tx rings, taking that slot's buffer in exchange, as
+ *        the netmap bridge does. Both ports must use the same netmap memory.
+ * \param d Destination port.
+ * \param rs The rx slot.
+ * \retval true if sent, false if no tx ring had room.
+ */
+static bool NetmapSwapIntoTx(struct nmport_d *d, struct netmap_slot *rs)
+{
+    uint16_t ri = d->cur_tx_ring;
+    for (int c = d->first_tx_ring; c <= d->last_tx_ring; c++, ri++) {
+        if (ri > d->last_tx_ring)
+            ri = d->first_tx_ring;
+        struct netmap_ring *ring = NETMAP_TXRING(d->nifp, ri);
+        if (nm_ring_space(ring) == 0)
+            continue;
+
+        struct netmap_slot *ts = &ring->slot[ring->cur];
+        uint32_t idx = ts->buf_idx;
+        ts->buf_idx = rs->buf_idx;
+        rs->buf_idx = idx;
+        ts->len = rs->len;
+        ts->flags = NS_BUF_CHANGED;
+        rs->flags |= NS_BUF_CHANGED;
+
+        ring->head = ring->cur = nm_ring_next(ring, ring->cur);
+        d->cur_tx_ring = ri;
+        return true;
+    }
+    return false;
+}
+
+/**
  * \brief Output packet to destination interface or drop.
  * \param ntv Thread local variables.
  * \param p Source packet.
@@ -636,10 +677,16 @@ static TmEcode NetmapWritePacket(NetmapThreadVars *ntv, Packet *p)
         SCMutexLock(&ntv->ifdst->netmap_dev_lock);
     }
 
+    /* a packet read zero-copy from one slot is sent by handing its buffer
+     * over, as long as its data is still that buffer */
+    struct netmap_slot *rs = p->netmap_v.rx_slot;
+    bool swap = rs != NULL && GET_PKT_DATA(p) == p->netmap_v.rx_buf && GET_PKT_LEN(p) == rs->len;
+
     int write_tries = 0;
 try_write:
     /* attempt to write the packet into the netmap ring buffer(s) */
-    if (nmport_inject(ntv->ifdst->nmd, GET_PKT_DATA(p), GET_PKT_LEN(p)) == 0) {
+    if (!(swap ? NetmapSwapIntoTx(ntv->ifdst->nmd, rs)
+               : nmport_inject(ntv->ifdst->nmd, GET_PKT_DATA(p), GET_PKT_LEN(p)) != 0)) {
 
         /* writing the packet failed, but ask kernel to sync TX rings
          * for us as the ring buffers may simply be full */
@@ -725,6 +772,13 @@ static void NetmapProcessPacket(NetmapThreadVars *ntv, const struct nm_pkthdr *p
 
     p->ReleasePacket = NetmapReleasePacket;
     p->netmap_v.ntv = ntv;
+    if ((ntv->flags & NETMAP_FLAG_ZERO_COPY_TX) && !force_copy) {
+        p->netmap_v.rx_slot = ph->slot;
+        p->netmap_v.rx_buf = (uint8_t *)ph->buf;
+    } else {
+        p->netmap_v.rx_slot = NULL;
+        p->netmap_v.rx_buf = NULL;
+    }
 
     SCLogDebug("pktlen: %" PRIu32 " (pkt %p, pkt data %p)",
             GET_PKT_LEN(p), p, GET_PKT_DATA(p));
