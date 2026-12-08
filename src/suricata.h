@@ -227,8 +227,6 @@ void SCRunmodeSet(SCRunMode run_mode);
  */
 void SCEnableDefaultSignalHandlers(SCInstance *suri);
 
-int SuriHasSigFile(void);
-
 /**
  * \brief Initialize an instance and the global state.
  *

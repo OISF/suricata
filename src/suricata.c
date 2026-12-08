@@ -229,11 +229,6 @@ bool g_stats_eps_per_app_proto_errors = false;
  *  be removed once their callers have one to pass. */
 static SCInstance *g_instance = NULL;
 
-int SuriHasSigFile(void)
-{
-    return (g_instance->sig_file != NULL);
-}
-
 int EngineModeIsUnknown(void)
 {
     return (g_engine_mode == ENGINE_MODE_UNKNOWN);
@@ -444,7 +439,7 @@ void GlobalsDestroy(SCInstance *suri)
     OutputTxShutdown();
     TagDestroyCtx();
 
-    LiveDeviceListClean();
+    LiveDeviceListClean(suri);
     OutputDeregisterAll();
     FeatureTrackingRelease();
     SCProtoNameRelease();
@@ -457,7 +452,7 @@ void GlobalsDestroy(SCInstance *suri)
     DecodeGlobalConfigDeinit();
 
 #ifdef HAVE_DPDK
-    DPDKCleanupEAL();
+    DPDKCleanupEAL(suri);
 #endif
 
 #ifdef HAVE_AF_PACKET
@@ -2885,7 +2880,8 @@ int PostConfLoadedSetup(SCInstance *suri)
     SigTableInit();
 
 #ifdef HAVE_PLUGINS
-    SCPluginsLoad(suri->capture_plugin_name, suri->capture_plugin_args, suri->additional_plugins);
+    SCPluginsLoad(suri->run_mode, suri->capture_plugin_name, suri->capture_plugin_args,
+            suri->additional_plugins);
 #endif
 
     LiveDeviceFinalize(); // must be after EBPF extension registration
@@ -3182,7 +3178,7 @@ void SuricataInit(SCInstance *suri)
         exit(EXIT_FAILURE);
     }
 
-    SCDropMainThreadCaps(suri->userid, suri->groupid);
+    SCDropMainThreadCaps(suri->run_mode, suri->userid, suri->groupid);
 
     /* Re-enable coredumps after privileges are dropped. */
     CoredumpEnable();

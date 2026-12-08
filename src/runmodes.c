@@ -217,9 +217,9 @@ bool RunmodeIsAutofp(void)
  *
  * \return a string containing the current running mode
  */
-const char *RunModeGetMainMode(void)
+const char *RunModeGetMainMode(const SCInstance *suri)
 {
-    int mainmode = SCRunmodeGet();
+    int mainmode = suri->run_mode;
 
     return RunModeTranslateModeToName(mainmode);
 }

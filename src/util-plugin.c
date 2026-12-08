@@ -127,8 +127,8 @@ static void LoadPluginsFromPath(const char *plugin_path)
     }
 }
 
-void SCPluginsLoad(const char *capture_plugin_name, const char *capture_plugin_args,
-        const char **additional_plugins)
+void SCPluginsLoad(const int runmode, const char *capture_plugin_name,
+        const char *capture_plugin_args, const char **additional_plugins)
 {
     SCConfNode *conf = SCConfGetNode("plugins");
     if (conf != NULL) {
@@ -144,7 +144,7 @@ void SCPluginsLoad(const char *capture_plugin_name, const char *capture_plugin_a
         }
     }
 
-    if (SCRunmodeGet() == RUNMODE_PLUGIN) {
+    if (runmode == RUNMODE_PLUGIN) {
         SCCapturePlugin *capture = SCPluginFindCaptureByName(capture_plugin_name);
         if (capture == NULL) {
             FatalError("No capture plugin found with name %s", capture_plugin_name);

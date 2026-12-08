@@ -82,7 +82,7 @@ extern const char *thread_name_heartbeat;
 char *RunmodeGetActive(void);
 bool RunmodeIsWorkers(void);
 bool RunmodeIsAutofp(void);
-const char *RunModeGetMainMode(void);
+const char *RunModeGetMainMode(const SCInstance *suri);
 
 void RunModeListRunmodes(void);
 int RunModeEngineIsIPS(int capture_mode, const char *runmode, const char *capture_plugin_name);

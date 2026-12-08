@@ -27,10 +27,11 @@
 #include "util-debug.h"
 #include "util-device-private.h"
 
-void DPDKCleanupEAL(void)
+void DPDKCleanupEAL(const SCInstance *suri)
 {
+    (void)suri; // avoid warnings of unused variable
 #ifdef HAVE_DPDK
-    if (SCRunmodeGet() == RUNMODE_DPDK) {
+    if (suri->run_mode == RUNMODE_DPDK) {
         int retval = rte_eal_cleanup();
         if (retval != 0)
             SCLogError("EAL cleanup failed: %s", strerror(-retval));
@@ -38,11 +39,12 @@ void DPDKCleanupEAL(void)
 #endif
 }
 
-void DPDKCloseDevice(LiveDevice *ldev)
+void DPDKCloseDevice(const SCInstance *suri, LiveDevice *ldev)
 {
+    (void)suri;
     (void)ldev; // avoid warnings of unused variable
 #ifdef HAVE_DPDK
-    if (SCRunmodeGet() == RUNMODE_DPDK) {
+    if (suri->run_mode == RUNMODE_DPDK) {
         uint16_t port_id;
         int retval = rte_eth_dev_get_port_by_name(ldev->dev, &port_id);
         if (retval < 0) {
@@ -56,11 +58,12 @@ void DPDKCloseDevice(LiveDevice *ldev)
 #endif
 }
 
-void DPDKFreeDevice(LiveDevice *ldev)
+void DPDKFreeDevice(const SCInstance *suri, LiveDevice *ldev)
 {
+    (void)suri;
     (void)ldev; // avoid warnings of unused variable
 #ifdef HAVE_DPDK
-    if (SCRunmodeGet() == RUNMODE_DPDK) {
+    if (suri->run_mode == RUNMODE_DPDK) {
         SCLogDebug("%s: releasing packet mempools", ldev->dev);
         DPDKDeviceResourcesDeinit(&ldev->dpdk_vars);
     }

@@ -756,7 +756,7 @@ static TmEcode UnixManagerCaptureModeCommand(json_t *cmd,
                                       json_t *server_msg, void *data)
 {
     SCEnter();
-    json_object_set_new(server_msg, "message", json_string(RunModeGetMainMode()));
+    json_object_set_new(server_msg, "message", json_string(RunModeGetMainMode(data)));
     SCReturnInt(TM_ECODE_OK);
 }
 
@@ -764,7 +764,8 @@ static TmEcode UnixManagerReloadRulesWrapper(json_t *cmd, json_t *server_msg, vo
 {
     SCEnter();
 
-    if (SuriHasSigFile()) {
+    const SCInstance *suri = data;
+    if (suri->sig_file != NULL) {
         json_object_set_new(server_msg, "message",
                             json_string("Live rule reload not possible if -s "
                                         "or -S option used at runtime."));
@@ -1131,12 +1132,13 @@ int UnixManagerInit(SCInstance *suri)
     UnixManagerRegisterCommand("version", UnixManagerVersionCommand, &command, 0);
     UnixManagerRegisterCommand("uptime", UnixManagerUptimeCommand, &command, 0);
     UnixManagerRegisterCommand("running-mode", UnixManagerRunningModeCommand, &command, 0);
-    UnixManagerRegisterCommand("capture-mode", UnixManagerCaptureModeCommand, &command, 0);
+    UnixManagerRegisterCommand("capture-mode", UnixManagerCaptureModeCommand, suri, 0);
     UnixManagerRegisterCommand("conf-get", UnixManagerConfGetCommand, &command, UNIX_CMD_TAKE_ARGS);
     UnixManagerRegisterCommand("dump-counters", StatsOutputCounterSocket, NULL, 0);
-    UnixManagerRegisterCommand("reload-rules", UnixManagerReloadRules, NULL, 0);
-    UnixManagerRegisterCommand("ruleset-reload-rules", UnixManagerReloadRules, NULL, 0);
-    UnixManagerRegisterCommand("ruleset-reload-nonblocking", UnixManagerNonBlockingReloadRules, NULL, 0);
+    UnixManagerRegisterCommand("reload-rules", UnixManagerReloadRules, suri, 0);
+    UnixManagerRegisterCommand("ruleset-reload-rules", UnixManagerReloadRules, suri, 0);
+    UnixManagerRegisterCommand(
+            "ruleset-reload-nonblocking", UnixManagerNonBlockingReloadRules, suri, 0);
     UnixManagerRegisterCommand("ruleset-reload-time", UnixManagerReloadTimeCommand, NULL, 0);
     UnixManagerRegisterCommand("ruleset-stats", UnixManagerRulesetStatsCommand, NULL, 0);
     UnixManagerRegisterCommand("ruleset-failed-rules", UnixManagerShowFailedRules, NULL, 0);

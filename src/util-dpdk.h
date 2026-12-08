@@ -27,10 +27,10 @@
 #include "util-dpdk-common.h"
 #include "util-device.h"
 
-void DPDKCleanupEAL(void);
+void DPDKCleanupEAL(const SCInstance *suri);
 
-void DPDKCloseDevice(LiveDevice *ldev);
-void DPDKFreeDevice(LiveDevice *ldev);
+void DPDKCloseDevice(const SCInstance *suri, LiveDevice *ldev);
+void DPDKFreeDevice(const SCInstance *suri, LiveDevice *ldev);
 int32_t DPDKDeviceSetSocketID(uint16_t port_id, int32_t *socket_id);
 int32_t DPDKDeviceNameSetSocketID(char *iface_name, int32_t *socket_id);
 

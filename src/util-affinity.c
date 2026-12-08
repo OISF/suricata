@@ -828,7 +828,7 @@ static int InterfaceGetNumaNode(ThreadVars *tv)
     }
 
     int32_t numa_id = HwLocDeviceNumaGet(topology, if_obj);
-    if (numa_id < 0 && SCRunmodeGet() == RUNMODE_DPDK) {
+    if (numa_id < 0 && tv->instance->run_mode == RUNMODE_DPDK) {
         // DPDK fallback for e.g. net_bonding (vdev) PMDs
         int32_t r = DPDKDeviceNameSetSocketID(tv->iface_name, &numa_id);
         if (r < 0) {

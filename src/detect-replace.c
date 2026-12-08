@@ -90,7 +90,7 @@ int DetectReplaceSetup(DetectEngineCtx *de_ctx, Signature *s, const char *replac
         return -1;
     }
 
-    switch (SCRunmodeGet()) {
+    switch (de_ctx->instance->run_mode) {
         case RUNMODE_NFQ:
         case RUNMODE_IPFW:
             break;
