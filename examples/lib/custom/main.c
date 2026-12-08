@@ -179,11 +179,13 @@ static int AppRunModeSetup(void)
 
 int main(int argc, char **argv)
 {
-    SuricataPreInit(argv[0]);
+    SCInstance suri;
+
+    SuricataPreInit(&suri, argv[0]);
 
     /* Parse command line options. This is optional, you could
      * directly configure Suricata through the Conf API. */
-    SCParseCommandLine(argc, argv);
+    SCParseCommandLine(&suri, argc, argv);
 
     /* Find our list of pcap files, after the "--". */
     while (argc) {
@@ -204,14 +206,14 @@ int main(int argc, char **argv)
     SCRunmodeSet(RUNMODE_LIB);
 
     /* Validate/finalize the runmode. */
-    if (SCFinalizeRunMode(argc) != TM_ECODE_OK) {
+    if (SCFinalizeRunMode(&suri, argc) != TM_ECODE_OK) {
         exit(EXIT_FAILURE);
     }
 
     /* Handle internal runmodes. Typically you wouldn't do this as a
      * library user, however this example is showing how to replicate
      * the Suricata application with the library. */
-    switch (SCStartInternalRunMode(argc, argv)) {
+    switch (SCStartInternalRunMode(&suri, argc, argv)) {
         case TM_ECODE_DONE:
             exit(EXIT_SUCCESS);
         case TM_ECODE_FAILED:
@@ -221,7 +223,7 @@ int main(int argc, char **argv)
     /* Load configuration file, could be done earlier but must be done
      * before SuricataInit, but even then its still optional as you
      * may be programmatically configuration Suricata. */
-    if (SCLoadYamlConfig() != TM_ECODE_OK) {
+    if (SCLoadYamlConfig(&suri) != TM_ECODE_OK) {
         exit(EXIT_FAILURE);
     }
 
@@ -229,7 +231,7 @@ int main(int argc, char **argv)
      * and SIGUSR2 for reloading rules. This should be done with care by a
      * library user as the application may already have signal handlers
      * loaded. */
-    SCEnableDefaultSignalHandlers();
+    SCEnableDefaultSignalHandlers(&suri);
 
     /* Register our own library run mode. At this time, the ThreadVars
      * for each capture thread need to be created in the provided
@@ -251,7 +253,7 @@ int main(int argc, char **argv)
 
     /* SuricataInit will call our AppRunModeSetup, when it returns our
      * ThreadVars will be ready. */
-    SuricataInit();
+    SuricataInit(&suri);
 
     if (DetectEngineEnabled()) {
         if (!SCDetectEngineRegisterRateFilterCallback(RateFilterCallback, NULL)) {
@@ -271,12 +273,12 @@ int main(int argc, char **argv)
         exit(EXIT_FAILURE);
     }
 
-    SuricataPostInit();
+    SuricataPostInit(&suri);
 
     /* Run the main loop, this just waits for the worker thread to
      * call EngineStop signalling Suricata that it is done reading the
      * pcap. */
-    SuricataMainLoop();
+    SuricataMainLoop(&suri);
 
     /* Shutdown engine. */
     SCLogNotice("Shutting down");
@@ -284,9 +286,9 @@ int main(int argc, char **argv)
     /* Note that there is some thread synchronization between this
      * function and SCTmThreadsSlotPacketLoopFinish that require them
      * to be run concurrently at this time. */
-    SuricataShutdown();
+    SuricataShutdown(&suri);
 
-    GlobalsDestroy();
+    GlobalsDestroy(&suri);
 
     return EXIT_SUCCESS;
 }

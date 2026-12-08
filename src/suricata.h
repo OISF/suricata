@@ -208,11 +208,15 @@ int RunmodeIsUnittests(void);
 
 /**
  * \brief Get the current run mode.
+ *
+ * This is the run mode of the instance passed to InitGlobal().
  */
 SCRunMode SCRunmodeGet(void);
 
 /**
  * \brief Set the current run mode.
+ *
+ * This sets the run mode of the instance passed to InitGlobal().
  *
  * Mainly exposed outside of suricata.c as a unit-test helper.
  */
@@ -221,23 +225,29 @@ void SCRunmodeSet(SCRunMode run_mode);
 /**
  * \brief Enable default signal handlers.
  */
-void SCEnableDefaultSignalHandlers(void);
+void SCEnableDefaultSignalHandlers(SCInstance *suri);
 
 int SuriHasSigFile(void);
 
-void SuricataPreInit(const char *progname);
-void SuricataInit(void);
-void SuricataPostInit(void);
-void SuricataMainLoop(void);
-void SuricataShutdown(void);
-int InitGlobal(void);
-void GlobalsDestroy(void);
+/**
+ * \brief Initialize an instance and the global state.
+ *
+ * The instance is owned by the caller and must stay valid until
+ * the process exits.
+ */
+void SuricataPreInit(SCInstance *suri, const char *progname);
+void SuricataInit(SCInstance *suri);
+void SuricataPostInit(SCInstance *suri);
+void SuricataMainLoop(SCInstance *suri);
+void SuricataShutdown(SCInstance *suri);
+int InitGlobal(SCInstance *suri);
+void GlobalsDestroy(SCInstance *suri);
 int PostConfLoadedSetup(SCInstance *suri);
 void PostConfLoadedDetectSetup(SCInstance *suri);
-int SCFinalizeRunMode(int argc);
-TmEcode SCParseCommandLine(int argc, char **argv);
-int SCStartInternalRunMode(int argc, char **argv);
-TmEcode SCLoadYamlConfig(void);
+int SCFinalizeRunMode(SCInstance *suri, int argc);
+TmEcode SCParseCommandLine(SCInstance *suri, int argc, char **argv);
+int SCStartInternalRunMode(SCInstance *suri, int argc, char **argv);
+TmEcode SCLoadYamlConfig(SCInstance *suri);
 
 void PreRunInit(const int runmode);
 void PreRunPostPrivsDropInit(const int runmode);

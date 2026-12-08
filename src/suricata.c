@@ -224,12 +224,14 @@ SystemHugepageSnapshot *prerun_snap = NULL;
 /** add per-proto app-layer error counters for exception policies stats? disabled by default */
 bool g_stats_eps_per_app_proto_errors = false;
 
-/** Suricata instance */
-SCInstance suricata;
+/** The instance of the application, as passed to InitGlobal(). It is only to
+ *  be used by the functions below that are not passed an instance, and is to
+ *  be removed once their callers have one to pass. */
+static SCInstance *g_instance = NULL;
 
 int SuriHasSigFile(void)
 {
-    return (suricata.sig_file != NULL);
+    return (g_instance->sig_file != NULL);
 }
 
 int EngineModeIsUnknown(void)
@@ -292,7 +294,7 @@ bool EngineHostModeIsBridge(void)
 #ifdef UNITTESTS
 int RunmodeIsUnittests(void)
 {
-    if (suricata.run_mode == RUNMODE_UNITTEST)
+    if (g_instance->run_mode == RUNMODE_UNITTEST)
         return 1;
 
     return 0;
@@ -301,17 +303,17 @@ int RunmodeIsUnittests(void)
 
 SCRunMode SCRunmodeGet(void)
 {
-    return suricata.run_mode;
+    return g_instance->run_mode;
 }
 
 void SCRunmodeSet(SCRunMode run_mode)
 {
-    suricata.run_mode = run_mode;
+    g_instance->run_mode = run_mode;
 }
 
-void SCEnableDefaultSignalHandlers(void)
+void SCEnableDefaultSignalHandlers(SCInstance *suri)
 {
-    suricata.install_signal_handlers = true;
+    suri->install_signal_handlers = true;
 }
 
 /** signal handlers
@@ -419,9 +421,8 @@ void GlobalsInitPreConfig(void)
     SCProtoNameInit();
 }
 
-void GlobalsDestroy(void)
+void GlobalsDestroy(SCInstance *suri)
 {
-    SCInstance *suri = &suricata;
     ThresholdDestroy();
     HostShutdown();
     HTPFreeConfig();
@@ -1061,11 +1062,9 @@ void RegisterAllModules(void)
     TmModuleDecodeLibRegister();
 }
 
-TmEcode SCLoadYamlConfig(void)
+TmEcode SCLoadYamlConfig(SCInstance *suri)
 {
     SCEnter();
-
-    SCInstance *suri = &suricata;
 
     if (suri->conf_filename == NULL)
         suri->conf_filename = DEFAULT_CONF_FILE;
@@ -1085,7 +1084,8 @@ TmEcode SCLoadYamlConfig(void)
     SCReturnInt(TM_ECODE_OK);
 }
 
-static TmEcode ParseInterfacesList(const int runmode, char *pcap_dev)
+static TmEcode ParseInterfacesList(
+        const int runmode, char *pcap_dev, const char *capture_plugin_name)
 {
     SCEnter();
 
@@ -1099,7 +1099,7 @@ static TmEcode ParseInterfacesList(const int runmode, char *pcap_dev)
             }
         }
     } else if (runmode == RUNMODE_PLUGIN) {
-        if (strcmp(suricata.capture_plugin_name, "pfring") == 0) {
+        if (strcmp(capture_plugin_name, "pfring") == 0) {
             /* Special handling for pfring. */
             if (strlen(pcap_dev)) {
                 if (SCConfSetFinal("pfring.live-interface", pcap_dev) != 1) {
@@ -1448,9 +1448,8 @@ static void AddCommandLineOptionValue(
 
 extern int g_skip_prefilter;
 
-TmEcode SCParseCommandLine(int argc, char **argv)
+TmEcode SCParseCommandLine(SCInstance *suri, int argc, char **argv)
 {
-    SCInstance *suri = &suricata;
     int opt;
 
     int dump_config = 0;
@@ -2463,9 +2462,8 @@ void PostRunDeinit(const int runmode, struct timeval *start_time)
 #endif
 }
 
-int SCStartInternalRunMode(int argc, char **argv)
+int SCStartInternalRunMode(SCInstance *suri, int argc, char **argv)
 {
-    SCInstance *suri = &suricata;
     /* Treat internal running mode */
     switch (suri->run_mode) {
         case RUNMODE_LIST_KEYWORDS:
@@ -2537,9 +2535,8 @@ int SCStartInternalRunMode(int argc, char **argv)
     return TM_ECODE_OK;
 }
 
-int SCFinalizeRunMode(int argc)
+int SCFinalizeRunMode(SCInstance *suri, int argc)
 {
-    SCInstance *suri = &suricata;
     switch (suri->run_mode) {
         case RUNMODE_UNKNOWN:
             /* Only warn if user passed arguments */
@@ -2893,8 +2890,8 @@ int PostConfLoadedSetup(SCInstance *suri)
 
     LiveDeviceFinalize(); // must be after EBPF extension registration
 
-    if (RunModeEngineIsIPS(suricata.run_mode, suricata.runmode_custom_mode,
-                suricata.capture_plugin_name) < 0) {
+    if (RunModeEngineIsIPS(suri->run_mode, suri->runmode_custom_mode, suri->capture_plugin_name) <
+            0) {
         FatalError("IPS mode setup failed");
     }
 
@@ -3026,9 +3023,8 @@ int PostConfLoadedSetup(SCInstance *suri)
     SCReturnInt(TM_ECODE_OK);
 }
 
-void SuricataMainLoop(void)
+void SuricataMainLoop(SCInstance *suri)
 {
-    SCInstance *suri = &suricata;
     while(1) {
         if (sigterm_count || sigint_count) {
             suricata_ctl_flags |= SURICATA_STOP;
@@ -3086,8 +3082,10 @@ void SuricataMainLoop(void)
  * This can be used by fuzz targets.
  */
 
-int InitGlobal(void)
+int InitGlobal(SCInstance *suri)
 {
+    g_instance = suri;
+
     SC_ATOMIC_INIT(engine_stage);
 
     /* initialize the logging subsys */
@@ -3122,23 +3120,23 @@ int InitGlobal(void)
     return 0;
 }
 
-void SuricataPreInit(const char *progname)
+void SuricataPreInit(SCInstance *suri, const char *progname)
 {
     UtilCpuEnableSparcMisalignEmulation();
 
-    SCInstanceInit(&suricata, progname);
+    SCInstanceInit(suri, progname);
 
-    if (InitGlobal() != 0) {
+    if (InitGlobal(suri) != 0) {
         exit(EXIT_FAILURE);
     }
 }
 
-void SuricataInit(void)
+void SuricataInit(SCInstance *suri)
 {
     /* Initializations for global vars, queues, etc (memsets, mutex init..) */
     GlobalsInitPreConfig();
 
-    if (suricata.run_mode == RUNMODE_DUMP_CONFIG) {
+    if (suri->run_mode == RUNMODE_DUMP_CONFIG) {
         SCConfDump();
         exit(EXIT_SUCCESS);
     }
@@ -3157,43 +3155,43 @@ void SuricataInit(void)
         /* Ignore recursion level when comparing flows. */
         g_recurlvl_mask = 0x00;
     }
-    SetupUserMode(&suricata);
-    InitRunAs(&suricata);
+    SetupUserMode(suri);
+    InitRunAs(suri);
 
     /* Since our config is now loaded we can finish configuring the
      * logging module. */
-    SCLogLoadConfig(suricata.daemon, suricata.verbose, suricata.userid, suricata.groupid);
+    SCLogLoadConfig(suri->daemon, suri->verbose, suri->userid, suri->groupid);
 
-    LogVersion(&suricata);
+    LogVersion(suri);
     UtilCpuPrintSummary();
     RunModeInitializeThreadSettings();
 
-    if (suricata.run_mode == RUNMODE_CONF_TEST)
+    if (suri->run_mode == RUNMODE_CONF_TEST)
         SCLogInfo("Running suricata under test mode");
 
-    if (suricata.verbose) {
-        SCLogInfo(
-                "Running with verbose level %s", SCLogLevel2Name(suricata.verbose + SC_LOG_NOTICE));
+    if (suri->verbose) {
+        SCLogInfo("Running with verbose level %s", SCLogLevel2Name(suri->verbose + SC_LOG_NOTICE));
     }
 
-    if (ParseInterfacesList(suricata.aux_run_mode, suricata.pcap_dev) != TM_ECODE_OK) {
+    if (ParseInterfacesList(suri->aux_run_mode, suri->pcap_dev, suri->capture_plugin_name) !=
+            TM_ECODE_OK) {
         exit(EXIT_FAILURE);
     }
 
-    if (PostConfLoadedSetup(&suricata) != TM_ECODE_OK) {
+    if (PostConfLoadedSetup(suri) != TM_ECODE_OK) {
         exit(EXIT_FAILURE);
     }
 
-    SCDropMainThreadCaps(suricata.userid, suricata.groupid);
+    SCDropMainThreadCaps(suri->userid, suri->groupid);
 
     /* Re-enable coredumps after privileges are dropped. */
     CoredumpEnable();
 
-    if (suricata.run_mode != RUNMODE_UNIX_SOCKET && !suricata.disabled_detect) {
-        suricata.unix_socket_enabled = ConfUnixSocketIsEnable();
+    if (suri->run_mode != RUNMODE_UNIX_SOCKET && !suri->disabled_detect) {
+        suri->unix_socket_enabled = ConfUnixSocketIsEnable();
     }
 
-    PreRunPostPrivsDropInit(suricata.run_mode);
+    PreRunPostPrivsDropInit(suri->run_mode);
 
     SCOnLoggingReady();
 
@@ -3204,47 +3202,47 @@ void SuricataInit(void)
         SCLogWarning("failed to connect to systemd notify socket");
     }
 #endif
-    LandlockSandboxing(&suricata);
+    LandlockSandboxing(suri);
 
-    PostConfLoadedDetectSetup(&suricata);
-    if (suricata.run_mode == RUNMODE_ENGINE_ANALYSIS) {
+    PostConfLoadedDetectSetup(suri);
+    if (suri->run_mode == RUNMODE_ENGINE_ANALYSIS) {
         goto out;
-    } else if (suricata.run_mode == RUNMODE_CONF_TEST){
+    } else if (suri->run_mode == RUNMODE_CONF_TEST) {
         SCLogNotice("Configuration provided was successfully loaded. Exiting.");
         goto out;
-    } else if (suricata.run_mode == RUNMODE_DUMP_FEATURES) {
+    } else if (suri->run_mode == RUNMODE_DUMP_FEATURES) {
         FeatureDump();
         goto out;
     }
 
-    if (suricata.run_mode == RUNMODE_DPDK)
+    if (suri->run_mode == RUNMODE_DPDK)
         prerun_snap = SystemHugepageSnapshotCreate();
 
-    SCSetStartTime(&suricata);
-    if (suricata.run_mode != RUNMODE_UNIX_SOCKET) {
-        UnixManagerThreadSpawnNonRunmode(suricata.unix_socket_enabled);
+    SCSetStartTime(suri);
+    if (suri->run_mode != RUNMODE_UNIX_SOCKET) {
+        UnixManagerThreadSpawnNonRunmode(suri->unix_socket_enabled);
     }
-    RunModeDispatch(suricata.run_mode, suricata.runmode_custom_mode, suricata.capture_plugin_name,
-            suricata.capture_plugin_args);
+    RunModeDispatch(suri->run_mode, suri->runmode_custom_mode, suri->capture_plugin_name,
+            suri->capture_plugin_args);
     return;
 
 out:
-    GlobalsDestroy();
+    GlobalsDestroy(suri);
     exit(EXIT_SUCCESS);
 }
 
-void SuricataShutdown(void)
+void SuricataShutdown(SCInstance *suri)
 {
     /* Update the engine stage/status flag */
     SC_ATOMIC_SET(engine_stage, SURICATA_DEINIT);
 
     UnixSocketKillSocketThread();
-    PostRunDeinit(suricata.run_mode, &suricata.start_time);
+    PostRunDeinit(suri->run_mode, &suri->start_time);
     /* kill remaining threads */
     TmThreadKillThreads();
 }
 
-void SuricataPostInit(void)
+void SuricataPostInit(SCInstance *suri)
 {
     /* Wait till all the threads have been initialized */
     if (TmThreadWaitOnThreadInit() == TM_ECODE_FAILED) {
@@ -3301,8 +3299,8 @@ void SuricataPostInit(void)
     /* Print notice and send OS specific notification of threads in running state */
     OnNotifyRunning();
 
-    PostRunStartedDetectSetup(&suricata);
-    if (suricata.run_mode == RUNMODE_DPDK) { // only DPDK uses hpages at the moment
+    PostRunStartedDetectSetup(suri);
+    if (suri->run_mode == RUNMODE_DPDK) { // only DPDK uses hpages at the moment
         SystemHugepageSnapshot *postrun_snap = SystemHugepageSnapshotCreate();
         SystemHugepageEvaluateHugepages(prerun_snap, postrun_snap);
         SystemHugepageSnapshotDestroy(prerun_snap);

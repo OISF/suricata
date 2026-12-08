@@ -15,6 +15,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
 static int initialized = 0;
 
+SCInstance surifuzz;
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (initialized == 0) {
@@ -22,7 +24,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         setenv("SC_LOG_OP_IFACE", "file", 0);
         setenv("SC_LOG_FILE", "/dev/null", 0);
         //global init
-        InitGlobal();
+        InitGlobal(&surifuzz);
         SCRunmodeSet(RUNMODE_UNITTEST);
         SC_ATOMIC_SET(engine_stage, SURICATA_RUNTIME);
         nalloc_init(NULL);
