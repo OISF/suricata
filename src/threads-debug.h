@@ -140,6 +140,33 @@
 #define SCCondDestroy pthread_cond_destroy
 #define SCCondWait SCCondWait_dbg
 
+#define SCCondTimedwait_dbg(cond, mut, abstime)                                                    \
+    ({                                                                                             \
+        int ret = pthread_cond_timedwait(cond, mut, abstime);                                      \
+        if (ret == EINVAL) {                                                                       \
+            printf("The value specified by attr is invalid (or a SCCondT not initialized!)\n");    \
+            printf("%16s(%s:%d): (thread:%" PRIuMAX ") failed SCCondTimedwait %p ret %" PRId32     \
+                   "\n",                                                                           \
+                    __FUNCTION__, __FILE__, __LINE__, (uintmax_t)pthread_self(), mut, ret);        \
+        }                                                                                          \
+        ret;                                                                                       \
+    })
+
+#define SCCondTimedwait SCCondTimedwait_dbg
+
+#ifdef SCCOND_MONOTONIC
+#define SCCondInitMonotonic(cond)                                                                  \
+    do {                                                                                           \
+        pthread_condattr_t mono_attr;                                                              \
+        pthread_condattr_init(&mono_attr);                                                         \
+        pthread_condattr_setclock(&mono_attr, CLOCK_MONOTONIC);                                    \
+        SCCondInit(cond, &mono_attr);                                                              \
+        pthread_condattr_destroy(&mono_attr);                                                      \
+    } while (0)
+#else
+#define SCCondInitMonotonic(cond) SCCondInit(cond, NULL)
+#endif
+
 /* spinlocks */
 
 #define SCSpinLock_dbg(spin) ({ \

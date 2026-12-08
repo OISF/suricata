@@ -101,6 +101,12 @@ enum {
  * because, some OS doesn't initialize them for you :)
  */
 
+/* The cond's clock and TmThreadTimeoutLoop()'s deadline clock must match:
+ * monotonic only where pthread_condattr_setclock() works */
+#if defined(__linux__) || defined(OS_FREEBSD)
+#define SCCOND_MONOTONIC
+#endif
+
 //#define DBG_THREADS
 
 #if defined DBG_THREADS
@@ -138,6 +144,22 @@ enum {
 #define SCCondSignal pthread_cond_signal
 #define SCCondDestroy pthread_cond_destroy
 #define SCCondWait(cond, mut) pthread_cond_wait(cond, mut)
+#define SCCondTimedwait(cond, mut, abstime) pthread_cond_timedwait(cond, mut, abstime)
+
+#ifdef SCCOND_MONOTONIC
+/* Initialize a cond whose SCCondTimedwait deadlines are read against the
+ * monotonic clock, so a clock step cannot stretch or shorten a timed wait. */
+#define SCCondInitMonotonic(cond)                                                                  \
+    do {                                                                                           \
+        pthread_condattr_t mono_attr;                                                              \
+        pthread_condattr_init(&mono_attr);                                                         \
+        pthread_condattr_setclock(&mono_attr, CLOCK_MONOTONIC);                                    \
+        SCCondInit(cond, &mono_attr);                                                              \
+        pthread_condattr_destroy(&mono_attr);                                                      \
+    } while (0)
+#else
+#define SCCondInitMonotonic(cond) SCCondInit(cond, NULL)
+#endif
 
 /* ctrl mutex */
 #define SCCtrlMutex pthread_mutex_t
@@ -199,8 +221,8 @@ enum {
 #error "SCRWLock types and/or macro's not properly defined"
 #endif
 
-#if (!defined SCCondT || !defined SCCondInit || !defined SCCondSignal || \
-     !defined SCCondDestroy || !defined SCCondWait)
+#if (!defined SCCondT || !defined SCCondInit || !defined SCCondSignal || !defined SCCondDestroy || \
+        !defined SCCondWait || !defined SCCondTimedwait || !defined SCCondInitMonotonic)
 #error "SCCond types and/or macro's not properly defined"
 #endif
 

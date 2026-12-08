@@ -101,6 +101,20 @@ extern thread_local uint64_t mutex_lock_cnt;
 #define SCCondSignal pthread_cond_signal
 #define SCCondDestroy pthread_cond_destroy
 #define SCCondWait(cond, mut) pthread_cond_wait(cond, mut)
+#define SCCondTimedwait(cond, mut, abstime) pthread_cond_timedwait(cond, mut, abstime)
+
+#ifdef SCCOND_MONOTONIC
+#define SCCondInitMonotonic(cond)                                                                  \
+    do {                                                                                           \
+        pthread_condattr_t mono_attr;                                                              \
+        pthread_condattr_init(&mono_attr);                                                         \
+        pthread_condattr_setclock(&mono_attr, CLOCK_MONOTONIC);                                    \
+        SCCondInit(cond, &mono_attr);                                                              \
+        pthread_condattr_destroy(&mono_attr);                                                      \
+    } while (0)
+#else
+#define SCCondInitMonotonic(cond) SCCondInit(cond, NULL)
+#endif
 
 /* spinlocks */
 
