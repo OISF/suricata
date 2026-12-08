@@ -503,18 +503,45 @@ int SRepLoadFileFromFD(SRepCIDRTree *cidr_ctx, FILE *fp)
 }
 
 /**
- *  \brief Create the path if default-rule-path was specified
- *  \param sig_file The name of the file
- *  \retval str Pointer to the string path + sig_file
+ *  \brief Get a reputation setting for a detect engine
+ *
+ *  A detect engine with a config prefix, set up by a rule reload or for
+ *  a tenant, uses the setting under its prefix. If the prefix doesn't
+ *  have it, the global setting is used.
+ *
+ *  \param de_ctx detect engine
+ *  \param name setting name
+ *  \retval node config node, or NULL if not set
  */
-static char *SRepCompleteFilePath(char *file)
+static SCConfNode *SRepConfGetNode(const DetectEngineCtx *de_ctx, const char *name)
+{
+    if (strlen(de_ctx->config_prefix) > 0) {
+        char varname[256];
+        snprintf(varname, sizeof(varname), "%s.%s", de_ctx->config_prefix, name);
+        SCConfNode *node = SCConfGetNode(varname);
+        if (node != NULL) {
+            return node;
+        }
+    }
+    return SCConfGetNode(name);
+}
+
+/**
+ *  \brief Create the path if default-reputation-path was specified
+ *  \param de_ctx detect engine
+ *  \param file The name of the file
+ *  \retval str Pointer to the string path + file
+ */
+static char *SRepCompleteFilePath(const DetectEngineCtx *de_ctx, char *file)
 {
     const char *defaultpath = NULL;
     char *path = NULL;
 
     /* Path not specified */
     if (PathIsRelative(file)) {
-        if (SCConfGetNonNull("default-reputation-path", &defaultpath) == 1) {
+        SCConfNode *node = SRepConfGetNode(de_ctx, "default-reputation-path");
+        if (node != NULL && node->val != NULL) {
+            defaultpath = node->val;
             SCLogDebug("Default path: %s", defaultpath);
             size_t path_len = sizeof(char) * (strlen(defaultpath) +
                           strlen(file) + 2);
@@ -577,8 +604,11 @@ int SRepInit(DetectEngineCtx *de_ctx)
     }
 
     /* if both settings are missing, we assume the user doesn't want ip rep */
-    (void)SCConfGet("reputation-categories-file", &filename);
-    files = SCConfGetNode("reputation-files");
+    SCConfNode *node = SRepConfGetNode(de_ctx, "reputation-categories-file");
+    if (node != NULL) {
+        filename = node->val;
+    }
+    files = SRepConfGetNode(de_ctx, "reputation-files");
     if (filename == NULL && files == NULL) {
         SCLogConfig("IP reputation disabled");
         return 0;
@@ -611,7 +641,7 @@ int SRepInit(DetectEngineCtx *de_ctx)
     /* ok, let's load reputation files from the general config */
     if (files != NULL) {
         TAILQ_FOREACH(file, &files->head, next) {
-            char *sfile = SRepCompleteFilePath(file->val);
+            char *sfile = SRepCompleteFilePath(de_ctx, file->val);
             if (sfile) {
                 SCLogInfo("Loading reputation file: %s", sfile);
 
