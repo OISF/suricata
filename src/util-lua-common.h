@@ -66,6 +66,7 @@ enum SCLuaUserDataTypes {
     SCLUA_TUD_NTP_TX,
     SCLUA_TUD_JA3_TX,
     SCLUA_TUD_DNP3_POINTS,
+    SCLUA_TUD_QUIC_TX,
 };
 
 /*

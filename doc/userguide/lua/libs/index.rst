@@ -22,6 +22,7 @@ environment without access to additional modules.
    log
    ntp
    packetlib
+   quic
    rule
    smtp
    ssh

@@ -61,6 +61,18 @@ unsafe extern "C" fn quic_tx_get_sni(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn SCQuicTxGetSni(
+    tx: *const c_void, buffer: *mut *const u8, buffer_len: *mut u32,
+) -> bool {
+    if tx.is_null() {
+        *buffer = ptr::null();
+        *buffer_len = 0;
+        return false;
+    }
+    quic_tx_get_sni(tx, 0, buffer, buffer_len)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn SCQuicTxGetJa3(
     tx: *const c_void, dir: u8, buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> bool {
