@@ -50,6 +50,10 @@ Major Changes
   also covers FTP-DATA file buffering. An invalid value also keeps the 64 MiB
   default. Set it to ``0`` to remove the limit.
 - LLMNR protocol parser, logger and sticky buffers are implemented.
+- A rule reload now also reloads the IP reputation categories file, and
+  applies changes to the ``reputation-categories-file``,
+  ``reputation-files`` and ``default-reputation-path`` settings. These
+  used to need a restart.
 - ERSPAN Type III (GRE protocol type ``0x22EB``) is now decoded. Only
   Ethernet frames are supported; other frame types set the
   ``erspan.unsupported_encapsulation`` decoder event.

@@ -60,12 +60,14 @@ Reloads
 ~~~~~~~
 
 Sending Suricata a USR2 signal will reload the IP reputation data, along with the normal rules reload.
-The ``reputation-files`` and ``default-reputation-path`` settings are read again from the reloaded
-configuration, so changes to them take effect too.
+The ``reputation-categories-file``, ``reputation-files`` and ``default-reputation-path`` settings are
+read again from the reloaded configuration, so changes to them take effect too.
 
 During the reload the host table will be updated to contain the new data. The iprep information is versioned. When the reload is complete, Suricata will automatically clean up the old iprep information.
 
-Only the reputation files will be reloaded, the categories file won't be. If categories change, Suricata should be restarted.
+The categories file is reloaded too. Rules are matched against the category numbers they were loaded
+with, so the rules of the new ruleset use the new categories. If the categories file can't be read
+during a reload, the categories loaded before are kept.
 
 File format
 ~~~~~~~~~~~

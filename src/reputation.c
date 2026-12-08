@@ -364,15 +364,20 @@ static inline size_t GetEffectiveLineLen(const char *line)
     return len;
 }
 
+/** \brief load the categories, replacing those loaded before
+ *
+ *  The categories are only used to parse rules, which store the category
+ *  number, so a running detect engine is not affected by a reload of
+ *  the categories for a new one.
+ *
+ *  \retval 0 ok
+ *  \retval -1 read error, the categories loaded before are kept
+ */
 int SRepLoadCatFileFromFD(FILE *fp)
 {
     char line[8192] = "";
-    Address a;
-    memset(&a, 0x00, sizeof(a));
-    a.family = AF_INET;
-    memset(&srep_cat_table, 0x00, sizeof(srep_cat_table));
-
-    BUG_ON(SRepGetVersion() > 0);
+    char table[SREP_MAX_CATS][SREP_SHORTNAME_LEN];
+    memset(&table, 0x00, sizeof(table));
 
     while(fgets(line, (int)sizeof(line), fp) != NULL) {
         size_t len = GetEffectiveLineLen(line);
@@ -387,11 +392,16 @@ int SRepLoadCatFileFromFD(FILE *fp)
         uint8_t cat = 0;
         char shortname[SREP_SHORTNAME_LEN];
         if (SRepCatSplitLine(line, &cat, shortname, sizeof(shortname)) == 0) {
-            strlcpy(srep_cat_table[cat], shortname, SREP_SHORTNAME_LEN);
+            strlcpy(table[cat], shortname, SREP_SHORTNAME_LEN);
         } else {
             SCLogError("bad line \"%s\"", line);
         }
     }
+    if (ferror(fp)) {
+        SCLogError("failed to read the reputation categories");
+        return -1;
+    }
+    memcpy(&srep_cat_table, &table, sizeof(srep_cat_table));
 
     SCLogDebug("IP Rep categories:");
     int i;
@@ -577,8 +587,8 @@ static char *SRepCompleteFilePath(const DetectEngineCtx *de_ctx, char *file)
  *  \retval 0 ok
  *  \retval -1 error
  *
- *  If this function is called more than once, the category file
- *  is not reloaded.
+ *  Every call loads the categories file. If that fails on a reload,
+ *  the categories loaded before are kept.
  */
 int SRepInit(DetectEngineCtx *de_ctx)
 {
@@ -619,20 +629,23 @@ int SRepInit(DetectEngineCtx *de_ctx)
         return -1;
     }
 
-    if (init) {
-        if (filename == NULL) {
+    if (filename == NULL) {
+        if (init) {
             SCLogError("\"reputation-categories-file\" not set");
             return -1;
         }
-
-        /* init even if we have reputation files, so that when we
-         * have a live reload, we have inited the cats */
-        if (SRepLoadCatFile(filename) < 0) {
+    } else if (SRepLoadCatFile(filename) < 0) {
+        if (init) {
             SCLogError("failed to load reputation "
                        "categories file %s",
                     filename);
             return -1;
         }
+        /* don't leave the new detect engine without reputation data
+         * because of the categories */
+        SCLogWarning("failed to load reputation categories file %s, "
+                     "keeping the categories loaded before",
+                filename);
     }
 
     de_ctx->srep_version = SRepIncrVersion();
