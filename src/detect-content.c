@@ -514,6 +514,15 @@ static void PropagateLimits(Signature *s, SigMatch *sm_head)
                     has_active_depth_chain = false;
                     continue;
                 }
+                if (cd->flags & (DETECT_CONTENT_OFFSET_VAR | DETECT_CONTENT_DEPTH_VAR |
+                                        DETECT_CONTENT_DISTANCE_VAR | DETECT_CONTENT_WITHIN_VAR)) {
+                    // offset/depth hold byte_values indexes, not byte counts
+                    offset = depth = 0;
+                    offset_plus_pat = (cd->flags & DETECT_CONTENT_NEGATED) ? 0 : cd->content_len;
+                    has_active_depth_chain = false;
+                    continue;
+                }
+
                 if (sm->prev == NULL) {
                     if (cd->distance >= 0 && cd->distance <= (int32_t)USHRT_MAX &&
                             cd->within >= 0 && cd->within <= (int32_t)USHRT_MAX) {
