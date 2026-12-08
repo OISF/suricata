@@ -624,6 +624,11 @@ typedef struct Packet_
         PcapPacketVars pcap_v;
     };
 
+    /** Number of the packet in the pcap file. Only set when reading a pcap
+     *  file, 0 for the other capture methods. Kept outside of the capture
+     *  method vars above, as it is read for packets of any capture method. */
+    uint64_t pcap_cnt;
+
     /** The release function for packet structure and data */
     void (*ReleasePacket)(struct Packet_ *);
     /** The function triggering bypass the flow in the capture method.
