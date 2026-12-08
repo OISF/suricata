@@ -416,8 +416,8 @@ static void EveFlowLogJSON(OutputJsonThreadCtx *aft, SCJsonBuilder *jb, Flow *f)
                 JB_SET_TRUE(jb, "ts_gap");
             }
 
-            SCJbSetUint(jb, "ts_max_regions", ssn->client.sb.max_regions);
-            SCJbSetUint(jb, "tc_max_regions", ssn->server.sb.max_regions);
+            SCJbSetUint(jb, "ts_max_regions", ssn->max_regions.client);
+            SCJbSetUint(jb, "tc_max_regions", ssn->max_regions.server);
 
             if (ssn->urg_offset_ts)
                 SCJbSetUint(jb, "ts_urgent_oob_data", ssn->urg_offset_ts);

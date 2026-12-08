@@ -40,6 +40,24 @@ static thread_local bool g_ut_skip_validate;
  * StreamingBufferInsertAt() right after the failure, so it is per call */
 static thread_local bool g_region_size_capped;
 
+/* set when an insert created a region, so a caller tracking a peak count does not
+ * have to walk the list on every insert */
+static thread_local bool g_region_created;
+
+bool StreamingBufferLastInsertCreatedRegion(void)
+{
+    return g_region_created;
+}
+
+uint32_t StreamingBufferRegionCount(const StreamingBuffer *sb)
+{
+    uint32_t cnt = 0;
+    for (const StreamingBufferRegion *r = &sb->region; r != NULL; r = r->next) {
+        cnt++;
+    }
+    return cnt;
+}
+
 bool StreamingBufferLastInsertRegionSizeCapped(void)
 {
     return g_region_size_capped;
@@ -49,6 +67,7 @@ bool StreamingBufferLastInsertRegionSizeCapped(void)
 void StreamingBufferResetLastInsertRegionSizeCapped(void)
 {
     g_region_size_capped = false;
+    g_region_created = false;
 }
 
 #define DUMP_REGIONS 0 // set to 1 to dump a visual representation of the regions list and sbb tree.
@@ -234,7 +253,9 @@ static StreamingBufferRegion *FindRightEdge(const StreamingBufferConfig *cfg,
 static inline StreamingBufferRegion *InitBufferRegion(StreamingBuffer *sb,
         const StreamingBufferConfig *cfg, const uint32_t min_size, const uint32_t max_size)
 {
-    if ((cfg->max_regions != 0 && sb->regions >= cfg->max_regions) || (sb->regions == UINT16_MAX)) {
+    /* Walked rather than counted: region creation walks this list anyway, and
+     * cfg->max_regions is capped, so the walk is bounded. 0 means unlimited. */
+    if (cfg->max_regions != 0 && StreamingBufferRegionCount(sb) >= cfg->max_regions) {
         SCLogDebug("max regions reached");
         /* reported through the region limit path: the insert is refused and the
          * data lost, same as the size cap */
@@ -275,8 +296,7 @@ static inline StreamingBufferRegion *InitBufferRegion(StreamingBuffer *sb,
         return NULL;
     }
     aux_r->buf_size = size;
-    sb->regions++;
-    sb->max_regions = MAX(sb->regions, sb->max_regions);
+    g_region_created = true;
     return aux_r;
 }
 
@@ -304,7 +324,6 @@ StreamingBuffer *StreamingBufferInit(const StreamingBufferConfig *cfg)
     }
 
     sb->region.buf_size = cfg->buf_size;
-    sb->regions = sb->max_regions = 1;
 
     if (cfg->buf_size == 0) {
         return sb;
@@ -342,7 +361,6 @@ void StreamingBufferClear(StreamingBuffer *sb, const StreamingBufferConfig *cfg)
         sb->region.buf_offset = 0;
         sb->region.stream_offset = 0;
         sb->defer = 0;
-        sb->regions = sb->max_regions = 1;
     }
 }
 
@@ -1145,8 +1163,6 @@ static inline uint32_t StreamingBufferSlideToOffsetWithRegions(StreamingBuffer *
 
                 FREE(cfg, r->buf, r->buf_size);
                 FREE(cfg, r, sizeof(*r));
-                sb->regions--;
-                DEBUG_VALIDATE_BUG_ON(sb->regions == 0);
             } else if (RegionContainsOffset(r, slide_offset)) {
                 SCLogDebug("r %p so %" PRIu64 ", re %" PRIu64 " -> within", r, r->stream_offset,
                         r->stream_offset + r->buf_offset);
@@ -1181,8 +1197,6 @@ static inline uint32_t StreamingBufferSlideToOffsetWithRegions(StreamingBuffer *
             BUG_ON(to_shift == &sb->region);
             FREE(cfg, to_shift, sizeof(*to_shift));
             to_shift = &sb->region;
-            sb->regions--;
-            DEBUG_VALIDATE_BUG_ON(sb->regions == 0);
         }
 
     } else {
@@ -1293,8 +1307,7 @@ static inline uint32_t StreamingBufferSlideToOffsetWithRegions(StreamingBuffer *
 
                     // free "next"
                     FREE(cfg, next, sizeof(*next));
-                    sb->regions--;
-                    DEBUG_VALIDATE_BUG_ON(sb->regions == 0);
+
                     goto done;
                 } else {
                     /* using "main", expand to include "next": it has to hold
@@ -1343,8 +1356,7 @@ static inline uint32_t StreamingBufferSlideToOffsetWithRegions(StreamingBuffer *
                     // free "next"
                     FREE(cfg, next->buf, next->buf_size);
                     FREE(cfg, next, sizeof(*next));
-                    sb->regions--;
-                    DEBUG_VALIDATE_BUG_ON(sb->regions == 0);
+
                     goto done;
                 }
             }
@@ -1661,7 +1673,7 @@ static void Validate(const StreamingBuffer *sb)
             BUG_ON(sb->head->len < sb->region.buf_offset);
         }
     }
-    BUG_ON(sb->regions != cnt);
+    BUG_ON(StreamingBufferRegionCount(sb) != cnt);
     BUG_ON(bail);
 }
 #endif
@@ -1683,7 +1695,7 @@ static void ListRegions(StreamingBuffer *sb)
         printf("[ %s offset:%" PRIu64 " size:%u offset:%u ]%s", r == &sb->region ? "main" : "aux",
                 r->stream_offset, r->buf_size, r->buf_offset, gap);
     }
-    printf("(max %u, cnt %u, sb->regions %u)\n", sb->max_regions, cnt, sb->regions);
+    printf("(cnt %u)\n", cnt);
     bool at_least_one = false;
     uint64_t last_re = sb->region.stream_offset;
     StreamingBufferBlock *sbb = NULL;
@@ -1821,9 +1833,6 @@ static StreamingBufferRegion *BufferInsertAtRegionConsolidate(StreamingBuffer *s
         StreamingBufferRegion *next = r->next;
         FREE(cfg, r->buf, r->buf_size);
         FREE(cfg, r, sizeof(*r));
-        sb->regions--;
-        DEBUG_VALIDATE_BUG_ON(sb->regions == 0);
-
         DEBUG_VALIDATE_BUG_ON(prev == NULL && src_start != &sb->region);
         if (prev != NULL) {
             SCLogDebug("setting prev %p next to %p (was %p)", prev, next, prev->next);
@@ -1851,8 +1860,6 @@ static StreamingBufferRegion *BufferInsertAtRegionConsolidate(StreamingBuffer *s
         sb->region.next = dst->next;
         FREE(cfg, dst, sizeof(*dst));
         dst = &sb->region;
-        sb->regions--;
-        DEBUG_VALIDATE_BUG_ON(sb->regions == 0);
     } else {
         SCLogDebug("dst: %p next %p", dst, dst->next);
     }
@@ -3368,7 +3375,7 @@ static int StreamingBufferTest26(void)
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, data, sizeof(data), 400000) != SC_ELIMIT);
     FAIL_IF_NOT(StreamingBufferLastInsertRegionSizeCapped());
     FAIL_IF_NOT(sb->region.next == NULL);
-    FAIL_IF(sb->regions != 1);
+    FAIL_IF(StreamingBufferRegionCount(sb) != 1);
 
     /* the same insert fits once the limit covers it */
     cfg.max_region_size = 200;
@@ -3447,7 +3454,7 @@ static int StreamingBufferTest28(void)
     g_ut_skip_validate = false;
 
     /* the merge is refused, both regions survive */
-    FAIL_IF(sb->regions != 2);
+    FAIL_IF(StreamingBufferRegionCount(sb) != 2);
     FAIL_IF(sb->region.stream_offset != 350);
     FAIL_IF(sb->region.next->stream_offset != 300);
 
@@ -3473,11 +3480,11 @@ static int StreamingBufferTest29(void)
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"BBBBBB", 6, 100) != SC_OK);
     StreamingBufferSegment s3;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s3, data, sizeof(data), 120) != SC_OK);
-    FAIL_IF(sb->regions != 3);
+    FAIL_IF(StreamingBufferRegionCount(sb) != 3);
 
     /* promote the middle region and merge the big one into it */
     StreamingBufferSlideToOffset(sb, &cfg, 110);
-    FAIL_IF(sb->regions != 1);
+    FAIL_IF(StreamingBufferRegionCount(sb) != 1);
     FAIL_IF(sb->region.stream_offset != 110);
     FAIL_IF(sb->region.buf_size != 416);
     FAIL_IF(SBBDataMatches(sb, 120, (const char *)data, sizeof(data)) != 1);
@@ -3500,11 +3507,11 @@ static int StreamingBufferTest30(void)
     StreamingBufferSegment s2;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"BBBBBBBBBBBBBBBB", 16, 410) !=
             SC_OK);
-    FAIL_IF(sb->regions != 2);
+    FAIL_IF(StreamingBufferRegionCount(sb) != 2);
 
     /* the rounded main window reaches next: main absorbs it */
     StreamingBufferSlideToOffset(sb, &cfg, 10);
-    FAIL_IF(sb->regions != 1);
+    FAIL_IF(StreamingBufferRegionCount(sb) != 1);
     FAIL_IF(sb->region.stream_offset != 10);
     FAIL_IF(sb->region.buf_size != 416);
     FAIL_IF(SBBDataMatches(sb, 10, (const char *)&main_data[10], sizeof(main_data) - 10) != 1);
@@ -3563,12 +3570,12 @@ static int StreamingBufferTest32(void)
     StreamingBufferSegment s2;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"BBBBBBBBBBBBBBBB", 16, 410) !=
             SC_OK);
-    FAIL_IF(sb->regions != 2);
+    FAIL_IF(StreamingBufferRegionCount(sb) != 2);
 
     /* the merged region would need 416 bytes, past the 400 byte limit: the grow
      * fails and only main slides */
     StreamingBufferSlideToOffset(sb, &cfg, 10);
-    FAIL_IF(sb->regions != 2);
+    FAIL_IF(StreamingBufferRegionCount(sb) != 2);
     FAIL_IF(sb->defer != 10);
     FAIL_IF(sb->region.stream_offset + sb->defer != 10);
     FAIL_IF(sb->region.next->stream_offset != 410);
@@ -3632,8 +3639,13 @@ static int StreamingBufferTest39(void)
 static int StreamingBufferTest24(void)
 {
     FAIL_IF(sizeof(StreamingBufferRegion) != 32);
-    /* 64 in a release build, 72 with the unittest-only 'moved' counter */
-    FAIL_IF(sizeof(StreamingBuffer) > 72);
+    /* 56 without --enable-unittests, 64 with the unittest-only 'moved' counter,
+     * 72 also with --enable-debug's buf_size_max */
+#ifdef DEBUG
+    FAIL_IF(sizeof(StreamingBuffer) != 72);
+#else
+    FAIL_IF(sizeof(StreamingBuffer) != 64);
+#endif
     PASS;
 }
 

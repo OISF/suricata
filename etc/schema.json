@@ -9425,7 +9425,8 @@
                     "type": "boolean"
                 },
                 "tc_max_regions": {
-                    "type": "integer"
+                    "type": "integer",
+                    "description": "Peak number of reassembly regions this server direction held"
                 },
                 "tc_urgent_oob_data": {
                     "type": "integer",
@@ -9444,7 +9445,8 @@
                     "type": "boolean"
                 },
                 "ts_max_regions": {
-                    "type": "integer"
+                    "type": "integer",
+                    "description": "Peak number of reassembly regions this client direction held"
                 },
                 "ts_urgent_oob_data": {
                     "type": "integer",

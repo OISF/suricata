@@ -354,6 +354,13 @@ typedef struct TcpSession_ {
     /* coccinelle: TcpSession:flags:STREAMTCP_FLAG */
     uint32_t flags;
     uint32_t reassembly_depth; /**< reassembly depth for the stream */
+    /* Peak regions per direction, reported as tc_max_regions/ts_max_regions.
+     * Two uint16_t fit the 4 bytes of padding that follow reassembly_depth, so
+     * this costs TcpSession nothing; each value needs 9 bits at the cap of 256. */
+    struct {
+        uint16_t client;
+        uint16_t server;
+    } max_regions;
     TcpStream server;
     TcpStream client;
     TcpExceptionState *exception; /**< list of rare-case state: SYN or SYN/ACK
