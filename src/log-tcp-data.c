@@ -219,7 +219,7 @@ TmEcode LogTcpDataLogThreadDeinit(ThreadVars *t, void *data)
  *  \param conf Pointer to ConfNode containing this loggers configuration.
  *  \return NULL if failure, LogFileCtx* to the file_ctx if succesful
  * */
-OutputInitResult LogTcpDataLogInitCtx(SCConfNode *conf)
+OutputInitResult LogTcpDataLogInitCtx(const SCInstance *suri, SCConfNode *conf)
 {
     OutputInitResult result = { NULL, false };
     char filename[PATH_MAX] = "";
@@ -272,7 +272,7 @@ OutputInitResult LogTcpDataLogInitCtx(SCConfNode *conf)
 
     if (tcpdatalog_ctx->file == 1) {
         SCLogInfo("opening logfile");
-        if (SCConfLogOpenGeneric(conf, file_ctx, filename, 1) < 0) {
+        if (SCConfLogOpenGeneric(suri, conf, file_ctx, filename, 1) < 0) {
             LogFileFreeCtx(file_ctx);
             SCFree(tcpdatalog_ctx);
             return result;

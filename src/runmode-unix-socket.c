@@ -543,7 +543,7 @@ static TmEcode UnixSocketPcapFilesCheck(void *data)
     SCLogInfo("Starting run for '%s'", this->current_file->filename);
 
     PreRunInit(RUNMODE_PCAP_FILE);
-    PreRunPostPrivsDropInit(RUNMODE_PCAP_FILE);
+    PreRunPostPrivsDropInit(this->instance, RUNMODE_PCAP_FILE);
     RunModeDispatch(this->instance, RUNMODE_PCAP_FILE, NULL, NULL, NULL);
 
     /* Un-pause all the paused threads */

@@ -1087,13 +1087,13 @@ static inline enum LogFileType FileTypeFromConf(const char *typestr)
     return log_filetype;
 }
 
-static int LogFileTypePrepare(
-        OutputJsonCtx *json_ctx, enum LogFileType log_filetype, SCConfNode *conf)
+static int LogFileTypePrepare(const SCInstance *suri, OutputJsonCtx *json_ctx,
+        enum LogFileType log_filetype, SCConfNode *conf)
 {
 
     if (log_filetype == LOGFILE_TYPE_FILE || log_filetype == LOGFILE_TYPE_UNIX_DGRAM ||
             log_filetype == LOGFILE_TYPE_UNIX_STREAM) {
-        if (SCConfLogOpenGeneric(conf, json_ctx->file_ctx, DEFAULT_LOG_FILENAME, 1) < 0) {
+        if (SCConfLogOpenGeneric(suri, conf, json_ctx->file_ctx, DEFAULT_LOG_FILENAME, 1) < 0) {
             return -1;
         }
     }
@@ -1143,7 +1143,7 @@ static int LogFileTypePrepare(
  * \param conf The configuration node for this output.
  * \return A LogFileCtx pointer on success, NULL on failure.
  */
-OutputInitResult OutputJsonInitCtx(SCConfNode *conf)
+OutputInitResult OutputJsonInitCtx(const SCInstance *suri, SCConfNode *conf)
 {
     OutputInitResult result = { NULL, false };
     OutputCtx *output_ctx = NULL;
@@ -1233,7 +1233,7 @@ OutputInitResult OutputJsonInitCtx(SCConfNode *conf)
         } else {
             json_ctx->file_ctx->threaded = false;
         }
-        if (LogFileTypePrepare(json_ctx, log_filetype, conf) < 0) {
+        if (LogFileTypePrepare(suri, json_ctx, log_filetype, conf) < 0) {
             goto error_exit;
         }
 
@@ -1303,7 +1303,7 @@ OutputInitResult OutputJsonInitCtx(SCConfNode *conf)
         const char *pcapfile_s = SCConfNodeLookupChildValue(conf, "pcap-file");
         if (pcapfile_s != NULL && SCConfValIsTrue(pcapfile_s)) {
             json_ctx->file_ctx->is_pcap_offline =
-                    (SCRunmodeGet() == RUNMODE_PCAP_FILE || SCRunmodeGet() == RUNMODE_UNIX_SOCKET);
+                    (suri->run_mode == RUNMODE_PCAP_FILE || suri->run_mode == RUNMODE_UNIX_SOCKET);
         }
         json_ctx->file_ctx->type = log_filetype;
     }

@@ -250,7 +250,7 @@ int SCStartInternalRunMode(SCInstance *suri, int argc, char **argv);
 TmEcode SCLoadYamlConfig(SCInstance *suri);
 
 void PreRunInit(const int runmode);
-void PreRunPostPrivsDropInit(const int runmode);
+void PreRunPostPrivsDropInit(const SCInstance *suri, const int runmode);
 void PostRunDeinit(const int runmode, struct timeval *start_time);
 void RegisterAllModules(void);
 

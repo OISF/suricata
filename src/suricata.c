@@ -2388,16 +2388,16 @@ void PreRunInit(const int runmode)
 
 /* tasks we need to run before packets start flowing,
  * but after we dropped privs */
-void PreRunPostPrivsDropInit(const int runmode)
+void PreRunPostPrivsDropInit(const SCInstance *suri, const int runmode)
 {
     if (runmode == RUNMODE_UNIX_SOCKET) {
         return;
     }
 
     StatsSetupPostConfigPreOutput();
-    RunModeInitializeOutputs();
+    RunModeInitializeOutputs(suri);
     DatasetsInit();
-    StatsSetupPostConfigPostOutput();
+    StatsSetupPostConfigPostOutput(suri);
 }
 
 /** \brief clean up / shutdown code for packet modes
@@ -3188,10 +3188,10 @@ void SuricataInit(SCInstance *suri)
     CoredumpEnable();
 
     if (suri->run_mode != RUNMODE_UNIX_SOCKET && !suri->disabled_detect) {
-        suri->unix_socket_enabled = ConfUnixSocketIsEnable();
+        suri->unix_socket_enabled = ConfUnixSocketIsEnable(suri);
     }
 
-    PreRunPostPrivsDropInit(suri->run_mode);
+    PreRunPostPrivsDropInit(suri, suri->run_mode);
 
     SCOnLoggingReady();
 

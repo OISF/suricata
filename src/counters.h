@@ -136,7 +136,7 @@ typedef struct StatsThreadContext_ {
 /* the initialization functions */
 void StatsInit(void);
 void StatsSetupPostConfigPreOutput(void);
-void StatsSetupPostConfigPostOutput(void);
+void StatsSetupPostConfigPostOutput(const SCInstance *suri);
 void StatsSpawnThreads(SCInstance *suri);
 void StatsRegisterTests(void);
 bool StatsEnabled(void);

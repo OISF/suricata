@@ -765,7 +765,7 @@ extern bool g_filedata_logger_enabled;
 /**
  * Initialize the output modules.
  */
-void RunModeInitializeOutputs(void)
+void RunModeInitializeOutputs(const SCInstance *suri)
 {
     SCConfNode *outputs = SCConfGetNode("outputs");
     if (outputs == NULL) {
@@ -831,7 +831,7 @@ void RunModeInitializeOutputs(void)
 
             OutputCtx *output_ctx = NULL;
             if (module->InitFunc != NULL) {
-                OutputInitResult r = module->InitFunc(output_config);
+                OutputInitResult r = module->InitFunc(suri, output_config);
                 if (!r.ok) {
                     FatalErrorOnInit("output module \"%s\": setup failed", output->val);
                     continue;
@@ -888,7 +888,7 @@ void RunModeInitializeOutputs(void)
 
                 OutputCtx *output_ctx = NULL;
                 if (module->InitFunc != NULL) {
-                    OutputInitResult r = module->InitFunc(output_config);
+                    OutputInitResult r = module->InitFunc(suri, output_config);
                     if (!r.ok) {
                         FatalErrorOnInit("output module setup failed");
                         continue;

@@ -28,6 +28,6 @@
 #include "conf.h"
 
 void AlertFastLogRegister(void);
-OutputInitResult AlertFastLogInitCtx(SCConfNode *);
+OutputInitResult AlertFastLogInitCtx(const SCInstance *suri, SCConfNode *);
 
 #endif /* SURICATA_ALERT_FASTLOG_H */

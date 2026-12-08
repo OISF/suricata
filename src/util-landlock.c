@@ -579,7 +579,7 @@ void LandlockSandboxing(SCInstance *suri)
             SCFree(file_name);
         }
     }
-    if (ConfUnixSocketIsEnable()) {
+    if (ConfUnixSocketIsEnable(suri)) {
         const char *socketname;
         if (SCConfGetNonNull("unix-command.filename", &socketname) == 1) {
             if (PathIsAbsolute(socketname)) {

@@ -220,7 +220,7 @@ TmEcode AlertFastLogThreadDeinit(ThreadVars *t, void *data)
  * \param conf The configuration node for this output.
  * \return A LogFileCtx pointer on success, NULL on failure.
  */
-OutputInitResult AlertFastLogInitCtx(SCConfNode *conf)
+OutputInitResult AlertFastLogInitCtx(const SCInstance *suri, SCConfNode *conf)
 {
     OutputInitResult result = { NULL, false };
     LogFileCtx *logfile_ctx = LogFileNewCtx();
@@ -229,7 +229,7 @@ OutputInitResult AlertFastLogInitCtx(SCConfNode *conf)
         return result;
     }
 
-    if (SCConfLogOpenGeneric(conf, logfile_ctx, DEFAULT_LOG_FILENAME, 1) < 0) {
+    if (SCConfLogOpenGeneric(suri, conf, logfile_ctx, DEFAULT_LOG_FILENAME, 1) < 0) {
         LogFileFreeCtx(logfile_ctx);
         return result;
     }

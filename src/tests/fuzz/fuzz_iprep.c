@@ -34,7 +34,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         ConfigSetLogDirectory("/tmp/");
 
         PostConfLoadedSetup(&surifuzz);
-        PreRunPostPrivsDropInit(SCRunmodeGet());
+        PreRunPostPrivsDropInit(&surifuzz, surifuzz.run_mode);
         PostConfLoadedDetectSetup(&surifuzz);
 
         extern uint32_t max_pending_packets;

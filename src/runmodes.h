@@ -92,7 +92,7 @@ void RunModeRegisterRunModes(void);
 void RunModeRegisterNewRunMode(SCRunMode, const char *, const char *,
         int (*RunModeFunc)(SCInstance *), int (*RunModeIsIPSEnabled)(void));
 void RunModeInitializeThreadSettings(void);
-void RunModeInitializeOutputs(void);
+void RunModeInitializeOutputs(const SCInstance *suri);
 void RunModeShutDown(void);
 
 /* bool indicating if filedata logger is enabled */

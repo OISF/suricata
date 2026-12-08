@@ -319,7 +319,7 @@ static void StatsInitCtxPreOutput(void)
     SCReturn;
 }
 
-static void StatsInitCtxPostOutput(void)
+static void StatsInitCtxPostOutput(const SCInstance *suri)
 {
     SCEnter();
     /* Store the engine start time */
@@ -335,7 +335,7 @@ static void StatsInitCtxPostOutput(void)
 
         /* if the unix command socket is enabled we do the background
          * stats sync just in case someone runs 'dump-counters' */
-        if (!ConfUnixSocketIsEnable()) {
+        if (!ConfUnixSocketIsEnable(suri)) {
             SCLogWarning("stats are enabled but no loggers are active");
             stats_enabled = false;
             SCReturn;
@@ -974,9 +974,9 @@ void StatsSetupPostConfigPreOutput(void)
     StatsInitCtxPreOutput();
 }
 
-void StatsSetupPostConfigPostOutput(void)
+void StatsSetupPostConfigPostOutput(const SCInstance *suri)
 {
-    StatsInitCtxPostOutput();
+    StatsInitCtxPostOutput(suri);
 }
 
 

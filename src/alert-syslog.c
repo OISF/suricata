@@ -83,7 +83,7 @@ static void AlertSyslogDeInitCtx(OutputCtx *output_ctx)
  * \param conf The configuration node for this output.
  * \return A OutputCtx pointer on success, NULL on failure.
  */
-static OutputInitResult AlertSyslogInitCtx(SCConfNode *conf)
+static OutputInitResult AlertSyslogInitCtx(const SCInstance *suri, SCConfNode *conf)
 {
     SCLogWarning("The syslog output has been deprecated and will be removed in Suricata 9.0.");
 

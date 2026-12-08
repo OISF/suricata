@@ -414,7 +414,7 @@ static bool InitFilestoreDirectory(const char *dir)
  *  \param conf Pointer to ConfNode containing this loggers configuration.
  *  \return NULL if failure, OutputFilestoreCtx* to the file_ctx if succesful
  * */
-static OutputInitResult OutputFilestoreLogInitCtx(SCConfNode *conf)
+static OutputInitResult OutputFilestoreLogInitCtx(const SCInstance *suri, SCConfNode *conf)
 {
     OutputInitResult result = { NULL, false };
 
