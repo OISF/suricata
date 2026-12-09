@@ -1845,6 +1845,7 @@ static int StreamTcp3whsQueueSynAck(TcpSession *ssn, Packet *p)
     if (ssn->hs_count == stream_config.max_synack_queued) {
         SCLogDebug("ssn %p: =~ SYN/ACK queue limit reached, rotate", ssn);
         StreamTcpSetEvent(p, STREAM_3WHS_SYNACK_FLOOD);
+        ssn->flags |= STREAMTCP_FLAG_SYNACK_NOT_QUEUED;
 
         if (tail == NULL)
             return -1;
@@ -1858,12 +1859,14 @@ static int StreamTcp3whsQueueSynAck(TcpSession *ssn, Packet *p)
 
     if (StreamTcpCheckMemcap((uint32_t)sizeof(TcpExceptionState)) == 0) {
         SCLogDebug("ssn %p: =~ SYN/ACK queue failed: stream memcap reached", ssn);
+        ssn->flags |= STREAMTCP_FLAG_SYNACK_NOT_QUEUED;
         return -1;
     }
 
     TcpExceptionState *q = SCCalloc(1, sizeof(*q));
     if (unlikely(q == NULL)) {
         SCLogDebug("ssn %p: =~ SYN/ACK queue failed: alloc failed", ssn);
+        ssn->flags |= STREAMTCP_FLAG_SYNACK_NOT_QUEUED;
         return -1;
     }
     StreamTcpIncrMemuse((uint64_t)sizeof(TcpExceptionState));
@@ -2004,6 +2007,50 @@ static void StreamTcp3whsSynAckUpdate(TcpSession *ssn, Packet *p, TcpExceptionSt
                 " so considering 3WHS", ssn);
 
     ssn->flags &=~ STREAMTCP_FLAG_4WHS;
+}
+
+/** \internal
+ *  \brief complete the 3WHS from a client ACK whose SYN/ACK the queue did not keep
+ *
+ *  IDS only: inline, the ACK is dropped and the server's SYN/ACK retransmission
+ *  re-enters the queue. The ACK alone names the ISN, so a forged one is taken too.
+ *  \retval true if the session was updated */
+static bool StreamTcp3whsRecoverUnqueuedSynAck(TcpSession *ssn, Packet *p)
+{
+    if (StreamTcpInlineMode() || !(ssn->flags & STREAMTCP_FLAG_SYNACK_NOT_QUEUED) ||
+            !PKT_IS_TOSERVER(p))
+        return false;
+
+    const TCPHdr *tcph = PacketGetTCP(p);
+    const uint32_t ack = TCP_GET_RAW_ACK(tcph);
+    if (!SEQ_EQ(TCP_GET_RAW_SEQ(tcph), ssn->client.next_seq) || SEQ_EQ(ack, ssn->server.next_seq))
+        return false;
+
+    /* the session holds the options of a SYN/ACK the client did not accept: take
+     * the TSval its ACK echoes, and the widest window and scale the one it did
+     * accept can have had */
+    TcpExceptionState update;
+    memset(&update, 0, sizeof(update));
+    update.type = TCP_EXCEPTION_HANDSHAKE;
+    update.seq = ack - 1;
+    update.ack = ssn->client.last_ack;
+    update.win = UINT16_MAX;
+    if (ssn->flags & STREAMTCP_FLAG_SERVER_WSCALE) {
+        update.flags |= STREAMTCP_QUEUE_FLAG_WS;
+        update.wscale = TCP_WSCALE_MAX;
+    }
+    if (ssn->flags & STREAMTCP_FLAG_CLIENT_SACKOK)
+        update.flags |= STREAMTCP_QUEUE_FLAG_SACK;
+    if (TCP_HAS_TS(p)) {
+        update.flags |= STREAMTCP_QUEUE_FLAG_TS;
+        update.ts = TCP_GET_TSECR(p);
+        update.pkt_ts = (uint32_t)SCTIME_SECS(p->ts);
+    }
+
+    ssn->flags |= STREAMTCP_FLAG_DETECTION_EVASION_ATTEMPT;
+    StreamTcpSetEvent(p, STREAM_3WHS_RIGHT_SEQ_WRONG_ACK_EVASION);
+    StreamTcp3whsSynAckUpdate(ssn, p, &update);
+    return true;
 }
 
 /** \internal
@@ -2806,9 +2853,10 @@ static int StreamTcpPacketStateSynRecv(
         }
 
     } else if (tcph->th_flags & TH_ACK) {
+        TcpExceptionState *q = NULL;
         if (ssn->hs_count) {
             SCLogDebug("ssn %p: checking ACK against queued SYN/ACKs", ssn);
-            TcpExceptionState *q = StreamTcp3whsFindSynAckByAck(ssn, p);
+            q = StreamTcp3whsFindSynAckByAck(ssn, p);
             if (q != NULL) {
                 SCLogDebug("ssn %p: here we update state against queued SYN/ACK", ssn);
                 StreamTcp3whsSynAckUpdate(ssn, p, /* using queue to update state */q);
@@ -2825,6 +2873,13 @@ static int StreamTcpPacketStateSynRecv(
             if (!(StreamTcpValidateTimestamp(ssn, p))) {
                 return -1;
             }
+        }
+
+        /* after the timestamp check, so a rejected ACK leaves the handshake as it
+         * was. The recovery keeps the negotiated timestamps, so the check does not
+         * depend on it. */
+        if (q == NULL && StreamTcp3whsRecoverUnqueuedSynAck(ssn, p)) {
+            SCLogDebug("ssn %p: state taken from the ACK of an unqueued SYN/ACK", ssn);
         }
 
         if ((ssn->flags & STREAMTCP_FLAG_4WHS) && PKT_IS_TOCLIENT(p)) {

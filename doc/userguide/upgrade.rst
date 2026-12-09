@@ -121,6 +121,10 @@ Other Changes
   ``stream.fin_invalid_ack`` is raised and its payload is not reassembled. In IPS
   mode ``stream.drop-invalid`` drops it.
 
+- In IDS mode, a client ACK for a SYN/ACK that the ``stream.max-synack-queued``
+  queue evicted or refused completes the handshake with the server ISN taken from
+  the ACK, raising ``stream.3whs_right_seq_wrong_ack_evasion``. Inline mode rejects it.
+
 Changes for Plugin Developers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

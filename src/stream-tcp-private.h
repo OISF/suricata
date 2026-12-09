@@ -268,6 +268,8 @@ enum TcpState {
  * the tracking stays armed until the session really resumes, so the alert has
  * to be raised once only. */
 #define STREAMTCP_FLAG_RST_INJECT_ALERTED BIT_U32(21)
+/** a distinct SYN/ACK was evicted from or refused by the 3WHS queue */
+#define STREAMTCP_FLAG_SYNACK_NOT_QUEUED BIT_U32(22)
 
 /*
  * Per STREAM flags

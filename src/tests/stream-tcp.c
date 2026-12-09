@@ -5042,6 +5042,181 @@ static int StreamTcpTest60(void)
     PASS;
 }
 
+/** \brief run a SYN, the given SYN/ACKs and a client ACK for \a acked through a
+ *         new session with a queue of \a limit; window scale 7 on all of them.
+ *         The first SYN/ACK has a TSval far ahead and a window of 512, the others
+ *         TSval 50 and 5480.
+ *  \param ack_tsval the ACK's timestamp, 0 for no timestamps; the SYN's is 10
+ *  \param r the StreamTcpPacket result for the ACK
+ *  \param client_ws the client's own scale (server.wscale), known from its SYN
+ *  \retval 0 on a setup failure */
+static int StreamTcpTestUnqueuedSynAck(uint8_t limit, const uint32_t *synacks, size_t n,
+        uint32_t acked, bool inline_mode, uint32_t ack_tsval, int *r, uint32_t *isn, int *state,
+        uint8_t *wscale, uint32_t *server_ts, uint32_t *client_win, uint8_t *client_ws)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+
+    StreamTcpUTInit(&stt.ra_ctx);
+    if (inline_mode)
+        StreamTcpUTInitInline();
+    stream_config.max_synack_queued = limit;
+
+    FLOW_INITIALIZE(&f);
+    UTHSetTCPHdr(p, &tcph);
+    tcph.th_win = htons(5480);
+    p->flow = &f;
+    p->l4.vars.tcp.wscale_set = true;
+    p->l4.vars.tcp.wscale = 7;
+    p->l4.vars.tcp.ts_set = ack_tsval != 0;
+    p->l4.vars.tcp.ts_val = 10;
+
+    tcph.th_flags = TH_SYN;
+    tcph.th_seq = htonl(100);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    p->l4.vars.tcp.ts_ecr = 10;
+    for (size_t i = 0; i < n; i++) {
+        p->l4.vars.tcp.ts_val = i == 0 ? 0x70000000 : 50;
+        tcph.th_win = htons(i == 0 ? 512 : 5480);
+        tcph.th_seq = htonl(synacks[i]);
+        tcph.th_ack = htonl(101);
+        tcph.th_flags = TH_SYN | TH_ACK;
+        p->flowflags = FLOW_PKT_TOCLIENT;
+        (void)StreamTcpPacket(&tv, p, &stt, &pq);
+    }
+
+    p->l4.vars.tcp.ts_val = ack_tsval;
+    p->l4.vars.tcp.ts_ecr = 50;
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(acked + 1);
+    tcph.th_flags = TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    *r = StreamTcpPacket(&tv, p, &stt, &pq);
+
+    TcpSession *ssn = p->flow->protoctx;
+    *isn = ssn->server.isn;
+    *state = ssn->state;
+    *wscale = ssn->client.wscale;
+    *server_ts = ssn->server.last_ts;
+    *client_win = ssn->client.window;
+    *client_ws = ssn->server.wscale;
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    return 1;
+}
+
+/** \test a limit of 0 refuses the first alternate SYN/ACK; its ACK completes the
+ *        handshake with the ISN it names, the TSval it echoes and the widest window
+ *        and scale, not those of the first SYN/ACK */
+static int StreamTcpTest61(void)
+{
+    const uint32_t synacks[] = { 500, 1000 };
+    int r = 0;
+    uint32_t isn = 0;
+    int state = 0;
+    uint8_t wscale = 0;
+    uint32_t ts = 0;
+    uint32_t win = 0;
+    uint8_t cws = 0;
+    FAIL_IF_NOT(StreamTcpTestUnqueuedSynAck(
+            0, synacks, 2, 1000, false, 0, &r, &isn, &state, &wscale, &ts, &win, &cws));
+    FAIL_IF(r == -1);
+    FAIL_IF_NOT(state == TCP_ESTABLISHED);
+    FAIL_IF_NOT(isn == 1000);
+    FAIL_IF_NOT(wscale == TCP_WSCALE_MAX);
+    FAIL_IF_NOT(win == UINT16_MAX);
+    FAIL_IF_NOT(cws == 7);
+    PASS;
+}
+
+/** \test the candidate the client acks was rotated out of the queue */
+static int StreamTcpTest62(void)
+{
+    /* 500 becomes the session state, 1000 is queued, 2000 rotates it out */
+    const uint32_t synacks[] = { 500, 1000, 2000 };
+    int r = 0;
+    uint32_t isn = 0;
+    int state = 0;
+    uint8_t wscale = 0;
+    uint32_t ts = 0;
+    uint32_t win = 0;
+    uint8_t cws = 0;
+    FAIL_IF_NOT(StreamTcpTestUnqueuedSynAck(
+            1, synacks, 3, 1000, false, 0, &r, &isn, &state, &wscale, &ts, &win, &cws));
+    FAIL_IF(r == -1);
+    FAIL_IF_NOT(state == TCP_ESTABLISHED);
+    FAIL_IF_NOT(isn == 1000);
+    FAIL_IF_NOT(win == UINT16_MAX);
+    FAIL_IF_NOT(cws == 7);
+    PASS;
+}
+
+/** \test inline, the ACK for an evicted candidate is still rejected */
+static int StreamTcpTest63(void)
+{
+    const uint32_t synacks[] = { 500, 1000, 2000 };
+    int r = 0;
+    uint32_t isn = 0;
+    int state = 0;
+    uint8_t wscale = 0;
+    uint32_t ts = 0;
+    uint32_t win = 0;
+    uint8_t cws = 0;
+    FAIL_IF_NOT(StreamTcpTestUnqueuedSynAck(
+            1, synacks, 3, 1000, true, 0, &r, &isn, &state, &wscale, &ts, &win, &cws));
+    FAIL_IF(r != -1);
+    FAIL_IF_NOT(state == TCP_SYN_RECV);
+    FAIL_IF_NOT(isn == 500);
+    FAIL_IF_NOT(cws == 7);
+    PASS;
+}
+
+/** \test an ACK the timestamp check rejects leaves the handshake as it was; one
+ *        it accepts still completes it */
+static int StreamTcpTest64(void)
+{
+    const uint32_t synacks[] = { 500, 1000 };
+    int r = 0;
+    uint32_t isn = 0;
+    int state = 0;
+    uint8_t wscale = 0;
+    uint32_t ts = 0;
+    uint32_t win = 0;
+    uint8_t cws = 0;
+    /* timestamp 2 after the SYN's 10 */
+    FAIL_IF_NOT(StreamTcpTestUnqueuedSynAck(
+            0, synacks, 2, 1000, false, 2, &r, &isn, &state, &wscale, &ts, &win, &cws));
+    FAIL_IF(r != -1);
+    FAIL_IF_NOT(state == TCP_SYN_RECV);
+    FAIL_IF_NOT(isn == 500);
+
+    FAIL_IF_NOT(StreamTcpTestUnqueuedSynAck(
+            0, synacks, 2, 1000, false, 11, &r, &isn, &state, &wscale, &ts, &win, &cws));
+    FAIL_IF(r == -1);
+    FAIL_IF_NOT(state == TCP_ESTABLISHED);
+    FAIL_IF_NOT(isn == 1000);
+    /* the TSval the ACK echoes, not the first SYN/ACK's */
+    FAIL_IF_NOT(ts == 50);
+    FAIL_IF_NOT(cws == 7);
+    PASS;
+}
+
 void StreamTcpRegisterTests(void)
 {
     UtRegisterTest("StreamTcpTest01 -- TCP session allocation", StreamTcpTest01);
@@ -5139,6 +5314,11 @@ void StreamTcpRegisterTests(void)
     UtRegisterTest(
             "StreamTcpTest59 -- RST|FIN without ACK still closes the session", StreamTcpTest59);
     UtRegisterTest("StreamTcpTest60 -- FIN without ACK on SYN_RECV session", StreamTcpTest60);
+    UtRegisterTest("StreamTcpTest61 -- ACK for a refused SYN/ACK", StreamTcpTest61);
+    UtRegisterTest("StreamTcpTest62 -- ACK for an evicted SYN/ACK", StreamTcpTest62);
+    UtRegisterTest(
+            "StreamTcpTest63 -- inline rejects the ACK for an evicted SYN/ACK", StreamTcpTest63);
+    UtRegisterTest("StreamTcpTest64 -- timestamp check before the ACK recovery", StreamTcpTest64);
 
     /* set up the reassembly tests as well */
     StreamTcpReassembleRegisterTests();
