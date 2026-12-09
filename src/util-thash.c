@@ -35,7 +35,7 @@
 #include "util-hash-lookup3.h"
 #include "util-validate.h"
 
-static THashData *THashGetUsed(THashTableContext *ctx, uint32_t data_size);
+static THashData *THashGetUsed(THashTableContext *ctx);
 static void THashDataEnqueue (THashDataQueue *q, THashData *h);
 
 void THashDataMoveToSpare(THashTableContext *ctx, THashData *h)
@@ -157,17 +157,15 @@ static uint32_t THashDataQueueLen(THashDataQueue *q)
 }
 #endif
 
-static THashData *THashDataAlloc(THashTableContext *ctx, uint32_t data_size)
+static THashData *THashDataAlloc(THashTableContext *ctx)
 {
     const size_t thash_data_size = THASH_DATA_SIZE(ctx);
 
-    if (!(THASH_CHECK_MEMCAP(ctx, thash_data_size + data_size))) {
+    if (!(THASH_CHECK_MEMCAP(ctx, thash_data_size))) {
         return NULL;
     }
 
-    size_t total_data_size = thash_data_size + data_size;
-
-    (void)SC_ATOMIC_ADD(ctx->memuse, total_data_size);
+    (void)SC_ATOMIC_ADD(ctx->memuse, thash_data_size);
 
     THashData *h = SCCalloc(1, thash_data_size);
     if (unlikely(h == NULL))
@@ -176,14 +174,12 @@ static THashData *THashDataAlloc(THashTableContext *ctx, uint32_t data_size)
     /* points to data right after THashData block */
     h->data = (uint8_t *)h + sizeof(THashData);
 
-//    memset(h, 0x00, data_size);
-
     SCMutexInit(&h->m, NULL);
     SC_ATOMIC_INIT(h->use_cnt);
     return h;
 
 error:
-    (void)SC_ATOMIC_SUB(ctx->memuse, total_data_size);
+    (void)SC_ATOMIC_SUB(ctx->memuse, thash_data_size);
     return NULL;
 }
 
@@ -215,6 +211,13 @@ static void THashDataFree(THashTableContext *ctx, THashData *h)
         SCMutexDestroy(&h->m);
         SCFree(h);
         (void)SC_ATOMIC_SUB(ctx->memuse, THASH_DATA_SIZE(ctx));
+    }
+}
+
+static void THashMemcapReached(THashTableContext *ctx)
+{
+    if (!SC_ATOMIC_GET(ctx->memcap_reached)) {
+        SC_ATOMIC_SET(ctx->memcap_reached, true);
     }
 }
 
@@ -300,7 +303,7 @@ static int THashInitConfig(THashTableContext *ctx, const char *cnf_prefix)
             return -1;
         }
 
-        THashData *h = THashDataAlloc(ctx, 0 /* as we don't have string data here */);
+        THashData *h = THashDataAlloc(ctx);
         if (h == NULL) {
             SCLogError("preallocating data failed: %s", strerror(errno));
             return -1;
@@ -577,6 +580,34 @@ static inline int THashCompare(const THashConfig *cnf, void *a, void *b)
     return 0;
 }
 
+/** \brief make room for a value of data_size bytes within the memcap
+ *
+ *  Unused entries are released first, then the values of the entries that
+ *  are still in the hash; those entries go to the spare queue so they can be
+ *  reused without allocating again.
+ *
+ *  \retval true the value fits now
+ *  \retval false the memcap cannot be met */
+static bool THashMakeRoom(THashTableContext *ctx, uint32_t data_size)
+{
+    while (!(THASH_CHECK_MEMCAP(ctx, data_size))) {
+        THashData *h = THashDataDequeue(&ctx->spare_q);
+        if (h != NULL) {
+            THashMemcapReached(ctx);
+            THashDataFree(ctx, h);
+            continue;
+        }
+        if ((h = THashGetUsed(ctx)) == NULL) {
+            return false;
+        }
+        /* THashGetUsed took the entry out of the hash and dropped its value,
+         * so nothing is left to free but the entry itself. */
+        THashMemcapReached(ctx);
+        THashDataEnqueue(&ctx->spare_q, h);
+    }
+    return true;
+}
+
 /**
  *  \brief Get new data
  *
@@ -587,52 +618,51 @@ static inline int THashCompare(const THashConfig *cnf, void *a, void *b)
  */
 static THashData *THashDataGetNew(THashTableContext *ctx, void *data)
 {
-    THashData *h = NULL;
+    const uint64_t table_size = ctx->config.hash_size * sizeof(THashHashRow);
     uint32_t data_size = 0;
     if (ctx->config.DataSize) {
         data_size = ctx->config.DataSize(data);
     }
 
+    const uint64_t entry_size = THASH_DATA_SIZE(ctx);
+    /* An empty hash still holds its bucket array: charged at init, released at
+     * shutdown. A value that does not fit alongside that array and its own
+     * entry can never be stored, so refuse it before anything is recycled for
+     * it. */
+    const uint64_t min_use = table_size + entry_size;
+    if (data_size > 0 && (uint64_t)data_size + min_use > SC_ATOMIC_GET(ctx->config.memcap)) {
+        THashMemcapReached(ctx);
+        return NULL;
+    }
+
     /* get data from the spare queue */
-    h = THashDataDequeue(&ctx->spare_q);
+    THashData *h = THashDataDequeue(&ctx->spare_q);
     if (h == NULL) {
         /* If we reached the max memcap, we get used data */
-        if (!(THASH_CHECK_MEMCAP(ctx, THASH_DATA_SIZE(ctx) + data_size))) {
-            h = THashGetUsed(ctx, data_size);
-            if (h == NULL) {
-                return NULL;
-            }
-
-            if (!SC_ATOMIC_GET(ctx->memcap_reached)) {
-                SC_ATOMIC_SET(ctx->memcap_reached, true);
-            }
-
-            /* freed data, but it's unlocked */
-        } else {
+        if (THASH_CHECK_MEMCAP(ctx, entry_size)) {
             /* now see if we can alloc a new data */
-            h = THashDataAlloc(ctx, data_size);
-            if (h == NULL) {
-                return NULL;
-            }
+            h = THashDataAlloc(ctx);
+        } else {
+            h = THashGetUsed(ctx);
+            /* freed data, but it's unlocked */
+            THashMemcapReached(ctx);
+        }
+        if (h == NULL) {
+            THashMemcapReached(ctx);
+            return NULL;
+        }
+    }
 
-            /* data is initialized but *unlocked* */
+    /* the entry holds no value: it is new, or its value was released before it
+     * was recycled. Account for the new value, which now fits. */
+    if (data_size > 0) {
+        if (!THashMakeRoom(ctx, data_size)) {
+            THashMemcapReached(ctx);
+            /* nothing more to free: give the entry back and fail the add */
+            THashDataEnqueue(&ctx->spare_q, h);
+            return NULL;
         }
-    } else {
-        /* data has been recycled before it went into the spare queue */
-        /* data is initialized (recycled) but *unlocked* */
-        /* the recycled data was THashData and again does not include
-         * the size of current data to be added */
-        if (data_size > 0) {
-            /* Since it is prealloc'd data, it already has THashData in its memuse */
-            (void)SC_ATOMIC_ADD(ctx->memuse, data_size);
-            if (!(THASH_CHECK_MEMCAP(ctx, data_size))) {
-                if (!SC_ATOMIC_GET(ctx->memcap_reached)) {
-                    SC_ATOMIC_SET(ctx->memcap_reached, true);
-                }
-                SCLogError("Adding data will exceed memcap: %" PRIu64 ", current memuse: %" PRIu64,
-                        SC_ATOMIC_GET((ctx)->config.memcap), SC_ATOMIC_GET(ctx->memuse));
-            }
-        }
+        (void)SC_ATOMIC_ADD(ctx->memuse, data_size);
     }
 
     // setup the data
@@ -823,10 +853,11 @@ THashData *THashLookupFromHash (THashTableContext *ctx, void *data)
 }
 
 /** \internal
- *  \brief Get data from the hash directly.
+ *  \brief Recycle an entry from the hash.
  *
  *  Called in conditions where the spare queue is empty and memcap is
- *  reached.
+ *  reached. The entry is taken out of the hash and its value is released,
+ *  leaving the entry itself for the caller to reuse.
  *
  *  Walks the hash until data can be freed. "prune_idx" atomic int makes
  *  sure we don't start at the top each time since that would clear the top
@@ -835,7 +866,7 @@ THashData *THashLookupFromHash (THashTableContext *ctx, void *data)
  *
  *  \retval h data or NULL
  */
-static THashData *THashGetUsed(THashTableContext *ctx, uint32_t data_size)
+static THashData *THashGetUsed(THashTableContext *ctx)
 {
     uint32_t idx = SC_ATOMIC_GET(ctx->prune_idx) % ctx->config.hash_size;
     uint32_t cnt = ctx->config.hash_size;
@@ -883,9 +914,8 @@ static THashData *THashGetUsed(THashTableContext *ctx, uint32_t data_size)
         THashDataFreeValue(ctx, h);
         SCMutexUnlock(&h->m);
 
+        (void)SC_ATOMIC_SUB(ctx->counter, 1);
         (void)SC_ATOMIC_ADD(ctx->prune_idx, (ctx->config.hash_size - cnt));
-        if (data_size > 0)
-            (void)SC_ATOMIC_ADD(ctx->memuse, data_size);
         return h;
     }
 
@@ -941,4 +971,259 @@ int THashRemoveFromHash (THashTableContext *ctx, void *data)
     HRLOCK_UNLOCK(hb);
     SCLogDebug("data not found");
     return -1;
+}
+
+#ifdef UNITTESTS
+#include "util-unittest.h"
+
+typedef struct TStringType {
+    uint8_t *ptr;
+    uint32_t len;
+} TStringType;
+
+static int TStringSet(void *dst, void *src)
+{
+    TStringType *d = dst;
+    const TStringType *s = src;
+
+    d->len = s->len;
+    d->ptr = SCMalloc(s->len);
+    if (d->ptr == NULL) {
+        d->len = 0;
+        return -1;
+    }
+    memcpy(d->ptr, s->ptr, s->len);
+    return 0;
+}
+
+static void TStringFree(void *s)
+{
+    TStringType *t = s;
+    SCFree(t->ptr);
+    t->ptr = NULL;
+    t->len = 0;
+}
+
+static uint32_t TStringHash(uint32_t seed, void *s)
+{
+    const TStringType *t = s;
+    return hashlittle_safe(t->ptr, t->len, seed);
+}
+
+static bool TStringCompare(void *a, void *b)
+{
+    const TStringType *as = a;
+    const TStringType *bs = b;
+    if (as->len != bs->len)
+        return false;
+    return memcmp(as->ptr, bs->ptr, as->len) == 0;
+}
+
+static uint32_t TStringSize(void *s)
+{
+    const TStringType *t = s;
+    return t->len;
+}
+
+/* distinct value of a given length: index in the first 4 bytes, filler after */
+static void ThashMakeValue(uint8_t *buf, uint32_t len, uint32_t idx)
+{
+    memset(buf, 'x', len);
+    buf[0] = (uint8_t)(idx >> 24);
+    buf[1] = (uint8_t)(idx >> 16);
+    buf[2] = (uint8_t)(idx >> 8);
+    buf[3] = (uint8_t)idx;
+}
+
+static bool ThashAdd(THashTableContext *ctx, uint8_t *buf, uint32_t len)
+{
+    TStringType s = { .ptr = buf, .len = len };
+    struct THashDataGetResult res = THashGetFromHash(ctx, &s);
+    if (res.data == NULL)
+        return false;
+    (void)THashDecrUsecnt(res.data);
+    THashDataUnlock(res.data);
+    return true;
+}
+
+static bool ThashHas(THashTableContext *ctx, uint8_t *buf, uint32_t len)
+{
+    TStringType s = { .ptr = buf, .len = len };
+    THashData *h = THashLookupFromHash(ctx, &s);
+    if (h == NULL)
+        return false;
+    (void)THashDecrUsecnt(h);
+    THashDataUnlock(h);
+    return true;
+}
+
+/** \brief the values a set holds count towards its memcap
+ *  Recycling an entry added the size of the new value without checking it,
+ *  so long values after short ones grew the set past the memcap.
+ */
+static int ThashMemcapTest01(void)
+{
+    const uint64_t memcap = 1024 * 1024;
+    THashTableContext *ctx = THashInit("thash", sizeof(TStringType), TStringSet, TStringFree,
+            TStringHash, TStringCompare, NULL, TStringSize, false, memcap, 128);
+    FAIL_IF_NULL(ctx);
+
+    uint8_t buf[9];
+    for (uint32_t i = 0; i < 8000; i++) {
+        ThashMakeValue(buf, sizeof(buf), i);
+        FAIL_IF_NOT(ThashAdd(ctx, buf, sizeof(buf)));
+        FAIL_IF(SC_ATOMIC_GET(ctx->memuse) > memcap);
+    }
+
+    uint8_t longbuf[16384];
+    for (uint32_t i = 0; i < 64; i++) {
+        ThashMakeValue(longbuf, sizeof(longbuf), i);
+        FAIL_IF_NOT(ThashAdd(ctx, longbuf, sizeof(longbuf)));
+        FAIL_IF(SC_ATOMIC_GET(ctx->memuse) > memcap);
+    }
+
+    /* the set was at its cap, so it says so */
+    FAIL_IF_NOT(SC_ATOMIC_GET(ctx->memcap_reached));
+
+    THashShutdown(ctx);
+    PASS;
+}
+
+/** \brief a value that cannot fit in the memcap is refused
+ *  Nothing is recycled for a value that could not be stored even in an
+ *  empty hash, so the set keeps the entries it already holds.
+ */
+static int ThashMemcapTest02(void)
+{
+    const uint64_t memcap = 128 * 1024;
+    THashTableContext *ctx = THashInit("thash", sizeof(TStringType), TStringSet, TStringFree,
+            TStringHash, TStringCompare, NULL, TStringSize, false, memcap, 32);
+    FAIL_IF_NULL(ctx);
+
+    uint8_t buf[9];
+    for (uint32_t i = 0; i < 100; i++) {
+        ThashMakeValue(buf, sizeof(buf), i);
+        FAIL_IF_NOT(ThashAdd(ctx, buf, sizeof(buf)));
+    }
+
+    uint8_t big[160 * 1024];
+    ThashMakeValue(big, sizeof(big), 1);
+    FAIL_IF(ThashAdd(ctx, big, sizeof(big)));
+    FAIL_IF(SC_ATOMIC_GET(ctx->memuse) > memcap);
+    FAIL_IF_NOT(SC_ATOMIC_GET(ctx->memcap_reached));
+
+    /* the refused value is not in the set */
+    FAIL_IF(ThashHas(ctx, big, sizeof(big)));
+
+    /* and the values that did fit still are */
+    for (uint32_t i = 0; i < 100; i++) {
+        ThashMakeValue(buf, sizeof(buf), i);
+        FAIL_IF_NOT(ThashHas(ctx, buf, sizeof(buf)));
+    }
+
+    THashShutdown(ctx);
+    PASS;
+}
+
+/** \brief making room for a value evicts and still stores it
+ *  Filled until it recycles entries, so the long value that follows has to
+ *  displace stored ones and still ends up findable.
+ */
+static int ThashMemcapTest03(void)
+{
+    const uint64_t memcap = 1024 * 1024;
+    THashTableContext *ctx = THashInit("thash", sizeof(TStringType), TStringSet, TStringFree,
+            TStringHash, TStringCompare, NULL, TStringSize, false, memcap, 128);
+    FAIL_IF_NULL(ctx);
+
+    uint8_t buf[9];
+    uint32_t n = 0;
+    /* the first recycle is what says the set has run out of room */
+    while (n < 20000 && !SC_ATOMIC_GET(ctx->memcap_reached)) {
+        ThashMakeValue(buf, sizeof(buf), n);
+        FAIL_IF_NOT(ThashAdd(ctx, buf, sizeof(buf)));
+        n++;
+    }
+    FAIL_IF(n < 1000);
+    FAIL_IF_NOT(SC_ATOMIC_GET(ctx->memcap_reached));
+    FAIL_IF(SC_ATOMIC_GET(ctx->memuse) > memcap);
+
+    int stored = SC_ATOMIC_GET(ctx->counter);
+    uint8_t longbuf[16384];
+    ThashMakeValue(longbuf, sizeof(longbuf), 4711);
+    FAIL_IF_NOT(ThashAdd(ctx, longbuf, sizeof(longbuf)));
+    FAIL_IF(SC_ATOMIC_GET(ctx->memuse) > memcap);
+
+    /* Entries left the hash to pay for the value. Which ones went depends on
+     * the rows pruning reaches and on which of them are locked, so the count
+     * is checked against the set instead of naming a victim. */
+    int left = SC_ATOMIC_GET(ctx->counter);
+    FAIL_IF(left >= stored);
+    FAIL_IF_NOT(ThashHas(ctx, longbuf, sizeof(longbuf)));
+
+    uint32_t found = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        ThashMakeValue(buf, sizeof(buf), i);
+        if (ThashHas(ctx, buf, sizeof(buf)))
+            found++;
+    }
+    /* everything in the hash besides the new value is one of these */
+    FAIL_IF_NOT(found == (uint32_t)(left - 1));
+
+    THashShutdown(ctx);
+    PASS;
+}
+
+/** \brief a value that can never be stored leaves the set alone
+ *  A value that fits the memcap beside its entry but not beside the bucket
+ *  array is refused before anything is recycled for it.
+ */
+static int ThashMemcapTest04(void)
+{
+    const uint64_t memcap = 1024 * 1024;
+    const uint32_t hash_size = 4096;
+    THashTableContext *ctx = THashInit("thash", sizeof(TStringType), TStringSet, TStringFree,
+            TStringHash, TStringCompare, NULL, TStringSize, false, memcap, hash_size);
+    FAIL_IF_NULL(ctx);
+
+    const uint64_t table = (uint64_t)hash_size * sizeof(THashHashRow);
+    const uint64_t entry = THASH_DATA_SIZE(ctx);
+    /* one byte more than fits beside the array and its entry: the entry it
+     * would need is there, the room is not */
+    const uint32_t big_len = (uint32_t)(memcap - entry - table + 1);
+    FAIL_IF(big_len < 8);
+
+    uint8_t buf[9];
+    for (uint32_t i = 0; i < 2000; i++) {
+        ThashMakeValue(buf, sizeof(buf), i);
+        FAIL_IF_NOT(ThashAdd(ctx, buf, sizeof(buf)));
+    }
+
+    uint8_t *big = SCMalloc(big_len);
+    FAIL_IF_NULL(big);
+    ThashMakeValue(big, big_len, 1);
+    FAIL_IF(ThashAdd(ctx, big, big_len));
+    SCFree(big);
+    FAIL_IF(SC_ATOMIC_GET(ctx->memuse) > memcap);
+    FAIL_IF_NOT(SC_ATOMIC_GET(ctx->memcap_reached));
+
+    /* the refused value cannot have cost the set anything it already held */
+    for (uint32_t i = 0; i < 2000; i++) {
+        ThashMakeValue(buf, sizeof(buf), i);
+        FAIL_IF_NOT(ThashHas(ctx, buf, sizeof(buf)));
+    }
+
+    THashShutdown(ctx);
+    PASS;
+}
+#endif /* UNITTESTS */
+
+void THashRegisterTests(void)
+{
+#ifdef UNITTESTS
+    UtRegisterTest("ThashMemcapTest01", ThashMemcapTest01);
+    UtRegisterTest("ThashMemcapTest02", ThashMemcapTest02);
+    UtRegisterTest("ThashMemcapTest03", ThashMemcapTest03);
+    UtRegisterTest("ThashMemcapTest04", ThashMemcapTest04);
+#endif
 }

@@ -206,4 +206,6 @@ void THashConsolidateMemcap(THashTableContext *ctx);
 void THashDataMoveToSpare(THashTableContext *ctx, THashData *h);
 uint32_t THashExpire(THashTableContext *ctx, const SCTime_t ts);
 
+void THashRegisterTests(void);
+
 #endif /* SURICATA_THASH_H */
