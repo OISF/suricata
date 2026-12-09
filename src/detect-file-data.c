@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2022 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -143,6 +143,101 @@ void DetectFileRegisterFileProtocols(DetectFileHandlerTableElmt *reg)
                     p->sub_state_ts, p->progress_ts, reg->Callback, NULL);
         }
     }
+}
+
+/** \brief context of a prefilter engine added by DetectFileAppendPrefilter */
+typedef struct PrefilterFileCheck_ {
+    bool (*MayMatch)(File *file, uint32_t engine_version);
+    SigIntId *sids;
+    uint32_t sids_cnt;
+} PrefilterFileCheck;
+
+static void PrefilterTxFileCheck(DetectEngineThreadCtx *det_ctx, const void *pectx, Packet *p,
+        Flow *f, void *txv, const uint64_t idx, const AppLayerTxData *txd, const uint8_t flags)
+{
+    if (!AppLayerParserHasFilesInDir(txd, flags))
+        return;
+
+    const PrefilterFileCheck *ctx = (const PrefilterFileCheck *)pectx;
+    AppLayerGetFileState files = AppLayerParserGetTxFiles(f, txv, flags);
+    if (files.fc == NULL)
+        return;
+
+    /* ask about every file, so that each one is reported once */
+    bool add = false;
+    for (File *file = files.fc->head; file != NULL; file = file->next) {
+        if (ctx->MayMatch(file, det_ctx->de_ctx->version))
+            add = true;
+    }
+    if (add)
+        PrefilterAddSids(&det_ctx->pmq, ctx->sids, ctx->sids_cnt);
+}
+
+static void PrefilterFileCheckFree(void *ptr)
+{
+    PrefilterFileCheck *ctx = ptr;
+    SCFree(ctx->sids);
+    SCFree(ctx);
+}
+
+static int AppendFileCheckEngine(DetectEngineCtx *de_ctx, SigGroupHead *sgh, const char *name,
+        bool (*MayMatch)(File *, uint32_t), const SigIntId *sids, uint32_t sids_cnt,
+        AppProto alproto, uint8_t sub_state, uint8_t progress)
+{
+    PrefilterFileCheck *ctx = SCCalloc(1, sizeof(*ctx));
+    if (ctx == NULL)
+        return -1;
+    ctx->sids = SCCalloc(sids_cnt, sizeof(SigIntId));
+    if (ctx->sids == NULL) {
+        SCFree(ctx);
+        return -1;
+    }
+    memcpy(ctx->sids, sids, sids_cnt * sizeof(SigIntId));
+    ctx->sids_cnt = sids_cnt;
+    ctx->MayMatch = MayMatch;
+
+    if (PrefilterAppendTxEngineSubState(de_ctx, sgh, PrefilterTxFileCheck, alproto, sub_state,
+                (int8_t)progress, ctx, PrefilterFileCheckFree, name) < 0) {
+        PrefilterFileCheckFree(ctx);
+        return -1;
+    }
+    return 0;
+}
+
+/**
+ * \brief Add prefilter engines for a file keyword to a rule group.
+ *
+ * One engine is added for each protocol and direction that carries files
+ * and that the rule group inspects. An engine adds all of `sids` as
+ * candidates when `MayMatch` returns true for any file in the transaction.
+ * `MayMatch` is called for every file on each run, with the version of the
+ * detect engine, and may return true only the first time that engine finds
+ * a file that can match.
+ */
+int DetectFileAppendPrefilter(DetectEngineCtx *de_ctx, SigGroupHead *sgh, const char *name,
+        bool (*MayMatch)(File *, uint32_t), const SigIntId *sids, uint32_t sids_cnt)
+{
+    if (sids_cnt == 0)
+        return 0;
+
+    for (size_t i = 0; i < ALPROTO_WITHFILES_MAX; i++) {
+        const DetectFileHandlerProtocol *pr = &al_protocols[i];
+        if (pr->alproto == ALPROTO_UNKNOWN)
+            break;
+        int direction =
+                pr->direction == 0 ? (int)(SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT) : pr->direction;
+        direction &= sgh->init->direction;
+
+        if ((direction & SIG_FLAG_TOCLIENT) &&
+                AppendFileCheckEngine(de_ctx, sgh, name, MayMatch, sids, sids_cnt, pr->alproto,
+                        pr->sub_state_tc, pr->progress_tc) < 0)
+            return -1;
+        if ((direction & SIG_FLAG_TOSERVER) &&
+                AppendFileCheckEngine(de_ctx, sgh, name, MayMatch, sids, sids_cnt, pr->alproto,
+                        pr->sub_state_ts, pr->progress_ts) < 0)
+            return -1;
+    }
+    return 0;
 }
 
 /**
@@ -503,11 +598,17 @@ uint8_t DetectEngineInspectFiledata(DetectEngineCtx *de_ctx, DetectEngineThreadC
                    : DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
     }
 
+    bool need_more = false;
     int local_file_id = 0;
     File *file = ffc->head;
     for (; file != NULL; file = file->next) {
         InspectionBuffer *buffer = FiledataGetDataCallback(det_ctx, transforms, f, flags, file,
                 engine->sm_list, engine->sm_list_base, local_file_id, txv);
+        /* a keyword prefilter that adds the rule once per file will not add
+         * it again for later data: keep the rule while the file is open */
+        if ((s->flags & SIG_FLAG_PREFILTER) && (s->flags & SIG_FLAG_PREFILTER_PER_FILE) &&
+                !engine->mpm && file->state < FILE_STATE_CLOSED)
+            need_more = true;
         if (buffer == NULL) {
             local_file_id++;
             continue;
@@ -532,7 +633,8 @@ uint8_t DetectEngineInspectFiledata(DetectEngineCtx *de_ctx, DetectEngineThreadC
     if (eof) {
         return DETECT_ENGINE_INSPECT_SIG_CANT_MATCH_FILES;
     }
-    return DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
+    return need_more ? DETECT_ENGINE_INSPECT_SIG_NO_MATCH_MORE_DATA
+                     : DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
 }
 
 typedef struct PrefilterMpmFiledata {

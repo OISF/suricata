@@ -26,6 +26,8 @@ pub const SIGMATCH_INFO_BITFLAGS_UINT: u32 = 1048576;
 pub const SIGMATCH_BAN_FIREWALL_RULE: u32 = 2097152;
 pub const SIGMATCH_BAN_FIREWALL_MODE: u32 = 4194304;
 pub const SIGMATCH_BAN_TD_FIREWALL_MODE: u32 = 16777216;
+pub const SIGMATCH_PREFILTER_IF_NO_MPM: u32 = 33554432;
+pub const SIGMATCH_INFO_PREFILTER_PER_FILE: u32 = 67108864;
 pub type __intmax_t = ::std::os::raw::c_long;
 pub type intmax_t = __intmax_t;
 #[repr(u32)]
@@ -771,6 +773,12 @@ extern "C" {
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct File_ {
+    _unused: [u8; 0],
+}
+pub type File = File_;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct SigMatchCtx_ {
     _unused: [u8; 0],
 }
@@ -980,6 +988,60 @@ extern "C" {
 extern "C" {
     pub fn SCDetectRegisterBufferLowerMd5Callbacks(name: *const ::std::os::raw::c_char);
 }
+#[doc = " Lite keyword registration struct for file-match keywords."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct SCSigTableFileLiteElmt_ {
+    pub name: *const ::std::os::raw::c_char,
+    pub desc: *const ::std::os::raw::c_char,
+    pub url: *const ::std::os::raw::c_char,
+    pub flags: u32,
+    pub FileMatch: ::std::option::Option<
+        unsafe extern "C" fn(
+            arg1: *mut DetectEngineThreadCtx,
+            arg2: *mut Flow,
+            flags: u8,
+            arg3: *mut File,
+            arg4: *const Signature,
+            arg5: *const SigMatchCtx,
+        ) -> ::std::os::raw::c_int,
+    >,
+    pub Setup: ::std::option::Option<
+        unsafe extern "C" fn(
+            arg1: *mut DetectEngineCtx,
+            arg2: *mut Signature,
+            arg3: *const ::std::os::raw::c_char,
+        ) -> ::std::os::raw::c_int,
+    >,
+    pub Free: ::std::option::Option<
+        unsafe extern "C" fn(arg1: *mut DetectEngineCtx, arg2: *mut ::std::os::raw::c_void),
+    >,
+}
+impl Default for SCSigTableFileLiteElmt_ {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[doc = " Lite keyword registration struct for file-match keywords."]
+pub type SCSigTableFileLiteElmt = SCSigTableFileLiteElmt_;
+extern "C" {
+    pub fn SCDetectHelperFileKeywordRegister(kw: *const SCSigTableFileLiteElmt) -> u16;
+}
+extern "C" {
+    pub fn SCDetectHelperGetFilesBufferId() -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn SCFileGetData(
+        file: *const File, data_len_out: *mut u32, offset_out: *mut u64,
+    ) -> *const u8;
+}
+extern "C" {
+    pub fn SCDetectSignatureSetFileInspect(s: *mut Signature);
+}
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub struct DeStateStoreItem_ {
@@ -1169,12 +1231,6 @@ pub struct StreamingBufferConfig_ {
         ::std::option::Option<unsafe extern "C" fn(ptr: *mut ::std::os::raw::c_void, size: usize)>,
 }
 pub type StreamingBufferConfig = StreamingBufferConfig_;
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct File_ {
-    _unused: [u8; 0],
-}
-pub type File = File_;
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct FileContainer_ {

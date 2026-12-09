@@ -2867,6 +2867,71 @@ SigMatchData* SigMatchList2DataArray(SigMatch *head)
 
 extern int g_skip_prefilter;
 
+/** \internal
+ *  \brief flag a signature whose prefilter adds it again for each new file
+ *
+ *  The mpm of the file_data, file.name and file.magic buffers runs over each
+ *  file of a tx, and a keyword flagged SIGMATCH_INFO_PREFILTER_PER_FILE adds
+ *  its signatures for each new file. Such a signature that cannot match the
+ *  files seen so far needs no tx state to be inspected for a later file;
+ *  DetectRunTxInspectRule still stores it when it uses filestore.
+ */
+static void SigSetupPrefilterPerFile(Signature *s)
+{
+    if (!(s->flags & SIG_FLAG_PREFILTER))
+        return;
+    if (s->init_data->mpm_sm != NULL) {
+        /* SIG_FLAG_MPM_NEG is only set when the engine is built */
+        const DetectContentData *cd = (const DetectContentData *)s->init_data->mpm_sm->ctx;
+        if (cd->flags & DETECT_CONTENT_NEGATED)
+            return;
+        const int list = s->init_data->mpm_sm_list;
+        if (list == DetectBufferTypeGetByName("file_data") ||
+                list == DetectBufferTypeGetByName("file.name") ||
+                list == DetectBufferTypeGetByName("file.magic")) {
+            s->flags |= SIG_FLAG_PREFILTER_PER_FILE;
+        }
+    } else if (s->init_data->prefilter_sm != NULL &&
+               (sigmatch_table[s->init_data->prefilter_sm->type].flags &
+                       SIGMATCH_INFO_PREFILTER_PER_FILE)) {
+        s->flags |= SIG_FLAG_PREFILTER_PER_FILE;
+    }
+}
+
+static bool SigSetupPrefilterMatch(DetectEngineCtx *de_ctx, Signature *s, SigMatch *sm)
+{
+    for (; sm != NULL; sm = sm->next) {
+        const SigTableElmt *st = &sigmatch_table[sm->type];
+        if ((st->flags & SIGMATCH_PREFILTER_IF_NO_MPM) && st->SupportsPrefilter != NULL &&
+                st->SupportsPrefilter(s)) {
+            s->init_data->prefilter_sm = sm;
+            s->flags |= SIG_FLAG_PREFILTER;
+            /* make sure the setup function runs for this type */
+            de_ctx->sm_types_prefilter[sm->type] = true;
+            SCLogDebug("sid %u: prefilter is on \"%s\"", s->id, st->name);
+            return true;
+        }
+    }
+    return false;
+}
+
+/** \internal
+ *  \brief use the prefilter of a SIGMATCH_PREFILTER_IF_NO_MPM keyword
+ *  \retval true if the rule now has a prefilter
+ */
+static bool SigSetupPrefilterIfNoMpm(DetectEngineCtx *de_ctx, Signature *s)
+{
+    for (int i = 0; i < DETECT_SM_LIST_MAX; i++) {
+        if (SigSetupPrefilterMatch(de_ctx, s, s->init_data->smlists[i]))
+            return true;
+    }
+    for (uint32_t x = 0; x < s->init_data->buffer_index; x++) {
+        if (SigSetupPrefilterMatch(de_ctx, s, s->init_data->buffers[x].head))
+            return true;
+    }
+    return false;
+}
+
 static void SigSetupPrefilter(DetectEngineCtx *de_ctx, Signature *s)
 {
     SCEnter();
@@ -2905,7 +2970,13 @@ static void SigSetupPrefilter(DetectEngineCtx *de_ctx, Signature *s)
                "s->init_data->has_possible_prefilter %s",
             s->id, de_ctx->prefilter_setting, BOOL2STR(s->init_data->has_possible_prefilter));
 
-    if (!s->init_data->has_possible_prefilter || g_skip_prefilter)
+    if (g_skip_prefilter)
+        SCReturn;
+
+    if (SigSetupPrefilterIfNoMpm(de_ctx, s))
+        SCReturn;
+
+    if (!s->init_data->has_possible_prefilter)
         SCReturn;
 
     DEBUG_VALIDATE_BUG_ON(s->flags & SIG_FLAG_PREFILTER);
@@ -3618,6 +3689,7 @@ static Signature *SigInitHelper(
     }
 
     SigSetupPrefilter(de_ctx, sig);
+    SigSetupPrefilterPerFile(sig);
 
     /* validate signature, SigValidate will report the error reason */
     if (SigValidateConsolidate(de_ctx, sig, &parser, dir) == 0) {
@@ -6855,6 +6927,40 @@ void DetectParseRegisterTests (void);
 #include "tests/detect-parse.c"
 #endif
 
+#ifdef UNITTESTS
+/** \test a file signature added again for each new file is flagged, unless
+ *        it has a negated fast pattern or uses filestore */
+static int SigSetupPrefilterPerFileTest01(void)
+{
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    static const struct {
+        const char *sig;
+        bool per_file;
+    } cases[] = {
+        { "alert http any any -> any any (file.data; content:\"MZ\"; startswith; "
+          "filesize:>1000; sid:1;)",
+                true },
+        { "alert http any any -> any any (file.name; content:\".exe\"; filesize:>1000; sid:2;)",
+                true },
+        { "alert http any any -> any any (file.data; content:\"MZ\"; startswith; "
+          "filesize:>1000; filestore; sid:3;)",
+                true },
+        { "alert http any any -> any any (file.data; content:!\"MZ\"; filesize:>1000; sid:4;)",
+                false },
+        { "alert http any any -> any any (http.uri; content:\"/a\"; filesize:>1000; sid:5;)",
+                false },
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+        Signature *s = DetectEngineAppendSig(de_ctx, cases[i].sig);
+        FAIL_IF_NULL(s);
+        FAIL_IF(((s->flags & SIG_FLAG_PREFILTER_PER_FILE) != 0) != cases[i].per_file);
+    }
+    DetectEngineCtxFree(de_ctx);
+    PASS;
+}
+#endif /* UNITTESTS */
+
 void SigParseRegisterTests(void)
 {
 #ifdef UNITTESTS
@@ -6930,6 +7036,7 @@ void SigParseRegisterTests(void)
     UtRegisterTest("DetectSetupDirection02", DetectSetupDirection02);
     UtRegisterTest("DetectSetupDirection03", DetectSetupDirection03);
     UtRegisterTest("DetectSetupDirection04", DetectSetupDirection04);
+    UtRegisterTest("SigSetupPrefilterPerFileTest01", SigSetupPrefilterPerFileTest01);
 
 #endif /* UNITTESTS */
 }

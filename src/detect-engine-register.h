@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2024 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -391,6 +391,11 @@ extern int DETECT_TBLSIZE_IDX;
 #define SIGMATCH_BAN_FIREWALL_MODE (1UL << (22))
 /** keyword cannot be used in td rules with firewall mode */
 #define SIGMATCH_BAN_TD_FIREWALL_MODE (1UL << (24))
+/** use the keyword's prefilter when the rule has no fast pattern, also when
+ *  detect.prefilter.default is "mpm" */
+#define SIGMATCH_PREFILTER_IF_NO_MPM (1UL << (25))
+/** the keyword's prefilter adds its signatures for each new file of a tx */
+#define SIGMATCH_INFO_PREFILTER_PER_FILE (1UL << (26))
 
 int SigTableList(const char *keyword);
 void SigTableCleanup(void);
