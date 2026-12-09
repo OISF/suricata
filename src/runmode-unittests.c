@@ -87,6 +87,7 @@
 #include "util-atomic.h"
 #include "util-spm.h"
 #include "util-hash.h"
+#include "util-thash.h"
 #include "util-hashlist.h"
 #include "util-pool.h"
 #include "util-byte.h"
@@ -148,6 +149,7 @@ static void RegisterUnittests(void)
     SigTableRegisterTests();
     HashTableRegisterTests();
     HashListTableRegisterTests();
+    THashRegisterTests();
     PoolRegisterTests();
     ByteRegisterTests();
     MpmRegisterTests();
