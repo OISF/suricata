@@ -25,14 +25,16 @@ use crate::utils::base64::get_decoded_buffer_size;
 
 #[cfg(test)]
 use crate::detect::transforms::base64::tests::{
-    SCInspectionBufferCheckAndExpand, SCInspectionBufferTruncate,
+    SCInspectionBufferCheckAndExpand, SCInspectionBufferInPlace, SCInspectionBufferTruncate,
 };
 use suricata_sys::sys::{
     DetectEngineCtx, DetectEngineThreadCtx, InspectionBuffer, SCDetectHelperTransformRegister,
     SCDetectSignatureAddTransform, SCTransformTableElmt, Signature,
 };
 #[cfg(not(test))]
-use suricata_sys::sys::{SCInspectionBufferCheckAndExpand, SCInspectionBufferTruncate};
+use suricata_sys::sys::{
+    SCInspectionBufferCheckAndExpand, SCInspectionBufferInPlace, SCInspectionBufferTruncate,
+};
 
 use nom8::bytes::complete::tag;
 use nom8::character::complete::multispace0;
@@ -263,7 +265,27 @@ unsafe extern "C" fn base64_transform(
     }
 
     let output_len = get_decoded_buffer_size(input.len() as u32);
-    // no realloc, we only can shrink
+
+    if SCInspectionBufferInPlace(buffer) {
+        // An earlier transform left the input in the buffer's own memory.
+        // Decode into a separate buffer so that a failed decode leaves the
+        // input as it was, and copy the result over only on success.
+        let mut decoded = vec![0u8; output_len as usize];
+        let num_decoded =
+            SCBase64Decode(input.as_ptr(), input.len(), ctx.mode, decoded.as_mut_ptr());
+        if num_decoded == 0 {
+            return;
+        }
+        // no realloc, the decoded data is smaller than the input
+        let output = SCInspectionBufferCheckAndExpand(buffer, num_decoded);
+        if output.is_null() {
+            return;
+        }
+        std::ptr::copy_nonoverlapping(decoded.as_ptr(), output, num_decoded as usize);
+        SCInspectionBufferTruncate(buffer, num_decoded);
+        return;
+    }
+
     let output = SCInspectionBufferCheckAndExpand(buffer, output_len);
     if output.is_null() {
         // allocation failure
@@ -398,27 +420,46 @@ mod tests {
         assert!(parse_transform_base64("bytes var, offset 3933, mode rfc4648").is_err());
     }
 
-    // Test/mock versions to keep tests in rust
+    // Test/mock versions to keep tests in rust. Like the C functions, they
+    // hand out the buffer's own memory, which run_base64 frees.
     #[allow(non_snake_case)]
     pub(crate) unsafe fn SCInspectionBufferCheckAndExpand(
         buffer: *mut InspectionBuffer, min_size: u32,
     ) -> *mut u8 {
-        assert!(min_size <= (*buffer).inspect_len);
-        return (*buffer).inspect as *mut u8;
+        if (*buffer).buf.is_null() {
+            let mut v = vec![0u8; min_size as usize];
+            (*buffer).buf = v.as_mut_ptr();
+            (*buffer).size = min_size;
+            std::mem::forget(v);
+        }
+        assert!(min_size <= (*buffer).size);
+        return (*buffer).buf;
+    }
+
+    #[allow(non_snake_case)]
+    pub(crate) unsafe fn SCInspectionBufferInPlace(buffer: *const InspectionBuffer) -> bool {
+        (*buffer).inspect == (*buffer).buf
     }
 
     #[allow(non_snake_case)]
     pub(crate) unsafe fn SCInspectionBufferTruncate(buffer: *mut InspectionBuffer, buf_len: u32) {
+        (*buffer).inspect = (*buffer).buf;
         (*buffer).inspect_len = buf_len;
     }
 
-    fn test_base64_sample(sig: &str, buf: &[u8], out: &[u8]) {
+    // With in_place, the input is in the buffer's own memory, as it is
+    // after an earlier transform.
+    fn run_base64(sig: &str, buf: &[u8], in_place: bool) -> Vec<u8> {
         let mut ibuf: InspectionBuffer = unsafe { std::mem::zeroed() };
         let mut input = Vec::new();
         // we will overwrite it, so do not create it const
         input.extend_from_slice(buf);
         ibuf.inspect = input.as_ptr();
         ibuf.inspect_len = input.len() as u32;
+        if in_place {
+            ibuf.buf = input.as_mut_ptr();
+            ibuf.size = input.len() as u32;
+        }
         let (_, mut ctx) = parse_transform_base64(sig).unwrap();
         unsafe {
             base64_transform(
@@ -428,8 +469,27 @@ mod tests {
             );
         }
         let ibufi = ibuf.inspect;
-        let output = unsafe { build_slice!(ibufi, ibuf.inspect_len as usize) };
-        assert_eq!(output, out);
+        let output = unsafe { build_slice!(ibufi, ibuf.inspect_len as usize) }.to_vec();
+        if !in_place && !ibuf.buf.is_null() {
+            // memory the CheckAndExpand mock handed out
+            unsafe { drop(Vec::from_raw_parts(ibuf.buf, 0, ibuf.size as usize)) };
+        }
+        output
+    }
+
+    fn test_base64_sample(sig: &str, buf: &[u8], out: &[u8]) {
+        assert_eq!(run_base64(sig, buf, false), out);
+        assert_eq!(run_base64(sig, buf, true), out);
+    }
+
+    #[test]
+    fn test_base64_transform_in_place_failure() {
+        /* strict decode fails after 12 bytes: the input is unchanged */
+        let input = b"/Zm9vYmFyYmF6cXV4!!";
+        assert_eq!(run_base64("offset 1, mode strict", input, true), input);
+        /* decode fails at once */
+        let input = b"!!!!";
+        assert_eq!(run_base64("mode strict", input, true), input);
     }
 
     #[test]
