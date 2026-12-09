@@ -1,4 +1,4 @@
-/* Copyright (C) 2025 Open Information Security Foundation
+/* Copyright (C) 2025-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -305,17 +305,26 @@ void SCInspectionBufferTruncate(InspectionBuffer *buffer, uint32_t buf_len)
     buffer->initialized = true;
 }
 
-void InspectionBufferCopy(InspectionBuffer *buffer, uint8_t *buf, uint32_t buf_len)
+/**
+ * \brief replace the inspection data with a copy of buf
+ *
+ * \retval true on success
+ * \retval false if memory could not be allocated; the buffer is unchanged
+ */
+bool InspectionBufferCopy(InspectionBuffer *buffer, uint8_t *buf, uint32_t buf_len)
 {
-    SCInspectionBufferCheckAndExpand(buffer, buf_len);
-
-    if (buffer->size) {
-        uint32_t copy_size = MIN(buf_len, buffer->size);
-        memcpy(buffer->buf, buf, copy_size);
-        buffer->inspect = buffer->buf;
-        buffer->inspect_len = copy_size;
-        buffer->initialized = true;
+    /* allocate even for an empty copy, so that inspect is not NULL */
+    uint8_t *dst = SCInspectionBufferCheckAndExpand(buffer, MAX(buf_len, 1));
+    if (dst == NULL) {
+        return false;
     }
+    if (buf_len > 0) {
+        memcpy(dst, buf, buf_len);
+    }
+    buffer->inspect = dst;
+    buffer->inspect_len = buf_len;
+    buffer->initialized = true;
+    return true;
 }
 
 // Returns wether the inspection buffer will make the transform run in-place
@@ -366,8 +375,41 @@ static int InspectionBufferSetupOverflowUtest(void)
     PASS;
 }
 
+/** an empty copy into a buffer without memory leaves an empty buffer,
+ *  not the input (Redmine #9581) */
+static int InspectionBufferCopyEmptyUtest(void)
+{
+    InspectionBuffer b = { 0 };
+    const uint8_t input[] = "/";
+    b.inspect = input;
+    b.inspect_len = 1;
+
+    FAIL_IF_NOT(InspectionBufferCopy(&b, (uint8_t *)"", 0));
+    FAIL_IF_NULL(b.inspect);
+    FAIL_IF(b.inspect == input);
+    FAIL_IF(b.inspect_len != 0);
+    FAIL_IF_NOT(b.initialized);
+
+    /* the same with memory already allocated */
+    b.inspect = input;
+    b.inspect_len = 1;
+    FAIL_IF_NOT(InspectionBufferCopy(&b, (uint8_t *)"", 0));
+    FAIL_IF(b.inspect != b.buf);
+    FAIL_IF(b.inspect_len != 0);
+
+    /* a non-empty copy */
+    FAIL_IF_NOT(InspectionBufferCopy(&b, (uint8_t *)"abc", 3));
+    FAIL_IF(b.inspect != b.buf);
+    FAIL_IF(b.inspect_len != 3);
+    FAIL_IF(memcmp(b.inspect, "abc", 3) != 0);
+
+    InspectionBufferFree(&b);
+    PASS;
+}
+
 void DetectEngineInspectBufferRegisterTests(void)
 {
+    UtRegisterTest("InspectionBufferCopyEmptyUtest", InspectionBufferCopyEmptyUtest);
     UtRegisterTest("InspectionBufferSetupOverflowUtest", InspectionBufferSetupOverflowUtest);
 }
 #endif /* UNITTESTS */
