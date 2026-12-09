@@ -74,10 +74,10 @@ void IPv6Free(void *s)
 
 void IPv6JsonFree(void *s)
 {
-    const IPv6Type *as = s;
-    if (as->json.value) {
-        SCFree(as->json.value);
-    }
+    IPv6Type *as = s;
+    SCFree(as->json.value);
+    as->json.value = NULL;
+    as->json.len = 0;
 }
 
 uint32_t IPv6JsonGetLength(void *s)

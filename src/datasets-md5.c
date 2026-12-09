@@ -75,10 +75,10 @@ void Md5StrFree(void *s)
 
 void Md5StrJsonFree(void *s)
 {
-    const Md5Type *as = s;
-    if (as->json.value) {
-        SCFree(as->json.value);
-    }
+    Md5Type *as = s;
+    SCFree(as->json.value);
+    as->json.value = NULL;
+    as->json.len = 0;
 }
 
 uint32_t Md5StrJsonGetLength(void *s)
