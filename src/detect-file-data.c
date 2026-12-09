@@ -349,24 +349,33 @@ static InspectionBuffer *FiledataGetDataCallback(DetectEngineThreadCtx *det_ctx,
         HtpState *htp_state = f->alstate;
         ips = htp_state->cfg->http_body_inline;
 
-        const bool body_done = AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_HTTP1, tx,
-                                       flow_flags) > HTP_RESPONSE_PROGRESS_BODY;
+        /* a file is carried by one body: a request file is deferred by the
+         * request body, a response file by the response body. */
+        const bool to_server = (flow_flags & STREAM_TOSERVER) != 0;
+        const uint8_t body_progress =
+                to_server ? HTP_REQUEST_PROGRESS_BODY : HTP_RESPONSE_PROGRESS_BODY;
+        const uint32_t body_limit = to_server ? htp_state->cfg->request.body_limit
+                                              : htp_state->cfg->response.body_limit;
 
-        SCLogDebug("response.body_limit %u file_size %" PRIu64
-                   ", cur_file->inspect_min_size %" PRIu32 ", EOF %s, progress > body? %s",
-                htp_state->cfg->response.body_limit, file_size, cur_file->inspect_min_size,
-                flow_flags & STREAM_EOF ? "true" : "false", BOOL2STR(body_done));
+        const bool body_done = AppLayerParserGetStateProgress(
+                                       IPPROTO_TCP, ALPROTO_HTTP1, tx, flow_flags) > body_progress;
+
+        SCLogDebug("%s.body_limit %u file_size %" PRIu64 ", cur_file->inspect_min_size %" PRIu32
+                   ", EOF %s, progress > body? %s",
+                to_server ? "request" : "response", body_limit, file_size,
+                cur_file->inspect_min_size, flow_flags & STREAM_EOF ? "true" : "false",
+                BOOL2STR(body_done));
 
         if (!htp_state->cfg->http_body_inline) {
             /* inspect the body if the transfer is complete or we have hit
              * our body size limit */
-            if ((htp_state->cfg->response.body_limit == 0 ||
-                        file_size < htp_state->cfg->response.body_limit) &&
+            if ((body_limit == 0 || file_size < body_limit) &&
                     file_size < cur_file->inspect_min_size && !body_done &&
                     !(flow_flags & STREAM_EOF) && !(cur_file->state > FILE_STATE_OPENED)) {
-                SCLogDebug("we still haven't seen the entire response body.  "
+                SCLogDebug("we still haven't seen the entire %s body.  "
                            "Let's defer body inspection till we see the "
-                           "entire body.");
+                           "entire body.",
+                        to_server ? "request" : "response");
                 goto empty_return;
             }
             SCLogDebug("inline and we're continuing");
