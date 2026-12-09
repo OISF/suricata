@@ -1,4 +1,4 @@
-/* Copyright (C) 2024 Open Information Security Foundation
+/* Copyright (C) 2024-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -256,7 +256,7 @@ unsafe extern "C" fn base64_transform(
         input = &input[ctx.offset as usize..];
     }
     if ctx.nbytes > 0 {
-        if ctx.nbytes as usize >= input.len() {
+        if ctx.nbytes as usize > input.len() {
             return;
         }
         input = &input[..ctx.nbytes as usize];
@@ -449,6 +449,20 @@ mod tests {
         /* offset > len so --> no transform */
         test_base64_sample(
             "offset 25",
+            b"VGhpcyBpcyBTdXJpY2F0YQ==",
+            b"VGhpcyBpcyBTdXJpY2F0YQ==",
+        );
+        /* bytes == len decodes the whole buffer */
+        test_base64_sample("bytes 24", b"VGhpcyBpcyBTdXJpY2F0YQ==", b"This is Suricata");
+        /* bytes == len after offset */
+        test_base64_sample(
+            "offset 4, bytes 20",
+            b"VGhpcyBpcyBTdXJpY2F0YQ==",
+            b"s is Suricata",
+        );
+        /* bytes == len + 1 --> no transform */
+        test_base64_sample(
+            "offset 4, bytes 21",
             b"VGhpcyBpcyBTdXJpY2F0YQ==",
             b"VGhpcyBpcyBTdXJpY2F0YQ==",
         );
