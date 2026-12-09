@@ -363,7 +363,7 @@ static InspectionBuffer *FiledataGetDataCallback(DetectEngineThreadCtx *det_ctx,
             if ((htp_state->cfg->response.body_limit == 0 ||
                         file_size < htp_state->cfg->response.body_limit) &&
                     file_size < cur_file->inspect_min_size && !body_done &&
-                    !(flow_flags & STREAM_EOF)) {
+                    !(flow_flags & STREAM_EOF) && !(cur_file->state > FILE_STATE_OPENED)) {
                 SCLogDebug("we still haven't seen the entire response body.  "
                            "Let's defer body inspection till we see the "
                            "entire body.");
