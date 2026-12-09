@@ -74,10 +74,10 @@ void Sha256StrFree(void *s)
 
 void Sha256StrJsonFree(void *s)
 {
-    const Sha256Type *as = s;
-    if (as->json.value) {
-        SCFree(as->json.value);
-    }
+    Sha256Type *as = s;
+    SCFree(as->json.value);
+    as->json.value = NULL;
+    as->json.len = 0;
 }
 
 uint32_t Sha256StrJsonGetLength(void *s)

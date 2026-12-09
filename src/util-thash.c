@@ -187,21 +187,34 @@ error:
     return NULL;
 }
 
+/** \brief release the value of an entry and the memory it accounted for
+ *  The DataFree callbacks clear what they release, so DataSize() reports 0
+ *  afterwards and the entry cannot be accounted for twice when freed.
+ */
+static void THashDataFreeValue(THashTableContext *ctx, THashData *h)
+{
+    if (h->data == NULL)
+        return;
+
+    uint32_t data_size = 0;
+    if (ctx->config.DataSize) {
+        data_size = ctx->config.DataSize(h->data);
+    }
+    ctx->config.DataFree(h->data);
+    if (data_size > 0) {
+        (void)SC_ATOMIC_SUB(ctx->memuse, (uint64_t)data_size);
+    }
+}
+
 static void THashDataFree(THashTableContext *ctx, THashData *h)
 {
     if (h != NULL) {
         DEBUG_VALIDATE_BUG_ON(SC_ATOMIC_GET(h->use_cnt) != 0);
 
-        uint32_t data_size = 0;
-        if (h->data != NULL) {
-            if (ctx->config.DataSize) {
-                data_size = ctx->config.DataSize(h->data);
-            }
-            ctx->config.DataFree(h->data);
-        }
+        THashDataFreeValue(ctx, h);
         SCMutexDestroy(&h->m);
         SCFree(h);
-        (void)SC_ATOMIC_SUB(ctx->memuse, THASH_DATA_SIZE(ctx) + (uint64_t)data_size);
+        (void)SC_ATOMIC_SUB(ctx->memuse, THASH_DATA_SIZE(ctx));
     }
 }
 
@@ -484,12 +497,7 @@ uint32_t THashExpire(THashTableContext *ctx, const SCTime_t ts)
                 h->next = NULL;
                 h->prev = NULL;
                 SCLogDebug("timeout: removing data %p", h);
-                if (ctx->config.DataSize) {
-                    uint32_t data_size = ctx->config.DataSize(h->data);
-                    if (data_size > 0)
-                        (void)SC_ATOMIC_SUB(ctx->memuse, (uint64_t)data_size);
-                }
-                ctx->config.DataFree(h->data);
+                THashDataFreeValue(ctx, h);
                 THashDataUnlock(h);
                 THashDataMoveToSpare(ctx, h);
                 cnt++;
@@ -537,11 +545,7 @@ void THashCleanup(THashTableContext *ctx)
                     hb->tail = h->prev;
                 h->next = NULL;
                 h->prev = NULL;
-                if (ctx->config.DataSize) {
-                    uint32_t data_size = ctx->config.DataSize(h->data);
-                    if (data_size > 0)
-                        (void)SC_ATOMIC_SUB(ctx->memuse, (uint64_t)data_size);
-                }
+                THashDataFreeValue(ctx, h);
                 THashDataMoveToSpare(ctx, h);
                 h = n;
             }
@@ -876,18 +880,10 @@ static THashData *THashGetUsed(THashTableContext *ctx, uint32_t data_size)
         h->prev = NULL;
         HRLOCK_UNLOCK(hb);
 
-        if (h->data != NULL) {
-            if (ctx->config.DataSize) {
-                uint32_t h_data_size = ctx->config.DataSize(h->data);
-                if (h_data_size > 0) {
-                    (void)SC_ATOMIC_SUB(ctx->memuse, (uint64_t)h_data_size);
-                }
-            }
-            ctx->config.DataFree(h->data);
-        }
+        THashDataFreeValue(ctx, h);
         SCMutexUnlock(&h->m);
 
-        (void) SC_ATOMIC_ADD(ctx->prune_idx, (ctx->config.hash_size - cnt));
+        (void)SC_ATOMIC_ADD(ctx->prune_idx, (ctx->config.hash_size - cnt));
         if (data_size > 0)
             (void)SC_ATOMIC_ADD(ctx->memuse, data_size);
         return h;

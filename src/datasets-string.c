@@ -122,15 +122,19 @@ void StringFree(void *s)
 {
     StringType *str = s;
     SCFree(str->ptr);
+    str->ptr = NULL;
+    str->len = 0;
 }
 
 void StringJsonFree(void *s)
 {
     StringType *str = s;
     SCFree(str->ptr);
-    if (str->json.value) {
-        SCFree(str->json.value);
-    }
+    str->ptr = NULL;
+    str->len = 0;
+    SCFree(str->json.value);
+    str->json.value = NULL;
+    str->json.len = 0;
 }
 
 uint32_t StringJsonGetLength(void *s)

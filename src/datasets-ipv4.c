@@ -73,10 +73,10 @@ void IPv4Free(void *s)
 
 void IPv4JsonFree(void *s)
 {
-    const IPv4Type *as = s;
-    if (as->json.value) {
-        SCFree(as->json.value);
-    }
+    IPv4Type *as = s;
+    SCFree(as->json.value);
+    as->json.value = NULL;
+    as->json.len = 0;
 }
 
 uint32_t IPv4JsonGetLength(void *s)
