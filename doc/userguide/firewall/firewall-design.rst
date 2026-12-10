@@ -18,6 +18,8 @@ properties than the default "threat detection" rulesets:
 Concepts
 ========
 
+.. _firewall-vs-td:
+
 Firewall vs Threat Detection (TD)
 ---------------------------------
 
