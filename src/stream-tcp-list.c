@@ -371,13 +371,16 @@ static int DoHandleDataOverlap(TcpStream *stream, const TcpSegment *list,
         uint32_t list_seq = list->seq;
 
         const uint8_t *list_data;
-        StreamingBufferSegmentGetData(&stream->sb, &list->sbseg, &list_data, &list_len);
-        DEBUG_VALIDATE_BUG_ON(list_len > USHRT_MAX);
-        if (list_data == NULL || list_len == 0 || list_len > USHRT_MAX)
+        uint32_t list_data_len;
+        StreamingBufferSegmentGetData(&stream->sb, &list->sbseg, &list_data, &list_data_len);
+        DEBUG_VALIDATE_BUG_ON(list_data_len > USHRT_MAX);
+        if (list_data == NULL || list_data_len == 0 || list_data_len > USHRT_MAX)
             return 0;
 
+        list_len = list_data_len;
+
         /* if list seg is partially before base_seq, list_len (from stream) and
-         * TCP_SEG_LEN(list) will not be the same */
+        * TCP_SEG_LEN(list) will not be the same */
         if (SEQ_GEQ(list->seq, stream->base_seq)) {
             ;
         } else {
@@ -387,23 +390,36 @@ static int DoHandleDataOverlap(TcpStream *stream, const TcpSegment *list,
 
         if (SEQ_LT(seg->seq, list_seq)) {
             seg_offset = list_seq - seg->seq;
+            if (seg_offset > seg_len)
+                return (check_overlap_different_data && data_is_different);
             seg_len -= seg_offset;
         } else if (SEQ_GT(seg->seq, list_seq)) {
             list_offset = seg->seq - list_seq;
+            if (list_offset > list_len)
+                return (check_overlap_different_data && data_is_different);
             list_len -= list_offset;
         }
 
         if (SEQ_LT(seg->seq + seg_offset + seg_len, list_seq + list_offset + list_len)) {
-            list_len -= (list_seq + list_offset + list_len) - (seg->seq + seg_offset + seg_len);
+            uint32_t diff = (list_seq + list_offset + list_len) - (seg->seq + seg_offset + seg_len);
+            if (diff > list_len)
+                return (check_overlap_different_data && data_is_different);
+            list_len -= diff;
         }
+
+        /* bounds checks before memcpy */
+        if (seg_offset > p->payload_len ||
+            list_offset > list_data_len ||
+            list_len > p->payload_len - seg_offset ||
+            list_len > list_data_len - list_offset) {
+            return (check_overlap_different_data && data_is_different);
+        }
+
         SCLogDebug("here goes nothing: list %u %u, seg %u %u", list_offset, list_len, seg_offset, seg_len);
 
-        //PrintRawDataFp(stdout, list_data + list_offset, list_len);
-        //PrintRawDataFp(stdout, buf + seg_offset, seg_len);
-
         memcpy(buf + seg_offset, list_data + list_offset, list_len);
-        //PrintRawDataFp(stdout, buf, p->payload_len);
     }
+
     return (check_overlap_different_data && data_is_different);
 }
 
@@ -536,11 +552,11 @@ static int DoHandleData(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx,
     if (is_head && !is_tail) {
         result = DoHandleDataCheckForward(stream, handle, buf, p);
 
-        /* new list tail */
+    /* new list tail */
     } else if (!is_head && is_tail) {
         result = DoHandleDataCheckBackwards(stream, handle, buf, p, &to_remove);
 
-        /* middle of the list */
+    /* middle of the list */
     } else if (!is_head && !is_tail) {
         result = DoHandleDataCheckBackwards(stream, handle, buf, p, &to_remove);
         result |= DoHandleDataCheckForward(stream, handle, buf, p);
