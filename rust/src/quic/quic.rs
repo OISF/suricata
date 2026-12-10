@@ -17,7 +17,7 @@
 
 use super::{
     connection::QuicConnection,
-    crypto::QuicKeys,
+    crypto::{decrypt_initial, quic_keys_initial, QuicKeys},
     cyu::Cyu,
     frames::{Frame, QuicTlsExtension, StreamTag},
     parser::{QuicData, QuicHeader, QuicType},
@@ -161,6 +161,17 @@ impl Default for QuicState {
             transactions: VecDeque::new(),
         }
     }
+}
+
+/// Decrypt and parse a client Initial with explicit Initial keys.
+fn decrypt_with_keys(
+    keys: &QuicKeys, header: &QuicHeader, to_server: bool, packet: &[u8], payload: &[u8],
+    hlen: usize,
+) -> Option<QuicData> {
+    let mut output = Vec::new();
+    let len = decrypt_initial(keys, to_server, header, payload, packet, hlen, &mut output).ok()?;
+    output.truncate(len);
+    QuicData::from_bytes(&output).ok()
 }
 
 impl QuicState {
@@ -388,13 +399,40 @@ impl QuicState {
                     // A retransmission repeats the CRYPTO bytes of the hello.
                     // Different bytes mean a new connection reusing the IDs,
                     // possibly after sending part of its own ClientHello.
-                    let decoded = if to_server {
+                    let mut new_keys: Option<QuicKeys> = None;
+                    let mut decoded = if to_server {
                         self.connections[i]
                             .decode(&header, to_server, packet, payload, hlen)
                             .ok()
                     } else {
                         None
                     };
+                    if decoded.is_none() && to_server {
+                        // A connection reusing these IDs may derive its Initial
+                        // keys from another DCID: the server SCID, or its
+                        // pre-Retry DCID.
+                        let version = u32::from(header.version);
+                        let keys = derived
+                            .iter()
+                            .find(|(v, d, _)| *v == version && *d == header.dcid)
+                            .map(|(_, _, keys)| keys.clone())
+                            .or_else(|| {
+                                if failed_candidate {
+                                    return None;
+                                }
+                                let keys = quic_keys_initial(version, &header.dcid)?;
+                                derived.push((version, header.dcid.clone(), keys.clone()));
+                                Some(keys)
+                            });
+                        if let Some(keys) = keys {
+                            if let Some(data) =
+                                decrypt_with_keys(&keys, &header, to_server, packet, payload, hlen)
+                            {
+                                decoded = Some(data);
+                                new_keys = Some(keys);
+                            }
+                        }
+                    }
                     let reuse = decoded
                         .as_ref()
                         .and_then(|data| self.connections[i].check_client_hello(data));
@@ -413,7 +451,7 @@ impl QuicState {
                     seed = self.connections[i].client_hello_prefix(seed_len);
                     carried = self.connections[i].take_client_tail(&mut budget);
                     let mut connection = self.connections.remove(i);
-                    connection.restart(&header, now);
+                    connection.restart_with_keys(&header, now, new_keys);
                     reused = Some(connection);
                     candidates.clear();
                 }

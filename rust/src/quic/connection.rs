@@ -69,9 +69,13 @@ impl QuicConnection {
     }
 
     /// Start a new handshake on this context because a new connection reuses
-    /// its connection IDs. The Initial keys stay: the client continues to use
-    /// the keys derived from the original DCID.
-    pub fn restart(&mut self, header: &QuicHeader, now: Duration) {
+    /// its connection IDs. Without `keys` the Initial keys stay: the client
+    /// continues to use the keys derived from the original DCID. With `keys`
+    /// the reusing connection derives them from another DCID (the server SCID,
+    /// or its pre-Retry DCID), so the ID state moves with them.
+    pub fn restart_with_keys(
+        &mut self, header: &QuicHeader, now: Duration, keys: Option<QuicKeys>,
+    ) {
         self.version = header.version.into();
         self.client_scid.clone_from(&header.scid);
         self.server_scid = None;
@@ -81,6 +85,15 @@ impl QuicConnection {
         self.hello = [false; 2];
         self.has_retried = false;
         self.last_seen = now;
+        if let Some(keys) = keys {
+            self.keys = Some(keys);
+            self.initial_dcid.clone_from(&header.dcid);
+            self.original_dcid.clone_from(&header.dcid);
+        }
+    }
+
+    pub fn restart(&mut self, header: &QuicHeader, now: Duration) {
+        self.restart_with_keys(header, now, None);
     }
 
     /// Initial keys of this connection, for per-datagram reuse.
