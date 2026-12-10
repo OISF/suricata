@@ -48,11 +48,12 @@ Not accepted:
     - Scope: ``tx``
     - Scope: ``hook``
 
-.. attention:: ``bypass`` on a firewall rule acts as a terminating action. Threat
+.. attention:: ``bypass`` on a firewall rule terminates threat detection. Threat
   detection verdicts and alerts for the matching packet are discarded, and
-  threat detection rules not yet evaluated for that packet are skipped. This
-  respects the premise of what would happen if Firewall and IPS were two
-  separate devices.
+  threat detection rules not yet evaluated for that packet are skipped. Unlike
+  two separate firewall and IPS devices, traffic bypassed by the firewall is
+  not passed to threat detection, for this packet or the rest of the flow. (cf.
+  :ref:`firewall-vs-td` for more on the Firewall mode design.)
 
 .. note:: The flow is only bypassed once the packet's firewall verdict is an
   ``accept:flow``: a firewall drop later on the same packet, e.g. for a
