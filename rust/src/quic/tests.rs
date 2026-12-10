@@ -577,6 +577,94 @@ fn large_retained_hellos_do_not_hide_later_connections() {
 }
 
 #[test]
+fn reused_ids_with_the_server_scid_as_dcid_start_a_new_connection() {
+    let mut s = QuicState::new();
+    let first = hello("aaaa.cidreuse.example");
+    parse(
+        &mut s,
+        &initial(1, &[1; 8], &[1; 8], &[11; 8], 0, true, 0, &first),
+        true,
+        1,
+    );
+    parse(
+        &mut s,
+        &initial(1, &[1; 8], &[11; 8], &[21; 8], 0, false, 0, &server_hello()),
+        false,
+        2,
+    );
+    // The new connection uses the old server SCID as its DCID, so its Initial
+    // keys derive from that DCID.
+    let second = hello("eeee.cidreuse.example");
+    parse(
+        &mut s,
+        &initial(1, &[21; 8], &[21; 8], &[11; 8], 1, true, 0, &second),
+        true,
+        3,
+    );
+    assert_eq!(
+        names(&s),
+        vec![
+            b"aaaa.cidreuse.example".as_slice(),
+            b"eeee.cidreuse.example"
+        ]
+    );
+    assert_eq!(s.connections.len(), 1);
+}
+
+#[test]
+fn reused_ids_with_the_pre_retry_dcid_start_a_new_connection() {
+    let mut s = QuicState::new();
+    let first = hello("aaaa.cidreuse.example");
+    parse(
+        &mut s,
+        &initial(1, &[1; 8], &[1; 8], &[11; 8], 0, true, 0, &first),
+        true,
+        1,
+    );
+    let good = retry(&[11; 8], &[31; 8], &[1; 8]);
+    parse(&mut s, &good, false, 2);
+    parse(
+        &mut s,
+        &initial(1, &[31; 8], &[31; 8], &[11; 8], 1, true, 0, &first),
+        true,
+        3,
+    );
+    parse(
+        &mut s,
+        &initial(
+            1,
+            &[31; 8],
+            &[11; 8],
+            &[21; 8],
+            0,
+            false,
+            0,
+            &server_hello(),
+        ),
+        false,
+        4,
+    );
+    // The new connection reuses the client's pre-Retry DCID.
+    let second = hello("eeee.cidreuse.example");
+    parse(
+        &mut s,
+        &initial(1, &[1; 8], &[1; 8], &[11; 8], 1, true, 0, &second),
+        true,
+        5,
+    );
+    // `aaaa` is logged for CH1 and for the post-Retry resend, then `eeee`.
+    assert_eq!(
+        names(&s),
+        vec![
+            b"aaaa.cidreuse.example".as_slice(),
+            b"aaaa.cidreuse.example",
+            b"eeee.cidreuse.example"
+        ]
+    );
+    assert_eq!(s.connections.len(), 1);
+}
+
+#[test]
 fn coalesced_junk_initial_does_not_hide_the_real_one() {
     let mut s = QuicState::new();
     let real = hello("coalesce.example");
