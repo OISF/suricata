@@ -322,8 +322,10 @@ pub(super) mod test_packets {
     pub fn varint(value: usize) -> Vec<u8> {
         if value < 64 {
             vec![value as u8]
-        } else {
+        } else if value < 16384 {
             ((value as u16) | 0x4000).to_be_bytes().to_vec()
+        } else {
+            ((value as u32) | 0x8000_0000).to_be_bytes().to_vec()
         }
     }
 

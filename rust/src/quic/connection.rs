@@ -42,6 +42,8 @@ pub(super) struct QuicConnection {
     client_hello: Vec<u8>,
     /// Contiguous prefix of `client_hello` the peer has already sent.
     client_hello_seen: usize,
+    /// Whether the whole ClientHello was retained (not cut by the flow budget).
+    client_hello_complete: bool,
     hello: [bool; 2],
     has_retried: bool,
     pub last_seen: Duration,
@@ -67,6 +69,7 @@ impl QuicConnection {
             crypto: Default::default(),
             client_hello: Vec::new(),
             client_hello_seen: 0,
+            client_hello_complete: false,
             hello: [false; 2],
             has_retried: false,
             last_seen: now,
@@ -88,6 +91,7 @@ impl QuicConnection {
         self.retry_fallback = None;
         self.client_hello = Vec::new();
         self.client_hello_seen = 0;
+        self.client_hello_complete = false;
         self.hello = [false; 2];
         self.has_retried = false;
         self.last_seen = now;
@@ -96,10 +100,6 @@ impl QuicConnection {
             self.initial_dcid.clone_from(&header.dcid);
             self.original_dcid.clone_from(&header.dcid);
         }
-    }
-
-    pub fn restart(&mut self, header: &QuicHeader, now: Duration) {
-        self.restart_with_keys(header, now, None);
     }
 
     /// Initial keys of this connection, for per-datagram reuse.
@@ -112,7 +112,7 @@ impl QuicConnection {
         self.keys.is_some()
     }
 
-    /// Size of the retained ClientHello copy, counted against the flow budget.
+    /// Size of the retained ClientHello copy.
     pub fn recorded_client_hello_len(&self) -> usize {
         self.client_hello.len()
     }
@@ -179,15 +179,28 @@ impl QuicConnection {
                 // Continuation of the CRYPTO stream, not a new ClientHello:
                 // after a HelloRetryRequest the client sends a second
                 // ClientHello past the recorded one, and a new connection
-                // always starts its stream at offset 0.
+                // always starts its stream at offset 0. With a copy cut short
+                // by the flow budget these bytes are unverifiable: fail closed.
+                if !self.client_hello_complete {
+                    differs = true;
+                }
                 continue;
             }
             lowest = lowest.min(start);
-            match start.checked_add(frag.data.len()) {
-                Some(end) if self.client_hello.get(start..end) == Some(&frag.data[..]) => {
-                    matched.push((start, end))
-                }
-                _ => differs = true,
+            // Only the part inside the recorded Hello is comparable. A
+            // fragment may cross its end after a HelloRetryRequest: the tail
+            // of the first ClientHello coalesced with the second one.
+            let frag_end = start.checked_add(frag.data.len()).unwrap_or(usize::MAX);
+            if frag_end > self.client_hello.len() && !self.client_hello_complete {
+                // Bytes past a cut-short copy are unverifiable: fail closed.
+                differs = true;
+                continue;
+            }
+            let end = frag_end.min(self.client_hello.len());
+            if self.client_hello[start..end] == frag.data[..end - start] {
+                matched.push((start, end));
+            } else {
+                differs = true;
             }
         }
         if differs {
@@ -214,7 +227,10 @@ impl QuicConnection {
         let recorded = self.client_hello.len() as u64;
         for frame in &data.frames {
             if let Frame::CryptoFrag(frag) = frame {
-                if frag.offset >= recorded {
+                // A continuation, or a crossing fragment whose outside part is
+                // only known after a differing head shows the reuse: hold the
+                // whole range.
+                if frag.offset >= recorded || frag.offset + frag.data.len() as u64 > recorded {
                     let _ = self.crypto[0].insert(frag.offset, &frag.data, budget);
                 }
             }
@@ -223,13 +239,33 @@ impl QuicConnection {
 
     /// Move the held stream tail out for a replacement context.
     pub fn take_client_tail(&mut self, budget: &mut usize) -> Vec<(u64, Vec<u8>)> {
-        let recorded = self.client_hello.len() as u64;
-        self.crypto[0].take_from(recorded, budget)
+        self.crypto[0].take_from(0, budget)
     }
 
     /// Seed client reassembly with a fragment of a new ClientHello.
     pub fn seed_client_fragment(&mut self, offset: u64, data: &[u8], budget: &mut usize) {
         let _ = self.crypto[0].insert(offset, data, budget);
+    }
+
+    /// The parts of this packet that lie inside the recorded ClientHello and
+    /// match it, for seeding a replacement context.
+    pub fn matched_client_hello_parts(&self, data: &QuicData) -> Vec<(u64, Vec<u8>)> {
+        let recorded = self.client_hello.len() as u64;
+        let mut parts = Vec::new();
+        for frame in &data.frames {
+            if let Frame::CryptoFrag(frag) = frame {
+                if frag.offset >= recorded {
+                    continue;
+                }
+                let len = (recorded - frag.offset).min(frag.data.len() as u64) as usize;
+                if self.client_hello[frag.offset as usize..frag.offset as usize + len]
+                    == frag.data[..len]
+                {
+                    parts.push((frag.offset, frag.data[..len].to_vec()));
+                }
+            }
+        }
+        parts
     }
 
     /// The first `len` bytes of the recorded ClientHello.
@@ -318,7 +354,7 @@ impl QuicConnection {
     /// reduced by the bytes the fragments of this packet actually add.
     pub fn ingest(
         &mut self, data: &mut QuicData, header: &QuicHeader, to_server: bool, now: Duration,
-        budget: &mut usize,
+        budget: &mut usize, hello_budget: &mut usize,
     ) -> Result<(), QuicEvent> {
         let dir = usize::from(!to_server);
         if !data.frames.iter().any(|f| matches!(f, Frame::Crypto(_))) {
@@ -329,8 +365,10 @@ impl QuicConnection {
             }
             if let Some((hello, raw)) = self.crypto[dir].hello()? {
                 if dir == 0 {
-                    let cap = super::quic::QUIC_MAX_HELLO_COPY;
-                    self.client_hello = raw[..raw.len().min(cap)].to_vec();
+                    let keep = raw.len().min(*hello_budget);
+                    self.client_hello_complete = keep == raw.len();
+                    self.client_hello = raw[..keep].to_vec();
+                    *hello_budget -= keep;
                 }
                 data.frames.push(hello);
             }

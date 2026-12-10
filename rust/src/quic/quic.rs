@@ -58,11 +58,11 @@ pub(super) const QUIC_MAX_CRYPTO_FRAG_LEN: u64 = 65535;
 /// A direction is already bounded by QUIC_MAX_CRYPTO_FRAG_LEN, so this is the
 /// bound that keeps many unfinished connections from growing the flow state.
 const QUIC_MAX_CRYPTO_BYTES: usize = 2 * QUIC_MAX_CRYPTO_FRAG_LEN as usize;
-/// The retained ClientHello copy of a connection, so a new connection reusing
-/// its IDs can be told apart. Capped: bytes past it are unverifiable, so they
-/// can prove neither reuse nor continuation. The flow pinning bound is thus
-/// max-connections * this.
-pub(super) const QUIC_MAX_HELLO_COPY: usize = 8 * 1024;
+/// Retained ClientHello copies of one flow, so a new connection reusing an
+/// existing connection's IDs can be told apart. Kept apart from the in-flight
+/// reassembly budget so copies cannot starve a new handshake; bytes past it
+/// are unverifiable, so they prove neither reuse nor continuation.
+const QUIC_MAX_RETAINED_HELLOS: usize = 512 * 1024;
 /// Initials without a matching server Initial are trial-decrypted against at
 /// most this many candidate connections, most recent first.
 const QUIC_MAX_TRIAL_DECRYPTIONS: usize = 4;
@@ -273,6 +273,16 @@ impl QuicState {
         self.transactions.push_back(tx);
     }
 
+    /// Additional ClientHello bytes the flow may retain.
+    fn hello_budget(&self) -> usize {
+        let used: usize = self
+            .connections
+            .iter()
+            .map(QuicConnection::recorded_client_hello_len)
+            .sum();
+        QUIC_MAX_RETAINED_HELLOS.saturating_sub(used)
+    }
+
     /// Additional CRYPTO bytes the flow may buffer. Existing connections
     /// include the one being processed, so used bytes are always counted once.
     fn crypto_budget(&self) -> usize {
@@ -391,6 +401,7 @@ impl QuicState {
                 .map(|(i, c)| (c.last_seen, i))
                 .collect();
             let mut seed: Vec<u8> = Vec::new();
+            let mut matched: Vec<(u64, Vec<u8>)> = Vec::new();
             let mut carried: Vec<(u64, Vec<u8>)> = Vec::new();
             let mut reused: Option<QuicConnection> = None;
             if let [(_, i)] = candidates.as_slice() {
@@ -433,9 +444,17 @@ impl QuicState {
                             }
                         }
                     }
-                    let reuse = decoded
-                        .as_ref()
-                        .and_then(|data| self.connections[i].check_client_hello(data));
+                    let reuse = decoded.as_ref().and_then(|data| {
+                        if self.connections[i].recorded_client_hello_len() == 0 {
+                            // No copy retained (flow budget spent): a client
+                            // Initial on a completed handshake cannot be
+                            // verified, so fail closed and inspect it as a new
+                            // connection.
+                            Some(0)
+                        } else {
+                            self.connections[i].check_client_hello(data)
+                        }
+                    });
                     let Some(seed_len) = reuse else {
                         // Bytes continuing the stream past the recorded Hello
                         // are held: they are a HelloRetryRequest continuation or
@@ -449,6 +468,10 @@ impl QuicState {
                     };
                     let mut budget = self.crypto_budget();
                     seed = self.connections[i].client_hello_prefix(seed_len);
+                    matched = decoded
+                        .as_ref()
+                        .map(|data| self.connections[i].matched_client_hello_parts(data))
+                        .unwrap_or_default();
                     carried = self.connections[i].take_client_tail(&mut budget);
                     let mut connection = self.connections.remove(i);
                     connection.restart_with_keys(&header, now, new_keys);
@@ -558,13 +581,21 @@ impl QuicState {
                 };
                 // Validate before admitting a connection or evicting an old record.
                 let mut budget = self.crypto_budget();
+                let mut hello_budget = self.hello_budget();
                 if !seed.is_empty() {
                     connection.seed_client_hello(&seed, &mut budget);
                 }
-                for (offset, bytes) in carried.drain(..) {
+                for (offset, bytes) in matched.drain(..).chain(carried.drain(..)) {
                     connection.seed_client_fragment(offset, &bytes, &mut budget);
                 }
-                if let Err(e) = connection.ingest(&mut data, &header, to_server, now, &mut budget) {
+                if let Err(e) = connection.ingest(
+                    &mut data,
+                    &header,
+                    to_server,
+                    now,
+                    &mut budget,
+                    &mut hello_budget,
+                ) {
                     self.set_event_notx(e, header, to_server);
                     break;
                 }
@@ -600,7 +631,15 @@ impl QuicState {
 
             if !self.connections[i].hello_done(to_server) {
                 let mut budget = self.crypto_budget();
-                match self.connections[i].ingest(&mut data, &header, to_server, now, &mut budget) {
+                let mut hello_budget = self.hello_budget();
+                match self.connections[i].ingest(
+                    &mut data,
+                    &header,
+                    to_server,
+                    now,
+                    &mut budget,
+                    &mut hello_budget,
+                ) {
                     Ok(()) => self.handle_frames(data, header, to_server),
                     Err(e) => {
                         self.set_event_notx(e, header, to_server);
