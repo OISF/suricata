@@ -394,20 +394,21 @@ void SCLandlockGrantUnixSocket(void *vruleset, const char *path)
         return;
     if ((ruleset->attr.handled_access_fs & LANDLOCK_ACCESS_FS_RESOLVE_UNIX) == 0)
         return;
-    struct landlock_path_beneath_attr path_beneath = {
-        .allowed_access = LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
-    };
-    path_beneath.parent_fd = open(path, O_PATH | O_CLOEXEC);
-    if (path_beneath.parent_fd == -1) {
+    int fd = open(path, O_PATH | O_CLOEXEC);
+    if (fd == -1) {
         SCLogError("Can't open unix socket %s: %s", path, strerror(errno));
         return;
     }
+    struct landlock_path_beneath_attr path_beneath = {
+        .allowed_access = LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
+        .parent_fd = fd,
+    };
     if (landlock_add_rule(ruleset->fd, LANDLOCK_RULE_PATH_BENEATH, &path_beneath, 0)) {
         SCLogError("Can't add unix socket rule for %s: %s", path, strerror(errno));
     } else {
         SCLogConfig("Added unix socket connect permission to '%s'", path);
     }
-    close(path_beneath.parent_fd);
+    close(fd);
 }
 
 static void LandlockSandboxingApplyNetPorts(
