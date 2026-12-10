@@ -23,7 +23,10 @@ that already exist. The packet that matched the bypass rule will be counted as
 an ``accepted`` packet in firewall stats (it will not show in ``ips.accepted``
 stats). With local bypass, later packets are accounted for in
 ``flow_bypassed.local_pkts``.
-Capture-bypassed packets never reach Suricata, so no stats are seen, as usual.
+Capture-bypassed packets are not counted in ``firewall.*`` or ``ips.*``.
+Capture methods that report bypass (e.g. AF_PACKET eBPF/XDP) count them in
+``flow_bypassed.pkts``/``bytes``; packets arriving before the offload takes
+effect are counted in ``flow_bypassed.local_capture_pkts``.
 
 .. note:: For tunnelled traffic, stats are counted on the outer packet: the
   packet that matched the bypass rule shows in ``ips.accepted``, and locally
