@@ -15,7 +15,7 @@
  * 02110-1301, USA.
  */
 
-use super::{QuicState, QuicType, QUIC_MAX_CRYPTO_BYTES, QUIC_MAX_HELLO_COPY};
+use super::{QuicState, QuicType, QUIC_MAX_CRYPTO_BYTES};
 use crate::encryption::EncryptionHandling;
 use crate::quic::crypto::test_packets::{initial, initial_with_token, retry, retry_with_version};
 use crate::quic::parser::QuicVersion;
@@ -519,7 +519,7 @@ fn large_retained_hellos_do_not_hide_later_connections() {
         );
     }
     for c in &s.connections {
-        assert_eq!(c.recorded_client_hello_len(), QUIC_MAX_HELLO_COPY);
+        assert_eq!(c.recorded_client_hello_len(), big.len());
     }
     // A later connection must still be reassembled and inspected.
     parse(
@@ -625,6 +625,55 @@ fn reused_ids_with_the_pre_retry_dcid_start_a_new_connection() {
             b"aaaa.cidreuse.example",
             b"eeee.cidreuse.example"
         ]
+    );
+    assert_eq!(s.connections.len(), 1);
+}
+
+#[test]
+fn crossing_tail_first_fragment_still_starts_the_new_connection() {
+    let mut s = QuicState::new();
+    let first = padded_hello("aaaa.cross.example", 9000);
+    let second = padded_hello("bbbb.cross.example", 9600);
+    // The crossing fragment starts inside the first hello's padding (zeros in
+    // both hellos) and extends past its end, so its inside part matches.
+    let split = first.len() - 500;
+    assert!(second.len() > first.len());
+    parse(
+        &mut s,
+        &initial(1, &[1; 8], &[1; 8], &[11; 8], 0, true, 0, &first),
+        true,
+        1,
+    );
+    parse(
+        &mut s,
+        &initial(1, &[1; 8], &[11; 8], &[21; 8], 0, false, 0, &server_hello()),
+        false,
+        2,
+    );
+    parse(
+        &mut s,
+        &initial(
+            1,
+            &[1; 8],
+            &[21; 8],
+            &[11; 8],
+            1,
+            true,
+            split,
+            &second[split..],
+        ),
+        true,
+        3,
+    );
+    parse(
+        &mut s,
+        &initial(1, &[1; 8], &[21; 8], &[11; 8], 2, true, 0, &second[..split]),
+        true,
+        4,
+    );
+    assert_eq!(
+        names(&s),
+        vec![b"aaaa.cross.example".as_slice(), b"bbbb.cross.example"]
     );
     assert_eq!(s.connections.len(), 1);
 }
@@ -1182,4 +1231,166 @@ fn version_negotiation_after_initial_remains_visible() {
         assert!(!tx.client);
         assert_eq!(s.connections.len(), 1);
     }
+}
+#[test]
+fn reused_ids_after_the_retained_hello_budget_is_spent_start_a_new_connection() {
+    let mut s = QuicState::new();
+    // Nine near-maximum hellos, each in two Initials, overrun the 512 KiB budget.
+    let big = padded_hello("big.budget.example", 65400);
+    for i in 1..=9u8 {
+        for (number, offset) in [(0u32, 0usize), (1, 33000)] {
+            let end = (offset + 33000).min(big.len());
+            parse(
+                &mut s,
+                &initial(
+                    1,
+                    &[i; 8],
+                    &[i; 8],
+                    &[i + 20; 8],
+                    number,
+                    true,
+                    offset,
+                    &big[offset..end],
+                ),
+                true,
+                1,
+            );
+        }
+    }
+    let first = hello("first.budget.example");
+    parse(
+        &mut s,
+        &initial(1, &[40; 8], &[40; 8], &[41; 8], 0, true, 0, &first),
+        true,
+        2,
+    );
+    let last = s
+        .connections
+        .iter()
+        .find(|c| c.recorded_client_hello_len() == 0);
+    assert!(last.is_some());
+    let second = hello("second.budget.example");
+    parse(
+        &mut s,
+        &initial(1, &[40; 8], &[40; 8], &[41; 8], 1, true, 0, &second),
+        true,
+        3,
+    );
+    let n = names(&s);
+    assert!(n.contains(&b"first.budget.example".as_slice()));
+    assert!(n.contains(&b"second.budget.example".as_slice()));
+}
+
+/// A ClientHello with the padding extension first, so its SNI lies past the
+/// first `pad` bytes.
+fn late_sni_hello(name: &str, pad: usize) -> Vec<u8> {
+    let mut body = vec![3, 3];
+    body.extend([0; 32]);
+    body.extend([0, 0, 2, 0x13, 1, 1, 0]);
+    let name = name.as_bytes();
+    let mut sni = ((name.len() + 3) as u16).to_be_bytes().to_vec();
+    sni.push(0);
+    sni.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    sni.extend_from_slice(name);
+    let mut ext = vec![0, 21];
+    ext.extend_from_slice(&(pad as u16).to_be_bytes());
+    ext.extend(std::iter::repeat_n(0, pad));
+    ext.extend_from_slice(&[0, 0]);
+    ext.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+    ext.extend_from_slice(&sni);
+    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+    body.extend_from_slice(&ext);
+    let mut result = vec![1];
+    result.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    result.extend_from_slice(&body);
+    result
+}
+
+/// Eight near-maximum hellos leave less of the 512 KiB budget than the next
+/// hello needs, so the copy of `first.cut.example` is cut short. Returns the
+/// state and the length of that copy.
+fn state_with_cut_hello_copy() -> (QuicState, usize) {
+    let mut s = QuicState::new();
+    let big = padded_hello("big.budget.example", 65400);
+    for i in 1..=8u8 {
+        for (number, offset) in [(0u32, 0usize), (1, 33000)] {
+            let end = (offset + 33000).min(big.len());
+            parse(
+                &mut s,
+                &initial(
+                    1,
+                    &[i; 8],
+                    &[i; 8],
+                    &[i + 20; 8],
+                    number,
+                    true,
+                    offset,
+                    &big[offset..end],
+                ),
+                true,
+                1,
+            );
+        }
+    }
+    let first = late_sni_hello("first.cut.example", 1000);
+    parse(
+        &mut s,
+        &initial(1, &[40; 8], &[40; 8], &[41; 8], 0, true, 0, &first),
+        true,
+        2,
+    );
+    let cut = s
+        .connections
+        .iter()
+        .map(|c| c.recorded_client_hello_len())
+        .find(|&n| n > 0 && n < first.len());
+    let cut = cut.expect("copy of the first hello is cut short");
+    // The SNI lies past the kept copy.
+    assert!(cut < first.len() - "first.cut.example".len());
+    (s, cut)
+}
+
+#[test]
+fn reused_ids_differing_past_a_cut_hello_copy_start_a_new_connection() {
+    let (mut s, _) = state_with_cut_hello_copy();
+    // Equal to the first hello up to its SNI, which lies past the kept copy.
+    let second = late_sni_hello("other.cut.example", 1000);
+    parse(
+        &mut s,
+        &initial(1, &[40; 8], &[40; 8], &[41; 8], 1, true, 0, &second),
+        true,
+        3,
+    );
+    let n = names(&s);
+    assert!(n.contains(&b"first.cut.example".as_slice()));
+    assert!(n.contains(&b"other.cut.example".as_slice()));
+}
+
+#[test]
+fn reused_ids_split_at_a_cut_hello_copy_start_a_new_connection() {
+    let (mut s, cut) = state_with_cut_hello_copy();
+    let second = late_sni_hello("other.cut.example", 1000);
+    parse(
+        &mut s,
+        &initial(1, &[40; 8], &[40; 8], &[41; 8], 1, true, 0, &second[..cut]),
+        true,
+        3,
+    );
+    parse(
+        &mut s,
+        &initial(
+            1,
+            &[40; 8],
+            &[40; 8],
+            &[41; 8],
+            2,
+            true,
+            cut,
+            &second[cut..],
+        ),
+        true,
+        3,
+    );
+    let n = names(&s);
+    assert!(n.contains(&b"other.cut.example".as_slice()));
 }
