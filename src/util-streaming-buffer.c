@@ -2177,7 +2177,9 @@ static inline const StreamingBufferRegion *GetRegionForOffset(
 {
     if (sb == NULL)
         return NULL;
-    if (sb->region.next == NULL) {
+    /* below the main region is data slid out of it: the callers read what is left
+     * from its start */
+    if (sb->region.next == NULL || offset < sb->region.stream_offset) {
         return &sb->region;
     }
     if (offset >= sb->region.stream_offset &&
@@ -3950,12 +3952,46 @@ static int StreamingBufferTestStraddleAfterSlide(void)
     PASS;
 }
 
+/** \test a segment whose head was slid out reads from the main region when an
+ *  auxiliary region exists */
+static int StreamingBufferTest42(void)
+{
+    StreamingBufferConfig cfg = { 16, 8, 64, 0, NULL, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF_NULL(sb);
+
+    uint8_t d1[100], d2[16];
+    for (int i = 0; i < 100; i++)
+        d1[i] = (uint8_t)i;
+    memset(d2, 'x', sizeof(d2));
+    StreamingBufferSegment s1, s2;
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, d1, sizeof(d1), 0) != 0);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, d2, sizeof(d2), 1000) != 0);
+    FAIL_IF_NULL(sb->region.next);
+
+    StreamingBufferSlideToOffset(sb, &cfg, 60);
+    FAIL_IF(sb->region.stream_offset != 60);
+    FAIL_IF(sb->defer != 0);
+
+    const uint8_t *data = NULL;
+    uint32_t data_len = 0;
+    StreamingBufferSegmentGetData(sb, &s1, &data, &data_len);
+    FAIL_IF_NULL(data);
+    FAIL_IF_NOT(data_len == 40);
+    FAIL_IF_NOT(data[0] == 60);
+    FAIL_IF_NOT(StreamingBufferSegmentCompareRawData(sb, &s2, d2, sizeof(d2)));
+
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
 #endif
 
 void StreamingBufferRegisterTests(void)
 {
 #ifdef UNITTESTS
     UtRegisterTest("StreamingBufferTestStraddleAfterSlide", StreamingBufferTestStraddleAfterSlide);
+    UtRegisterTest("StreamingBufferTest42 slid head with aux region", StreamingBufferTest42);
     UtRegisterTest("StreamingBufferTest02", StreamingBufferTest02);
     UtRegisterTest("StreamingBufferTest03", StreamingBufferTest03);
     UtRegisterTest("StreamingBufferTest04", StreamingBufferTest04);
