@@ -27,6 +27,7 @@
 int GetIfaceMTU(const char *pcap_dev);
 int GetIfaceMaxPacketSize(LiveDevice *ld);
 int GetIfaceOffloading(const char *dev, int csum, int other);
+int GetIfaceRxVlanOffload(const char *dev);
 int GetIfaceRSSQueuesNum(const char *pcap_dev);
 #ifdef SIOCGIFFLAGS
 int GetIfaceFlags(const char *ifname);
