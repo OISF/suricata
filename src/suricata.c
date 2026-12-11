@@ -131,6 +131,8 @@
 #include "util-landlock.h"
 #include "util-macset.h"
 #include "util-flow-rate.h"
+#include "util-cpu-usage.h"
+#include "util-memory-limit.h"
 #include "util-misc.h"
 #include "util-mpm-hs.h"
 #include "util-path.h"
@@ -741,6 +743,12 @@ static void PrintUsage(const char *progname)
            "\t                                       Please have a look at the conf parameter "
            "engine-analysis on what reports\n"
            "\t                                       can be printed\n");
+    printf("\t--memory-analysis                    : print an estimate of the memory Suricata "
+           "needs, by component, and exit\n");
+    printf("\t--memory-limit=<size>                : exit at startup when Suricata is expected to "
+           "use more memory than <size>\n");
+    printf("\t--memory-report                      : log the memory estimate but don't exit when "
+           "it exceeds the limit\n");
 
     printf("\n  Firewall:\n");
     printf("\t--firewall                           : enable firewall mode\n");
@@ -1516,6 +1524,9 @@ TmEcode SCParseCommandLine(int argc, char **argv)
         {"list-keywords", optional_argument, &list_keywords, 1},
         {"runmode", required_argument, NULL, 0},
         {"engine-analysis", 0, &engine_analysis, 1},
+        {"memory-analysis", 0, 0, 0},
+        {"memory-limit", required_argument, 0, 0},
+        {"memory-report", 0, 0, 0},
 #ifdef OS_WIN32
 		{"service-install", 0, 0, 0},
 		{"service-remove", 0, 0, 0},
@@ -1727,6 +1738,18 @@ TmEcode SCParseCommandLine(int argc, char **argv)
                 suri->runmode_custom_mode = optarg;
             } else if (strcmp((long_opts[option_index]).name, "engine-analysis") == 0) {
                 // do nothing for now
+            } else if (strcmp((long_opts[option_index]).name, "memory-analysis") == 0) {
+                MemoryLimitSetAnalysisMode();
+            } else if (strcmp((long_opts[option_index]).name, "memory-limit") == 0) {
+                if (SCConfSetFinal("resources.memory.limit", optarg) != 1) {
+                    SCLogError("Failed to set resources.memory.limit");
+                    return TM_ECODE_FAILED;
+                }
+            } else if (strcmp((long_opts[option_index]).name, "memory-report") == 0) {
+                if (SCConfSetFinal("resources.memory.report-only", "true") != 1) {
+                    SCLogError("Failed to set resources.memory.report-only");
+                    return TM_ECODE_FAILED;
+                }
             }
 #ifdef OS_WIN32
             else if (strcmp((long_opts[option_index]).name, "service-install") == 0) {
@@ -2210,6 +2233,26 @@ TmEcode SCParseCommandLine(int argc, char **argv)
         suri->run_mode = RUNMODE_CONF_TEST;
     if (engine_analysis)
         suri->run_mode = RUNMODE_ENGINE_ANALYSIS;
+    if (MemoryLimitIsAnalysisMode()) {
+        /* unix socket mode doesn't set up the memcaps before its threads */
+        if (engine_analysis || suri->run_mode == RUNMODE_UNIX_SOCKET) {
+            SCLogError("--memory-analysis can't be used with %s",
+                    engine_analysis ? "--engine-analysis" : "--unix-socket");
+            return TM_ECODE_FAILED;
+        }
+        /* without a capture source, memory analysis loads the config and
+         * rules the way -T does; with one, it also creates the threads */
+        if (suri->run_mode == RUNMODE_UNKNOWN)
+            suri->run_mode = RUNMODE_CONF_TEST;
+        /* the unit test, list, dump and print options exit before the
+         * estimate is made */
+        if (suri->run_mode == RUNMODE_UNITTEST ||
+                (suri->run_mode > RUNMODE_USER_MAX && suri->run_mode != RUNMODE_CONF_TEST)) {
+            SCLogError("--memory-analysis can't be used with -u or the list, dump and print "
+                       "options");
+            return TM_ECODE_FAILED;
+        }
+    }
 
     suri->offline = IsRunModeOffline(suri->run_mode);
     g_system = suri->system = IsRunModeSystem(suri->run_mode);
@@ -2384,6 +2427,10 @@ void PreRunInit(const int runmode)
     OutputFilestoreRegisterGlobalCounters();
     ThresholdRegisterGlobalCounters();
     HttpRangeContainersInit();
+    if (MemoryLimitStatsEnabled()) {
+        MemoryLimitRegisterGlobalCounters();
+        CpuUsageRegisterGlobalCounters();
+    }
 }
 
 /* tasks we need to run before packets start flowing,
@@ -2561,8 +2608,9 @@ int SCFinalizeRunMode(int argc)
 
 static void SetupDelayedDetect(SCInstance *suri)
 {
-    /* In offline mode delayed init of detect is a bad idea */
-    if (suri->offline) {
+    /* In offline mode delayed init of detect is a bad idea. Memory analysis
+     * measures the rules before the threads start, so it loads them first. */
+    if (suri->offline || MemoryLimitIsAnalysisMode()) {
         suri->delayed_detect = 0;
     } else {
         if (SCConfGetBool("detect.delayed-detect", &suri->delayed_detect) != 1) {
@@ -2705,9 +2753,11 @@ static void PostRunStartedDetectSetup(const SCInstance *suri)
     }
 #endif
     if (suri->delayed_detect) {
+        MemoryLimitDelayedRulesLoading();
         /* force 'reload', this will load the rules and swap engines */
         DetectEngineReload(suri);
         SCLogNotice("Signature(s) loaded, Detect thread(s) activated.");
+        MemoryLimitDelayedRulesLoaded();
 #ifndef OS_WIN32
         UtilSignalHandlerSetup(SIGUSR2, SignalHandlerSigusr2);
         UtilSignalUnblock(SIGUSR2);
@@ -2822,6 +2872,13 @@ static void SetupUserMode(SCInstance *suri)
  */
 int PostConfLoadedSetup(SCInstance *suri)
 {
+    /* the settings decide whether memory is sampled at all */
+    if (MemoryLimitConfigure() != 0)
+        SCReturnInt(TM_ECODE_FAILED);
+    MemoryLimitSample(MEMORY_SAMPLE_BASE);
+    if (MemoryLimitStatsEnabled())
+        CpuUsageSetup();
+
     int cnf_firewall_enabled = 0;
     if (SCConfGetBool("firewall.enabled", &cnf_firewall_enabled) == 1) {
         if (cnf_firewall_enabled == 1) {
@@ -3022,6 +3079,16 @@ int PostConfLoadedSetup(SCInstance *suri)
 
     PreRunInit(suri->run_mode);
 
+    /* in unix socket mode PreRunInit returns early, so the memcaps are not
+     * set up yet */
+    if (suri->run_mode != RUNMODE_UNIX_SOCKET)
+        MemoryLimitSample(MEMORY_SAMPLE_PRERUN);
+    if (suri->run_mode != RUNMODE_UNIX_SOCKET && suri->run_mode != RUNMODE_CONF_TEST &&
+            suri->run_mode != RUNMODE_ENGINE_ANALYSIS && !MemoryLimitIsAnalysisMode()) {
+        if (MemoryLimitCheckConfig() != 0)
+            SCReturnInt(TM_ECODE_FAILED);
+    }
+
     SCReturnInt(TM_ECODE_OK);
 }
 
@@ -3193,6 +3260,8 @@ void SuricataInit(void)
     }
 
     PreRunPostPrivsDropInit(suricata.run_mode);
+    if (suricata.run_mode != RUNMODE_UNIX_SOCKET)
+        MemoryLimitSample(MEMORY_SAMPLE_OUTPUTS);
 
     SCOnLoggingReady();
 
@@ -3206,10 +3275,18 @@ void SuricataInit(void)
     LandlockSandboxing(&suricata);
 
     PostConfLoadedDetectSetup(&suricata);
+    if (suricata.run_mode != RUNMODE_UNIX_SOCKET)
+        MemoryLimitSample(MEMORY_SAMPLE_RULES);
     if (suricata.run_mode == RUNMODE_ENGINE_ANALYSIS) {
         goto out;
     } else if (suricata.run_mode == RUNMODE_CONF_TEST){
-        SCLogNotice("Configuration provided was successfully loaded. Exiting.");
+        const bool analysis = MemoryLimitIsAnalysisMode();
+        if (MemoryLimitReport(analysis) != 0) {
+            GlobalsDestroy();
+            exit(EXIT_FAILURE);
+        }
+        if (!analysis)
+            SCLogNotice("Configuration provided was successfully loaded. Exiting.");
         goto out;
     } else if (suricata.run_mode == RUNMODE_DUMP_FEATURES) {
         FeatureDump();
@@ -3220,7 +3297,9 @@ void SuricataInit(void)
         prerun_snap = SystemHugepageSnapshotCreate();
 
     SCSetStartTime(&suricata);
-    if (suricata.run_mode != RUNMODE_UNIX_SOCKET) {
+    /* --memory-analysis exits before packets flow; starting the socket would
+     * replace the one of a Suricata already running with this config */
+    if (suricata.run_mode != RUNMODE_UNIX_SOCKET && !MemoryLimitIsAnalysisMode()) {
         UnixManagerThreadSpawnNonRunmode(suricata.unix_socket_enabled);
     }
     RunModeDispatch(suricata.run_mode, suricata.runmode_custom_mode, suricata.capture_plugin_name,
@@ -3250,6 +3329,22 @@ void SuricataPostInit(void)
         SystemHugepageSnapshotDestroy(prerun_snap);
         FatalError("Engine initialization failed, "
                    "aborting...");
+    }
+
+    CpuUsageCheckWorkers();
+
+    /* threads have allocated their memory but not processed any packets yet */
+    if (MemoryLimitIsAnalysisMode()) {
+        MemoryLimitSample(MEMORY_SAMPLE_THREADS);
+        const int r = MemoryLimitReport(true);
+        SystemHugepageSnapshotDestroy(prerun_snap);
+        SCPidfileRemove(suricata.pid_filename);
+        exit(r == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
+    }
+    if (suricata.run_mode != RUNMODE_UNIX_SOCKET &&
+            MemoryLimitCheckInit(suricata.delayed_detect == 0) != 0) {
+        SystemHugepageSnapshotDestroy(prerun_snap);
+        FatalError("Memory limit exceeded, aborting...");
     }
 
     int limit_nproc = 0;

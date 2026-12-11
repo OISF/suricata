@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2024 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -116,14 +116,14 @@ static uint64_t ThresholdCacheMemuseCounter(void)
     return SC_ATOMIC_GET(threshold_cache_memuse);
 }
 
-static uint64_t ThresholdMemuseCounter(void)
+uint64_t ThresholdMemuseCounter(void)
 {
     if (ctx.thash == NULL)
         return 0;
     return SC_ATOMIC_GET(ctx.thash->memuse);
 }
 
-static uint64_t ThresholdMemcapCounter(void)
+uint64_t ThresholdMemcapCounter(void)
 {
     if (ctx.thash == NULL)
         return 0;

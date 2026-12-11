@@ -9,6 +9,7 @@ Performance
    hyperscan
    high-performance-config
    statistics
+   memory
    ignoring-traffic
    packet-profiling
    rule-profiling
