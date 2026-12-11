@@ -57,11 +57,6 @@ typedef struct PktPool_ {
     Packet *pending_tail;
     uint32_t pending_count;
 
-#ifdef DEBUG_VALIDATION
-    int initialized;
-    int destroyed;
-#endif /* DEBUG_VALIDATION */
-
     /* All members above this point are accessed locally by only one thread, so
      * these should live on their own cache line.
      */
@@ -76,11 +71,14 @@ Packet *TmqhInputPacketpool(ThreadVars *);
 void TmqhOutputPacketpool(ThreadVars *, Packet *);
 void TmqhReleasePacketsToPacketPool(PacketQueue *);
 void TmqhPacketpoolRegister(void);
-Packet *PacketPoolGetPacket(void);
-void PacketPoolWait(void);
-void PacketPoolReturnPacket(Packet *p);
-void PacketPoolInit(void);
-void PacketPoolDestroy(void);
+Packet *PacketPoolGetPacket(ThreadVars *);
+void PacketPoolWait(ThreadVars *);
+void PacketPoolReturnPacket(ThreadVars *, Packet *p);
+void PacketPoolInit(ThreadVars *);
+void PacketPoolDestroy(ThreadVars *);
 void PacketPoolPostRunmodes(void);
+#ifdef UNITTESTS
+void PacketPoolRegisterTests(void);
+#endif
 
 #endif /* SURICATA_TMQH_PACKETPOOL_H */

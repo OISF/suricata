@@ -708,7 +708,7 @@ static void AFPReleaseDataFromRing(Packet *p)
     AFPV_CLEANUP(&p->afp_v);
 }
 
-static void AFPReleasePacketV3(Packet *p)
+static void AFPReleasePacketV3(ThreadVars *tv, Packet *p)
 {
     DEBUG_VALIDATE_BUG_ON(PKT_IS_PSEUDOPKT(p));
 
@@ -717,13 +717,13 @@ static void AFPReleasePacketV3(Packet *p)
     if (p->afp_v.copy_mode != AFP_COPY_MODE_NONE) {
         AFPWritePacket(p, TPACKET_V3);
     }
-    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(tv, p);
 }
 
-static void AFPReleasePacket(Packet *p)
+static void AFPReleasePacket(ThreadVars *tv, Packet *p)
 {
     AFPReleaseDataFromRing(p);
-    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(tv, p);
 }
 
 /** \internal
@@ -934,7 +934,7 @@ static int AFPReadFromRing(AFPThreadVars *ptv)
         if (unlikely(AFPShouldIgnoreFrame(ptv, sll)))
             goto next_frame;
 
-        Packet *p = PacketGetFromQueueOrAlloc();
+        Packet *p = PacketGetFromQueueOrAlloc(ptv->tv);
         if (p == NULL) {
             return AFPSuriFailure(ptv, h);
         }
@@ -964,7 +964,7 @@ static inline void AFPFlushBlock(struct tpacket_block_desc *pbd)
 
 static inline int AFPParsePacketV3(AFPThreadVars *ptv, struct tpacket_block_desc *pbd, struct tpacket3_hdr *ppd)
 {
-    Packet *p = PacketGetFromQueueOrAlloc();
+    Packet *p = PacketGetFromQueueOrAlloc(ptv->tv);
     if (p == NULL) {
         SCReturnInt(AFP_SURI_FAILURE);
     }
@@ -1396,7 +1396,7 @@ TmEcode ReceiveAFPLoop(ThreadVars *tv, void *data, void *slot)
 
         /* make sure we have at least one packet in the packet pool, to prevent
          * us from alloc'ing packets at line rate */
-        PacketPoolWait();
+        PacketPoolWait(tv);
 
         StatsCounterIncr(&ptv->tv->stats, ptv->capture_afp_poll);
 

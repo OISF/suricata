@@ -66,7 +66,7 @@ struct WorkerArgs {
  * such as forwarding the packet, or triggering some other mechanism
  * to forward the packet.
  */
-static void ReleasePacket(Packet *p)
+static void ReleasePacket(ThreadVars *tv, Packet *p)
 {
     if (PacketCheckAction(p, ACTION_DROP)) {
         SCLogNotice("Dropping packet!");
@@ -74,7 +74,7 @@ static void ReleasePacket(Packet *p)
 
     /* As we overode the default release function, we must release or
      * free the packet. */
-    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(tv, p);
 }
 
 /**
@@ -131,7 +131,7 @@ static void *SimpleWorker(void *arg)
             goto done;
         }
 
-        Packet *p = PacketGetFromQueueOrAlloc();
+        Packet *p = PacketGetFromQueueOrAlloc(tv);
         if (unlikely(p == NULL)) {
             /* Memory allocation error: backoff and continue instead of stopping */
             usleep(1000); /* brief sleep to avoid tight spin */

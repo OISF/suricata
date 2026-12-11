@@ -144,7 +144,7 @@ static TmEcode DecodeNFQThreadInit(ThreadVars *, const void *, void **);
 static TmEcode DecodeNFQThreadDeinit(ThreadVars *tv, void *data);
 
 static TmEcode NFQSetVerdict(Packet *p, const uint32_t mark_value, const bool mark_modified);
-static void NFQReleasePacket(Packet *p);
+static void NFQReleasePacket(ThreadVars *tv, Packet *p);
 
 typedef enum NFQMode_ {
     NFQ_ACCEPT_MODE,
@@ -483,7 +483,7 @@ static int NFQSetupPkt (Packet *p, struct nfq_q_handle *qh, void *data)
     return 0;
 }
 
-static void NFQReleasePacket(Packet *p)
+static void NFQReleasePacket(ThreadVars *tv, Packet *p)
 {
     if (PacketIsNotTunnel(p)) {
         if (unlikely(!p->nfq_v.verdicted)) {
@@ -508,7 +508,7 @@ static void NFQReleasePacket(Packet *p)
             NFQSetVerdict(p, mark_value, mark_modified);
         }
     }
-    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(tv, p);
 }
 
 /**
@@ -551,7 +551,7 @@ static int NFQCallBack(struct nfq_q_handle *qh, struct nfgenmsg *nfmsg,
     int ret;
 
     /* grab a packet */
-    Packet *p = PacketGetFromQueueOrAlloc();
+    Packet *p = PacketGetFromQueueOrAlloc(tv);
     if (p == NULL) {
         return -1;
     }
