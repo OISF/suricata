@@ -5,6 +5,7 @@
 #![allow(clippy::needless_return)]
 #![allow(clippy::let_and_return)]
 #![allow(clippy::uninlined_format_args)]
+#![recursion_limit = "256"]
 
 #[cfg(unix)]
 mod unix;
