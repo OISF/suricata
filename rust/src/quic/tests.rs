@@ -679,6 +679,27 @@ fn crossing_tail_first_fragment_still_starts_the_new_connection() {
 }
 
 #[test]
+fn retransmitted_initial_refreshes_the_idle_timeout() {
+    let mut s = QuicState::new();
+    s.idle_timeout = Duration::from_secs(10);
+    let h = hello("alive.example");
+    let first = initial(1, &[1; 8], &[1; 8], &[11; 8], 0, true, 0, &h);
+    parse(&mut s, &first, true, 1);
+    parse(
+        &mut s,
+        &initial(1, &[1; 8], &[11; 8], &[21; 8], 0, false, 0, &server_hello()),
+        false,
+        2,
+    );
+    parse(&mut s, &first, true, 8);
+    assert_eq!(s.connections.len(), 1);
+    parse(&mut s, &first, true, 15);
+    assert_eq!(s.connections.len(), 1);
+    assert_eq!(names(&s).len(), 1);
+    let _ = h;
+}
+
+#[test]
 fn coalesced_junk_initial_does_not_hide_the_real_one() {
     let mut s = QuicState::new();
     let real = hello("coalesce.example");
