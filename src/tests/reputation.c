@@ -26,6 +26,7 @@
 #include "stream-tcp-private.h"
 #include "stream-tcp-reassemble.h"
 #include "stream-tcp.h"
+#include "util-fmemopen.h"
 #include "util-unittest-helper.h"
 
 #define TEST_INIT                                                                                  \
@@ -169,6 +170,83 @@ static int SRepTest08(void)
     PASS;
 }
 
+#ifndef OS_WIN32
+/** \test a detect engine with a config prefix (rule reload or tenant)
+ *        that has no reputation settings uses the global ones */
+static int SRepTest09(void)
+{
+    SCConfCreateContextBackup();
+    SCConfInit();
+    SRepResetVersion();
+
+    FAIL_IF(SCConfSet("reputation-categories-file", "/dev/null") != 1);
+    FAIL_IF(SCConfSet("reputation-files.0", "/dev/null") != 1);
+
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    FAIL_IF(de_ctx->srep_version != 1);
+
+    DetectEngineCtx *prefixed = DetectEngineCtxInitWithPrefix("srep-test", 0);
+    FAIL_IF_NULL(prefixed);
+    /* reputation is not disabled for the prefixed engine */
+    FAIL_IF(prefixed->srep_version != 2);
+
+    DetectEngineCtxFree(prefixed);
+    DetectEngineCtxFree(de_ctx);
+    SRepResetVersion();
+    SCConfDeInit();
+    SCConfRestoreContextBackup();
+    PASS;
+}
+
+/** \test a rule reload loads the categories file named in the reloaded
+ *        config, and keeps the categories if it can't be read */
+static int SRepTest10(void)
+{
+    SCConfCreateContextBackup();
+    SCConfInit();
+    SRepResetVersion();
+
+    FAIL_IF(SCConfSet("reputation-categories-file", "/dev/null") != 1);
+    FAIL_IF(SCConfSet("reputation-files.0", "/dev/null") != 1);
+
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    FAIL_IF(de_ctx->srep_version != 1);
+
+    /* load categories after startup */
+    char cats[] = "1,BadHosts,Known bad hosts\n2,Spam,Spammers\n";
+    FILE *fp = SCFmemopen(cats, strlen(cats), "r");
+    FAIL_IF_NULL(fp);
+    FAIL_IF(SRepLoadCatFileFromFD(fp) != 0);
+    fclose(fp);
+    FAIL_IF(SCSRepCatGetByShortname("BadHosts") != 1);
+    FAIL_IF(SCSRepCatGetByShortname("Spam") != 2);
+
+    /* the reloaded config names a categories file that can't be read */
+    FAIL_IF(SCConfSet("srep-test1.reputation-categories-file", "/nonexistent/categories.txt") != 1);
+    DetectEngineCtx *reload1 = DetectEngineCtxInitWithPrefix("srep-test1", 0);
+    FAIL_IF_NULL(reload1);
+    FAIL_IF(reload1->srep_version != 2);
+    FAIL_IF(SCSRepCatGetByShortname("BadHosts") != 1);
+
+    /* the reloaded config names an empty categories file */
+    FAIL_IF(SCConfSet("srep-test2.reputation-categories-file", "/dev/null") != 1);
+    DetectEngineCtx *reload2 = DetectEngineCtxInitWithPrefix("srep-test2", 0);
+    FAIL_IF_NULL(reload2);
+    FAIL_IF(SCSRepCatGetByShortname("BadHosts") != 0);
+    FAIL_IF(SCSRepCatGetByShortname("Spam") != 0);
+
+    DetectEngineCtxFree(reload2);
+    DetectEngineCtxFree(reload1);
+    DetectEngineCtxFree(de_ctx);
+    SRepResetVersion();
+    SCConfDeInit();
+    SCConfRestoreContextBackup();
+    PASS;
+}
+#endif
+
 /** Register the following unittests for the Reputation module */
 void SCReputationRegisterTests(void)
 {
@@ -180,4 +258,8 @@ void SCReputationRegisterTests(void)
     UtRegisterTest("SRepTest06", SRepTest06);
     UtRegisterTest("SRepTest07", SRepTest07);
     UtRegisterTest("SRepTest08", SRepTest08);
+#ifndef OS_WIN32
+    UtRegisterTest("SRepTest09", SRepTest09);
+    UtRegisterTest("SRepTest10", SRepTest10);
+#endif
 }
