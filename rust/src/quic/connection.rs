@@ -283,6 +283,11 @@ impl QuicConnection {
         self.hello[0] && self.hello[1]
     }
 
+    /// Refresh the idle timeout on accepted traffic.
+    pub fn touch(&mut self, now: Duration) {
+        self.last_seen = self.last_seen.max(now);
+    }
+
     /// Bytes currently buffered for CRYPTO reassembly, both directions.
     pub fn buffered_crypto(&self) -> usize {
         self.crypto.iter().map(CryptoReassembly::buffered).sum()

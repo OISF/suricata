@@ -463,6 +463,8 @@ impl QuicState {
                             let mut budget = self.crypto_budget();
                             self.connections[i].hold_client_tail(data, &mut budget);
                         }
+                        // A matched retransmission is activity for the idle timeout.
+                        self.connections[i].touch(now);
                         buf = next;
                         continue;
                     };
