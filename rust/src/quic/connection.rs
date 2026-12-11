@@ -214,9 +214,11 @@ impl QuicConnection {
     /// Hold client CRYPTO fragments that continue the stream past the
     /// recorded Hello. They are only a HelloRetryRequest continuation or the
     /// tail of a new connection sent before its head.
-    pub fn hold_client_tail(&mut self, data: &QuicData, budget: &mut usize) {
+    pub fn hold_client_tail(
+        &mut self, data: &QuicData, budget: &mut usize,
+    ) -> Result<(), QuicEvent> {
         if self.client_hello.is_empty() {
-            return;
+            return Ok(());
         }
         let recorded = self.client_hello.len() as u64;
         for frame in &data.frames {
@@ -225,10 +227,13 @@ impl QuicConnection {
                 // only known after a differing head shows the reuse: hold the
                 // whole range.
                 if frag.offset >= recorded || frag.offset + frag.data.len() as u64 > recorded {
-                    let _ = self.crypto[0].insert(frag.offset, &frag.data, budget);
+                    // Losing it can cost the new ClientHello later, so surface
+                    // the limit failure instead of discarding it.
+                    self.crypto[0].insert(frag.offset, &frag.data, budget)?;
                 }
             }
         }
+        Ok(())
     }
 
     /// Move the held stream tail out for a replacement context.
@@ -237,8 +242,10 @@ impl QuicConnection {
     }
 
     /// Seed client reassembly with a fragment of a new ClientHello.
-    pub fn seed_client_fragment(&mut self, offset: u64, data: &[u8], budget: &mut usize) {
-        let _ = self.crypto[0].insert(offset, data, budget);
+    pub fn seed_client_fragment(
+        &mut self, offset: u64, data: &[u8], budget: &mut usize,
+    ) -> Result<(), QuicEvent> {
+        self.crypto[0].insert(offset, data, budget)
     }
 
     /// The parts of this packet that lie inside the recorded ClientHello and
@@ -269,8 +276,8 @@ impl QuicConnection {
 
     /// Seed client reassembly with bytes the peer already sent for a new
     /// connection that reuses the connection IDs of a completed one.
-    pub fn seed_client_hello(&mut self, seed: &[u8], budget: &mut usize) {
-        let _ = self.crypto[0].insert(0, seed, budget);
+    pub fn seed_client_hello(&mut self, seed: &[u8], budget: &mut usize) -> Result<(), QuicEvent> {
+        self.crypto[0].insert(0, seed, budget)
     }
 
     pub fn complete(&self) -> bool {
