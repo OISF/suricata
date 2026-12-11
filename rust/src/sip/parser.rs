@@ -22,16 +22,18 @@ use nom8::branch::alt;
 use nom8::bytes::streaming::{tag, tag_no_case, take, take_until, take_while, take_while1};
 use nom8::character::streaming::{char, crlf, space1};
 use nom8::combinator::{map, map_res, opt};
-use nom8::error::{Error, ErrorKind};
+use nom8::error::Error;
 use nom8::sequence::delimited;
 use nom8::{AsChar, Err, IResult, Needed, Parser};
 use std;
 use std::collections::HashMap;
 
+pub type SipHeaders = HashMap<String, Vec<Vec<u8>>>;
+
 #[derive(Debug)]
 pub struct Header {
     pub name: String,
-    pub value: String,
+    pub value: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -39,13 +41,14 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub version: String,
-    pub headers: HashMap<String, Vec<String>>,
+    pub headers: SipHeaders,
 
     pub request_line_len: u32,
     pub headers_len: u32,
     pub body_offset: u32,
     pub body_len: u32,
     pub body: Option<SdpMessage>,
+    pub invalid_header_value: bool,
 }
 
 #[derive(Debug)]
@@ -53,12 +56,13 @@ pub struct Response {
     pub version: String,
     pub code: String,
     pub reason: String,
-    pub headers: HashMap<String, Vec<String>>,
+    pub headers: SipHeaders,
     pub response_line_len: u32,
     pub headers_len: u32,
     pub body_offset: u32,
     pub body_len: u32,
     pub body: Option<SdpMessage>,
+    pub invalid_header_value: bool,
 }
 
 /**
@@ -157,7 +161,7 @@ pub fn parse_request(oi: &[u8]) -> IResult<&[u8], Request> {
     let (i, version) = parse_version(i)?;
     let (hi, _) = crlf.parse(i)?;
     let request_line_len = oi.len() - hi.len();
-    let (phi, headers) = parse_headers(hi)?;
+    let (phi, (headers, invalid_header_value)) = parse_headers(hi)?;
     let headers_len = hi.len() - phi.len();
     let (bi, _) = crlf.parse(phi)?;
     let body_offset = oi.len() - bi.len();
@@ -175,6 +179,7 @@ pub fn parse_request(oi: &[u8]) -> IResult<&[u8], Request> {
             body_offset: body_offset as u32,
             body_len: bi.len() as u32,
             body,
+            invalid_header_value,
         },
     ))
 }
@@ -187,7 +192,7 @@ pub fn parse_response(oi: &[u8]) -> IResult<&[u8], Response> {
     let (i, reason) = parse_reason(i)?;
     let (hi, _) = crlf.parse(i)?;
     let response_line_len = oi.len() - hi.len();
-    let (phi, headers) = parse_headers(hi)?;
+    let (phi, (headers, invalid_header_value)) = parse_headers(hi)?;
     let headers_len = hi.len() - phi.len();
     let (bi, _) = crlf.parse(phi)?;
     let body_offset = oi.len() - bi.len();
@@ -205,6 +210,7 @@ pub fn parse_response(oi: &[u8]) -> IResult<&[u8], Response> {
             body_offset: body_offset as u32,
             body_len: bi.len() as u32,
             body,
+            invalid_header_value,
         },
     ))
 }
@@ -242,11 +248,6 @@ fn header_name(i: &[u8]) -> IResult<&[u8], &str> {
 }
 
 #[inline]
-fn header_value(i: &[u8]) -> IResult<&[u8], &str> {
-    map_res(parse_header_value, std::str::from_utf8).parse(i)
-}
-
-#[inline]
 fn hcolon(i: &[u8]) -> IResult<&[u8], char> {
     delimited(
         take_while(|c: u8| c.is_space()),
@@ -256,17 +257,20 @@ fn hcolon(i: &[u8]) -> IResult<&[u8], char> {
     .parse(i)
 }
 
-fn message_header(i: &[u8]) -> IResult<&[u8], Header> {
+fn message_header(i: &[u8]) -> IResult<&[u8], (Header, bool)> {
     let (i, n) = map(header_name, expand_header_name).parse(i)?;
     let (i, _) = hcolon(i)?;
-    let (i, v) = header_value(i)?;
+    let (i, (v, invalid)) = parse_header_value(i)?;
     let (i, _) = crlf.parse(i)?;
     Ok((
         i,
-        Header {
-            name: String::from(n),
-            value: String::from(v),
-        },
+        (
+            Header {
+                name: String::from(n),
+                value: v.to_vec(),
+            },
+            invalid,
+        ),
     ))
 }
 
@@ -281,8 +285,9 @@ pub fn sip_headers_complete(i: &[u8]) -> bool {
         .is_ok()
 }
 
-pub fn parse_headers(mut input: &[u8]) -> IResult<&[u8], HashMap<String, Vec<String>>> {
-    let mut headers_map: HashMap<String, Vec<String>> = HashMap::new();
+pub fn parse_headers(mut input: &[u8]) -> IResult<&[u8], (SipHeaders, bool)> {
+    let mut headers_map: SipHeaders = HashMap::new();
+    let mut invalid_value = false;
     loop {
         match crlf.parse(input) as IResult<&[u8], _> {
             Ok((_, _)) => {
@@ -292,7 +297,8 @@ pub fn parse_headers(mut input: &[u8]) -> IResult<&[u8], HashMap<String, Vec<Str
             Err(Err::Failure(_)) => {}
             Err(Err::Incomplete(e)) => return Err(Err::Incomplete(e)),
         };
-        let (rest, header) = message_header(input)?;
+        let (rest, (header, invalid)) = message_header(input)?;
+        invalid_value |= invalid;
         headers_map
             .entry(header.name)
             .or_default()
@@ -300,52 +306,48 @@ pub fn parse_headers(mut input: &[u8]) -> IResult<&[u8], HashMap<String, Vec<Str
         input = rest;
     }
 
-    Ok((input, headers_map))
+    Ok((input, (headers_map, invalid_value)))
 }
 
-fn parse_header_value(buf: &[u8]) -> IResult<&[u8], &[u8]> {
+fn parse_header_value(buf: &[u8]) -> IResult<&[u8], (&[u8], bool)> {
     let mut end_pos = 0;
-    let mut trail_spaces = 0;
     let mut idx = 0;
+    let mut invalid = false;
+    let mut non_ascii = false;
     while idx < buf.len() {
         match buf[idx] {
-            b'\n' => {
-                idx += 1;
-                if idx >= buf.len() {
-                    return Err(Err::Incomplete(Needed::new(1)));
-                }
-                match buf[idx] {
-                    b' ' | b'\t' => {
-                        idx += 1;
-                        continue;
+            b'\n' if idx > 0 && buf[idx - 1] == b'\r' => match buf.get(idx + 1) {
+                None => return Err(Err::Incomplete(Needed::new(1))),
+                Some(b' ' | b'\t') => {}
+                Some(_) => {
+                    let value = &buf[..end_pos];
+                    if non_ascii && std::str::from_utf8(value).is_err() {
+                        invalid = true;
                     }
-                    _ => {
-                        return Ok((&buf[(end_pos + trail_spaces)..], &buf[..end_pos]));
-                    }
+                    return Ok((&buf[idx - 1..], (value, invalid)));
                 }
-            }
-            b' ' | b'\t' => {
-                trail_spaces += 1;
-            }
-            b'\r' => {}
+            },
+            b' ' | b'\t' => {}
+            b'\r' if matches!(buf.get(idx + 1), Some(b'\n') | None) => {}
             b'\\' => {
-                trail_spaces = 0;
                 if idx + 1 < buf.len() && is_quoted_pair_char(buf[idx + 1]) {
                     idx += 1;
                 }
                 end_pos = idx + 1;
             }
             b => {
-                trail_spaces = 0;
-                if !is_header_value(b) {
-                    return Err(Err::Error(Error::new(buf, ErrorKind::IsNot)));
+                // a CR or LF that is not part of a CRLF belongs to the value
+                if !b.is_ascii() {
+                    non_ascii = true;
+                } else if !is_header_value(b) {
+                    invalid = true;
                 }
                 end_pos = idx + 1;
             }
         }
         idx += 1;
     }
-    Ok((&b""[..], buf))
+    Err(Err::Incomplete(Needed::new(1)))
 }
 
 #[cfg(test)]
@@ -366,7 +368,7 @@ mod tests {
         assert_eq!(req.method, "REGISTER");
         assert_eq!(req.path, "sip:sip.cybercity.dk");
         assert_eq!(req.version, "SIP/2.0");
-        assert_eq!(req.headers["Content-Length"].first().unwrap(), "0");
+        assert_eq!(req.headers["Content-Length"].first().unwrap(), b"0");
     }
 
     #[test]
@@ -382,7 +384,7 @@ mod tests {
         assert_eq!(req.method, "REGISTER");
         assert_eq!(req.path, "sip:sip.cybercity.dk");
         assert_eq!(req.version, "SIP/2.0");
-        assert_eq!(req.headers["Content-Length"].first().unwrap(), "4");
+        assert_eq!(req.headers["Content-Length"].first().unwrap(), b"4");
         assert_eq!(body, "ABCD".as_bytes());
     }
 
@@ -392,7 +394,110 @@ mod tests {
                           From: <sip:voi18063@sip.cybercity.dk>\x00\r\n\
                           \r\n";
 
-        assert!(matches!(parse_request(buf), Err(Err::Error(_))));
+        let (_, req) = parse_request(buf).expect("parsing failed");
+        assert!(req.invalid_header_value);
+        assert_eq!(req.method, "REGISTER");
+    }
+
+    #[test]
+    fn test_parse_request_header_value_stray_cr() {
+        let buf: &[u8] = b"REGISTER sip:sip.cybercity.dk SIP/2.0\r\n\
+                          X-First: a\r\r\n\
+                          X-Second: a\r \r\n\
+                          Content-Length: 0\r\n\
+                          \r\n";
+
+        let (rem, req) = parse_request(buf).expect("parsing failed");
+        assert!(req.invalid_header_value);
+        assert_eq!(req.headers["X-First"].first().unwrap(), b"a\r");
+        assert_eq!(req.headers["X-Second"].first().unwrap(), b"a\r");
+        assert_eq!(req.headers["Content-Length"].first().unwrap(), b"0");
+        assert!(rem.is_empty());
+    }
+
+    #[test]
+    fn test_parse_request_header_value_bare_lf() {
+        let buf: &[u8] = b"REGISTER sip:sip.cybercity.dk SIP/2.0\r\n\
+                          X-First: a\nY: b\r\n\
+                          X-Second: a\r\n \r\n\
+                          Content-Length: 0\r\n\
+                          \r\n";
+
+        let (rem, req) = parse_request(buf).expect("parsing failed");
+        assert!(req.invalid_header_value);
+        assert_eq!(req.headers["X-First"].first().unwrap(), b"a\nY: b");
+        assert_eq!(req.headers["X-Second"].first().unwrap(), b"a");
+        assert_eq!(req.headers["Content-Length"].first().unwrap(), b"0");
+        assert!(rem.is_empty());
+    }
+
+    #[test]
+    fn test_parse_request_utf8_header_value() {
+        let buf: &[u8] = "REGISTER sip:sip.cybercity.dk SIP/2.0\r\n\
+                          From: \"M\u{fc}ller\" <sip:voi18063@sip.cybercity.dk>\r\n\
+                          \r\n"
+            .as_bytes();
+
+        let (_, req) = parse_request(buf).expect("parsing failed");
+        assert!(!req.invalid_header_value);
+    }
+
+    #[test]
+    fn test_parse_header_value_bare_cr_lf() {
+        // a folded value is valid
+        let (rem, (v, invalid)) = parse_header_value(b"a\r\n b\r\nTo: x").unwrap();
+        assert_eq!(v, b"a\r\n b");
+        assert_eq!(rem, b"\r\nTo: x");
+        assert!(!invalid);
+
+        // bare CR
+        let (_, (v, invalid)) = parse_header_value(b"a\rInjected: x\r\nTo: x").unwrap();
+        assert_eq!(v, b"a\rInjected: x");
+        assert!(invalid);
+
+        // bare CR right before the line end
+        let (rem, (v, invalid)) = parse_header_value(b"a\r\r\nTo: x").unwrap();
+        assert_eq!(v, b"a\r");
+        assert_eq!(rem, b"\r\nTo: x");
+        assert!(invalid);
+
+        // bare CR followed by a trailing space
+        let (rem, (v, invalid)) = parse_header_value(b"a\r \r\nTo: x").unwrap();
+        assert_eq!(v, b"a\r");
+        assert_eq!(rem, b"\r\nTo: x");
+        assert!(invalid);
+
+        // a whitespace-only continuation line is a valid fold
+        let (rem, (v, invalid)) = parse_header_value(b"a\r\n \r\nTo: x").unwrap();
+        assert_eq!(v, b"a");
+        assert_eq!(rem, b"\r\nTo: x");
+        assert!(!invalid);
+
+        // a bare LF doesn't end the value
+        let (rem, (v, invalid)) = parse_header_value(b"a\nY: b\r\nTo: x").unwrap();
+        assert_eq!(v, b"a\nY: b");
+        assert_eq!(rem, b"\r\nTo: x");
+        assert!(invalid);
+
+        // fold with a bare LF
+        let (_, (v, invalid)) = parse_header_value(b"a\n b\r\nTo: x").unwrap();
+        assert_eq!(v, b"a\n b");
+        assert!(invalid);
+    }
+
+    #[test]
+    fn test_parse_response_invalid_header_value() {
+        let buf: &[u8] = b"SIP/2.0 200 OK\r\n\
+                          X-Bad: \xff\xfe\r\n\
+                          Content-Length: 0\r\n\
+                          \r\n";
+
+        let (rem, resp) = parse_response(buf).expect("parsing failed");
+        assert!(resp.invalid_header_value);
+        assert_eq!(resp.headers["X-Bad"].first().unwrap(), b"\xff\xfe");
+        assert_eq!(resp.code, "200");
+        assert_eq!(resp.headers["Content-Length"].first().unwrap(), b"0");
+        assert!(rem.is_empty());
     }
 
     #[test]
@@ -402,30 +507,36 @@ mod tests {
             (b"\"a\\\x00\\\x7f\\\\\"\r\nX", b"\"a\\\x00\\\x7f\\\\\""),
             // an escaped trailing space is part of the value
             (b"a\\ \r\nX", b"a\\ "),
-            // a backslash does not escape CR, LF or a non-ASCII byte
+            // a backslash does not escape CR or a non-ASCII byte
             (b"C:\\\r\nX", b"C:\\"),
-            (b"C:\\\nX", b"C:\\"),
             (b"C:\\\xc3\xa9\r\nX", b"C:\\\xc3\xa9"),
+            // non-ASCII bytes that are valid UTF-8
+            (b"caf\xc3\xa9\r\nX", b"caf\xc3\xa9"),
         ];
         for (i, val) in valid {
-            let (rem, v) = parse_header_value(i).expect("parsing failed");
+            let (rem, (v, invalid)) = parse_header_value(i).expect("parsing failed");
             assert_eq!(v, val);
             assert_eq!(rem, &i[val.len()..]);
+            assert!(!invalid);
         }
 
-        // control chars that are not escaped are rejected
-        for bad in [
-            &b"\"a\\\\\x00\"\r\nX"[..],
-            &b"a\x01\r\nX"[..],
-            &b"a\x7f\r\nX"[..],
-        ] {
-            assert!(matches!(parse_header_value(bad), Err(Err::Error(_))));
+        let bad: [(&[u8], &[u8]); 6] = [
+            // control chars that are not escaped are invalid
+            (b"\"a\\\\\x00\"\r\nX", b"\"a\\\\\x00\""),
+            (b"a\x01\r\nX", b"a\x01"),
+            (b"a\x7f\r\nX", b"a\x7f"),
+            // a backslash does not escape LF
+            (b"C:\\\nX\r\nY", b"C:\\\nX"),
+            // non-ASCII bytes must be valid UTF-8
+            (b"caf\xe9\r\nX", b"caf\xe9"),
+            (b"a\\\xff\r\nX", b"a\\\xff"),
+        ];
+        for (i, val) in bad {
+            let (rem, (v, invalid)) = parse_header_value(i).expect("parsing failed");
+            assert_eq!(v, val);
+            assert_eq!(rem, &i[val.len()..]);
+            assert!(invalid);
         }
-
-        // non-ASCII bytes must be valid UTF-8
-        assert!(header_value(b"caf\xc3\xa9\r\nX").is_ok());
-        assert!(matches!(header_value(b"caf\xe9\r\nX"), Err(Err::Error(_))));
-        assert!(matches!(header_value(b"a\\\xff\r\nX"), Err(Err::Error(_))));
     }
 
     #[test]
@@ -550,11 +661,11 @@ mod tests {
         assert_eq!(req.version, "SIP/2.0");
         assert_eq!(
             req.headers["Route"].first().unwrap(),
-            "<sip:bob@biloxi.com>"
+            b"<sip:bob@biloxi.com>"
         );
         assert_eq!(
             req.headers["Route"].get(1).unwrap(),
-            "<sip:carol@chicago.com>"
+            b"<sip:carol@chicago.com>"
         );
     }
 
