@@ -45,12 +45,6 @@ pub use suricata_ffi::IPPROTO_UDP;
     ($x:expr) => (1 << $x);
 }*/
 
-macro_rules! BIT_U32 {
-    ($x:expr) => {
-        1 << $x
-    };
-}
-
 macro_rules! BIT_U64 {
     ($x:expr) => {
         1 << $x
