@@ -1623,6 +1623,7 @@ flow:
   emergency-recovery: 30
   #managers: 1 # default to one flow manager
   #recyclers: 1 # default to one flow recycler thread
+  #force-reuse: true # Default to forcing flow reuse in low memory conditions
   # Track flows and count them as elephant flow if they exceed the rate defined
   # by the byte count per interval configured below.
   #rate-tracking:
