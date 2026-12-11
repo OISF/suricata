@@ -461,7 +461,10 @@ impl QuicState {
                         // the tail of a new connection sent before its head.
                         if let Some(data) = decoded.as_ref() {
                             let mut budget = self.crypto_budget();
-                            self.connections[i].hold_client_tail(data, &mut budget);
+                            if let Err(e) = self.connections[i].hold_client_tail(data, &mut budget)
+                            {
+                                self.set_event_notx(e, header.clone(), to_server);
+                            }
                         }
                         // A matched retransmission is activity for the idle timeout.
                         self.connections[i].touch(now);
@@ -585,10 +588,14 @@ impl QuicState {
                 let mut budget = self.crypto_budget();
                 let mut hello_budget = self.hello_budget();
                 if !seed.is_empty() {
-                    connection.seed_client_hello(&seed, &mut budget);
+                    if let Err(e) = connection.seed_client_hello(&seed, &mut budget) {
+                        self.set_event_notx(e, header.clone(), to_server);
+                    }
                 }
                 for (offset, bytes) in matched.drain(..).chain(carried.drain(..)) {
-                    connection.seed_client_fragment(offset, &bytes, &mut budget);
+                    if let Err(e) = connection.seed_client_fragment(offset, &bytes, &mut budget) {
+                        self.set_event_notx(e, header.clone(), to_server);
+                    }
                 }
                 if let Err(e) = connection.ingest(
                     &mut data,
