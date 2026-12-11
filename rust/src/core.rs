@@ -41,12 +41,6 @@ pub const ALPROTO_FAILED: AppProto = AppProtoEnum::ALPROTO_FAILED as AppProto;
 pub use suricata_ffi::IPPROTO_TCP;
 pub use suricata_ffi::IPPROTO_UDP;
 
-macro_rules! BIT_U8 {
-    ($x:expr) => {
-        1 << $x
-    };
-}
-
 /*unused macro_rules!BIT_U16 {
     ($x:expr) => (1 << $x);
 }*/
