@@ -5,7 +5,8 @@ use crate::{
     decompressors::HtpContentEncoding,
     error::Result,
     hook::DataHook,
-    log::Logger,
+    log::{HtpLogCode, Logger},
+    parsers::{CHUNK_EXT, CHUNK_LF, CHUNK_SEP, CHUNK_TRAILING, CHUNK_WS, CHUNK_ZEROS, TERM_NONE},
     transaction::{HtpRequestProgress, HtpResponseProgress, HtpTransferCoding, Transaction},
     transactions::Transactions,
     util::{FlagOperations, HtpFlags},
@@ -318,6 +319,9 @@ pub struct ConnectionParser {
     /// Holds the amount of data that needs to be read from the
     /// current data chunk. Only used with chunked request bodies.
     pub(crate) request_chunked_length: Option<u64>,
+    /// Bytes of the current chunk-data terminator that arrived in earlier
+    /// segments, so a split CRLF is not read as a bare LF.
+    pub(crate) request_chunk_term: u8,
     /// Current request parser state.
     pub(crate) request_state: State,
     /// Previous request parser state. Used to detect state changes.
@@ -345,6 +349,8 @@ pub struct ConnectionParser {
     /// Holds the amount of data that needs to be read from the
     /// current response data chunk. Only used with chunked response bodies.
     pub(crate) response_chunked_length: Option<u64>,
+    /// As request_chunk_term, for the response.
+    pub(crate) response_chunk_term: u8,
     /// Current response parser state.
     pub(crate) response_state: State,
     /// Previous response parser state.
@@ -370,6 +376,88 @@ impl std::fmt::Debug for ConnectionParser {
     }
 }
 
+/// Chunk framing conditions with the code and the once flag that reports them
+/// in a request. Each condition can make a front end and a back end disagree on
+/// where a chunk ends.
+static CHUNK_REQUEST_CONDITIONS: [(u8, HtpLogCode, u64, &str); 6] = [
+    (
+        CHUNK_EXT,
+        HtpLogCode::REQUEST_CHUNK_EXTENSION,
+        HtpFlags::FIELD_REQ_CHUNK_EXTENSION,
+        "Request chunk extension",
+    ),
+    (
+        CHUNK_ZEROS,
+        HtpLogCode::REQUEST_CHUNK_LEADING_ZEROS,
+        HtpFlags::FIELD_REQ_CHUNK_ZEROS,
+        "Request chunk size with leading zeros",
+    ),
+    (
+        CHUNK_WS,
+        HtpLogCode::REQUEST_CHUNK_WHITESPACE,
+        HtpFlags::FIELD_REQ_CHUNK_WS,
+        "Request chunk size with whitespace",
+    ),
+    (
+        CHUNK_LF,
+        HtpLogCode::REQUEST_CHUNK_BARE_LF,
+        HtpFlags::FIELD_REQ_CHUNK_LF,
+        "Request chunk line ends with a bare LF",
+    ),
+    (
+        CHUNK_SEP,
+        HtpLogCode::REQUEST_CHUNK_BAD_SEPARATOR,
+        HtpFlags::FIELD_REQ_CHUNK_SEP,
+        "Request chunk data not followed by CRLF",
+    ),
+    (
+        CHUNK_TRAILING,
+        HtpLogCode::REQUEST_CHUNK_TRAILING,
+        HtpFlags::FIELD_REQ_CHUNK_TRAILING,
+        "Request chunk size followed by data",
+    ),
+];
+
+/// As CHUNK_REQUEST_CONDITIONS, for a response.
+static CHUNK_RESPONSE_CONDITIONS: [(u8, HtpLogCode, u64, &str); 6] = [
+    (
+        CHUNK_EXT,
+        HtpLogCode::RESPONSE_CHUNK_EXTENSION,
+        HtpFlags::FIELD_RESP_CHUNK_EXTENSION,
+        "Response chunk extension",
+    ),
+    (
+        CHUNK_ZEROS,
+        HtpLogCode::RESPONSE_CHUNK_LEADING_ZEROS,
+        HtpFlags::FIELD_RESP_CHUNK_ZEROS,
+        "Response chunk size with leading zeros",
+    ),
+    (
+        CHUNK_WS,
+        HtpLogCode::RESPONSE_CHUNK_WHITESPACE,
+        HtpFlags::FIELD_RESP_CHUNK_WS,
+        "Response chunk size with whitespace",
+    ),
+    (
+        CHUNK_LF,
+        HtpLogCode::RESPONSE_CHUNK_BARE_LF,
+        HtpFlags::FIELD_RESP_CHUNK_LF,
+        "Response chunk line ends with a bare LF",
+    ),
+    (
+        CHUNK_SEP,
+        HtpLogCode::RESPONSE_CHUNK_BAD_SEPARATOR,
+        HtpFlags::FIELD_RESP_CHUNK_SEP,
+        "Response chunk data not followed by CRLF",
+    ),
+    (
+        CHUNK_TRAILING,
+        HtpLogCode::RESPONSE_CHUNK_TRAILING,
+        HtpFlags::FIELD_RESP_CHUNK_TRAILING,
+        "Response chunk size followed by data",
+    ),
+];
+
 impl ConnectionParser {
     /// Creates a new ConnectionParser with a preconfigured `Config` struct.
     pub(crate) fn new(cfg: &'static Config) -> Self {
@@ -392,6 +480,7 @@ impl ConnectionParser {
             request_content_length: None,
             request_body_data_left: None,
             request_chunked_length: None,
+            request_chunk_term: TERM_NONE,
             request_state: State::Idle,
             request_state_previous: State::None,
             request_data_receiver_hook: None,
@@ -402,6 +491,7 @@ impl ConnectionParser {
             response_content_length: None,
             response_body_data_left: None,
             response_chunked_length: None,
+            response_chunk_term: TERM_NONE,
             response_state: State::Idle,
             response_state_previous: State::None,
             response_data_receiver_hook: None,
@@ -428,6 +518,46 @@ impl ConnectionParser {
     /// Get the current response transaction
     pub(crate) fn response_mut(&mut self) -> Option<&mut Transaction> {
         self.transactions.response_mut()
+    }
+
+    /// Report chunk framing conditions, once per condition and direction.
+    pub(crate) fn chunk_conditions(&mut self, conditions: u8, to_client: bool) {
+        if conditions == 0 {
+            return;
+        }
+        // Both callers run while the transaction of this direction is in place.
+        if (to_client && self.response().is_none()) || (!to_client && self.request().is_none()) {
+            return;
+        }
+        // Unused, but htp_warn_once! requires a place to keep the flag.
+        let mut flags = 0;
+        if to_client {
+            for &(cond, code, flag, msg) in CHUNK_RESPONSE_CONDITIONS.iter() {
+                if conditions & cond != 0 {
+                    htp_warn_once!(
+                        self.logger,
+                        code,
+                        msg,
+                        self.response_mut().unwrap().flags,
+                        flags,
+                        flag
+                    );
+                }
+            }
+        } else {
+            for &(cond, code, flag, msg) in CHUNK_REQUEST_CONDITIONS.iter() {
+                if conditions & cond != 0 {
+                    htp_warn_once!(
+                        self.logger,
+                        code,
+                        msg,
+                        self.request_mut().unwrap().flags,
+                        flags,
+                        flag
+                    );
+                }
+            }
+        }
     }
 
     /// Advance to the next request

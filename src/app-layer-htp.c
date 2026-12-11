@@ -116,6 +116,18 @@ SCEnumCharMap http_decoder_event_table[] = {
             HTP_LOG_CODE_DUPLICATE_CONTENT_LENGTH_FIELD_IN_REQUEST },
     { "DUPLICATE_CONTENT_LENGTH_FIELD_IN_RESPONSE",
             HTP_LOG_CODE_DUPLICATE_CONTENT_LENGTH_FIELD_IN_RESPONSE },
+    { "REQUEST_SMUGGLING", HTP_LOG_CODE_REQUEST_SMUGGLING },
+    { "RESPONSE_SMUGGLING", HTP_LOG_CODE_RESPONSE_SMUGGLING },
+    { "REQUEST_CHUNK_LEADING_ZEROS", HTP_LOG_CODE_REQUEST_CHUNK_LEADING_ZEROS },
+    { "RESPONSE_CHUNK_LEADING_ZEROS", HTP_LOG_CODE_RESPONSE_CHUNK_LEADING_ZEROS },
+    { "REQUEST_CHUNK_WHITESPACE", HTP_LOG_CODE_REQUEST_CHUNK_WHITESPACE },
+    { "RESPONSE_CHUNK_WHITESPACE", HTP_LOG_CODE_RESPONSE_CHUNK_WHITESPACE },
+    { "REQUEST_CHUNK_BARE_LF", HTP_LOG_CODE_REQUEST_CHUNK_BARE_LF },
+    { "RESPONSE_CHUNK_BARE_LF", HTP_LOG_CODE_RESPONSE_CHUNK_BARE_LF },
+    { "REQUEST_CHUNK_BAD_SEPARATOR", HTP_LOG_CODE_REQUEST_CHUNK_BAD_SEPARATOR },
+    { "RESPONSE_CHUNK_BAD_SEPARATOR", HTP_LOG_CODE_RESPONSE_CHUNK_BAD_SEPARATOR },
+    { "REQUEST_CHUNK_TRAILING", HTP_LOG_CODE_REQUEST_CHUNK_TRAILING },
+    { "RESPONSE_CHUNK_TRAILING", HTP_LOG_CODE_RESPONSE_CHUNK_TRAILING },
     { "100_CONTINUE_ALREADY_SEEN", HTP_LOG_CODE_CONTINUE_ALREADY_SEEN },
     { "UNABLE_TO_MATCH_RESPONSE_TO_REQUEST", HTP_LOG_CODE_UNABLE_TO_MATCH_RESPONSE_TO_REQUEST },
     { "INVALID_SERVER_PORT_IN_REQUEST", HTP_LOG_CODE_INVALID_SERVER_PORT_IN_REQUEST },
@@ -628,6 +640,96 @@ static uint32_t AppLayerHtpComputeChunkLength(uint64_t content_len_so_far, uint3
 /**
  *  \internal
  *
+ *  \brief Framing conditions that also have a transaction flag.
+ *
+ *  The log queue is drained after the parse call, by which time the active
+ *  transaction may have moved on (pipelined requests), so raising these from
+ *  the queue would attach them to the wrong transaction.
+ */
+static const struct {
+    uint64_t flag;
+    uint8_t dir;
+    uint8_t code;
+} htp_framing_flags[] = {
+    { HTP_FLAGS_REQUEST_SMUGGLING, STREAM_TOSERVER, HTP_LOG_CODE_REQUEST_SMUGGLING },
+    { HTP_FLAGS_FIELD_REQ_CHUNK_ZEROS, STREAM_TOSERVER, HTP_LOG_CODE_REQUEST_CHUNK_LEADING_ZEROS },
+    { HTP_FLAGS_FIELD_REQ_CHUNK_WS, STREAM_TOSERVER, HTP_LOG_CODE_REQUEST_CHUNK_WHITESPACE },
+    { HTP_FLAGS_FIELD_REQ_CHUNK_LF, STREAM_TOSERVER, HTP_LOG_CODE_REQUEST_CHUNK_BARE_LF },
+    { HTP_FLAGS_FIELD_REQ_CHUNK_SEP, STREAM_TOSERVER, HTP_LOG_CODE_REQUEST_CHUNK_BAD_SEPARATOR },
+    { HTP_FLAGS_FIELD_REQ_CHUNK_TRAILING, STREAM_TOSERVER, HTP_LOG_CODE_REQUEST_CHUNK_TRAILING },
+    { HTP_FLAGS_RESPONSE_SMUGGLING, STREAM_TOCLIENT, HTP_LOG_CODE_RESPONSE_SMUGGLING },
+    { HTP_FLAGS_FIELD_RESP_CHUNK_ZEROS, STREAM_TOCLIENT,
+            HTP_LOG_CODE_RESPONSE_CHUNK_LEADING_ZEROS },
+    { HTP_FLAGS_FIELD_RESP_CHUNK_WS, STREAM_TOCLIENT, HTP_LOG_CODE_RESPONSE_CHUNK_WHITESPACE },
+    { HTP_FLAGS_FIELD_RESP_CHUNK_LF, STREAM_TOCLIENT, HTP_LOG_CODE_RESPONSE_CHUNK_BARE_LF },
+    { HTP_FLAGS_FIELD_RESP_CHUNK_SEP, STREAM_TOCLIENT, HTP_LOG_CODE_RESPONSE_CHUNK_BAD_SEPARATOR },
+    { HTP_FLAGS_FIELD_RESP_CHUNK_TRAILING, STREAM_TOCLIENT, HTP_LOG_CODE_RESPONSE_CHUNK_TRAILING },
+};
+
+/** \brief Is this event already on the transaction? Used to keep the framing
+ *         events to one per transaction and direction without spending a field
+ *         in the transaction user data: these codes are only ever raised from
+ *         here, so the event list is the record. */
+static bool HTPEventAlreadyRaised(const HtpTxUserData *htud, const uint8_t code)
+{
+    if (htud == NULL || htud->tx_data.events == NULL) {
+        return false;
+    }
+    for (uint8_t i = 0; i < htud->tx_data.events->cnt; i++) {
+        if (htud->tx_data.events->events[i] == code) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** \brief Is this code raised from the transaction flags instead of the log queue? */
+static bool HTPEventHasTxFlag(htp_log_code_t code)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(htp_framing_flags); i++) {
+        if (htp_framing_flags[i].code == (uint8_t)code)
+            return true;
+    }
+    return false;
+}
+
+/** \brief Raise the framing conditions this transaction carries, once per
+ *         transaction and direction.
+ *
+ *         Called when a message completes, when body data arrives and when the
+ *         stream ends. An ambiguous request is often left unfinished on
+ *         purpose, so completion alone would lose the event. */
+static void HTPErrorCheckTxFraming(HtpState *s, const htp_tx_t *tx, const uint8_t dir)
+{
+    const uint64_t flags = htp_tx_flags(tx);
+    if (flags == 0) {
+        return;
+    }
+    HtpTxUserData *htud = (HtpTxUserData *)htp_tx_get_user_data(tx);
+    for (size_t i = 0; i < ARRAY_SIZE(htp_framing_flags); i++) {
+        if (htp_framing_flags[i].dir != dir || (htp_framing_flags[i].flag & flags) == 0) {
+            continue;
+        }
+        if (HTPEventAlreadyRaised(htud, htp_framing_flags[i].code)) {
+            continue;
+        }
+        HTPSetEvent(s, htud, dir, htp_framing_flags[i].code);
+    }
+}
+
+/** \brief Raise the framing conditions of the transaction being parsed, if any. */
+static void HTPErrorCheckLiveTxFraming(HtpState *s, const uint8_t dir)
+{
+    const htp_tx_t *tx = dir == STREAM_TOSERVER ? htp_connp_get_request_tx(s->connp)
+                                                : htp_connp_get_response_tx(s->connp);
+    if (tx != NULL) {
+        HTPErrorCheckTxFraming(s, tx, dir);
+    }
+}
+
+/**
+ *  \internal
+ *
  *  \brief Check state for errors, warnings and add any as events
  *
  *  \param s state
@@ -651,7 +753,7 @@ static void HTPHandleError(HtpState *s, const uint8_t dir)
         SCLogDebug("message %s", msg);
 
         htp_log_code_t id = htp_log_code(log);
-        if (id != HTP_LOG_CODE_UNKNOWN && id != HTP_LOG_CODE_ERROR) {
+        if (id != HTP_LOG_CODE_UNKNOWN && id != HTP_LOG_CODE_ERROR && !HTPEventHasTxFlag(id)) {
             HTPSetEvent(s, NULL, dir, (uint8_t)id);
         }
         htp_free_cstring(msg);
@@ -810,6 +912,10 @@ static AppLayerResult HTPHandleRequestData(Flow *f, void *htp_state, AppLayerPar
                 break;
         }
         HTPHandleError(hstate, STREAM_TOSERVER);
+        /* A body that fails to parse ends the tx here, so the framing flags
+         * have to become events now: an ambiguous TE.CL that never parses is
+         * the case that matters most. */
+        HTPErrorCheckLiveTxFraming(hstate, STREAM_TOSERVER);
     }
 
     /* if the TCP connection is closed, then close the HTTP connection */
@@ -817,6 +923,7 @@ static AppLayerResult HTPHandleRequestData(Flow *f, void *htp_state, AppLayerPar
             !(hstate->flags & HTP_FLAG_STATE_CLOSED_TS)) {
         htp_connp_request_close(hstate->connp, &ts);
         hstate->flags |= HTP_FLAG_STATE_CLOSED_TS;
+        HTPErrorCheckLiveTxFraming(hstate, STREAM_TOSERVER);
         SCLogDebug("stream eof encountered, closing htp handle for ts");
     }
 
@@ -924,6 +1031,7 @@ static AppLayerResult HTPHandleResponseData(Flow *f, void *htp_state, AppLayerPa
                 break;
         }
         HTPHandleError(hstate, STREAM_TOCLIENT);
+        HTPErrorCheckLiveTxFraming(hstate, STREAM_TOCLIENT);
     }
 
     /* if we the TCP connection is closed, then close the HTTP connection */
@@ -931,6 +1039,7 @@ static AppLayerResult HTPHandleResponseData(Flow *f, void *htp_state, AppLayerPa
             !(hstate->flags & HTP_FLAG_STATE_CLOSED_TC)) {
         htp_connp_close(hstate->connp, &ts);
         hstate->flags |= HTP_FLAG_STATE_CLOSED_TC;
+        HTPErrorCheckLiveTxFraming(hstate, STREAM_TOCLIENT);
     }
 
     SCLogDebug("hstate->connp %p", hstate->connp);
@@ -1340,6 +1449,10 @@ static int HTPCallbackRequestBodyData(const htp_connp_t *connp, htp_tx_data_t *d
     SCEnter();
 
     const htp_tx_t *tx = htp_tx_data_tx(d);
+    HtpState *hstate = htp_connp_user_data(connp);
+    if (hstate != NULL) {
+        HTPErrorCheckTxFraming(hstate, tx, STREAM_TOSERVER);
+    }
 
     if (!(SC_ATOMIC_GET(htp_config_flags) & HTP_REQUIRE_REQUEST_BODY))
         SCReturnInt(HTP_STATUS_OK);
@@ -1353,7 +1466,6 @@ static int HTPCallbackRequestBodyData(const htp_connp_t *connp, htp_tx_data_t *d
     printf("HTPBODY END: \n");
 #endif
 
-    HtpState *hstate = htp_connp_user_data(connp);
     if (hstate == NULL) {
         SCReturnInt(HTP_STATUS_ERROR);
     }
@@ -1484,6 +1596,10 @@ static int HTPCallbackResponseBodyData(const htp_connp_t *connp, htp_tx_data_t *
     SCEnter();
 
     const htp_tx_t *tx = htp_tx_data_tx(d);
+    HtpState *hstate = htp_connp_user_data(connp);
+    if (hstate != NULL) {
+        HTPErrorCheckTxFraming(hstate, tx, STREAM_TOCLIENT);
+    }
 
     if (!(SC_ATOMIC_GET(htp_config_flags) & HTP_REQUIRE_RESPONSE_BODY))
         SCReturnInt(HTP_STATUS_OK);
@@ -1491,7 +1607,6 @@ static int HTPCallbackResponseBodyData(const htp_connp_t *connp, htp_tx_data_t *
     if (htp_tx_data_is_empty(d))
         SCReturnInt(HTP_STATUS_OK);
 
-    HtpState *hstate = htp_connp_user_data(connp);
     if (hstate == NULL) {
         SCReturnInt(HTP_STATUS_ERROR);
     }
@@ -1745,6 +1860,7 @@ static int HTPCallbackRequestComplete(const htp_connp_t *connp, htp_tx_t *tx)
     SCLogDebug("HTTP request completed");
 
     HTPErrorCheckTxRequestFlags(hstate, tx);
+    HTPErrorCheckTxFraming(hstate, tx, STREAM_TOSERVER);
 
     HtpTxUserData *htud = (HtpTxUserData *)htp_tx_get_user_data(tx);
     htud->tx_data.updated_ts = true;
@@ -1782,6 +1898,8 @@ static int HTPCallbackResponseComplete(const htp_connp_t *connp, htp_tx_t *tx)
 
     /* we have one whole transaction now */
     hstate->transaction_cnt++;
+
+    HTPErrorCheckTxFraming(hstate, tx, STREAM_TOCLIENT);
 
     const uint64_t abs_right_edge =
             hstate->slice->offset + htp_connp_response_data_consumed(hstate->connp);
@@ -5683,6 +5801,591 @@ static int HTPParserTest27(void)
     PASS;
 }
 
+/** \test Both C-L and T-E in a request: front end and back end may disagree
+ *        on where the request ends, so flag the framing as ambiguous. */
+static int HTPParserTest28(void)
+{
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    FAIL_IF_NULL(alp_tctx);
+    memset(&ssn, 0, sizeof(ssn));
+
+    uint8_t httpbuf[] = "POST / HTTP/1.1\r\n"
+                        "Host: myhost.lan\r\n"
+                        "Content-Length: 3\r\n"
+                        "Transfer-Encoding: chunked\r\n"
+                        "\r\n"
+                        "0\r\n\r\n";
+    uint32_t httplen = sizeof(httpbuf) - 1; /* minus the \0 */
+
+    Flow *f = UTHBuildFlow(AF_INET, "1.2.3.4", "1.2.3.5", 1024, 80);
+    FAIL_IF_NULL(f);
+    f->protoctx = &ssn;
+    f->proto = IPPROTO_TCP;
+    f->alproto = ALPROTO_HTTP1;
+
+    StreamTcpInitConfig(true);
+
+    int r = AppLayerParserParse(
+            NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOSERVER | STREAM_START, httpbuf, httplen);
+    FAIL_IF(r != 0);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_HTTP1, f->alstate, 0);
+    FAIL_IF_NULL(tx);
+    AppLayerDecoderEvents *decoder_events =
+            AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_HTTP1, tx);
+    FAIL_IF_NULL(decoder_events);
+    FAIL_IF(decoder_events->cnt != 1);
+    FAIL_IF(decoder_events->events[0] != HTP_LOG_CODE_REQUEST_SMUGGLING);
+
+    UTHFreeFlow(f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
+/** \test Both C-L and T-E in a response, clean request: only the response side
+ *        gets flagged, the request flag is not reused. */
+static int HTPParserTest29(void)
+{
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    FAIL_IF_NULL(alp_tctx);
+    memset(&ssn, 0, sizeof(ssn));
+
+    uint8_t httpbuf1[] = "GET / HTTP/1.1\r\nHost: myhost.lan\r\n\r\n";
+    uint32_t httplen1 = sizeof(httpbuf1) - 1; /* minus the \0 */
+    uint8_t httpbuf2[] = "HTTP/1.1 200 OK\r\n"
+                         "Transfer-Encoding: chunked\r\n"
+                         "Content-Length: 3\r\n"
+                         "\r\n"
+                         "0\r\n\r\n";
+    uint32_t httplen2 = sizeof(httpbuf2) - 1; /* minus the \0 */
+
+    Flow *f = UTHBuildFlow(AF_INET, "1.2.3.4", "1.2.3.5", 1024, 80);
+    FAIL_IF_NULL(f);
+    f->protoctx = &ssn;
+    f->proto = IPPROTO_TCP;
+    f->alproto = ALPROTO_HTTP1;
+
+    StreamTcpInitConfig(true);
+
+    int r = AppLayerParserParse(
+            NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOSERVER | STREAM_START, httpbuf1, httplen1);
+    FAIL_IF(r != 0);
+    r = AppLayerParserParse(NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOCLIENT, httpbuf2, httplen2);
+    FAIL_IF(r != 0);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_HTTP1, f->alstate, 0);
+    FAIL_IF_NULL(tx);
+    AppLayerDecoderEvents *decoder_events =
+            AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_HTTP1, tx);
+    FAIL_IF_NULL(decoder_events);
+    FAIL_IF(decoder_events->cnt != 1);
+    FAIL_IF(decoder_events->events[0] != HTP_LOG_CODE_RESPONSE_SMUGGLING);
+
+    UTHFreeFlow(f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
+/** \test Chunk size padded with a leading zero: the size itself is still read,
+ *        but peers may not read it the same way. */
+static int HTPParserTest30(void)
+{
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    FAIL_IF_NULL(alp_tctx);
+    memset(&ssn, 0, sizeof(ssn));
+
+    uint8_t httpbuf[] = "POST / HTTP/1.1\r\n"
+                        "Host: myhost.lan\r\n"
+                        "Transfer-Encoding: chunked\r\n"
+                        "\r\n"
+                        "0a\r\n"
+                        "abcdefghij\r\n"
+                        "0\r\n"
+                        "\r\n";
+    uint32_t httplen = sizeof(httpbuf) - 1; /* minus the \0 */
+
+    Flow *f = UTHBuildFlow(AF_INET, "1.2.3.4", "1.2.3.5", 1024, 80);
+    FAIL_IF_NULL(f);
+    f->protoctx = &ssn;
+    f->proto = IPPROTO_TCP;
+    f->alproto = ALPROTO_HTTP1;
+
+    StreamTcpInitConfig(true);
+
+    int r = AppLayerParserParse(
+            NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOSERVER | STREAM_START, httpbuf, httplen);
+    FAIL_IF(r != 0);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_HTTP1, f->alstate, 0);
+    FAIL_IF_NULL(tx);
+    AppLayerDecoderEvents *decoder_events =
+            AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_HTTP1, tx);
+    FAIL_IF_NULL(decoder_events);
+    FAIL_IF(decoder_events->cnt != 1);
+    FAIL_IF(decoder_events->events[0] != HTP_LOG_CODE_REQUEST_CHUNK_LEADING_ZEROS);
+
+    UTHFreeFlow(f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
+/** \test Chunk data not followed by CRLF, in a response: the framing of what
+ *        follows shifts. */
+static int HTPParserTest31(void)
+{
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    FAIL_IF_NULL(alp_tctx);
+    memset(&ssn, 0, sizeof(ssn));
+
+    uint8_t httpbuf1[] = "GET / HTTP/1.1\r\nHost: myhost.lan\r\n\r\n";
+    uint32_t httplen1 = sizeof(httpbuf1) - 1; /* minus the \0 */
+    uint8_t httpbuf2[] = "HTTP/1.1 200 OK\r\n"
+                         "Transfer-Encoding: chunked\r\n"
+                         "\r\n"
+                         "5\r\n"
+                         "helloXY\r\n"
+                         "0\r\n"
+                         "\r\n";
+    uint32_t httplen2 = sizeof(httpbuf2) - 1; /* minus the \0 */
+
+    Flow *f = UTHBuildFlow(AF_INET, "1.2.3.4", "1.2.3.5", 1024, 80);
+    FAIL_IF_NULL(f);
+    f->protoctx = &ssn;
+    f->proto = IPPROTO_TCP;
+    f->alproto = ALPROTO_HTTP1;
+
+    StreamTcpInitConfig(true);
+
+    int r = AppLayerParserParse(
+            NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOSERVER | STREAM_START, httpbuf1, httplen1);
+    FAIL_IF(r != 0);
+    r = AppLayerParserParse(NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOCLIENT, httpbuf2, httplen2);
+    FAIL_IF(r != 0);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_HTTP1, f->alstate, 0);
+    FAIL_IF_NULL(tx);
+    AppLayerDecoderEvents *decoder_events =
+            AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_HTTP1, tx);
+    FAIL_IF_NULL(decoder_events);
+    FAIL_IF(decoder_events->cnt != 1);
+    FAIL_IF(decoder_events->events[0] != HTP_LOG_CODE_RESPONSE_CHUNK_BAD_SEPARATOR);
+
+    UTHFreeFlow(f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
+/** \test A chunk extension must not hide a bad separator: request and response
+ *        share one flag word, so the two conditions must not collide. */
+static int HTPParserTest32(void)
+{
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    FAIL_IF_NULL(alp_tctx);
+    memset(&ssn, 0, sizeof(ssn));
+
+    uint8_t httpbuf1[] = "GET / HTTP/1.1\r\nHost: myhost.lan\r\n\r\n";
+    uint32_t httplen1 = sizeof(httpbuf1) - 1; /* minus the \0 */
+    uint8_t httpbuf2[] = "HTTP/1.1 200 OK\r\n"
+                         "Transfer-Encoding: chunked\r\n"
+                         "\r\n"
+                         "5;ext=1\r\n"
+                         "helloXY\r\n"
+                         "0\r\n"
+                         "\r\n";
+    uint32_t httplen2 = sizeof(httpbuf2) - 1; /* minus the \0 */
+
+    Flow *f = UTHBuildFlow(AF_INET, "1.2.3.4", "1.2.3.5", 1024, 80);
+    FAIL_IF_NULL(f);
+    f->protoctx = &ssn;
+    f->proto = IPPROTO_TCP;
+    f->alproto = ALPROTO_HTTP1;
+
+    StreamTcpInitConfig(true);
+
+    int r = AppLayerParserParse(
+            NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOSERVER | STREAM_START, httpbuf1, httplen1);
+    FAIL_IF(r != 0);
+    r = AppLayerParserParse(NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOCLIENT, httpbuf2, httplen2);
+    FAIL_IF(r != 0);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_HTTP1, f->alstate, 0);
+    FAIL_IF_NULL(tx);
+    AppLayerDecoderEvents *decoder_events =
+            AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_HTTP1, tx);
+    FAIL_IF_NULL(decoder_events);
+    FAIL_IF(decoder_events->cnt != 2);
+    // The separator comes from the transaction flags and the extension from the
+    // log queue, so the order is not fixed; both must be there.
+    FAIL_IF(decoder_events->events[0] == decoder_events->events[1]);
+    FAIL_IF(!(decoder_events->events[0] == HTP_LOG_CODE_RESPONSE_CHUNK_EXTENSION ||
+              decoder_events->events[1] == HTP_LOG_CODE_RESPONSE_CHUNK_EXTENSION));
+    FAIL_IF(!(decoder_events->events[0] == HTP_LOG_CODE_RESPONSE_CHUNK_BAD_SEPARATOR ||
+              decoder_events->events[1] == HTP_LOG_CODE_RESPONSE_CHUNK_BAD_SEPARATOR));
+
+    UTHFreeFlow(f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
+/** \test A chunk terminator split across segments is a CRLF, not a bare LF. */
+static int HTPParserTest33(void)
+{
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    FAIL_IF_NULL(alp_tctx);
+    memset(&ssn, 0, sizeof(ssn));
+
+    uint8_t httpbuf1[] = "GET / HTTP/1.1\r\nHost: myhost.lan\r\n\r\n";
+    uint32_t httplen1 = sizeof(httpbuf1) - 1; /* minus the \0 */
+    uint8_t httpbuf2[] = "HTTP/1.1 200 OK\r\n"
+                         "Transfer-Encoding: chunked\r\n"
+                         "\r\n"
+                         "5\r\n"
+                         "hello\r";
+    uint32_t httplen2 = sizeof(httpbuf2) - 1; /* minus the \0 */
+    uint8_t httpbuf3[] = "\n0\r\n\r\n";
+    uint32_t httplen3 = sizeof(httpbuf3) - 1; /* minus the \0 */
+
+    Flow *f = UTHBuildFlow(AF_INET, "1.2.3.4", "1.2.3.5", 1024, 80);
+    FAIL_IF_NULL(f);
+    f->protoctx = &ssn;
+    f->proto = IPPROTO_TCP;
+    f->alproto = ALPROTO_HTTP1;
+
+    StreamTcpInitConfig(true);
+
+    int r = AppLayerParserParse(
+            NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOSERVER | STREAM_START, httpbuf1, httplen1);
+    FAIL_IF(r != 0);
+    r = AppLayerParserParse(NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOCLIENT, httpbuf2, httplen2);
+    FAIL_IF(r != 0);
+    r = AppLayerParserParse(NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOCLIENT, httpbuf3, httplen3);
+    FAIL_IF(r != 0);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_HTTP1, f->alstate, 0);
+    FAIL_IF_NULL(tx);
+    AppLayerDecoderEvents *decoder_events =
+            AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_HTTP1, tx);
+    FAIL_IF_NOT_NULL(decoder_events);
+
+    UTHFreeFlow(f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
+/** \test Pipelined requests: an ambiguous first request keeps its own event. */
+static int HTPParserTest34(void)
+{
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    FAIL_IF_NULL(alp_tctx);
+    memset(&ssn, 0, sizeof(ssn));
+
+    uint8_t httpbuf[] = "POST /one HTTP/1.1\r\n"
+                        "Host: myhost.lan\r\n"
+                        "Content-Length: 5\r\n"
+                        "Transfer-Encoding: chunked\r\n"
+                        "\r\n"
+                        "0\r\n\r\n"
+                        "GET /two HTTP/1.1\r\n"
+                        "Host: myhost.lan\r\n"
+                        "Content-Length: 0\r\n"
+                        "\r\n";
+    uint32_t httplen = sizeof(httpbuf) - 1; /* minus the \0 */
+
+    Flow *f = UTHBuildFlow(AF_INET, "1.2.3.4", "1.2.3.5", 1024, 80);
+    FAIL_IF_NULL(f);
+    f->protoctx = &ssn;
+    f->proto = IPPROTO_TCP;
+    f->alproto = ALPROTO_HTTP1;
+
+    StreamTcpInitConfig(true);
+
+    int r = AppLayerParserParse(
+            NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOSERVER | STREAM_START, httpbuf, httplen);
+    FAIL_IF(r != 0);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_HTTP1, f->alstate, 0);
+    FAIL_IF_NULL(tx);
+    AppLayerDecoderEvents *decoder_events =
+            AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_HTTP1, tx);
+    FAIL_IF_NULL(decoder_events);
+    FAIL_IF(decoder_events->cnt != 1);
+    FAIL_IF(decoder_events->events[0] != HTP_LOG_CODE_REQUEST_SMUGGLING);
+
+    void *tx1 = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_HTTP1, f->alstate, 1);
+    FAIL_IF_NULL(tx1);
+    FAIL_IF_NOT_NULL(AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_HTTP1, tx1));
+
+    UTHFreeFlow(f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
+/**
+ *  \test an ambiguous request that never completes still reports: the sender
+ *        chooses whether a request finishes, so waiting for completion would
+ *        lose the TE.CL case that a desync attack relies on.
+ */
+static int HTPParserTest35(void)
+{
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    FAIL_IF_NULL(alp_tctx);
+    memset(&ssn, 0, sizeof(ssn));
+
+    uint8_t httpbuf[] = "POST /one HTTP/1.1\r\n"
+                        "Host: myhost.lan\r\n"
+                        "Content-Length: 4\r\n"
+                        "Transfer-Encoding: chunked\r\n"
+                        "\r\n"
+                        "0a\r\n"
+                        "zz";
+    uint32_t httplen = sizeof(httpbuf) - 1; /* minus the \0 */
+
+    Flow *f = UTHBuildFlow(AF_INET, "1.2.3.4", "1.2.3.5", 1024, 80);
+    FAIL_IF_NULL(f);
+    f->protoctx = &ssn;
+    f->proto = IPPROTO_TCP;
+    f->alproto = ALPROTO_HTTP1;
+
+    StreamTcpInitConfig(true);
+
+    int r = AppLayerParserParse(NULL, alp_tctx, f, ALPROTO_HTTP1,
+            STREAM_TOSERVER | STREAM_START | STREAM_EOF, httpbuf, httplen);
+    FAIL_IF(r != 0);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_HTTP1, f->alstate, 0);
+    FAIL_IF_NULL(tx);
+    AppLayerDecoderEvents *decoder_events =
+            AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_HTTP1, tx);
+    FAIL_IF_NULL(decoder_events);
+    FAIL_IF(decoder_events->cnt != 2);
+    bool smuggling = false, zeros = false;
+    for (uint16_t i = 0; i < decoder_events->cnt; i++) {
+        if (decoder_events->events[i] == HTP_LOG_CODE_REQUEST_SMUGGLING)
+            smuggling = true;
+        else if (decoder_events->events[i] == HTP_LOG_CODE_REQUEST_CHUNK_LEADING_ZEROS)
+            zeros = true;
+    }
+    FAIL_IF(!smuggling);
+    FAIL_IF(!zeros);
+
+    UTHFreeFlow(f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
+/**
+ *  \test headers-only ambiguous request, closed stream, reports once.
+ */
+static int HTPParserTest36(void)
+{
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    FAIL_IF_NULL(alp_tctx);
+    memset(&ssn, 0, sizeof(ssn));
+
+    uint8_t httpbuf[] = "POST /one HTTP/1.1\r\n"
+                        "Host: myhost.lan\r\n"
+                        "Content-Length: 4\r\n"
+                        "Transfer-Encoding: chunked\r\n"
+                        "\r\n";
+    uint32_t httplen = sizeof(httpbuf) - 1; /* minus the \0 */
+
+    Flow *f = UTHBuildFlow(AF_INET, "1.2.3.4", "1.2.3.5", 1024, 80);
+    FAIL_IF_NULL(f);
+    f->protoctx = &ssn;
+    f->proto = IPPROTO_TCP;
+    f->alproto = ALPROTO_HTTP1;
+
+    StreamTcpInitConfig(true);
+
+    int r = AppLayerParserParse(NULL, alp_tctx, f, ALPROTO_HTTP1,
+            STREAM_TOSERVER | STREAM_START | STREAM_EOF, httpbuf, httplen);
+    FAIL_IF(r != 0);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_HTTP1, f->alstate, 0);
+    FAIL_IF_NULL(tx);
+    AppLayerDecoderEvents *decoder_events =
+            AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_HTTP1, tx);
+    FAIL_IF_NULL(decoder_events);
+    FAIL_IF(decoder_events->cnt != 1);
+    FAIL_IF(decoder_events->events[0] != HTP_LOG_CODE_REQUEST_SMUGGLING);
+
+    UTHFreeFlow(f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
+/** \test Ambiguous framing whose body never parses. libhtp errors out of the
+ *        chunk size, so the tx neither reaches body data nor completes: the
+ *        event has to be raised on the parse failure itself. */
+static int HTPParserTest37(void)
+{
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    FAIL_IF_NULL(alp_tctx);
+    memset(&ssn, 0, sizeof(ssn));
+
+    uint8_t httpbuf[] = "POST / HTTP/1.1\r\n"
+                        "Host: myhost.lan\r\n"
+                        "Content-Length: 5\r\n"
+                        "Transfer-Encoding: chunked\r\n"
+                        "\r\n"
+                        "GET /x HTTP/1.1\r\n";
+    uint32_t httplen = sizeof(httpbuf) - 1; /* minus the \0 */
+
+    Flow *f = UTHBuildFlow(AF_INET, "1.2.3.4", "1.2.3.5", 1024, 80);
+    FAIL_IF_NULL(f);
+    f->protoctx = &ssn;
+    f->proto = IPPROTO_TCP;
+    f->alproto = ALPROTO_HTTP1;
+
+    StreamTcpInitConfig(true);
+
+    int r = AppLayerParserParse(
+            NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOSERVER | STREAM_START, httpbuf, httplen);
+    FAIL_IF(r == 0);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_HTTP1, f->alstate, 0);
+    FAIL_IF_NULL(tx);
+    AppLayerDecoderEvents *decoder_events =
+            AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_HTTP1, tx);
+    FAIL_IF_NULL(decoder_events);
+    FAIL_IF(!HTPEventAlreadyRaised(htp_tx_get_user_data(tx), HTP_LOG_CODE_REQUEST_SMUGGLING));
+
+    UTHFreeFlow(f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
+/** \test Response side of the same ambiguity. There libhtp does not fail the
+ *        parse, it falls back to identity until close, so the event arrives
+ *        through the body data path. This pins the outcome, not the call. */
+static int HTPParserTest38(void)
+{
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    FAIL_IF_NULL(alp_tctx);
+    memset(&ssn, 0, sizeof(ssn));
+
+    uint8_t httpbuf1[] = "GET / HTTP/1.1\r\nHost: myhost.lan\r\n\r\n";
+    uint32_t httplen1 = sizeof(httpbuf1) - 1; /* minus the \0 */
+    uint8_t httpbuf2[] = "HTTP/1.1 200 OK\r\n"
+                         "Transfer-Encoding: chunked\r\n"
+                         "Content-Length: 4\r\n"
+                         "\r\n"
+                         "nothex\r\n";
+    uint32_t httplen2 = sizeof(httpbuf2) - 1; /* minus the \0 */
+
+    Flow *f = UTHBuildFlow(AF_INET, "1.2.3.4", "1.2.3.5", 1024, 80);
+    FAIL_IF_NULL(f);
+    f->protoctx = &ssn;
+    f->proto = IPPROTO_TCP;
+    f->alproto = ALPROTO_HTTP1;
+
+    StreamTcpInitConfig(true);
+
+    int r = AppLayerParserParse(
+            NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOSERVER | STREAM_START, httpbuf1, httplen1);
+    FAIL_IF(r != 0);
+    r = AppLayerParserParse(NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOCLIENT, httpbuf2, httplen2);
+    FAIL_IF(r != 0);
+
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_HTTP1, f->alstate, 0);
+    FAIL_IF_NULL(tx);
+    AppLayerDecoderEvents *decoder_events =
+            AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_HTTP1, tx);
+    FAIL_IF_NULL(decoder_events);
+    FAIL_IF(!HTPEventAlreadyRaised(htp_tx_get_user_data(tx), HTP_LOG_CODE_RESPONSE_SMUGGLING));
+
+    UTHFreeFlow(f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
+/** \test Repeated C-L. The same value twice is not ambiguous, RFC 9110 8.6 lets
+ *        a recipient collapse the copies, so nothing is reported. Differing
+ *        values are CL.CL smuggling and do get an event. */
+static int HTPParserTest39(void)
+{
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    FAIL_IF_NULL(alp_tctx);
+
+    uint8_t same[] = "POST / HTTP/1.1\r\n"
+                     "Host: myhost.lan\r\n"
+                     "Content-Length: 2\r\n"
+                     "Content-Length: 2\r\n"
+                     "\r\n"
+                     "ok";
+    uint8_t differ[] = "POST / HTTP/1.1\r\n"
+                       "Host: myhost.lan\r\n"
+                       "Content-Length: 2\r\n"
+                       "Content-Length: 3\r\n"
+                       "\r\n"
+                       "ok";
+
+    bool same_framing = false;
+    bool differ_framing = false;
+
+    StreamTcpInitConfig(true);
+
+    memset(&ssn, 0, sizeof(ssn));
+    Flow *f = UTHBuildFlow(AF_INET, "1.2.3.4", "1.2.3.5", 1024, 80);
+    FAIL_IF_NULL(f);
+    f->protoctx = &ssn;
+    f->proto = IPPROTO_TCP;
+    f->alproto = ALPROTO_HTTP1;
+    int r = AppLayerParserParse(NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOSERVER | STREAM_START,
+            same, sizeof(same) - 1);
+    FAIL_IF(r != 0);
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_HTTP1, f->alstate, 0);
+    FAIL_IF_NULL(tx);
+    same_framing = HTPEventAlreadyRaised(htp_tx_get_user_data(tx), HTP_LOG_CODE_REQUEST_SMUGGLING);
+    UTHFreeFlow(f);
+
+    memset(&ssn, 0, sizeof(ssn));
+    f = UTHBuildFlow(AF_INET, "1.2.3.6", "1.2.3.7", 1024, 80);
+    FAIL_IF_NULL(f);
+    f->protoctx = &ssn;
+    f->proto = IPPROTO_TCP;
+    f->alproto = ALPROTO_HTTP1;
+    r = AppLayerParserParse(NULL, alp_tctx, f, ALPROTO_HTTP1, STREAM_TOSERVER | STREAM_START,
+            differ, sizeof(differ) - 1);
+    FAIL_IF(r != 0);
+    tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_HTTP1, f->alstate, 0);
+    FAIL_IF_NULL(tx);
+    differ_framing =
+            HTPEventAlreadyRaised(htp_tx_get_user_data(tx), HTP_LOG_CODE_REQUEST_SMUGGLING);
+    UTHFreeFlow(f);
+
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+
+    // A duplicate header still reports its repetition, just not the framing.
+    FAIL_IF(same_framing);
+    FAIL_IF(!differ_framing);
+    PASS;
+}
+
 /**
  *  \brief  Register the Unit tests for the HTTP protocol
  */
@@ -5734,6 +6437,18 @@ static void HTPParserRegisterTests(void)
     UtRegisterTest("HTPParserTest25", HTPParserTest25);
     UtRegisterTest("HTPParserTest26", HTPParserTest26);
     UtRegisterTest("HTPParserTest27", HTPParserTest27);
+    UtRegisterTest("HTPParserTest28", HTPParserTest28);
+    UtRegisterTest("HTPParserTest29", HTPParserTest29);
+    UtRegisterTest("HTPParserTest30", HTPParserTest30);
+    UtRegisterTest("HTPParserTest31", HTPParserTest31);
+    UtRegisterTest("HTPParserTest32", HTPParserTest32);
+    UtRegisterTest("HTPParserTest33", HTPParserTest33);
+    UtRegisterTest("HTPParserTest34", HTPParserTest34);
+    UtRegisterTest("HTPParserTest35", HTPParserTest35);
+    UtRegisterTest("HTPParserTest36", HTPParserTest36);
+    UtRegisterTest("HTPParserTest37", HTPParserTest37);
+    UtRegisterTest("HTPParserTest38", HTPParserTest38);
+    UtRegisterTest("HTPParserTest39", HTPParserTest39);
 
     HTPFileParserRegisterTests();
 }

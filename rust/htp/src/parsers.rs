@@ -75,13 +75,101 @@ pub(crate) fn parse_content_length(input: &[u8], logger: Option<&mut Logger>) ->
         .ok()
 }
 
-/// Parses chunked length (positive hexadecimal number). White space is allowed before
-/// and after the number.
-pub(crate) fn parse_chunked_length(input: &[u8]) -> Result<(Option<u64>, bool)> {
+/// Chunk size carries leading zeros.
+pub(crate) const CHUNK_ZEROS: u8 = 0x01;
+/// Chunk size carries whitespace, beyond the BWS an extension may be preceded by.
+pub(crate) const CHUNK_WS: u8 = 0x02;
+/// A chunk line ends with a bare LF.
+pub(crate) const CHUNK_LF: u8 = 0x04;
+/// Chunk data is not followed by CRLF.
+pub(crate) const CHUNK_SEP: u8 = 0x08;
+/// Chunk size carries an extension.
+pub(crate) const CHUNK_EXT: u8 = 0x10;
+/// Data follows the chunk size that is neither BWS nor an extension.
+pub(crate) const CHUNK_TRAILING: u8 = 0x20;
+
+/// Chunk-data terminator state across segments: nothing seen yet.
+pub(crate) const TERM_NONE: u8 = 0;
+/// A lone CR arrived without its LF.
+pub(crate) const TERM_CR: u8 = 1;
+/// Anything else arrived without an LF.
+pub(crate) const TERM_JUNK: u8 = 2;
+
+/// Folds terminator bytes that arrived without their LF into the state.
+pub(crate) fn chunk_term_partial(state: u8, data: &[u8]) -> u8 {
+    if data.is_empty() {
+        state
+    } else if state == TERM_NONE && data == b"\r" {
+        TERM_CR
+    } else {
+        TERM_JUNK
+    }
+}
+
+/// The condition of a chunk-data terminator ending with `line` (up to its LF),
+/// given what arrived before it in earlier segments.
+pub(crate) fn chunk_term_condition(state: u8, line: &[u8]) -> u8 {
+    match state {
+        TERM_NONE if line == b"\r\n" => 0,
+        TERM_NONE if line == b"\n" => CHUNK_LF,
+        TERM_CR if line == b"\n" => 0,
+        _ => CHUNK_SEP,
+    }
+}
+
+/// Whitespace that has no place in chunked framing.
+fn is_chunk_ws(c: u8) -> bool {
+    matches!(c, 0x09 | 0x0b | 0x0c | 0x20)
+}
+
+/// Parses a chunk size line, which runs up to and including its line ending.
+/// White space is tolerated around the number.
+///
+/// Returns the size (None when absent or out of range) and the conditions which
+/// a front end and a back end can read differently.
+pub(crate) fn parse_chunked_length(input: &[u8]) -> Result<(Option<u64>, u8)> {
+    let mut conditions = 0u8;
+    if input.ends_with(b"\n") && !input.ends_with(b"\r\n") {
+        conditions |= CHUNK_LF;
+    }
+    let field_end = match input.iter().position(|&c| c == b';') {
+        Some(i) => input[..i]
+            .iter()
+            .rposition(|&c| !is_chunk_ws(c))
+            .map_or(0, |j| j + 1),
+        None => input.len(),
+    };
+    if input[..field_end].iter().any(|&c| is_chunk_ws(c)) {
+        conditions |= CHUNK_WS;
+    }
+
     let (rest, _) = take_chunked_ctl_chars(input)?;
     let (trailing_data, chunked_length) = hex_digits().parse(rest)?;
+    if chunked_length.len() > 1 && chunked_length.starts_with(b"0") {
+        conditions |= CHUNK_ZEROS;
+    }
+    let after_digits = match trailing_data.iter().position(|&c| c == b';') {
+        Some(i) => {
+            conditions |= CHUNK_EXT;
+            &trailing_data[..i]
+        }
+        None => trailing_data,
+    };
+    let after_digits = match after_digits {
+        [rest @ .., b'\r', b'\n'] => rest,
+        [rest @ .., b'\n'] => rest,
+        rest => rest,
+    };
+    // A CR at the very end may be a terminator whose LF has not arrived yet.
+    let cr_pending = trailing_data.ends_with(b"\r");
+    if !after_digits
+        .iter()
+        .all(|&c| is_chunk_ws(c) || (cr_pending && c == b'\r'))
+    {
+        conditions |= CHUNK_TRAILING;
+    }
     if trailing_data.is_empty() && chunked_length.is_empty() {
-        return Ok((None, false));
+        return Ok((None, conditions));
     }
     let chunked_len = u64::from_str_radix(
         std::str::from_utf8(chunked_length).map_err(|_| HtpStatus::ERROR)?,
@@ -90,10 +178,9 @@ pub(crate) fn parse_chunked_length(input: &[u8]) -> Result<(Option<u64>, bool)> 
     .map_err(|_| HtpStatus::ERROR)?;
     //TODO: remove this limit and update appropriate tests after differential fuzzing
     if chunked_len > i32::MAX as u64 {
-        return Ok((None, false));
+        return Ok((None, conditions));
     }
-    let has_ext = trailing_data.contains(&b';');
-    Ok((Some(chunked_len), has_ext))
+    Ok((Some(chunked_len), conditions))
 }
 
 /// Attempts to extract the scheme from a given input URI.
@@ -606,12 +693,23 @@ mod test {
     }
 
     #[rstest]
-    #[case("0 ; qw3=asd3; zc3=\"rt\"y3\"", (Some(0), true))]
-    #[case("12a5", (Some(0x12a5), false))]
-    #[case("12a5;ext=value", (Some(0x12a5), true))]
-    #[case("    \t12a5    ", (Some(0x12a5), false))]
-    #[case("    \t    ", (None, false))]
-    fn test_parse_chunked_length(#[case] input: &str, #[case] expected: (Option<u64>, bool)) {
+    #[case("0 ; qw3=asd3; zc3=\"rt\"y3\"", (Some(0), CHUNK_EXT))]
+    #[case("12a5", (Some(0x12a5), 0))]
+    #[case("12a5;ext=value", (Some(0x12a5), CHUNK_EXT))]
+    #[case("    \t12a5    ", (Some(0x12a5), CHUNK_WS))]
+    #[case("    \t    ", (None, CHUNK_WS))]
+    #[case("00012a5\r\n", (Some(0x12a5), CHUNK_ZEROS))]
+    #[case("12a5\n", (Some(0x12a5), CHUNK_LF))]
+    #[case("12a5\r\n", (Some(0x12a5), 0))]
+    #[case("0\r\n", (Some(0), 0))]
+    #[case("0x5\r\n", (Some(0), CHUNK_TRAILING))]
+    #[case("5garbage\r\n", (Some(5), CHUNK_TRAILING))]
+    #[case("5 \t\r\n", (Some(5), CHUNK_WS))]
+    #[case("5\r\r\n", (Some(5), CHUNK_TRAILING))]
+    #[case("5\r", (Some(5), 0))]
+    #[case("5;a=b\r\n", (Some(5), CHUNK_EXT))]
+    #[case("fffffffff\r\n", (None, 0))]
+    fn test_parse_chunked_length(#[case] input: &str, #[case] expected: (Option<u64>, u8)) {
         assert_eq!(parse_chunked_length(input.as_bytes()).unwrap(), expected);
     }
 

@@ -32,6 +32,8 @@ impl HeaderFlags {
     pub(crate) const VALUE_EMPTY: u64 = 0x0008;
     pub(crate) const NAME_NON_TOKEN_CHARS: u64 = 0x0010;
     pub(crate) const FIELD_REPEATED: u64 = 0x0020;
+    // Same value as HtpFlags::FIELD_CL_CONFLICT: one word, two views.
+    pub(crate) const FIELD_CL_CONFLICT: u64 = 0x0000_0010_0000_0000;
     pub(crate) const NAME_TRAILING_WHITESPACE: u64 = 0x0040;
     pub(crate) const NAME_LEADING_WHITESPACE: u64 = 0x0080;
     pub(crate) const NULL_TERMINATED: u64 = 0x0100;
