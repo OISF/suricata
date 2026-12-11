@@ -57,6 +57,7 @@
 
 static int DetectByteMathSetup(DetectEngineCtx *, Signature *, const char *);
 #ifdef UNITTESTS
+// this needs cbindgen 0.29.0 to emit this DETECT_BYTEMATH_ENDIAN_DEFAULT from rust
 #define DETECT_BYTEMATH_ENDIAN_DEFAULT (uint8_t) BigEndian
 #define DETECT_BYTEMATH_BASE_DEFAULT   (uint8_t) BaseDec
 
