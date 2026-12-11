@@ -22,7 +22,7 @@ use suricata_sys::sys::{
     SCTransformTableElmt, Signature,
 };
 
-use crate::ffi::hashing::{G_DISABLE_HASHING, SC_SHA1_LEN, SC_SHA256_LEN};
+use crate::ffi::hashing::{G_DISABLE_HASHING, SC_MD5_LEN, SC_SHA1_LEN, SC_SHA256_LEN};
 use digest::{Digest, Update};
 use md5::Md5;
 use sha1::Sha1;
@@ -34,8 +34,6 @@ use std::ptr;
 static mut G_TRANSFORM_MD5_ID: c_int = 0;
 static mut G_TRANSFORM_SHA1_ID: c_int = 0;
 static mut G_TRANSFORM_SHA256_ID: c_int = 0;
-
-const SC_MD5_LEN: usize = 16;
 
 unsafe extern "C" fn md5_setup(
     _de: *mut DetectEngineCtx, s: *mut Signature, _raw: *const std::os::raw::c_char,

@@ -92,6 +92,10 @@ int FileCloseFileById(FileContainer *, const StreamingBufferConfig *sbcfg, uint3
 
 void FileContainerRecycle(FileContainer *, const StreamingBufferConfig *cfg);
 
+#define SC_SHA256_LEN 32
+#define SC_SHA1_LEN   20
+#define SC_MD5_LEN    16
+
 #ifndef SURICATA_BINDGEN_H
 
 #include "flow.h"
@@ -101,13 +105,10 @@ void FileContainerRecycle(FileContainer *, const StreamingBufferConfig *cfg);
  *   more functionality via Rust. But this lets me continue with replacing nss
  *   without fighting the headers at this time. */
 typedef struct SCSha256 SCSha256;
-#define SC_SHA256_LEN 32
 
 typedef struct SCSha1 SCSha1;
-#define SC_SHA1_LEN 20
 
 typedef struct SCMd5 SCMd5;
-#define SC_MD5_LEN 16
 
 #define FILE_TRUNCATED  BIT_U16(0)
 #define FILE_NOMAGIC    BIT_U16(1)

@@ -21,9 +21,9 @@ use sha1::Sha1;
 use sha2::Sha256;
 use std::os::raw::c_char;
 
-pub const SC_SHA256_LEN: usize = 32;
-pub const SC_SHA1_LEN: usize = 20;
-pub const SC_MD5_LEN: usize = 16;
+pub const SC_SHA256_LEN: usize = suricata_sys::sys::SC_SHA256_LEN as usize;
+pub const SC_SHA1_LEN: usize = suricata_sys::sys::SC_SHA1_LEN as usize;
+pub const SC_MD5_LEN: usize = suricata_sys::sys::SC_MD5_LEN as usize;
 
 // Length of hex digests without trailing NUL.
 pub const SC_SHA256_HEX_LEN: usize = 64;
