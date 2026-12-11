@@ -22,6 +22,7 @@
 #include "../stream-tcp-inline.h"
 #include "../stream-tcp-list.h"
 #include "../stream-tcp-util.h"
+#include "../decode-events.h"
 #include "../util-streaming-buffer.h"
 #include "../util-print.h"
 #include "../util-unittest.h"
@@ -745,6 +746,865 @@ static int StreamTcpReassembleUrgentZeroBsdTest(void)
     PASS;
 }
 
+static bool UTHPacketHasEvent(const Packet *p, uint16_t event)
+{
+    for (uint8_t i = 0; i < p->events.cnt; i++) {
+        if (p->events.events[i] == event)
+            return true;
+    }
+    return false;
+}
+
+/** \brief is a segment of \param len stored at stream sequence \param seq
+ *
+ *  Data past a gap is held as a segment, not in the contiguous region, so the
+ *  placement is what a buffer read cannot show.
+ */
+static bool UrgTestSegAt(TcpStream *stream, uint32_t seq, uint16_t len)
+{
+    TcpSegment *seg = NULL;
+    RB_FOREACH(seg, TCPSEG, &stream->seg_tree)
+    {
+        if (seg->seq == seq && TCP_SEG_LEN(seg) == len)
+            return true;
+    }
+    return false;
+}
+
+/** \test a pointer aimed beyond the segment is kept for the octet when it arrives
+ *
+ *  The pointer is a sequence, not an index into this packet. An endpoint takes the
+ *  octet aside whenever it shows up, so a sensor that only looks at packets carrying
+ *  URG keeps an octet the host never delivers in band: #9165 one octet further on.
+ */
+static int StreamTcpReassembleUrgentTest07(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_LINUX;
+    stream_config.reassembly_toserver_chunk_size = 9;
+    stream_config.reassembly_toclient_chunk_size = 9;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    TcpStream *stream = &ssn.client;
+
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+
+    /* "GET /" with a pointer of 6: the octet it aims at is sequence 6, which is
+     * not on the wire yet, so nothing may be taken aside here */
+    Packet *p =
+            UTHBuildPacketReal((uint8_t *)"GET /", 5, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(6);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl < 5 || memcmp(d, "GET /", 5) != 0);
+    FAIL_IF(ssn.urg_offset_ts != 0);
+    TcpUrgHoles *h = StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false);
+    FAIL_IF_NULL(h);
+    FAIL_IF(!h->pending);
+    FAIL_IF(h->pending_seq != 6);
+
+    /* the promised octet arrives with no URG of its own: the host does not get it,
+     * so "attack HTTP/1.1" is what follows "GET /" in the stream */
+    p = UTHBuildPacketReal(
+            (uint8_t *)"Xattack HTTP/1.1", 16, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(6);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl < 20 || memcmp(d, "GET /attack HTTP/1.1", 20) != 0);
+    FAIL_IF(ssn.urg_offset_ts != 1);
+    FAIL_IF(StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false)->pending);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/** \brief "GET /at", then a URG ACK without data at \a seq whose pointer names
+ *  sequence 9, then "tXack HTTP/1.1" with no URG; \retval the stream read */
+static int UrgNoDataRun(
+        uint8_t os_policy, uint32_t seq, uint32_t last_ack, const char *expect, uint16_t urg_total)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    Flow f;
+    memset(&tv, 0, sizeof(tv));
+    memset(&f, 0, sizeof(f));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = os_policy;
+    ssn.client.last_ack = last_ack;
+    f.proto = IPPROTO_TCP;
+    f.protoctx = &ssn;
+    stream_config.reassembly_toserver_chunk_size = 9;
+    stream_config.reassembly_toclient_chunk_size = 9;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    TcpStream *stream = &ssn.client;
+
+    Packet *p = UTHBuildPacketReal(
+            (uint8_t *)"GET /at", 7, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->flow = &f;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+
+    /* through the segment handler: a bare ACK never reaches HandleData() */
+    p = UTHBuildPacketReal(NULL, 0, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->flow = &f;
+    p->l4.hdrs.tcph->th_seq = htonl(seq);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons((uint16_t)(10 - seq));
+    FAIL_IF(StreamTcpReassembleHandleSegment(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    const TcpUrgHoles *h = StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false);
+    if (urg_total) {
+        FAIL_IF(h == NULL || !h->pending || h->pending_seq != 9);
+    } else {
+        FAIL_IF(h != NULL && h->pending);
+    }
+
+    p = UTHBuildPacketReal(
+            (uint8_t *)"tXack HTTP/1.1", 14, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->flow = &f;
+    p->l4.hdrs.tcph->th_seq = htonl(8);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    FAIL_IF(ssn.urg_offset_ts != urg_total);
+
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+    const uint32_t len = (uint32_t)strlen(expect);
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl != len || memcmp(d, expect, len) != 0);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/** \test Linux arms the pointer of a URG segment without data */
+static int StreamTcpReassembleUrgentNoDataTest(void)
+{
+    return UrgNoDataRun(OS_POLICY_LINUX, 8, 0, "GET /attack HTTP/1.1", 1);
+}
+
+/** \test a keep-alive before the last ACK: Linux drops it, pointer unread */
+static int StreamTcpReassembleUrgentKeepAliveTest(void)
+{
+    return UrgNoDataRun(OS_POLICY_LINUX, 7, 8, "GET /attXack HTTP/1.1", 0);
+}
+
+/** \test BSD takes only an octet in the segment, so a bare ACK names none */
+static int StreamTcpReassembleUrgentNoDataBsdTest(void)
+{
+    return UrgNoDataRun(OS_POLICY_BSD, 8, 0, "GET /attXack HTTP/1.1", 0);
+}
+
+/** \test the pointer of the arriving packet is the marker, not an older promise
+ *
+ *  An endpoint holds one urgent marker, so a newer pointer replaces an older one
+ *  whether or not the older octet ever arrived. The promised 'X' comes in band,
+ *  and the first 'a' is what leaves the stream.
+ */
+static int StreamTcpReassembleUrgentTest08(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_LINUX;
+    stream_config.reassembly_toserver_chunk_size = 9;
+    stream_config.reassembly_toclient_chunk_size = 9;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    TcpStream *stream = &ssn.client;
+
+    Packet *p =
+            UTHBuildPacketReal((uint8_t *)"GET /", 5, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(6);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+
+    /* URG again, pointer 2 on a 7 octet segment: sequence 7, so 'X' at 6 stays in
+     * band and the first 'a' goes out of band */
+    p = UTHBuildPacketReal((uint8_t *)"Xattack", 7, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(6);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(2);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl < 11 || memcmp(d, "GET /Xttack", 11) != 0);
+    FAIL_IF(ssn.urg_offset_ts != 1);
+    FAIL_IF(StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false)->pending);
+
+    /* what follows lands one lower than the wire says */
+    p = UTHBuildPacketReal((uint8_t *)" HTTP/1.1", 10, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(13);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl < 21 || memcmp(d, "GET /Xttack HTTP/1.1", 21) != 0);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/** \test a newer pointer beyond the segment replaces the promise before the
+ *        promised octet is looked for: 'X' stays in band, 'Z' leaves the stream
+ */
+static int StreamTcpReassembleUrgentReplacePendingTest(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_LINUX;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    TcpStream *stream = &ssn.client;
+
+    /* the pointer names sequence 6, past "GET /" */
+    Packet *p =
+            UTHBuildPacketReal((uint8_t *)"GET /", 5, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(6);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+
+    /* holds the promised 'X' at 6, but names 14, past its own end */
+    p = UTHBuildPacketReal((uint8_t *)"Xattack", 7, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(6);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(9);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+
+    FAIL_IF(ssn.urg_offset_ts != 0);
+    const TcpUrgHoles *h = StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false);
+    FAIL_IF_NULL(h);
+    FAIL_IF_NOT(h->pending && h->pending_seq == 14);
+
+    p = UTHBuildPacketReal((uint8_t *)"!Z?", 3, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(13);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl != 14 || memcmp(d, "GET /Xattack!?", 14) != 0);
+    FAIL_IF(ssn.urg_offset_ts != 1);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/** \test a promise is settled before the packet that lands above it is placed
+ *
+ *  The octet never has to arrive as data: what forces the answer is the first
+ *  segment that would sit above it. Its stream position counts the octet taken
+ *  aside below it, so the promise has to be settled on the way in, not when the
+ *  octet shows up.
+ */
+static int StreamTcpReassembleUrgentTest09(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_LINUX;
+    stream_config.reassembly_toserver_chunk_size = 9;
+    stream_config.reassembly_toclient_chunk_size = 9;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    TcpStream *stream = &ssn.client;
+
+    /* "GET /" with a pointer of 6: the promise is sequence 6 */
+    Packet *p =
+            UTHBuildPacketReal((uint8_t *)"GET /", 5, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(6);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    FAIL_IF(ssn.urg_offset_ts != 0);
+
+    /* out of order data at 8, and the octet at 6 never comes. The endpoint ends up
+     * handing "GET /" and then this segment one octet lower than the wire says. */
+    p = UTHBuildPacketReal((uint8_t *)"HTT", 3, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(8);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    FAIL_IF(ssn.urg_offset_ts != 1);
+    FAIL_IF(StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false)->pending);
+
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+    /* one below the wire sequence: the promise was settled before this range was
+     * placed, which is the whole point of holding it */
+    FAIL_IF(!UrgTestSegAt(stream, 7, 3));
+
+    /* and the octet that fills the hole is not data, while the one behind it is */
+    p = UTHBuildPacketReal((uint8_t *)"Xa", 2, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(6);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl < 9 || memcmp(d, "GET /aHTT", 9) != 0);
+    FAIL_IF(ssn.urg_offset_ts != 1);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/** \test a pointer that names an octet the stream already holds cannot be promised
+ *
+ *  Measured against a Linux receiver: it arms the promise for such an octet, finds
+ *  it cannot fetch it from what is queued, and hands the octet up as data. So the
+ *  streams agree even though no promise stands, and the event is a marker rather
+ *  than a divergence alarm; Test13 is the shape where they really differ.
+ */
+static int StreamTcpReassembleUrgentTest10(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_LINUX;
+    stream_config.reassembly_toserver_chunk_size = 9;
+    stream_config.reassembly_toclient_chunk_size = 9;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    TcpStream *stream = &ssn.client;
+
+    Packet *p =
+            UTHBuildPacketReal((uint8_t *)"ABC", 3, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+
+    /* out of order data at 8 is in place before any pointer names the octet at 9 */
+    p = UTHBuildPacketReal((uint8_t *)"XYZ", 3, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(8);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+
+    /* a resend at 4, with a pointer 6 in: sequence 9, which is the 'Y' held above */
+    p = UTHBuildPacketReal((uint8_t *)"QQ", 2, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(4);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(6);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    FAIL_IF(!UTHPacketHasEvent(p, STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT));
+    UTHFreePacket(p);
+
+    /* so no promise stands, nothing shifts, and the octet stays in band */
+    TcpUrgHoles *h = StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false);
+    FAIL_IF(h != NULL && h->pending);
+    FAIL_IF(ssn.urg_offset_ts != 0);
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl < 3 || memcmp(d, "ABC", 3) != 0);
+    /* still where it was put before the promise was even armed: nothing shifted */
+    FAIL_IF(!UrgTestSegAt(stream, 8, 3));
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/** \test a pointer at or before a promise an earlier packet made is no pointer
+
+ *  tcp_check_urg() keeps the promise it has and ignores a pointer that does not
+ *  name a later octet, so the octet it aimed at stays in band while the promised
+ *  one is still taken aside. Taking the new pointer at its word here would move
+ *  the hole a sequence number down and shift the wrong octets.
+ */
+static int StreamTcpReassembleUrgentTest11(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_LINUX;
+    stream_config.reassembly_toserver_chunk_size = 9;
+    stream_config.reassembly_toclient_chunk_size = 9;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    TcpStream *stream = &ssn.client;
+
+    /* "GET /" with a pointer of 10: the promise is sequence 10, five octets out
+     * of reach of this segment */
+    Packet *p =
+            UTHBuildPacketReal((uint8_t *)"GET /", 5, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(10);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    FAIL_IF(!StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false)->pending);
+
+    /* "abcdefgh" at 6, so the promise is the 'e' at 10, and a pointer of 4 naming
+     * the 'd' at 9: earlier, so it does not count */
+    p = UTHBuildPacketReal((uint8_t *)"abcdefgh", 8, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(6);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(4);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    FAIL_IF(StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false)->pending);
+    FAIL_IF(ssn.urg_offset_ts != 1);
+
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl < 12 || memcmp(d, "GET /abcdfgh", 12) != 0);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/** \test a pointer naming the promised octet is ignored, and the promise settles
+ *
+ *  The Linux receiver sees a pointer at or before what it already promised and
+ *  does not touch that promise; the octet is then taken aside by the packet that
+ *  brings it, exactly as if no pointer came with it.
+ */
+static int StreamTcpReassembleUrgentTest12(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_LINUX;
+    stream_config.reassembly_toserver_chunk_size = 9;
+    stream_config.reassembly_toclient_chunk_size = 9;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    TcpStream *stream = &ssn.client;
+
+    Packet *p =
+            UTHBuildPacketReal((uint8_t *)"GET /", 5, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(6);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    FAIL_IF(!StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false)->pending);
+
+    /* the promise is this segment's first octet, and the pointer says the same
+     * octet: not after, so it counts for nothing */
+    p = UTHBuildPacketReal((uint8_t *)"XPOST", 5, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(6);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(1);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    FAIL_IF(StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false)->pending);
+    FAIL_IF(ssn.urg_offset_ts != 1);
+
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl < 9 || memcmp(d, "GET /POST", 9) != 0);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/** \test a promise naming a gap octet below stored out of order data
+ *
+ *  Measured against a Linux receiver, which arms this promise (its guard is the
+ *  in-order edge, not the stored edge) and drops the octet when the gap fills. Here
+ *  keeping it would renumber segments stored above it, so no promise stands and the
+ *  octet goes in band: a real one-octet divergence, and the shape a follow-up needs
+ *  stored-segment renumbering for. Pinned rather than hidden.
+ */
+static int StreamTcpReassembleUrgentTest13(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_LINUX;
+    stream_config.reassembly_toserver_chunk_size = 16;
+    stream_config.reassembly_toclient_chunk_size = 16;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    TcpStream *stream = &ssn.client;
+
+    Packet *p =
+            UTHBuildPacketReal((uint8_t *)"ABCDEF", 6, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+
+    /* stored above a gap: sequences 10 to 12, so the edge is 13 */
+    p = UTHBuildPacketReal((uint8_t *)"XYZ", 3, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(10);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    FAIL_IF(!UrgTestSegAt(stream, 10, 3));
+
+    /* "GH" at 7 with a pointer of 3: sequence 9, the one gap octet below XYZ */
+    p = UTHBuildPacketReal((uint8_t *)"GH", 2, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(7);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(3);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+
+    /* refused: no promise, the event says so, and XYZ stays where it was put */
+    TcpUrgHoles *h = StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false);
+    FAIL_IF(h != NULL && h->pending);
+    FAIL_IF(!UTHPacketHasEvent(p, STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT));
+    UTHFreePacket(p);
+    FAIL_IF(!UrgTestSegAt(stream, 10, 3));
+
+    /* and the octet the endpoint drops arrives in band */
+    p = UTHBuildPacketReal((uint8_t *)"i", 1, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(9);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    FAIL_IF(ssn.urg_offset_ts != 0);
+
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl < 12 || memcmp(d, "ABCDEFGHiXYZ", 12) != 0);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/** \test an in-segment pointer at or below stored data cannot take an octet aside
+ *
+ *  Out of order data is already stored above the named octet, so a hole here
+ *  would strand a gap that nothing can fill: stored segments do not move, and the
+ *  stream would stop where the octet was removed. The same rule as a promise, so
+ *  the octet goes in band and the event says the endpoint may not agree; the
+ *  endpoint drops it, so the streams differ by that one octet.
+ */
+static int StreamTcpReassembleUrgentTest14(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_LAST;
+    stream_config.reassembly_toserver_chunk_size = 24;
+    stream_config.reassembly_toclient_chunk_size = 24;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    TcpStream *stream = &ssn.client;
+
+    Packet *p =
+            UTHBuildPacketReal((uint8_t *)"ABCDEF", 6, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+
+    p = UTHBuildPacketReal((uint8_t *)"XYZ", 3, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(11);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    FAIL_IF(!UrgTestSegAt(stream, 11, 3));
+
+    /* "GHIJ" at 7 with a pointer of 4: the 'J' at 10, below the stored "XYZ" */
+    p = UTHBuildPacketReal((uint8_t *)"GHIJ", 4, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(7);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(4);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    FAIL_IF(!UTHPacketHasEvent(p, STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT));
+    UTHFreePacket(p);
+
+    /* nothing shifted, and the stream is whole rather than stranded */
+    FAIL_IF(ssn.urg_offset_ts != 0);
+    FAIL_IF(!UrgTestSegAt(stream, 11, 3));
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl < 13 || memcmp(d, "ABCDEFGHIJXYZ", 13) != 0);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/** \test a pointer naming the last stored octet makes no promise either */
+static int StreamTcpReassembleUrgentTest15(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_LINUX;
+    stream_config.reassembly_toserver_chunk_size = 9;
+    stream_config.reassembly_toclient_chunk_size = 9;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    TcpStream *stream = &ssn.client;
+
+    Packet *p =
+            UTHBuildPacketReal((uint8_t *)"ABC", 3, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+
+    /* out of order, stored before any pointer names its 'Z' at 10 */
+    p = UTHBuildPacketReal((uint8_t *)"XYZ", 3, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(8);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+
+    /* pointer 7 from 4 names 10, beyond this segment */
+    p = UTHBuildPacketReal((uint8_t *)"QQ", 2, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(4);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(7);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    FAIL_IF(!UTHPacketHasEvent(p, STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT));
+    UTHFreePacket(p);
+
+    TcpUrgHoles *h = StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false);
+    FAIL_IF(h != NULL && h->pending);
+    FAIL_IF(ssn.urg_offset_ts != 0);
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl < 3 || memcmp(d, "ABC", 3) != 0);
+    FAIL_IF(!UrgTestSegAt(stream, 8, 3));
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/** \test a retransmission whose pointer names an octet delivered in order: the
+ *  endpoint ignores it, so the stored copy is not shifted under it */
+static int StreamTcpReassembleUrgentDeliveredTest(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_LINUX;
+    stream_config.reassembly_toserver_chunk_size = 24;
+    stream_config.reassembly_toclient_chunk_size = 24;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    TcpStream *stream = &ssn.client;
+
+    Packet *p = UTHBuildPacketReal(
+            (uint8_t *)"GET /ev", 7, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+
+    /* the whole line again, the pointer on the 'T' at 3 */
+    p = UTHBuildPacketReal(
+            (uint8_t *)"GET /evil HTTP", 14, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(3);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    FAIL_IF(!UTHPacketHasEvent(p, STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT));
+    UTHFreePacket(p);
+
+    FAIL_IF(ssn.urg_offset_ts != 0);
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl < 14 || memcmp(d, "GET /evil HTTP", 14) != 0);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
+/** \test BSD makes no promise for a pointer beyond the segment */
+static int StreamTcpReassembleUrgentBeyondBsdTest(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    TcpSession ssn;
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.server, 0);
+    StreamTcpUTSetupStream(&ssn.client, 0);
+    ssn.client.os_policy = OS_POLICY_BSD;
+    stream_config.reassembly_toserver_chunk_size = 9;
+    stream_config.reassembly_toclient_chunk_size = 9;
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+    TcpStream *stream = &ssn.client;
+
+    Packet *p =
+            UTHBuildPacketReal((uint8_t *)"GET /", 5, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(1);
+    p->l4.hdrs.tcph->th_flags |= TH_URG;
+    p->l4.hdrs.tcph->th_urp = htons(6);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    TcpUrgHoles *h = StreamTcpUrgStateGet(&ssn, STREAM_TOSERVER, false);
+    FAIL_IF(h != NULL && h->pending);
+
+    p = UTHBuildPacketReal(
+            (uint8_t *)"Xattack HTTP/1.1", 16, IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    p->l4.hdrs.tcph->th_seq = htonl(6);
+    FAIL_IF(StreamTcpReassembleHandleSegmentHandleData(&tv, ra_ctx, &ssn, stream, p) != 0);
+    UTHFreePacket(p);
+    FAIL_IF(ssn.urg_offset_ts != 0);
+    const uint8_t *d = NULL;
+    uint32_t dl = 0;
+    StreamingBufferGetDataAtOffset(&stream->sb, &d, &dl, 0);
+    FAIL_IF(dl < 21 || memcmp(d, "GET /Xattack HTTP/1.1", 21) != 0);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
 static void StreamTcpReassembleUrgentRegisterTests(void)
 {
     UtRegisterTest("StreamTcpReassembleUrgentTest01 -- urgent oob drops the pointed octet",
@@ -767,6 +1627,38 @@ static void StreamTcpReassembleUrgentRegisterTests(void)
             StreamTcpReassembleUrgentTest06);
     UtRegisterTest("StreamTcpReassembleUrgentZeroBsdTest -- BSD ignores a pointer of 0",
             StreamTcpReassembleUrgentZeroBsdTest);
+    UtRegisterTest("StreamTcpReassembleUrgentTest07 -- pointer beyond the segment",
+            StreamTcpReassembleUrgentTest07);
+    UtRegisterTest("StreamTcpReassembleUrgentTest08 -- a newer pointer replaces a promise",
+            StreamTcpReassembleUrgentTest08);
+    UtRegisterTest("StreamTcpReassembleUrgentNoDataTest -- URG ACK without data, Linux",
+            StreamTcpReassembleUrgentNoDataTest);
+    UtRegisterTest("StreamTcpReassembleUrgentNoDataBsdTest -- URG ACK without data, BSD",
+            StreamTcpReassembleUrgentNoDataBsdTest);
+    UtRegisterTest("StreamTcpReassembleUrgentKeepAliveTest -- URG keep-alive before last ACK",
+            StreamTcpReassembleUrgentKeepAliveTest);
+    UtRegisterTest("StreamTcpReassembleUrgentReplacePendingTest -- a newer pointer beyond the "
+                   "segment replaces the promise",
+            StreamTcpReassembleUrgentReplacePendingTest);
+    UtRegisterTest("StreamTcpReassembleUrgentTest09 -- a promise settles the segment above it",
+            StreamTcpReassembleUrgentTest09);
+    UtRegisterTest(
+            "StreamTcpReassembleUrgentTest10 -- an octet the stream holds cannot be promised",
+            StreamTcpReassembleUrgentTest10);
+    UtRegisterTest("StreamTcpReassembleUrgentTest11 -- a pointer at or before a promise is ignored",
+            StreamTcpReassembleUrgentTest11);
+    UtRegisterTest("StreamTcpReassembleUrgentTest12 -- a pointer naming the promise settles it",
+            StreamTcpReassembleUrgentTest12);
+    UtRegisterTest("StreamTcpReassembleUrgentTest13 -- a gap promise below stored data is refused",
+            StreamTcpReassembleUrgentTest13);
+    UtRegisterTest("StreamTcpReassembleUrgentTest14 -- no hole at or below stored data",
+            StreamTcpReassembleUrgentTest14);
+    UtRegisterTest("StreamTcpReassembleUrgentTest15 -- no promise for the last stored octet",
+            StreamTcpReassembleUrgentTest15);
+    UtRegisterTest("StreamTcpReassembleUrgentDeliveredTest -- no hole in data delivered in order",
+            StreamTcpReassembleUrgentDeliveredTest);
+    UtRegisterTest("StreamTcpReassembleUrgentBeyondBsdTest -- BSD makes no promise beyond the data",
+            StreamTcpReassembleUrgentBeyondBsdTest);
 }
 
 static void StreamTcpReassembleRawRegisterTests(void)

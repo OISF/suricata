@@ -111,5 +111,7 @@ alert tcp any any -> any any (msg:"SURICATA STREAM FIN SYN reuse"; stream-event:
 
 alert tcp any any -> any any (msg:"SURICATA STREAM urgent OOB limit reached";  stream-event:reassembly_urgent_oob_limit_reached; classtype:protocol-command-decode; sid:2210066; rev:1;)
 
-# next sid 2210067
+alert tcp any any -> any any (msg:"SURICATA STREAM urgent OOB pointer not kept"; stream-event:reassembly_urgent_oob_not_kept; classtype:protocol-command-decode; sid:2210067; rev:1;)
+
+# next sid 2210068
 

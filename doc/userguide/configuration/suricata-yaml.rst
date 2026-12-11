@@ -1444,9 +1444,11 @@ Several options are provided to control how to deal with the urgent pointer.
  - `oob` (out of band): treat the byte the urgent pointer aims at, at sequence number
           `SEQ + URG_PTR - 1` (RFC 6093, 3.1), as out of band and drop it from the stream.
           For a receiver with the `linux` or `old-linux`
-          :ref:`host-os-policy <host-os-policy>`, a pointer of 0 names the first octet,
-          as 1 does: Linux does not decrement a zero pointer. Other policies ignore it,
-          as BSD does
+          :ref:`host-os-policy <host-os-policy>`, a pointer that aims beyond the data of the segment, or comes on a segment without
+          data, is remembered, and the octet goes out of band when it arrives, even in a
+          segment without `URG`. A pointer of 0 names the first octet, as 1 does: Linux
+          does not decrement a zero pointer.
+          Other policies ignore both, as BSD does
  - `gap`: skip the last byte, but do no adjust sequence offsets, leading to
           gaps in the data. Unlike `oob` this is not derived from the urgent
           pointer, so a pointer aimed away from the tail still holds back the
@@ -1477,6 +1479,17 @@ packet that reaches the OOB limit. Stream rule `2210066` matches on this.
 
 If `stats.stream-events` are enabled the counter `stream.reassembly_urgent_oob_limit_reached`
 will be incremented if the OOB limit is reached.
+
+The stream event `stream-event:reassembly_urgent_oob_not_kept` marks a packet where an
+urgent pointer is not taken out of band, because data at or above the octet it aims at
+is already stored. Only when the octet was delivered in order does the endpoint make
+no more of the pointer than the sensor does. When the octet was stored out of order, or
+is still missing while data above it is stored, the endpoint takes it aside when it
+reads up to it, and the streams differ by that one octet from there on.
+Stream rule `2210067` matches on this.
+
+If `stats.stream-events` are enabled the counter `stream.reassembly_urgent_oob_not_kept`
+will be incremented for each such pointer.
 
 
 Host Tracking

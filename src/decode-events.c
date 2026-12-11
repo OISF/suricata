@@ -961,6 +961,10 @@ const struct DecodeEvents_ DEvents[] = {
             "stream.reassembly_urgent_oob_limit_reached",
             STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED,
     },
+    {
+            "stream.reassembly_urgent_oob_not_kept",
+            STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT,
+    },
 
     /* ARP EVENTS */
     {

@@ -9151,6 +9151,10 @@
                         "reassembly_urgent_oob_limit_reached": {
                             "type": "integer"
                         },
+                        "reassembly_urgent_oob_not_kept": {
+                            "description": "Urgent pointer not taken out of band because data at or above the octet it aims at is already stored",
+                            "type": "integer"
+                        },
                         "rst_but_no_session": {
                             "type": "integer"
                         },
