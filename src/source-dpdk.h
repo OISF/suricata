@@ -42,6 +42,10 @@ typedef enum { DPDK_COPY_MODE_NONE, DPDK_COPY_MODE_TAP, DPDK_COPY_MODE_IPS } Dpd
 #define DPDK_IRQ_MODE  (1 << 2) /**< Interrupt mode */
 // Offloads
 #define DPDK_RX_CHECKSUM_OFFLOAD (1 << 4) /**< Enable chsum offload */
+/** Interface bypass function has been enabled */
+#define DPDK_BYPASS_DEV_CONFIGURED (1 << 5) /**< Capture bypass registered */
+/** Interface counted towards the capture bypass finalization */
+#define DPDK_BYPASS_DEV_COUNTED (1 << 6)
 
 void DPDKSetTimevalOfMachineStart(void);
 
@@ -75,8 +79,11 @@ typedef struct DPDKIfaceConfig_ {
     uint32_t queue_mempool_size;
     uint32_t mempool_cache_size;
     bool mempool_cache_size_auto; // auto cache size based on mempool size
-    DPDKDeviceResources *pkt_mempools;
+    DPDKDeviceResources *dpdk_dev_resources;
     uint16_t linkup_timeout; // in seconds how long to wait for link to come up
+    bool capture_bypass_enabled;
+    /* id of the NIC the interface belongs to */
+    uint16_t resource_id;
     SC_ATOMIC_DECLARE(uint16_t, ref);
     /* threads bind queue id one by one */
     SC_ATOMIC_DECLARE(uint16_t, queue_id);
