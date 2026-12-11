@@ -56,6 +56,12 @@ Major Changes
 - IMAP is now parsed and logged by default, with unlimited reassembly unless
   ``app-layer.protocols.imap.stream-depth`` is set. Configurations that keep
   ``enabled: detection-only`` are unchanged. See :ref:`suricata-yaml-configure-imap`.
+- The DNP3 parser now recovers from link-layer errors by default, like a
+  resynchronizing outstation: octets that are not a start sequence are
+  skipped instead of ending DNP3 inspection of the flow, and the new events
+  ``dnp3.bad_start_bytes`` and ``dnp3.after_resync`` are set. Set
+  ``app-layer.protocols.dnp3.resync-on-link-error`` to ``no`` for the previous
+  behaviour.
 - ``pgsql`` is no longer enabled by default. Previously, if the
   ``app-layer.protocols.pgsql`` section was absent from suricata.yaml, the
   parser would be enabled. It's now disabled by default. Simply enabling its EVE
