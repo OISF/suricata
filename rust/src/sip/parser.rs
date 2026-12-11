@@ -151,9 +151,9 @@ pub fn sip_probe_protocol(input: &[u8]) -> IResult<&[u8], ()> {
 
 pub fn parse_request(oi: &[u8]) -> IResult<&[u8], Request> {
     let (i, method) = parse_method(oi)?;
-    let (i, _) = char(' ').parse(i)?;
+    let (i, _) = take_while1(|c: u8| c == b' ').parse(i)?;
     let (i, path) = parse_request_uri(i)?;
-    let (i, _) = char(' ').parse(i)?;
+    let (i, _) = take_while1(|c: u8| c == b' ').parse(i)?;
     let (i, version) = parse_version(i)?;
     let (hi, _) = crlf.parse(i)?;
     let request_line_len = oi.len() - hi.len();
@@ -181,9 +181,9 @@ pub fn parse_request(oi: &[u8]) -> IResult<&[u8], Request> {
 
 pub fn parse_response(oi: &[u8]) -> IResult<&[u8], Response> {
     let (i, version) = parse_version(oi)?;
-    let (i, _) = char(' ').parse(i)?;
+    let (i, _) = take_while1(|c: u8| c == b' ').parse(i)?;
     let (i, code) = parse_code(i)?;
-    let (i, _) = char(' ').parse(i)?;
+    let (i, _) = take_while1(|c: u8| c == b' ').parse(i)?;
     let (i, reason) = parse_reason(i)?;
     let (hi, _) = crlf.parse(i)?;
     let response_line_len = oi.len() - hi.len();
@@ -594,5 +594,26 @@ mod tests {
         assert_eq!(resp.body_offset as usize, body_offset);
         assert_eq!(resp.body_len, 65536);
         assert_eq!(rem, &body[..]);
+    }
+
+    #[test]
+    fn test_parse_request_many_spaces() {
+        let buf: &[u8] = b"UPDATE sip:192.168.43.100;transport=TCP   SIP/2.0\r\n\
+                          Content-Length: 0\r\n\
+                          \r\n";
+
+        let (_, req) = parse_request(buf).expect("parsing failed");
+        assert_eq!(req.method, "UPDATE");
+        assert_eq!(req.path, "sip:192.168.43.100;transport=TCP");
+        assert_eq!(req.version, "SIP/2.0");
+    }
+
+    #[test]
+    fn test_parse_response_many_spaces() {
+        let buf: &[u8] = b"SIP/2.0  200  OK\r\n\r\n";
+
+        let (_, resp) = parse_response(buf).expect("parsing failed");
+        assert_eq!(resp.code, "200");
+        assert_eq!(resp.reason, "OK");
     }
 }
