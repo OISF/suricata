@@ -200,13 +200,13 @@ int DetectDatasetBufferMatch(DetectEngineThreadCtx *det_ctx,
             //PrintRawDataFp(stdout, data, data_len);
             int r = SCDatasetAdd(sd->set, data, data_len);
             if (r == 1)
-                return 1;
+                return DETECT_ENGINE_INSPECT_SIG_MATCH_MORE_BUF;
             break;
         }
         case DETECT_DATASET_CMD_UNSET: {
             int r = DatasetRemove(sd->set, data, data_len);
             if (r == 1)
-                return 1;
+                return DETECT_ENGINE_INSPECT_SIG_MATCH_MORE_BUF;
             break;
         }
         default:
@@ -659,6 +659,11 @@ int DetectDatasetSetup (DetectEngineCtx *de_ctx, Signature *s, const char *rawst
 
     /* Okay so far so good, lets get this into a SigMatch
      * and put it in the Signature. */
+
+    if (cmd == DETECT_DATASET_CMD_SET || cmd == DETECT_DATASET_CMD_UNSET) {
+        if (s->init_data->curbuf)
+            s->init_data->curbuf->delay_postmatch = true;
+    }
 
     if (SCSigMatchAppendSMToList(de_ctx, s, DETECT_DATASET, (SigMatchCtx *)cd, list) == NULL) {
         goto error;
