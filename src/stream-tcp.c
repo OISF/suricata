@@ -374,8 +374,10 @@ void StreamTcpUrgSessionSwapped(TcpSession *ssn)
 static void StreamTcpUrgRebase(TcpSession *ssn, uint8_t direction)
 {
     TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, direction, false);
-    if (h != NULL)
+    if (h != NULL) {
         h->holes = 0;
+        h->pending = 0;
+    }
     if (direction == STREAM_TOSERVER)
         ssn->urg_offset_ts = 0;
     else

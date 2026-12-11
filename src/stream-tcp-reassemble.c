@@ -738,31 +738,62 @@ uint32_t StreamDataAvailableForProtoDetect(TcpStream *stream)
     return stream->sb.sbb_size;
 }
 
+/** \brief the octet this packet's urgent pointer names, and where it lives
+ *
+ *  RFC 6093 3.1: the endpoint drops the octet at `SEQ + URG_PTR - 1`. The pointer
+ *  is a sequence, not an index, so the octet need not be in this packet: aimed
+ *  beyond the data on the wire it names one still to come, and a receiver with
+ *  `SO_OOBINLINE` off takes it aside when it arrives (Linux `TCP_URG_NOTYET`) in a
+ *  packet that carries no URG at all.
+ *
+ *  \param stream the receiving side: the 0 and beyond-the-data cases are Linux only
+ *  \param seq wire sequence of the octet named
+ *  \param idx offset of that octet in this packet's payload, when `*in_seg`
+ *  \param in_seg true when the octet is in this packet
+ *  \retval true if a policy takes octets aside at all
+ */
+static bool StreamTcpUrgPointer(const TcpStream *stream, const Packet *p, const TCPHdr *tcph,
+        uint32_t *seq, uint16_t *idx, bool *in_seg)
+{
+    *in_seg = false;
+    *idx = 0;
+    if (!(tcph->th_flags & TH_URG))
+        return false;
+    const uint16_t urg_ptr = SCNtohs(tcph->th_urp);
+    if (stream_config.urgent_policy != TCP_STREAM_URGENT_OOB &&
+            stream_config.urgent_policy != TCP_STREAM_URGENT_GAP)
+        return false;
+    /* BSD takes an octet only for 0 < URG_PTR <= len */
+    if (stream->os_policy != OS_POLICY_LINUX && stream->os_policy != OS_POLICY_OLD_LINUX &&
+            (urg_ptr == 0 || urg_ptr > p->payload_len))
+        return false;
+    /* tcp_check_urg() only decrements a non-zero pointer, so 0 names the first
+     * octet as 1 does rather than the one before the segment */
+    const uint16_t off = urg_ptr ? (uint16_t)(urg_ptr - 1) : 0;
+    *seq = TCP_GET_RAW_SEQ(tcph) + off;
+    if (urg_ptr == 0) {
+        *in_seg = p->payload_len > 0;
+    } else if (urg_ptr <= p->payload_len) {
+        *idx = off;
+        *in_seg = true;
+    }
+    return true;
+}
+
 /** \brief does this packet hold an octet out of band, and which one
  *
  *  The policies that take an octet aside remove it from what the packet
  *  contributes to the stream, so both the sequence arithmetic and the length
  *  have to know about it. One answer for both, so the reassembly insert and the
- *  raw detection window cannot disagree.
+ *  raw detection window cannot disagree. An octet named beyond this packet is
+ *  not answered here; see StreamTcpUrgPendingApply().
  */
 static bool StreamTcpUrgHasHole(
         const TcpStream *stream, const Packet *p, const TCPHdr *tcph, uint16_t *idx)
 {
-    if (!(tcph->th_flags & TH_URG))
-        return false;
-    const uint16_t urg_ptr = SCNtohs(tcph->th_urp);
-    if (urg_ptr > p->payload_len)
-        return false;
-    /* Linux tcp_check_urg() decrements only a non-zero pointer, so 0 names the
-     * first octet as 1 does; BSD ignores it. With no payload it names nothing. */
-    if (urg_ptr == 0 && (p->payload_len == 0 || (stream->os_policy != OS_POLICY_LINUX &&
-                                                        stream->os_policy != OS_POLICY_OLD_LINUX)))
-        return false;
-    if (stream_config.urgent_policy != TCP_STREAM_URGENT_OOB &&
-            stream_config.urgent_policy != TCP_STREAM_URGENT_GAP)
-        return false;
-    *idx = urg_ptr ? urg_ptr - 1 : 0; /* RFC 6093 3.1: the endpoint drops this one, not the tail */
-    return true;
+    uint32_t seq = 0;
+    bool in_seg = false;
+    return StreamTcpUrgPointer(stream, p, tcph, &seq, idx, &in_seg) && in_seg;
 }
 
 /** \brief first live hole at or above a sequence, ascending, by wire sequence
@@ -793,6 +824,13 @@ static void StreamTcpUrgFold(TcpSession *ssn, uint8_t direction, TcpStream *stre
     TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, direction, false);
     if (h == NULL)
         return;
+    if (h->pending && SEQ_LT(h->pending_seq, stream->base_seq)) {
+        /* the octet went by without the promise being kept, because the packet
+         * that brought it never reached reassembly. Kept now it would take an
+         * octet from a much later packet, so it is spent. Same left edge as the
+         * holes below use, so the two stay in step. */
+        h->pending = 0;
+    }
     const uint32_t i = StreamTcpUrgHoleAtOrAfter(h, stream->base_seq);
     if (i == 0)
         return;
@@ -879,6 +917,141 @@ static uint32_t StreamTcpUrgSeq(const TcpUrgHoles *h, uint16_t total, uint32_t s
         return seq;
     const uint32_t at_or_above = (h != NULL ? h->holes : 0) - StreamTcpUrgHoleAtOrAfter(h, seq);
     return seq - (uint32_t)(total - at_or_above);
+}
+
+/** \brief is data stored at or above the octet at wire sequence \param seq
+ *
+ *  Stored segments do not move, so a hole there shifts nothing that is stored: one
+ *  below stored data strands the direction, one inside data stored before, as a
+ *  retransmission names it, leaves the stored copy one octet off. Either way the
+ *  octet stays in band. Below rcv_nxt the endpoint ignores the pointer as well.
+ */
+static bool StreamTcpUrgStored(
+        TcpSession *ssn, uint8_t direction, const TcpStream *stream, uint16_t total, uint32_t seq)
+{
+    if (!STREAM_HAS_SEEN_DATA(stream))
+        return false;
+    const uint32_t spos = StreamTcpUrgSeq(StreamTcpUrgStateGet(ssn, direction, false), total, seq);
+    return SEQ_LT(spos, stream->segs_right_edge);
+}
+
+/** \brief a pointer named an octet not on the wire yet: promise to take it aside
+ *
+ *  One promise per direction, the way an endpoint holds one urgent marker: a newer
+ *  pointer replaces an older one whether or not the older octet ever arrived.
+ *  Only `oob` tracks octets by sequence, so only `oob` can wait for one; `gap`
+ *  holds back the tail of a segment and has nothing to keep.
+ *
+ *  A pointer can also name an octet the stream already holds: out of order data, or
+ *  a range below one already placed. Taking that one aside would move octets an
+ *  application has read, so no promise is made and the event says the streams differ.
+ */
+static void StreamTcpUrgPendingArm(TcpSession *ssn, uint8_t direction, TcpStream *stream, Packet *p,
+        uint16_t total, uint32_t seq)
+{
+    if (stream_config.urgent_policy != TCP_STREAM_URGENT_OOB)
+        return;
+    if (total == UINT16_MAX)
+        return; /* the budget is spent; the limit policy alone decides from here */
+    if (StreamTcpUrgStored(ssn, direction, stream, total, seq)) {
+        SCLogDebug("urgent: no promise for octet %u, the stream holds up to %u", seq,
+                stream->segs_right_edge);
+        StreamTcpSetEvent(p, STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT);
+        return;
+    }
+    TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, direction, true);
+    if (h == NULL)
+        return;
+    h->pending = 1;
+    h->pending_seq = seq;
+}
+
+/** \brief drop a promise, keeping no hole for it */
+static void StreamTcpUrgPendingDrop(TcpSession *ssn, uint8_t direction)
+{
+    TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, direction, false);
+    if (h != NULL)
+        h->pending = 0;
+}
+
+/** \brief keep a promise whose octet this packet does not leave behind
+ *
+ *  \param raw_seq the packet's wire sequence, \param len the octets it puts on the wire
+ *  \retval true if the octet became a hole, so the caller maps with it
+ *
+ *  The promise is spent either way, since a retransmission of octets already
+ *  delivered would otherwise keep it alive and hand it to a much later packet.
+ *  It cannot be kept when data is stored at or above the octet: that segment was
+ *  placed under the shift as it was then, and moving it would move octets the
+ *  application has read. Then the stream and the endpoint differ and the event
+ *  says so. */
+static bool StreamTcpUrgPendingApply(TcpSession *ssn, uint8_t direction, TcpStream *stream,
+        Packet *p, uint16_t *total, uint32_t raw_seq, uint16_t len)
+{
+    TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, direction, false);
+    if (h == NULL || !h->pending)
+        return false;
+    const uint32_t seq = h->pending_seq;
+    h->pending = 0;
+    if (*total == UINT16_MAX) {
+        /* the budget is spent; from here the limit policy alone decides, and it
+         * was reported when it ran out */
+        return false;
+    }
+
+    if (SEQ_GEQ(seq, raw_seq + len)) {
+        h->pending = 1; /* beyond this packet: still to come */
+        return false;
+    }
+    /* The octet either comes with this packet or it never arrives as data; either
+     * way this packet may not be placed until the answer is known, because its
+     * shift counts the octet. */
+    if (StreamTcpUrgStored(ssn, direction, stream, *total, seq)) {
+        SCLogDebug("urgent: cannot promise octet %u, data stored up to %u", seq,
+                stream->segs_right_edge);
+        StreamTcpSetEvent(p, STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT);
+        return false;
+    }
+    if (StreamTcpUrgHoleSeen(h, seq))
+        return false;
+    if (StreamTcpUrgAtLimit(h, *total, seq)) {
+        StreamTcpSetEvent(p, STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED);
+        return false;
+    }
+    if (!StreamTcpUrgHoleAdd(ssn, direction, seq)) {
+        StreamTcpSetEvent(p, STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT);
+        return false;
+    }
+    (*total)++;
+    return true;
+}
+
+/** \brief a URG segment without data: Linux arms its pointer all the same
+ *
+ *  tcp_urg() runs for every accepted segment, so a bare ACK can name an octet
+ *  still to come, like a pointer aimed beyond a segment's data. */
+static void StreamTcpUrgNoData(TcpSession *ssn, TcpStream *stream, Packet *p)
+{
+    const TCPHdr *tcph = PacketGetTCP(p);
+    /* tcp_sequence() drops a segment ending before rcv_wup, the last ACK sent */
+    if (SEQ_LT(TCP_GET_RAW_SEQ(tcph), stream->last_ack))
+        return;
+    if (stream->os_policy == 0)
+        StreamTcpSetOSPolicy(stream, p);
+    uint32_t ptr_seq = 0;
+    uint16_t idx = 0;
+    bool in_seg = false;
+    if (!StreamTcpUrgPointer(stream, p, tcph, &ptr_seq, &idx, &in_seg))
+        return;
+    const uint8_t dir = PKT_IS_TOSERVER(p) ? STREAM_TOSERVER : STREAM_TOCLIENT;
+    StreamTcpUrgFold(ssn, dir, stream);
+    const TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, dir, false);
+    /* same rule as with data: only a later octet replaces a promise */
+    if (h != NULL && h->pending && !SEQ_GT(ptr_seq, h->pending_seq))
+        return;
+    StreamTcpUrgPendingDrop(ssn, dir);
+    const uint16_t total = PKT_IS_TOSERVER(p) ? ssn->urg_offset_ts : ssn->urg_offset_tc;
+    StreamTcpUrgPendingArm(ssn, dir, stream, p, total, ptr_seq);
 }
 
 /** \brief the live holes of a packet range
@@ -979,10 +1152,43 @@ int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThre
     const uint8_t dir = PKT_IS_TOSERVER(p) ? STREAM_TOSERVER : STREAM_TOCLIENT;
     StreamTcpUrgFold(ssn, dir, stream);
 
-    /* segment sequence number, in the space the stored segments live in: the wire
-     * sequence minus the urgent octets taken out of band below it. */
+    uint16_t hole_idx = 0;
+    uint32_t ptr_seq = 0;
+    bool in_seg = false;
+    /* if stream_config.urgent_policy == TCP_STREAM_URGENT_DROP, we won't get here */
+    const bool names = StreamTcpUrgPointer(stream, p, tcph, &ptr_seq, &hole_idx, &in_seg);
+
     uint16_t urg_total = *urg_offset;
     TcpUrgHoles *h = StreamTcpUrgStateGet(ssn, dir, false);
+    /* A pointer at or before an octet an earlier packet promised is no pointer at
+     * all: tcp_check_urg() ignores it and keeps waiting for the octet it promised.
+     * One naming a later octet replaces the promise before its own octet is looked
+     * for, so the octet it abandons is delivered as data. */
+    const bool ignore = names && h != NULL && h->pending && !SEQ_GT(ptr_seq, h->pending_seq);
+    const bool replaces = names && !ignore;
+    const bool take_aside = replaces && in_seg;
+    if (replaces)
+        StreamTcpUrgPendingDrop(ssn, dir);
+    if (!take_aside) {
+        /* an earlier pointer may name an octet at or below this range. It has to be
+         * settled before the range is placed: the shift this packet lands with
+         * counts the octet taken aside below it. */
+        if (h != NULL && h->pending) {
+            if (StreamTcpUrgPendingApply(
+                        ssn, dir, stream, p, &urg_total, raw_seq, p->payload_len)) {
+                *urg_offset = urg_total;
+                h = StreamTcpUrgStateGet(ssn, dir, false);
+                StatsIncr(tv, ra_ctx->counter_tcp_urgent_oob);
+            }
+        }
+        if (replaces) {
+            /* aimed beyond the data on the wire: take the octet aside when it comes */
+            StreamTcpUrgPendingArm(ssn, dir, stream, p, urg_total, ptr_seq);
+        }
+    }
+
+    /* segment sequence number, in the space the stored segments live in: the wire
+     * sequence minus the urgent octets taken out of band below it. */
     const uint32_t seg_seq = StreamTcpUrgSeq(h, urg_total, raw_seq);
 
     /* octets of this range that are out of band already, whatever the pointer in
@@ -995,9 +1201,7 @@ int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThre
     uint16_t nhole = 0;
     const uint32_t *hwin = StreamTcpUrgHoleWindow(h, raw_seq, kept, &nhole);
 
-    /* if stream_config.urgent_policy == TCP_STREAM_URGENT_DROP, we won't get here */
-    uint16_t hole_idx = 0;
-    if (StreamTcpUrgHasHole(stream, p, tcph, &hole_idx)) {
+    if (take_aside) {
         if (stream_config.urgent_policy != TCP_STREAM_URGENT_GAP) {
             const uint32_t hole_seq = raw_seq + hole_idx;
             if (StreamTcpUrgHoleSeen(h, hole_seq)) {
@@ -1012,6 +1216,9 @@ int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThre
                     PacketDrop(p, ACTION_DROP, PKT_DROP_REASON_STREAM_URG);
                     SCReturnInt(0);
                 }
+            } else if (StreamTcpUrgStored(ssn, dir, stream, urg_total, hole_seq)) {
+                /* the same rule as a promise: nothing may be stored at or above it */
+                StreamTcpSetEvent(p, STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT);
             } else if (StreamTcpUrgHoleAdd(ssn, dir, hole_seq)) {
                 /* an octet taken aside consumes a sequence number, so the shift of
                  * everything behind it changes with it. The start does not move:
@@ -2361,6 +2568,10 @@ int StreamTcpReassembleHandleSegment(ThreadVars *tv, TcpReassemblyThreadCtx *ra_
                    " p->payload_len %u, STREAMTCP_STREAM_FLAG_NOREASSEMBLY %s",
                 ssn, stream, p->payload_len,
                 (stream->flags & STREAMTCP_STREAM_FLAG_NOREASSEMBLY) ? "true" : "false");
+        if (p->payload_len == 0 && (tcph->th_flags & (TH_URG | TH_SYN | TH_RST)) == TH_URG &&
+                !(stream->flags & STREAMTCP_STREAM_FLAG_NOREASSEMBLY)) {
+            StreamTcpUrgNoData(ssn, stream, p);
+        }
     }
 
     /* if the STREAMTCP_STREAM_FLAG_DEPTH_REACHED is set, but not the

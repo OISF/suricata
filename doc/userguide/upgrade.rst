@@ -17,7 +17,6 @@ this means passing the same ``--prefix``, ``--sysconfdir``,
         --localstatedir                          /var
         --datarootdir                            /usr/share
 
-
 Configuration Updates
 ~~~~~~~~~~~~~~~~~~~~~
 
@@ -94,9 +93,9 @@ Other Changes
 
 - ``http2`` now limits headers per transaction for each direction (1024 by default).
 
-- With ``stream.reassembly.urgent.policy: oob`` the octet taken out of band is the one
-  the urgent pointer aims at instead of the last octet of the segment. See
-  :ref:`tcp-urgent-handling`.
+- With ``stream.reassembly.urgent.policy: oob`` the octet taken out of band is the one the
+  urgent pointer aims at, not the segment's last octet; for ``linux`` and ``old-linux``
+  host-os-policy also when it arrives in a later segment. See :ref:`tcp-urgent-handling`.
 
 Changes for Plugin Developers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

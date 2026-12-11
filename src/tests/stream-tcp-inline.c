@@ -268,15 +268,18 @@ static int StreamTcpInlineTest14(void)
     INLINE_START(0);
     stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
 
-    INLINE_ADD(1, "ABCDEFGH", 8);
-    FAIL_IF(!VALIDATE(stream, (uint8_t *)"ABCDEFGH", 8));
+    INLINE_ADD(1, "AB", 2);
     UTHFreePacket(p);
+    /* urgent pointer on the 'Y' at index 2 */
+    INLINE_URG(3, "CDYEFG", 6, 3);
+    UTHFreePacket(p);
+    FAIL_IF(!VALIDATE(stream, (uint8_t *)"ABCDEFG", 7));
 
-    /* urgent pointer on the 'Y' at index 2: the in band octets are the two in
-     * front of it and the three behind it */
+    /* a retransmission of it: the in band octets are the two in front of the
+     * urgent one and the three behind it */
     INLINE_URG(3, "XXYXXX", 6, 3);
     FAIL_IF(memcmp(p->payload, "CDYEFG", 6) != 0);
-    FAIL_IF(!VALIDATE(stream, (uint8_t *)"ABCDEFGH", 8));
+    FAIL_IF(!VALIDATE(stream, (uint8_t *)"ABCDEFG", 7));
     UTHFreePacket(p);
 
     INLINE_END;
@@ -535,6 +538,32 @@ static int StreamTcpInlineTest11(void)
     INLINE_END;
 }
 
+/** \test a pointer at an octet the endpoint already has is ignored by it: the
+ *  retransmission is patched in full and the octet stays in band
+ */
+static int StreamTcpInlineTest19(void)
+{
+    INLINE_START(0);
+    stream_config.urgent_policy = TCP_STREAM_URGENT_OOB;
+
+    INLINE_ADD(1, "ABCDEFGH", 8);
+    UTHFreePacket(p);
+
+    INLINE_URG(3, "XXYXXX", 6, 3);
+    FAIL_IF(memcmp(p->payload, "CDEFGH", 6) != 0);
+    bool not_kept = false;
+    for (uint8_t i = 0; i < p->events.cnt; i++) {
+        if (p->events.events[i] == STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT)
+            not_kept = true;
+    }
+    FAIL_IF_NOT(not_kept);
+    FAIL_IF(ssn.urg_offset_ts != 0);
+    FAIL_IF(!VALIDATE(stream, (uint8_t *)"ABCDEFGH", 8));
+    UTHFreePacket(p);
+
+    INLINE_END;
+}
+
 void StreamTcpInlineRegisterTests(void)
 {
     UtRegisterTest("StreamTcpInlineTest01", StreamTcpInlineTest01);
@@ -562,4 +591,6 @@ void StreamTcpInlineRegisterTests(void)
             StreamTcpInlineTest17);
     UtRegisterTest("StreamTcpInlineTest18 -- inline rewrite between two urgent octets",
             StreamTcpInlineTest18);
+    UtRegisterTest("StreamTcpInlineTest19 -- inline urgent pointer at a delivered octet",
+            StreamTcpInlineTest19);
 }

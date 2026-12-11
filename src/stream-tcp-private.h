@@ -42,11 +42,18 @@
  *  A hole the stream moved past folds out of the list and into the total in
  *  TcpSession::urg_offset_*, since it shifts everything that can still be
  *  placed. Only live holes are kept, so the list stays short: it would take as
- *  many urgent segments as the reassembly window has octets to make it long. */
+ *  many urgent segments as the reassembly window has octets to make it long.
+ *
+ *  `pending` is the octet an urgent pointer named beyond the data on the wire:
+ *  a promise to take it aside when it does arrive, in a packet that need not
+ *  carry URG itself (Linux `TCP_URG_NOTYET`). It is not in `seq` yet, so it
+ *  shifts nothing until it is kept. */
 typedef struct TcpUrgHoles_ {
-    uint32_t holes; /**< entries in use in seq, bounded by the urgent data budget */
-    uint32_t alloc; /**< capacity of seq */
-    uint32_t *seq;  /**< wire sequence of each live hole */
+    uint32_t holes;       /**< entries in use in seq, bounded by the urgent data budget */
+    uint32_t alloc;       /**< capacity of seq */
+    uint32_t *seq;        /**< wire sequence of each live hole */
+    uint32_t pending_seq; /**< wire sequence the armed pointer aims at */
+    uint8_t pending;      /**< a pending octet is armed: 0 or 1 */
 } TcpUrgHoles;
 
 typedef struct TcpExceptionState_ {
