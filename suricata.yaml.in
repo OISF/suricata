@@ -1460,7 +1460,10 @@ host-mode: auto
 #
 # Supported schedulers are:
 #
-# hash     - Flow assigned to threads using the 5-7 tuple hash.
+# hash     - Flow assigned to threads using the 5-7 tuple hash. Packets
+#            that are not part of a flow are assigned using the IP
+#            addresses only, keeping a conversation on one thread.
+#            Non-IP packets are assigned to the first thread.
 # ippair   - Flow assigned to threads using addresses only.
 # ftp-hash - Flow assigned to threads using the hash, except for FTP, so that
 #            ftp-data flows will be handled by the same thread
