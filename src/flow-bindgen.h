@@ -21,6 +21,9 @@
 /* forward declaration for macset include */
 typedef struct Flow_ Flow;
 
+/** Flow direction was reversed. */
+#define SC_FLOW_DIR_REVERSED (1ULL << 26)
+
 void SCFlowGetLastTimeAsParts(const Flow *flow, uint64_t *secs, uint64_t *usecs);
 uint64_t SCFlowGetFlags(const Flow *flow);
 bool SCFlowIsIPv4(const Flow *flow);

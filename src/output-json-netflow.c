@@ -64,7 +64,7 @@ static SCJsonBuilder *CreateEveHeaderFromNetFlow(
     CreateIsoTimeString(ts, timebuf, sizeof(timebuf));
 
     /* reverse header direction if the flow started out wrong */
-    dir ^= ((f->flags & FLOW_DIR_REVERSED) != 0);
+    dir ^= ((f->flags & SC_FLOW_DIR_REVERSED) != 0);
 
     if (FLOW_IS_IPV4(f)) {
         if (dir == 0) {

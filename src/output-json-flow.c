@@ -66,7 +66,7 @@ static SCJsonBuilder *CreateEveHeaderFromFlow(const Flow *f, OutputJsonCommonSet
 
     CreateIsoTimeString(ts, timebuf, sizeof(timebuf));
 
-    if ((f->flags & FLOW_DIR_REVERSED) == 0) {
+    if ((f->flags & SC_FLOW_DIR_REVERSED) == 0) {
         if (FLOW_IS_IPV4(f)) {
             PrintInet(AF_INET, (const void *)&(f->src.addr_data32[0]), srcip, sizeof(srcip));
             PrintInet(AF_INET, (const void *)&(f->dst.addr_data32[0]), dstip, sizeof(dstip));
