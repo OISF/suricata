@@ -105,6 +105,11 @@ Major Changes
   explicit rule that catches the SNI-less case if you want to keep the
   drop (the reference SNI example in :doc:`firewall/firewall-example`
   keeps the drop by having no certificate-state accept).
+- Outer GRE packets now get a flow, which will produce an extra
+  ``event_type: flow`` record with ``proto: GRE``. This also impacts
+  IP-only rules on outer GRE packets, which will only fire on the first
+  packet in each direction (instead of on every packet).
+- IP-in-IP flows now also match in the reverse direction.
 
 Logging Changes
 ~~~~~~~~~~~~~~~
