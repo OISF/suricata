@@ -2078,6 +2078,21 @@ present, and ``encryption-handling`` is not, ``false`` is interpreted as
 ``encryption-handling: track-only`` and ``true`` is interpreted as
 ``encryption-handling: bypass``.
 
+.. _quic-encryption-handling:
+
+QUIC
+""""
+
+The ``app-layer.protocols.quic.encryption-handling`` setting controls
+inspection after Suricata parses both QUIC Hello messages:
+
+* ``track-only`` (default) stops raw payload inspection and keeps QUIC
+  parsing enabled for later connections on the same UDP flow.
+* ``full`` keeps raw payload inspection and QUIC parsing enabled.
+* ``bypass`` stops inspection for the entire UDP flow, including later
+  connections that reuse it. Suricata offloads the bypass when supported
+  by the capture method and enabled in its configuration.
+
 SSH
 ~~~
 
