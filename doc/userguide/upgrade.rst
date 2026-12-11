@@ -47,6 +47,15 @@ Keyword Changes
   ``threshold.config`` entries skip firewall rules. Threat Detection rules are
   unaffected.
 
+- ``replace`` is no longer accepted in firewall mode: firewall rules and threat
+  detection rules using it fail to load. See
+  :doc:`firewall/firewall-unsupported-keywords`.
+
+- ``bypass`` is no longer accepted in threat detection rules in firewall mode.
+  In firewall rules it is only accepted with ``accept:flow``; rules using other
+  actions or scopes, which used to load, now fail to load.
+  See :ref:`bypass-keyword`.
+
 - ``flowint`` addition and subtraction no longer wrap around; results
   are capped at 4294967295 and floored at 0. See :ref:`flowint`.
 
