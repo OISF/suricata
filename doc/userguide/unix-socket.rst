@@ -45,6 +45,8 @@ The set of existing commands is the following:
 * shutdown: shutdown Suricata
 * iface-list: list interfaces where Suricata is sniffing packets
 * iface-stat: list statistics for an interface
+* iface-bypassed-stat: display statistics for packets bypassed by the capture interface
+* ebpf-bypassed-stat: alias of iface-bypassed-stat
 * help: alias of command-list
 * version: display Suricata's version
 * uptime: display Suricata's uptime
@@ -58,6 +60,9 @@ The set of existing commands is the following:
 * ruleset-reload-time: return time of last reload
 * ruleset-stats: display the number of rules loaded and failed
 * ruleset-failed-rules: display the list of failed rules
+* ruleset-profile: display rule profiling results
+* ruleset-profile-start: start rule profiling
+* ruleset-profile-stop: stop rule profiling
 * memcap-set: update memcap value of the specified item
 * memcap-show: show memcap value of the specified item
 * memcap-list: list all memcap values available
@@ -67,9 +72,16 @@ The set of existing commands is the following:
 * register-tenant: register tenant with a particular ID and filename
 * unregister-tenant: unregister tenant with a particular ID
 * reload-tenant: reload a tenant with specified ID and filename
+* reload-tenants: reload all registered tenants
 * add-hostbit: add hostbit on a host IP with a particular bit name and time of expiry
 * remove-hostbit: remove hostbit on a host IP with specified bit name
 * list-hostbit: list hostbit for a particular host IP
+* dataset-add: add a value to a dataset
+* dataset-remove: remove a value from a dataset
+* dataset-add-json: add a value and associated JSON data to a dataset
+* dataset-dump: dump all datasets
+* dataset-clear: clear a dataset
+* dataset-lookup: look up a value in a dataset
 * get-flow-stats-by-id: list information for a specific ``flow_id``
 
 A typical session with ``suricatasc`` looks like:

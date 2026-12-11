@@ -37,6 +37,22 @@
    *ERF_DAG*, *AF_PACKET_DEV*, *NETMAP(DISABLED)*, *UNIX_SOCKET* or
    *WINDIVERT(DISABLED)*.
 
+.. describe:: iface-list
+
+   List interfaces where Suricata is sniffing packets.
+
+.. describe:: iface-stat <iface>
+
+   List statistics for an interface.
+
+.. describe:: iface-bypassed-stat
+
+   Display statistics for packets bypassed by the capture interface.
+
+.. describe:: ebpf-bypassed-stat
+
+   Alias of ``iface-bypassed-stat``.
+
 .. describe:: conf-get <variable>
 
    Get configuration value for a given variable. Variable to be provided can be
@@ -69,6 +85,21 @@
 .. describe:: ruleset-failed-rules
 
    Display the list of failed rules.
+
+.. describe:: ruleset-profile
+
+   Display rule profiling results. Only available when rule profiling is
+   enabled at build time.
+
+.. describe:: ruleset-profile-start
+
+   Start rule profiling. Only available when rule profiling is enabled at
+   build time.
+
+.. describe:: ruleset-profile-stop
+
+   Stop rule profiling. Only available when rule profiling is enabled at build
+   time.
 
 .. describe:: register-tenant-handler <id> <htype> [hargs]
 
@@ -123,6 +154,30 @@
 .. describe:: memcap-list
 
    List all memcap values available.
+
+.. describe:: dataset-add <setname> <settype> <datavalue>
+
+   Add a value to a dataset.
+
+.. describe:: dataset-remove <setname> <settype> <datavalue>
+
+   Remove a value from a dataset.
+
+.. describe:: dataset-add-json <setname> <settype> <datavalue> <datajson>
+
+   Add a value and associated JSON data to a dataset.
+
+.. describe:: dataset-dump
+
+   Dump all datasets.
+
+.. describe:: dataset-clear <setname> <settype>
+
+   Clear a dataset.
+
+.. describe:: dataset-lookup <setname> <settype> <datavalue>
+
+   Look up a value in a dataset.
 
 .. describe:: get-flow-stats-by-id <flow_id>
 
