@@ -6806,7 +6806,7 @@ static int DNP3DecodeObjectG70V1(const uint8_t **buf, uint16_t *len, uint8_t pre
         object->filename[object->filename_size] = '\0';
         *buf += object->filename_size;
         *len -= object->filename_size;
-        if (!DNP3ReadUint16(buf, len, &object->data_size)) {
+        if (*len > 0 && !DNP3ReadUint16(buf, len, &object->data_size)) {
             goto error;
         }
         if (*len < object->data_size) {

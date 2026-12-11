@@ -437,31 +437,31 @@ static int DNP3DecodeObjectG{{object.group}}V{{object.variation}}(const uint8_t 
 
 {% for field in object.fields %}
 {% if field.type == "int16" %}
-        if (!DNP3ReadUint16(buf, len, (uint16_t *)&object->{{field.name}})) {
+        if ({% if field.optional %}*len > 0 && {% endif %}!DNP3ReadUint16(buf, len, (uint16_t *)&object->{{field.name}})) {
             goto error;
         }
 {% elif field.type == "int32" %}
-        if (!DNP3ReadUint32(buf, len, (uint32_t *)&object->{{field.name}})) {
+        if ({% if field.optional %}*len > 0 && {% endif %}!DNP3ReadUint32(buf, len, (uint32_t *)&object->{{field.name}})) {
             goto error;
         }
 {% elif field.type == "uint8" %}
-        if (!DNP3ReadUint8(buf, len, &object->{{field.name}})) {
+        if ({% if field.optional %}*len > 0 && {% endif %}!DNP3ReadUint8(buf, len, &object->{{field.name}})) {
             goto error;
         }
 {% elif field.type == "uint16" %}
-        if (!DNP3ReadUint16(buf, len, &object->{{field.name}})) {
+        if ({% if field.optional %}*len > 0 && {% endif %}!DNP3ReadUint16(buf, len, &object->{{field.name}})) {
             goto error;
         }
 {% elif field.type == "uint24" %}
-        if (!DNP3ReadUint24(buf, len, &object->{{field.name}})) {
+        if ({% if field.optional %}*len > 0 && {% endif %}!DNP3ReadUint24(buf, len, &object->{{field.name}})) {
             goto error;
         }
 {% elif field.type == "uint32" %}
-        if (!DNP3ReadUint32(buf, len, &object->{{field.name}})) {
+        if ({% if field.optional %}*len > 0 && {% endif %}!DNP3ReadUint32(buf, len, &object->{{field.name}})) {
             goto error;
         }
 {% elif field.type == "uint64" %}
-        if (!DNP3ReadUint64(buf, len, &object->{{field.name}})) {
+        if ({% if field.optional %}*len > 0 && {% endif %}!DNP3ReadUint64(buf, len, &object->{{field.name}})) {
             goto error;
         }
 {% elif field.type == "flt32" %}
@@ -473,7 +473,7 @@ static int DNP3DecodeObjectG{{object.group}}V{{object.variation}}(const uint8_t 
             goto error;
         }
 {% elif field.type == "dnp3time" %}
-        if (!DNP3ReadUint48(buf, len, &object->{{field.name}})) {
+        if ({% if field.optional %}*len > 0 && {% endif %}!DNP3ReadUint48(buf, len, &object->{{field.name}})) {
             goto error;
         }
 {% elif field.type == "vstr4" %}
@@ -688,6 +688,7 @@ def preprocess_object(obj):
         "len_field",
         "fields",
         "size",
+        "optional",
     ]
 
     if "unimplemented" in obj:
@@ -709,6 +710,12 @@ def preprocess_object(obj):
                 print("Invalid key '%s' in object %d:%d" % (
                     key, obj["group"], obj["variation"]), file=sys.stderr)
                 sys.exit(1)
+
+        if field.get("optional") and not is_integer_type(field["type"]):
+            print("Field '%s' of object %d:%d: optional is only supported for "
+                  "integer types" % (field["name"], obj["group"], obj["variation"]),
+                  file=sys.stderr)
+            sys.exit(1)
 
         if "len_from_prefix" in field and field["len_from_prefix"]:
             obj["_track_offset"] = True
