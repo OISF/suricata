@@ -41,6 +41,23 @@ static void InspectionBufferResetQueued(
     }
 }
 
+/** \brief reset the multi buffers of one set that are queued for a clean */
+static void InspectionBufferMultipleForListResetQueued(InspectionBufferMultipleForList *buffers,
+        const uint32_t *to_clear_queue, const uint32_t to_clear_idx)
+{
+    for (uint32_t i = 0; i < to_clear_idx; i++) {
+        const uint32_t idx = to_clear_queue[i];
+        InspectionBufferMultipleForList *mbuffer = &buffers[idx];
+        for (uint32_t x = 0; x <= mbuffer->max; x++) {
+            InspectionBuffer *buffer = &mbuffer->inspection_buffers[x];
+            buffer->inspect = NULL;
+            buffer->initialized = false;
+        }
+        mbuffer->init = 0;
+        mbuffer->max = 0;
+    }
+}
+
 void InspectionBufferClean(DetectEngineThreadCtx *det_ctx)
 {
     /* single buffers, one set per direction engines are inspected in */
@@ -52,19 +69,14 @@ void InspectionBufferClean(DetectEngineThreadCtx *det_ctx)
             det_ctx->inspect.xdir_to_clear_idx);
     det_ctx->inspect.xdir_to_clear_idx = 0;
 
-    /* multi buffers */
-    for (uint32_t i = 0; i < det_ctx->multi_inspect.to_clear_idx; i++) {
-        const uint32_t idx = det_ctx->multi_inspect.to_clear_queue[i];
-        InspectionBufferMultipleForList *mbuffer = &det_ctx->multi_inspect.buffers[idx];
-        for (uint32_t x = 0; x <= mbuffer->max; x++) {
-            InspectionBuffer *buffer = &mbuffer->inspection_buffers[x];
-            buffer->inspect = NULL;
-            buffer->initialized = false;
-        }
-        mbuffer->init = 0;
-        mbuffer->max = 0;
-    }
+    /* multi buffers, one set per direction engines are inspected in */
+    InspectionBufferMultipleForListResetQueued(det_ctx->multi_inspect.buffers,
+            det_ctx->multi_inspect.to_clear_queue, det_ctx->multi_inspect.to_clear_idx);
     det_ctx->multi_inspect.to_clear_idx = 0;
+
+    InspectionBufferMultipleForListResetQueued(det_ctx->multi_inspect.xdir_buffers,
+            det_ctx->multi_inspect.xdir_to_clear_queue, det_ctx->multi_inspect.xdir_to_clear_idx);
+    det_ctx->multi_inspect.xdir_to_clear_idx = 0;
 }
 
 InspectionBuffer *SCInspectionBufferGet(DetectEngineThreadCtx *det_ctx, const int list_id)
@@ -78,11 +90,21 @@ InspectionBuffer *SCInspectionBufferGet(DetectEngineThreadCtx *det_ctx, const in
 static InspectionBufferMultipleForList *SCInspectionBufferGetMulti(
         DetectEngineThreadCtx *det_ctx, const int list_id)
 {
-    InspectionBufferMultipleForList *buffer = &det_ctx->multi_inspect.buffers[list_id];
+    InspectionBufferMultipleForList *buffer;
+    uint32_t *to_clear_idx;
+    uint32_t **to_clear_queue;
+    if (unlikely(det_ctx->inspect.use_xdir)) {
+        buffer = &det_ctx->multi_inspect.xdir_buffers[list_id];
+        to_clear_idx = &det_ctx->multi_inspect.xdir_to_clear_idx;
+        to_clear_queue = &det_ctx->multi_inspect.xdir_to_clear_queue;
+    } else {
+        buffer = &det_ctx->multi_inspect.buffers[list_id];
+        to_clear_idx = &det_ctx->multi_inspect.to_clear_idx;
+        to_clear_queue = &det_ctx->multi_inspect.to_clear_queue;
+    }
     if (!buffer->init) {
-        DEBUG_VALIDATE_BUG_ON(
-                det_ctx->multi_inspect.to_clear_idx >= det_ctx->multi_inspect.buffers_size);
-        det_ctx->multi_inspect.to_clear_queue[det_ctx->multi_inspect.to_clear_idx++] = list_id;
+        DEBUG_VALIDATE_BUG_ON(*to_clear_idx >= det_ctx->multi_inspect.buffers_size);
+        (*to_clear_queue)[(*to_clear_idx)++] = list_id;
         buffer->init = 1;
     }
     return buffer;
