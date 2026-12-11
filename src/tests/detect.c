@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2017 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -4805,6 +4805,144 @@ static int DetectFwLteCoverageTest03(void)
     PASS;
 }
 
+/** \test merge a tx's stored state into the sorted candidate list */
+static int DetectRunTxMergeStoredStateTest01(void)
+{
+    Signature sigs[40];
+    Signature *sig_array[40];
+    memset(sigs, 0, sizeof(sigs));
+    for (int i = 0; i < 40; i++) {
+        sigs[i].iid = i;
+        sig_array[i] = &sigs[i];
+    }
+    DetectEngineCtx de_ctx;
+    memset(&de_ctx, 0, sizeof(de_ctx));
+    de_ctx.sig_array = sig_array;
+
+    DetectEngineThreadCtx det_ctx;
+    memset(&det_ctx, 0, sizeof(det_ctx));
+    det_ctx.tx_candidates = SCCalloc(64, sizeof(RuleMatchCandidateTx));
+    FAIL_IF_NULL(det_ctx.tx_candidates);
+    det_ctx.tx_candidates_size = 64;
+
+    /* sorted prefilter candidates, with a duplicate as the mpm can give */
+    const SigIntId pf[] = { 2, 5, 5, 9, 30 };
+    const uint32_t n = sizeof(pf) / sizeof(pf[0]);
+    for (uint32_t i = 0; i < n; i++) {
+        det_ctx.tx_candidates[i].s = &sigs[pf[i]];
+        det_ctx.tx_candidates[i].id = pf[i];
+    }
+
+    /* 20 stored items over two chunks, in descending order */
+    DeStateStore *st0 = SCCalloc(1, sizeof(DeStateStore));
+    DeStateStore *st1 = SCCalloc(1, sizeof(DeStateStore));
+    FAIL_IF(st0 == NULL || st1 == NULL);
+    st0->next = st1;
+    DetectEngineStateDirection dir;
+    memset(&dir, 0, sizeof(dir));
+    dir.head = st0;
+    dir.cur = st1;
+    dir.tail = st1;
+    dir.cnt = 20;
+    for (uint32_t i = 0; i < 20; i++) {
+        DeStateStore *st = i < DE_STATE_CHUNK_SIZE ? st0 : st1;
+        st->store[i % DE_STATE_CHUNK_SIZE].sid = 19 - i;
+        st->store[i % DE_STATE_CHUNK_SIZE].flags = DE_STATE_FLAG_SIG_CANT_MATCH;
+    }
+    /* sid 9 is a file sig: a new file resets its state */
+    st0->store[10].flags |= DE_STATE_FLAG_FILE_INSPECT;
+    dir.flags = DETECT_ENGINE_STATE_FLAG_FILE_NEW;
+
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t array_idx = n;
+        bool fw_lte = false;
+        for (uint32_t i = 0; i < n; i++) {
+            det_ctx.tx_candidates[i].s = &sigs[pf[i]];
+            det_ctx.tx_candidates[i].id = pf[i];
+            det_ctx.tx_candidates[i].flags = NULL;
+        }
+        RuleMatchCandidateMergeStoredState(&de_ctx, &det_ctx, &dir, &array_idx, &fw_lte);
+        FAIL_IF(array_idx != n + 20);
+        FAIL_IF(fw_lte);
+        for (uint32_t i = 1; i < array_idx; i++) {
+            const RuleMatchCandidateTx *a = &det_ctx.tx_candidates[i - 1];
+            const RuleMatchCandidateTx *b = &det_ctx.tx_candidates[i];
+            FAIL_IF(a->id > b->id);
+            /* a stored item goes before a candidate with the same id */
+            FAIL_IF(a->id == b->id && a->flags == NULL && b->flags != NULL);
+            FAIL_IF(b->s != &sigs[b->id]);
+        }
+        /* the store itself is now sorted */
+        for (uint32_t i = 1; i < 20; i++) {
+            const DeStateStore *sa = (i - 1) < DE_STATE_CHUNK_SIZE ? st0 : st1;
+            const DeStateStore *sb = i < DE_STATE_CHUNK_SIZE ? st0 : st1;
+            FAIL_IF(sa->store[(i - 1) % DE_STATE_CHUNK_SIZE].sid >
+                    sb->store[i % DE_STATE_CHUNK_SIZE].sid);
+        }
+    }
+    FAIL_IF(dir.flags & DETECT_ENGINE_STATE_FLAG_FILE_NEW);
+    /* sid 9 sorts to position 9, its file state reset; sid 8 kept its flag */
+    FAIL_IF(st0->store[9].sid != 9);
+    FAIL_IF(st0->store[9].flags != 0);
+    FAIL_IF(st0->store[8].flags != DE_STATE_FLAG_SIG_CANT_MATCH);
+
+    SCFree(st0);
+    SCFree(st1);
+    SCFree(det_ctx.tx_candidates);
+    PASS;
+}
+
+/** \test stored items sorted within each chunk but not across chunks */
+static int DetectRunTxMergeStoredStateTest02(void)
+{
+    Signature sigs[24];
+    Signature *sig_array[24];
+    memset(sigs, 0, sizeof(sigs));
+    for (int i = 0; i < 24; i++) {
+        sigs[i].iid = i;
+        sig_array[i] = &sigs[i];
+    }
+    DetectEngineCtx de_ctx;
+    memset(&de_ctx, 0, sizeof(de_ctx));
+    de_ctx.sig_array = sig_array;
+
+    DetectEngineThreadCtx det_ctx;
+    memset(&det_ctx, 0, sizeof(det_ctx));
+    det_ctx.tx_candidates = SCCalloc(32, sizeof(RuleMatchCandidateTx));
+    FAIL_IF_NULL(det_ctx.tx_candidates);
+    det_ctx.tx_candidates_size = 32;
+    det_ctx.tx_candidates[0].s = &sigs[3];
+    det_ctx.tx_candidates[0].id = 3;
+
+    /* first chunk holds 5..19, the second 0..4 */
+    DeStateStore *st0 = SCCalloc(1, sizeof(DeStateStore));
+    DeStateStore *st1 = SCCalloc(1, sizeof(DeStateStore));
+    FAIL_IF(st0 == NULL || st1 == NULL);
+    st0->next = st1;
+    DetectEngineStateDirection dir;
+    memset(&dir, 0, sizeof(dir));
+    dir.head = st0;
+    dir.cur = st1;
+    dir.tail = st1;
+    dir.cnt = 20;
+    for (uint32_t i = 0; i < DE_STATE_CHUNK_SIZE; i++)
+        st0->store[i].sid = 5 + i;
+    for (uint32_t i = 0; i < 5; i++)
+        st1->store[i].sid = i;
+
+    uint32_t array_idx = 1;
+    bool fw_lte = false;
+    RuleMatchCandidateMergeStoredState(&de_ctx, &det_ctx, &dir, &array_idx, &fw_lte);
+    FAIL_IF(array_idx != 21);
+    for (uint32_t i = 1; i < array_idx; i++)
+        FAIL_IF(det_ctx.tx_candidates[i - 1].id > det_ctx.tx_candidates[i].id);
+
+    SCFree(st0);
+    SCFree(st1);
+    SCFree(det_ctx.tx_candidates);
+    PASS;
+}
+
 void SigRegisterTests(void)
 {
     SigParseRegisterTests();
@@ -4914,6 +5052,8 @@ void SigRegisterTests(void)
 
     UtRegisterTest("SigTestPorts01", SigTestPorts01);
     UtRegisterTest("SigTestBug01", SigTestBug01);
+    UtRegisterTest("DetectRunTxMergeStoredStateTest01", DetectRunTxMergeStoredStateTest01);
+    UtRegisterTest("DetectRunTxMergeStoredStateTest02", DetectRunTxMergeStoredStateTest02);
 
     DetectEngineContentInspectionRegisterTests();
 }
