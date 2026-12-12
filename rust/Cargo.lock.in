@@ -751,9 +751,9 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "ldap-parser"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4dee1f4925a99fde2a970d303b0a93e9a426c0a6468aa58fdd5022c5fcbb08d6"
+checksum = "68c2188a55824beabd45a6c292a4876c626b2cccce937248c0298e96ee95edda"
 dependencies = [
  "asn1-rs 0.7.1",
  "rusticata-macros",

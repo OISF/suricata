@@ -230,6 +230,9 @@ Other Changes
   for the rest of the flow: the partial frame is dropped, open transactions
   in that direction are closed, and the parser resynchronizes on the next
   link-layer start bytes.
+- LDAP messages whose operation or top-level search filter uses an
+  indefinite-length encoding are now rejected, and LDAP parsing stops
+  for the rest of the flow.
 - Hyperscan caching (`detect.sgh-mpm-caching`), when enabled, prunes
   cache files that have not been used in the last 7 days by default.
   See :ref:`Hyperscan caching configuration
