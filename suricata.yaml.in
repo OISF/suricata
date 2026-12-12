@@ -1388,16 +1388,19 @@ security:
         - /usr/
         - /etc/
         - @e_sysconfdir@
-    # Unix sockets (or directories of sockets) Suricata connects to, such
-    # as EVE unix_stream/unix_dgram or Redis over a unix socket.
+    # Unix sockets (or directories of sockets) Suricata connects to. The
+    # directory of the socket of an output is allowed automatically, unless
+    # it is a shared one such as /run/ or /tmp/: list it here to keep
+    # reconnecting when the socket is recreated.
     #unix-sockets:
-    #  - /run/redis/redis.sock
+    #  - /run/my-plugin/
     # On Linux 6.7+, TCP connect and bind are denied unless the port is
-    # listed here. Needed for example to connect to a Redis server.
+    # allowed. The ports of the outputs are allowed automatically, list here
+    # the ones needed by plugins not declaring them.
     #network:
     #  connect:
     #    tcp:
-    #      - 6379
+    #      - 5044
     #  bind:
     #    tcp:
     #      - 8080

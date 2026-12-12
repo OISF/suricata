@@ -25,16 +25,39 @@
 #define SURICATA_UTIL_LANDLOCK_H
 
 #include "suricata.h"
+#include "conf.h"
+#include "suricata-plugin.h"
+
+/** Callback invoked by SCLandlockForEachOutput() for one output instance.
+ *  \a conf is the node named after the output (e.g. the "eve-log" node), not
+ *  the enclosing sequence entry. */
+typedef void (*SCLandlockOutputFunc)(void *ruleset, SCConfNode *conf);
+
+void SCLandlockForEachOutput(void *ruleset, const char *name, SCLandlockOutputFunc cb);
+void SCLandlockGrantLogFile(void *ruleset, SCConfNode *conf, const char *default_filename);
 
 void SCLandlockGrantReadPath(void *ruleset, const char *path);
+void SCLandlockGrantListPath(void *ruleset, const char *path);
 void SCLandlockGrantWritePath(void *ruleset, const char *path);
+void SCLandlockGrantWriteReferPath(void *ruleset, const char *path);
 void SCLandlockGrantUnixSocket(void *ruleset, const char *path);
-void SCLandlockGrantTruncateFile(void *ruleset, const char *path);
+void SCLandlockGrantOutputUnixSocket(void *ruleset, const char *path);
+void SCLandlockGrantOutputFile(void *ruleset, const char *path);
+
+/** Per file access flags for SCLandlockGrantFile(). Combine as needed. */
+#define SC_LANDLOCK_FILE_READ     (1U << 0)
+#define SC_LANDLOCK_FILE_WRITE    (1U << 1)
+#define SC_LANDLOCK_FILE_TRUNCATE (1U << 2)
+
+void SCLandlockGrantFile(void *ruleset, const char *path, uint32_t access);
 
 void SCLandlockGrantNetBindTCP(void *ruleset, uint16_t port);
 
 void SCLandlockGrantNetConnectTCP(void *ruleset, uint16_t port);
 
+void LandlockRunPluginSetup(void *ruleset, const char *name, SCLandlockEnableFunc cb);
+
 void LandlockSandboxing(SCInstance *suri);
+bool SCLandlockIsEnforced(void);
 
 #endif /* SURICATA_UTIL_LANDLOCK_H */

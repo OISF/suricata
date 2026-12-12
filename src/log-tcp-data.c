@@ -30,6 +30,7 @@
 #include "util-logopenfile.h"
 #include "util-path.h"
 #include "util-print.h"
+#include "util-landlock.h"
 
 #define DEFAULT_LOG_FILENAME "tcp-data.log"
 
@@ -43,6 +44,28 @@ static void LogTcpDataLogDeInitCtx(OutputCtx *);
 
 int LogTcpDataLogger(ThreadVars *tv, void *thread_data, const Flow *f, const uint8_t *data, uint32_t data_len, uint64_t tx_id, uint8_t flags);
 
+/* The "dir" type writes in a subdirectory of the log directory, which is
+ * already granted. Only the file needs a grant. */
+static void LogTcpDataLandlockEnableInstance(void *ruleset, SCConfNode *conf)
+{
+    const char *logtype = SCConfNodeLookupChildValue(conf, "type");
+    if (logtype != NULL && strcmp(logtype, "dir") == 0)
+        return;
+    char filename[PATH_MAX];
+    snprintf(filename, sizeof(filename), "%s.log", conf->name);
+    SCLandlockGrantLogFile(ruleset, conf, filename);
+}
+
+static void LogTcpDataLandlockEnable(void *ruleset)
+{
+    SCLandlockForEachOutput(ruleset, "tcp-data", LogTcpDataLandlockEnableInstance);
+}
+
+static void LogHttpBodyDataLandlockEnable(void *ruleset)
+{
+    SCLandlockForEachOutput(ruleset, "http-body-data", LogTcpDataLandlockEnableInstance);
+}
+
 void LogTcpDataLogRegister (void) {
     OutputRegisterStreamingModule(LOGGER_TCP_DATA, MODULE_NAME, "tcp-data", LogTcpDataLogInitCtx,
             LogTcpDataLogger, STREAMING_TCP_DATA, LogTcpDataLogThreadInit,
@@ -50,6 +73,14 @@ void LogTcpDataLogRegister (void) {
     OutputRegisterStreamingModule(LOGGER_TCP_DATA, MODULE_NAME, "http-body-data",
             LogTcpDataLogInitCtx, LogTcpDataLogger, STREAMING_HTTP_BODIES, LogTcpDataLogThreadInit,
             LogTcpDataLogThreadDeinit);
+    OutputModule *module = OutputGetModuleByConfName("tcp-data");
+    if (module != NULL) {
+        module->LandlockEnable = LogTcpDataLandlockEnable;
+    }
+    module = OutputGetModuleByConfName("http-body-data");
+    if (module != NULL) {
+        module->LandlockEnable = LogHttpBodyDataLandlockEnable;
+    }
 }
 
 typedef struct LogTcpDataFileCtx_ {

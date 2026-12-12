@@ -48,6 +48,7 @@
 #include "flow-bit.h"
 #include "util-var-name.h"
 #include "util-logopenfile.h"
+#include "util-landlock.h"
 
 #include "stream-tcp-reassemble.h"
 
@@ -476,6 +477,16 @@ static int AlertDebugLogLogger(ThreadVars *tv, void *thread_data, const Packet *
     return TM_ECODE_OK;
 }
 
+static void AlertDebugLogLandlockEnableInstance(void *ruleset, SCConfNode *conf)
+{
+    SCLandlockGrantLogFile(ruleset, conf, DEFAULT_LOG_FILENAME);
+}
+
+static void AlertDebugLogLandlockEnable(void *ruleset)
+{
+    SCLandlockForEachOutput(ruleset, "alert-debug", AlertDebugLogLandlockEnableInstance);
+}
+
 void AlertDebugLogRegister(void)
 {
     OutputPacketLoggerFunctions output_logger_functions = {
@@ -488,4 +499,8 @@ void AlertDebugLogRegister(void)
 
     OutputRegisterPacketModule(LOGGER_ALERT_DEBUG, MODULE_NAME, "alert-debug", AlertDebugLogInitCtx,
             &output_logger_functions);
+    OutputModule *module = OutputGetModuleByConfName("alert-debug");
+    if (module != NULL) {
+        module->LandlockEnable = AlertDebugLogLandlockEnable;
+    }
 }

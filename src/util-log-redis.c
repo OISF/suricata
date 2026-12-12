@@ -27,6 +27,7 @@
 #include "util-logopenfile.h"
 #include "util-byte.h"
 #include "util-debug.h"
+#include "util-landlock.h"
 
 #ifdef HAVE_LIBHIREDIS
 
@@ -45,6 +46,21 @@ static const char *redis_stream_format = "%s %s * eve %s";
 static const char *redis_stream_format_maxlen_tmpl = "%s %s MAXLEN %c %d * eve %s";
 
 static int SCConfLogReopenSyncRedis(LogFileCtx *log_ctx);
+
+/** \brief Tell when a connection to a redis unix socket may be denied by landlock
+ *  \param redis_server server name or socket path
+ *  \param err hiredis error code
+ */
+static void SCLogRedisLandlockHint(const char *redis_server, int err)
+{
+    if (err == REDIS_ERR_IO && errno == EACCES && strchr(redis_server, '/') != NULL &&
+            SCLandlockIsEnforced()) {
+        SCLogError("Connection to \"%s\" denied, maybe by landlock: add the directory of the "
+                   "socket to security.landlock.unix-sockets",
+                redis_server);
+    }
+}
+
 static void SCLogFileCloseRedis(LogFileCtx *log_ctx);
 
 #define REDIS_MAX_STREAM_LENGTH_DEFAULT 100000
@@ -292,6 +308,7 @@ static int SCConfLogReopenAsyncRedis(LogFileCtx *log_ctx)
 
     if (ctx->async != NULL && ctx->async->err) {
         SCLogError("Error setting to redis async: [%s].", ctx->async->errstr);
+        SCLogRedisLandlockHint(redis_server, ctx->async->err);
         ctx->tried = time(NULL);
         return -1;
     }
@@ -399,6 +416,7 @@ static int SCConfLogReopenSyncRedis(LogFileCtx *log_ctx)
     }
     if (ctx->sync->err) {
         SCLogError("Error connecting to redis server: [%s].", ctx->sync->errstr);
+        SCLogRedisLandlockHint(redis_server, ctx->sync->err);
         redisFree(ctx->sync);
         ctx->sync = NULL;
         ctx->tried = time(NULL);

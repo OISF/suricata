@@ -25,13 +25,107 @@
 #include "datasets.h"
 #include "detect-engine.h"
 #include "feature.h"
+#include "output.h"
 #include "util-byte.h"
 #include "util-conf.h"
 #include "util-dpdk-common.h"
 #include "util-file.h"
 #include "util-landlock.h"
 #include "util-path.h"
+#include "util-plugin.h"
 #include "util-validate.h"
+
+/**
+ * \brief Run \a cb for every enabled instance of the \a name output
+ *
+ * The "outputs" configuration is a YAML sequence, so an output is found at
+ * outputs.<n>.<name> and can be declared more than once. Instances whose
+ * "enabled" key is absent or not true are skipped.
+ *
+ * \param ruleset opaque landlock ruleset, passed as-is to \a cb
+ * \param name name of the output, as used in the YAML configuration
+ * \param cb callback run for each enabled instance of the output
+ */
+void SCLandlockForEachOutput(void *ruleset, const char *name, SCLandlockOutputFunc cb)
+{
+    if (name == NULL || cb == NULL)
+        return;
+
+    SCConfNode *outputs = SCConfGetNode("outputs");
+    if (outputs == NULL)
+        return;
+
+    SCConfNode *conf = NULL;
+    while ((conf = SCConfNodeLookupInSequence(outputs, name, conf)) != NULL) {
+        const char *enabled = SCConfNodeLookupChildValue(conf, "enabled");
+        if (enabled == NULL || !SCConfValIsTrue(enabled))
+            continue;
+        cb(ruleset, conf);
+    }
+}
+
+/**
+ * \brief Grant the access needed by a file output after sandboxing
+ *
+ * For outputs opened with SCConfLogOpenGeneric(), using the same "filename"
+ * and "filetype" keys and resolving a relative filename against the log
+ * directory:
+ *
+ * - a regular file in the log directory needs nothing, the log directory
+ *   being already granted.
+ * - a file elsewhere is created again on rotation, so write access is given
+ *   on its directory, see SCLandlockGrantOutputFile(). The same is needed
+ *   when the output is threaded or the filename holds a time pattern.
+ * - a Unix socket is reconnected to after sandboxing, so connect access is
+ *   given on the socket.
+ *
+ * \param ruleset opaque landlock ruleset
+ * \param conf configuration node of the output
+ * \param default_filename filename used when the "filename" key is not set
+ */
+void SCLandlockGrantLogFile(void *ruleset, SCConfNode *conf, const char *default_filename)
+{
+    if (conf == NULL)
+        return;
+    const char *filename = SCConfNodeLookupChildValue(conf, "filename");
+    if (filename == NULL)
+        filename = default_filename;
+    if (filename == NULL)
+        return;
+    const char *filetype = SCConfNodeLookupChildValue(conf, "filetype");
+
+    char path[PATH_MAX];
+    if (PathIsAbsolute(filename)) {
+        strlcpy(path, filename, sizeof(path));
+    } else if (PathMerge(path, sizeof(path), SCConfigGetLogDirectory(), filename) < 0) {
+        return;
+    }
+
+    if (filetype != NULL &&
+            (strcasecmp(filetype, "unix_stream") == 0 || strcasecmp(filetype, "unix_dgram") == 0)) {
+        SCLandlockGrantOutputUnixSocket(ruleset, path);
+        return;
+    }
+    if (filetype != NULL && strcasecmp(filetype, "regular") != 0 &&
+            strcasecmp(filetype, "file") != 0)
+        return;
+
+    /* in the log directory */
+    if (!PathIsAbsolute(filename) && !SCPathContainsTraversal(filename))
+        return;
+
+    int threaded = 0;
+    (void)SCConfGetChildValueBool(conf, "threaded", &threaded);
+    if (threaded || strchr(filename, '%') != NULL) {
+        char *copy = SCStrdup(path);
+        if (copy == NULL)
+            return;
+        SCLandlockGrantWritePath(ruleset, dirname(copy));
+        SCFree(copy);
+    } else {
+        SCLandlockGrantOutputFile(ruleset, path);
+    }
+}
 
 #ifndef HAVE_LINUX_LANDLOCK_H
 
@@ -51,6 +145,27 @@ void SCLandlockGrantUnixSocket(void *ruleset, const char *path)
 {
 }
 
+void SCLandlockGrantOutputUnixSocket(void *ruleset, const char *path)
+{
+}
+
+void SCLandlockGrantOutputFile(void *ruleset, const char *path)
+{
+}
+
+bool SCLandlockIsEnforced(void)
+{
+    return false;
+}
+
+void SCLandlockGrantWriteReferPath(void *ruleset, const char *path)
+{
+}
+
+void SCLandlockGrantListPath(void *ruleset, const char *path)
+{
+}
+
 void SCLandlockGrantNetBindTCP(void *ruleset, uint16_t port)
 {
 }
@@ -59,7 +174,11 @@ void SCLandlockGrantNetConnectTCP(void *ruleset, uint16_t port)
 {
 }
 
-void SCLandlockGrantTruncateFile(void *ruleset, const char *path)
+void SCLandlockGrantFile(void *ruleset, const char *path, uint32_t access)
+{
+}
+
+void LandlockRunPluginSetup(void *ruleset, const char *name, SCLandlockEnableFunc cb)
 {
 }
 
@@ -231,6 +350,21 @@ static inline struct landlock_ruleset *LandlockCreateRuleset(void)
     return ruleset;
 }
 
+/* Set once the sandbox is in place, before the packet threads are started. */
+static bool landlock_enforced = false;
+
+/**
+ * \brief Check if the landlock sandbox is in place
+ *
+ * To be used to give a hint when an access is denied.
+ *
+ * \retval true if the sandbox is in place
+ */
+bool SCLandlockIsEnforced(void)
+{
+    return landlock_enforced;
+}
+
 static inline void LandlockEnforceRuleset(struct landlock_ruleset *ruleset)
 {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1) {
@@ -239,7 +373,44 @@ static inline void LandlockEnforceRuleset(struct landlock_ruleset *ruleset)
     }
     if (landlock_restrict_self(ruleset->fd, 0)) {
         SCLogError("Can't self restrict (landlock phase): %s", strerror(errno));
+        return;
     }
+    landlock_enforced = true;
+}
+
+/* Name of the plugin whose LandlockEnable callback is running, NULL when the
+ * grant is done by Suricata itself. Only used before the packet threads are
+ * started. */
+static const char *landlock_plugin_grantor = NULL;
+
+/* Grants done by plugins are logged at info level with the plugin name so
+ * that what a plugin asked for is visible in the default logs. */
+#define LandlockLogGrant(fmt, ...)                                                                 \
+    do {                                                                                           \
+        if (landlock_plugin_grantor != NULL) {                                                     \
+            SCLogInfo("Plugin '%s': " fmt, landlock_plugin_grantor, ##__VA_ARGS__);                \
+        } else {                                                                                   \
+            SCLogConfig(fmt, ##__VA_ARGS__);                                                       \
+        }                                                                                          \
+    } while (0)
+
+/**
+ * \brief Run the LandlockEnable callback of a plugin
+ *
+ * The grants done by the callback are logged with the name of the plugin.
+ *
+ * \param ruleset opaque landlock ruleset
+ * \param name name of the plugin
+ * \param cb LandlockEnable callback of the plugin
+ */
+void LandlockRunPluginSetup(void *ruleset, const char *name, SCLandlockEnableFunc cb)
+{
+    if (cb == NULL)
+        return;
+    landlock_plugin_grantor = name != NULL ? name : "unknown";
+    SCLogInfo("Running landlock setup of plugin '%s'", landlock_plugin_grantor);
+    cb(ruleset);
+    landlock_plugin_grantor = NULL;
 }
 
 static int LandlockSandboxingAddRule(
@@ -272,7 +443,28 @@ void SCLandlockGrantWritePath(void *vruleset, const char *directory)
     if (ruleset == NULL || directory == NULL)
         return;
     if (LandlockSandboxingAddRule(ruleset, directory, _LANDLOCK_SURI_ACCESS_FS_WRITE) == 0) {
-        SCLogConfig("Added write permission to '%s'", directory);
+        LandlockLogGrant("Added write permission to '%s'", directory);
+    }
+}
+
+/**
+ * \brief Grant write access on a directory, plus moving files inside it
+ *
+ * Same as SCLandlockGrantWritePath() but also grants LANDLOCK_ACCESS_FS_REFER,
+ * allowing rename() between subdirectories of \a directory. It should only be
+ * used on a directory fully owned by the caller.
+ *
+ * \param vruleset opaque landlock ruleset
+ * \param directory directory to grant the access on
+ */
+void SCLandlockGrantWriteReferPath(void *vruleset, const char *directory)
+{
+    struct landlock_ruleset *ruleset = vruleset;
+    if (ruleset == NULL || directory == NULL)
+        return;
+    if (LandlockSandboxingAddRule(ruleset, directory,
+                _LANDLOCK_SURI_ACCESS_FS_WRITE | LANDLOCK_ACCESS_FS_REFER) == 0) {
+        LandlockLogGrant("Added write and rename permission to '%s'", directory);
     }
 }
 
@@ -282,48 +474,97 @@ void SCLandlockGrantReadPath(void *vruleset, const char *directory)
     if (ruleset == NULL || directory == NULL)
         return;
     if (LandlockSandboxingAddRule(ruleset, directory, _LANDLOCK_ACCESS_FS_READ) == 0) {
-        SCLogConfig("Added read permission to '%s'", directory);
+        LandlockLogGrant("Added read permission to '%s'", directory);
     }
 }
 
 /**
- * \brief Grant write and truncate permission on a single existing file
+ * \brief Grant listing the content of a directory
  *
- * Used for files that are rewritten with fopen("w") such as dataset state
- * files. The file has to exist when the rule is added.
+ * Only the directory entries can be read, not the content of the files.
  *
  * \param vruleset opaque landlock ruleset
- * \param path path of the regular file
+ * \param directory directory to grant the access on
  */
-void SCLandlockGrantTruncateFile(void *vruleset, const char *path)
+void SCLandlockGrantListPath(void *vruleset, const char *directory)
 {
     struct landlock_ruleset *ruleset = vruleset;
-    if (ruleset == NULL || path == NULL)
+    if (ruleset == NULL || directory == NULL)
+        return;
+    if (LandlockSandboxingAddRule(ruleset, directory, LANDLOCK_ACCESS_FS_READ_DIR) == 0) {
+        LandlockLogGrant("Added list permission to '%s'", directory);
+    }
+}
+
+/**
+ * \brief Grant read, write and/or truncate access on a single file
+ *
+ * The access is granted on the file itself, so the parent directory keeps its
+ * own, potentially more restrictive, permissions. As a landlock rule can only
+ * be attached to an existing inode, a missing file is created empty (0644)
+ * when a write or truncate access is asked for. An existing file is never
+ * opened for writing here.
+ *
+ * Directories are refused: a file access right on a directory would apply to
+ * every file beneath it.
+ *
+ * \param vruleset opaque landlock ruleset
+ * \param path path of the file to grant the access on
+ * \param access bit field of SC_LANDLOCK_FILE_* access flags
+ */
+void SCLandlockGrantFile(void *vruleset, const char *path, uint32_t access)
+{
+    struct landlock_ruleset *ruleset = vruleset;
+    if (ruleset == NULL || path == NULL || access == 0)
         return;
 
-    int fd = open(path, O_PATH | O_CLOEXEC);
+    uint64_t permission = 0;
+    if (access & SC_LANDLOCK_FILE_READ)
+        permission |= LANDLOCK_ACCESS_FS_READ_FILE;
+    if (access & SC_LANDLOCK_FILE_WRITE)
+        permission |= LANDLOCK_ACCESS_FS_WRITE_FILE;
+    if (access & SC_LANDLOCK_FILE_TRUNCATE)
+        permission |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    permission &= ruleset->attr.handled_access_fs;
+    if (permission == 0)
+        return;
+
+    int fd = open(path, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+    if (fd == -1 && errno == ENOENT &&
+            (access & (SC_LANDLOCK_FILE_WRITE | SC_LANDLOCK_FILE_TRUNCATE)) != 0) {
+        int cfd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (cfd == -1 && errno != EEXIST) {
+            SCLogWarning("Can't create %s to grant landlock permission: %s", path, strerror(errno));
+            return;
+        }
+        if (cfd != -1)
+            close(cfd);
+        fd = open(path, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+    }
     if (fd == -1) {
-        SCLogWarning("Can't open %s to grant truncate permission: %s", path, strerror(errno));
+        SCLogWarning("Can't open %s to grant landlock permission: %s", path, strerror(errno));
         return;
     }
     struct stat sb;
-    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
-        SCLogWarning("Not granting truncate permission to '%s': not a regular file", path);
+    if (fstat(fd, &sb) != 0 || S_ISDIR(sb.st_mode) || S_ISLNK(sb.st_mode)) {
+        SCLogWarning("Not granting landlock file permission to '%s': not a file", path);
         close(fd);
         return;
     }
     struct landlock_path_beneath_attr path_beneath = {
-        .allowed_access = (LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE) &
-                          ruleset->attr.handled_access_fs,
+        .allowed_access = permission,
         .parent_fd = fd,
     };
     if (landlock_add_rule(ruleset->fd, LANDLOCK_RULE_PATH_BENEATH, &path_beneath, 0)) {
-        SCLogError("Can't add truncate rule for %s: %s", path, strerror(errno));
+        SCLogError("Can't add file rule for %s: %s", path, strerror(errno));
         close(fd);
         return;
     }
     close(fd);
-    SCLogConfig("Added write and truncate permission to '%s'", path);
+    LandlockLogGrant("Added file permission (%s%s%s) to '%s'",
+            (access & SC_LANDLOCK_FILE_READ) ? "r" : "",
+            (access & SC_LANDLOCK_FILE_WRITE) ? "w" : "",
+            (access & SC_LANDLOCK_FILE_TRUNCATE) ? "t" : "", path);
 }
 
 static void LandlockGrantNetPort(
@@ -344,7 +585,7 @@ static void LandlockGrantNetPort(
         SCLogError("Can't add net rule (%s, port %u): %s", access_name, port, strerror(errno));
         return;
     }
-    SCLogConfig("Added net %s permission on port %u", access_name, port);
+    LandlockLogGrant("Added net %s permission on port %u", access_name, port);
 }
 
 /**
@@ -406,9 +647,149 @@ void SCLandlockGrantUnixSocket(void *vruleset, const char *path)
     if (landlock_add_rule(ruleset->fd, LANDLOCK_RULE_PATH_BENEATH, &path_beneath, 0)) {
         SCLogError("Can't add unix socket rule for %s: %s", path, strerror(errno));
     } else {
-        SCLogConfig("Added unix socket connect permission to '%s'", path);
+        LandlockLogGrant("Added unix socket connect permission to '%s'", path);
     }
     close(fd);
+}
+
+/**
+ * \brief Check if a directory is known to hold files of unrelated services
+ *
+ * A rule on a directory covers every file and socket beneath it, so one on
+ * such a directory would give access to the files of other services.
+ *
+ * \param dir directory with symbolic links resolved
+ */
+static bool LandlockIsSharedDirectory(const char *dir)
+{
+    static const char *const shared[] = { "/", "/run", "/var/run", "/tmp", "/var/tmp", "/dev",
+        "/dev/shm", "/var", "/var/lib", "/var/log", "/home" };
+    for (size_t i = 0; i < ARRAY_SIZE(shared); i++) {
+        if (strcmp(dir, shared[i]) == 0)
+            return true;
+    }
+    /* anybody can create a socket there */
+    struct stat sb;
+    if (stat(dir, &sb) == 0 && (sb.st_mode & S_IWOTH))
+        return true;
+    return false;
+}
+
+/**
+ * \brief Check if a directory is covered by security.landlock.unix-sockets
+ *
+ * \param dir directory with symbolic links resolved
+ */
+static bool LandlockUnixSocketsConfCovers(const char *dir)
+{
+    SCConfNode *unix_sockets = SCConfGetNode("security.landlock.unix-sockets");
+    if (unix_sockets == NULL || !SCConfNodeIsSequence(unix_sockets))
+        return false;
+    SCConfNode *sock;
+    TAILQ_FOREACH (sock, &unix_sockets->head, next) {
+        char resolved[PATH_MAX];
+        if (sock->val == NULL || SCRealPath(sock->val, resolved) == NULL)
+            continue;
+        size_t len = strlen(resolved);
+        /* "/" has its separator already */
+        if (len == 1)
+            return true;
+        if (strncmp(dir, resolved, len) == 0 && (dir[len] == '\0' || dir[len] == '/'))
+            return true;
+    }
+    return false;
+}
+
+/**
+ * \brief Grant connect permission on the unix socket of an output
+ *
+ * A rule on the socket doesn't cover the socket its server creates again, on
+ * restart for example, as this is a new file. The output could not reconnect
+ * to it and its events would be lost. So the rule is added on the directory
+ * of the socket, which covers the sockets created in it later.
+ *
+ * This is not done when the directory is a shared one, such as /run or /tmp,
+ * as it would allow to connect to the sockets of other services. The rule is
+ * then added on the socket only and a warning is issued.
+ *
+ * \param vruleset opaque landlock ruleset
+ * \param path unix socket path
+ */
+void SCLandlockGrantOutputUnixSocket(void *vruleset, const char *path)
+{
+    struct landlock_ruleset *ruleset = vruleset;
+    if (ruleset == NULL || path == NULL)
+        return;
+    if ((ruleset->attr.handled_access_fs & LANDLOCK_ACCESS_FS_RESOLVE_UNIX) == 0)
+        return;
+
+    char dir[PATH_MAX];
+    char *copy = SCStrdup(path);
+    if (copy == NULL)
+        return;
+    char *resolved = SCRealPath(dirname(copy), dir);
+    SCFree(copy);
+    if (resolved == NULL) {
+        /* reports the error */
+        SCLandlockGrantUnixSocket(ruleset, path);
+        return;
+    }
+
+    if (!LandlockIsSharedDirectory(dir)) {
+        SCLandlockGrantUnixSocket(ruleset, dir);
+        return;
+    }
+    SCLandlockGrantUnixSocket(ruleset, path);
+    if (!LandlockUnixSocketsConfCovers(dir)) {
+        SCLogWarning("Unix socket '%s' is in the shared directory '%s': the landlock permission "
+                     "is given on the socket only and the output can't reconnect if the socket "
+                     "is created again. Use a dedicated directory for the socket, or add '%s' "
+                     "to security.landlock.unix-sockets.",
+                path, dir, dir);
+    }
+}
+
+/**
+ * \brief Grant write access for an output file outside of the write directories
+ *
+ * On rotation, the file is renamed by an external tool and Suricata creates
+ * it again, so write access is given on its directory. It is given on the
+ * file only when it is not a regular file, such as /dev/null, or when the
+ * directory is shared with other services: a warning is then logged as
+ * rotation by renaming the file will fail.
+ *
+ * \param ruleset opaque landlock ruleset
+ * \param path absolute path of the file
+ */
+void SCLandlockGrantOutputFile(void *vruleset, const char *path)
+{
+    struct landlock_ruleset *ruleset = vruleset;
+    if (ruleset == NULL || path == NULL)
+        return;
+
+    struct stat sb;
+    if (stat(path, &sb) == 0 && !S_ISREG(sb.st_mode)) {
+        SCLandlockGrantFile(ruleset, path, SC_LANDLOCK_FILE_WRITE);
+        return;
+    }
+
+    char dir[PATH_MAX];
+    char *copy = SCStrdup(path);
+    if (copy == NULL)
+        return;
+    char *resolved = SCRealPath(dirname(copy), dir);
+    SCFree(copy);
+    if (resolved != NULL && !LandlockIsSharedDirectory(dir)) {
+        SCLandlockGrantWritePath(ruleset, dir);
+        return;
+    }
+    SCLandlockGrantFile(ruleset, path, SC_LANDLOCK_FILE_WRITE);
+    if (resolved != NULL) {
+        SCLogWarning("Output file '%s' is in the shared directory '%s': the landlock permission "
+                     "is given on the file only and rotating it by renaming will fail. Use a "
+                     "dedicated directory, or add '%s' to security.landlock.directories.write.",
+                path, dir, dir);
+    }
 }
 
 static void LandlockSandboxingApplyNetPorts(
@@ -644,6 +1025,19 @@ void LandlockSandboxing(SCInstance *suri)
             ruleset, "security.landlock.network.connect.tcp", SCLandlockGrantNetConnectTCP);
     LandlockSandboxingApplyNetPorts(
             ruleset, "security.landlock.network.bind.tcp", SCLandlockGrantNetBindTCP);
+
+    /* Let plugins declare their landlock needs. */
+#ifdef HAVE_PLUGINS
+    SCPluginsLandlockEnable(ruleset);
+#endif
+
+    /* Let registered output modules declare theirs. */
+    OutputModule *output_module;
+    TAILQ_FOREACH (output_module, &output_modules, entries) {
+        if (output_module->LandlockEnable != NULL) {
+            output_module->LandlockEnable(ruleset);
+        }
+    }
 
     LandlockEnforceRuleset(ruleset);
     SCFree(ruleset);
