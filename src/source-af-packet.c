@@ -42,6 +42,7 @@
 #include "tm-modules.h"
 #include "tm-threads.h"
 #include "conf.h"
+#include "util-misc.h"
 #include "util-cpu.h"
 #include "util-datalink.h"
 #include "util-debug.h"
@@ -162,6 +163,9 @@ TmEcode NoAFPSupportExit(ThreadVars *tv, const void *initdata, void **data)
 #else /* We have AF_PACKET support */
 
 #define AFP_IFACE_NAME_LENGTH 48
+
+/* libpcap maximum snaplen, used for the BPF filter in TPACKET_V3 */
+#define AFP_V3_BPF_SNAPLEN    262144
 
 #define AFP_STATE_DOWN 0
 #define AFP_STATE_UP 1
@@ -1547,6 +1551,27 @@ int AFPGetLinkType(const char *ifname)
     return ltype;
 }
 
+/**
+ * \brief get default-packet-size as set in the configuration
+ *
+ * When unset in the configuration, the global default_packet_size only
+ * sizes the data embedded in the Packet structure and must not be used
+ * to size the frames of the ring. The ring setup then selects its own
+ * default (interface MTU, or a bigger value when defrag is enabled).
+ *
+ * \retval configured value or 0 if unset
+ */
+static int AFPGetConfiguredPacketSize(void)
+{
+    const char *str;
+    uint32_t size = 0;
+    if (SCConfGetNonNull("default-packet-size", &str) != 1)
+        return 0;
+    if (ParseSizeStringU32(str, &size) < 0 || size > INT_MAX)
+        return 0;
+    return (int)size;
+}
+
 static int AFPComputeRingParams(AFPThreadVars *ptv, int order)
 {
     /* Compute structure:
@@ -1574,7 +1599,7 @@ sockaddr_ll) + ETH_HLEN) - ETH_HLEN);
 
      */
     int tp_hdrlen = sizeof(struct tpacket_hdr);
-    int snaplen = default_packet_size;
+    int snaplen = AFPGetConfiguredPacketSize();
 
     if (snaplen == 0) {
         if (ptv->cluster_type & PACKET_FANOUT_FLAG_DEFRAG) {
@@ -1635,7 +1660,7 @@ sockaddr_ll) + ETH_HLEN) - ETH_HLEN);
 
      */
     int tp_hdrlen = sizeof(struct tpacket_hdr);
-    int snaplen = default_packet_size;
+    int snaplen = AFPGetConfiguredPacketSize();
 
     if (snaplen == 0) {
         if (ptv->cluster_type & PACKET_FANOUT_FLAG_DEFRAG) {
@@ -1678,7 +1703,7 @@ static int AFPComputeRingParamsV3(AFPThreadVars *ptv)
     ptv->req.v3.tp_frame_size = 2048;
     int frames_per_block = 0;
     int tp_hdrlen = sizeof(struct tpacket3_hdr);
-    int snaplen = default_packet_size;
+    int snaplen = AFPGetConfiguredPacketSize();
 
     if (snaplen == 0) {
         snaplen = GetIfaceMaxPacketSize(ptv->livedev);
@@ -1687,7 +1712,9 @@ static int AFPComputeRingParamsV3(AFPThreadVars *ptv)
             snaplen = 1514;
         }
     }
-    ptv->snaplen = snaplen;
+    /* In TPACKET_V3 frames are variable sized and the kernel only truncates
+     * to the block size, so don't let the BPF filter truncate at snaplen. */
+    ptv->snaplen = AFP_V3_BPF_SNAPLEN;
 
     ptv->req.v3.tp_frame_size = TPACKET_ALIGN(snaplen +TPACKET_ALIGN(TPACKET_ALIGN(tp_hdrlen) + sizeof(struct sockaddr_ll) + ETH_HLEN) - ETH_HLEN);
     frames_per_block = ptv->req.v3.tp_block_size / ptv->req.v3.tp_frame_size;

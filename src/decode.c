@@ -64,6 +64,7 @@
 #include "decode-arp.h"
 
 #include "defrag-hash.h"
+#include "stream-tcp.h"
 
 #include "util-hash.h"
 #include "util-hash-string.h"
@@ -425,6 +426,36 @@ void PacketSetTunnelId(Packet *p, uint32_t session)
     k.tunnel_proto = (uint8_t)p->tproto;
     p->tunnel_id = DecodeTunnelsId(decode_tunnels_map, k);
 }
+
+/**
+ * \brief check if a tunnel packet can borrow its data from its parent
+ *
+ * The tunnel root is not released before all its children are, so data
+ * owned by the root stays valid for the life of any child. A child can
+ * thus point into it instead of copying.
+ *
+ * This is not true for a parent that is a child owning its own buffer
+ * (defrag output, copied tunnel packet): it can be recycled before the
+ * packets created from it.
+ *
+ * In inline mode the packet data can be modified in place (replace,
+ * stream normalization), so keep a private copy there.
+ *
+ * \retval true if the data of the parent can be shared
+ */
+static inline bool PacketTunnelCanShareData(const Packet *parent)
+{
+    if (EngineModeIsIPS() || StreamTcpInlineMode())
+        return false;
+    /* parent is the root */
+    if (parent->root == NULL)
+        return true;
+    /* parent is a child already pointing into the data of the root */
+    if (parent->flags & PKT_ZERO_COPY)
+        return true;
+    return false;
+}
+
 Packet *PacketTunnelPktSetupWithSession(ThreadVars *tv, DecodeThreadVars *dtv, Packet *parent,
         const uint8_t *pkt, uint32_t len, enum SCPacketTunnelProto proto, uint32_t *session)
 {
@@ -443,8 +474,13 @@ Packet *PacketTunnelPktSetupWithSession(ThreadVars *tv, DecodeThreadVars *dtv, P
         SCReturnPtr(NULL, "Packet");
     }
 
-    /* copy packet and set length, proto */
-    PacketCopyData(p, pkt, len);
+    /* set packet data and length: point into the data of the parent
+     * when it is guaranteed to outlive this packet, copy otherwise */
+    if (PacketTunnelCanShareData(parent)) {
+        (void)PacketSetData(p, pkt, len);
+    } else {
+        PacketCopyData(p, pkt, len);
+    }
     DEBUG_VALIDATE_BUG_ON(parent->recursion_level == 255);
     p->recursion_level = parent->recursion_level + 1;
     DEBUG_VALIDATE_BUG_ON(parent->nb_decoded_layers >= decoder_max_layers);
