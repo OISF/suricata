@@ -148,9 +148,32 @@ Protocol detection gives up in several cases:
 * both sides are inspected and no match was found
 * side A detection failed, side B has no traffic at all (e.g. FTP data channel)
 * side A detection failed, side B has so little data detection is inconclusive
+* a direction carried more undecided data than the bound below
 
-In these last 2 cases the ``app-layer-event:applayer_proto_detection_skipped``
-is set.
+In the two cases where the other side has no or too little data the
+``app-layer-event:applayer_proto_detection_skipped`` is set; the bound case
+sets it as well.
+
+The base limit for a direction is
+``MIN(MAX(100000, window), stream.reassembly.depth)``, where ``window`` is the
+opposite stream's window field -- the sender's own advertised window, the
+pairing the bail-out has always used -- and 100000 when
+``stream.reassembly.depth`` is 0 (unlimited reassembly). A depth below 100000
+bytes therefore sets the base limit on its own.
+
+Exceeding the base limit ends detection only together with other conditions:
+that direction's pattern and probing stages finished while the other direction
+carried nothing, or one direction finished and the other only has its
+max-depth check left. The unconditional branch fails the flow above **twice**
+the base limit, whatever the detection state. Bytes carried on the wire count
+even when reassembly stops storing them; a FIN does not count, and neither do
+segments the stream engine rejects as out of window.
+
+When the bound is exceeded, the flow is logged with ``app_proto: failed`` and
+the anomaly above, and rules see the change:
+``app-layer-protocol:unknown`` stops matching it, while
+``app-layer-protocol:failed`` and negated rules such as
+``app-layer-protocol:!tls`` start matching.
 
 
 app-layer-event

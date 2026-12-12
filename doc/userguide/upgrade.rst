@@ -108,6 +108,12 @@ Major Changes
 
 Logging Changes
 ~~~~~~~~~~~~~~~
+- Protocol detection now gives up on a TCP flow that carries more undecided
+  data than it can probe: ``app_proto: failed``, the
+  ``APPLAYER_PROTO_DETECTION_SKIPPED`` anomaly, ``app-layer-protocol:unknown``
+  carriers stop matching it and ``failed``/negated rules start matching. The
+  limit is described in :ref:`proto-detect-bail-out`.
+
 - The ssh eve record now carries the per-direction fields
   ``ssh.client.error`` / ``ssh.client.state`` and
   ``ssh.server.error`` / ``ssh.server.state`` (``invalid_banner`` or

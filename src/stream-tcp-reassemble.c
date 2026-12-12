@@ -728,6 +728,35 @@ static uint32_t StreamTcpReassembleCheckDepth(TcpSession *ssn, TcpStream *stream
     SCReturnUInt(0);
 }
 
+/* Distance between two points in a direction's sequence space. `origin` is the
+ * first payload byte of that direction, i.e. `isn + 1`: the SYN carries no
+ * payload and the initial sequence number itself is not data. Passing the raw
+ * ISN would add one byte to every result. */
+static uint64_t SeqDistanceFromOrigin(uint32_t seq, uint32_t origin)
+{
+    /* SEQ_GEQ is distance based, so a sequence behind the origin (not seen
+     * yet, or more than half the sequence space away) reads as 0 here. */
+    return SEQ_GEQ(seq, origin) ? (uint64_t)(uint32_t)(seq - origin) : 0;
+}
+
+uint64_t StreamDataCarriedForProtoDetect(const TcpStream *stream)
+{
+    /* Bytes pushed into the sequence space, gaps included. The SYN is not
+     * payload. A validated FIN/RST takes a sequence number but no data, so
+     * discount it on the edge that includes it, before the payload MAX below.
+     * tcp_flags cannot decide this: it records observed, not accepted, flags. */
+    const uint32_t origin = stream->isn + 1;
+    uint32_t edge = stream->next_seq;
+    if (stream->ctrl_seq_set && SEQ_GT(edge, stream->ctrl_seq))
+        edge--;
+    uint64_t carried = SeqDistanceFromOrigin(edge, origin);
+    if (!RB_EMPTY(&stream->seg_tree)) {
+        /* out of order data does not move next_seq, but it is held */
+        carried = MAX(carried, SeqDistanceFromOrigin(stream->segs_right_edge, origin));
+    }
+    return carried;
+}
+
 uint32_t StreamDataAvailableForProtoDetect(TcpStream *stream)
 {
     if (RB_EMPTY(&stream->sb.sbb_tree)) {
@@ -3733,6 +3762,93 @@ static int StreamTcpReassembleInlineTest10(void)
     PASS;
 }
 
+/** \test bytes carried in sequence space, as used to bound protocol detection
+ */
+static int StreamTcpReassembleTestCarriedBytes(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    ThreadVars tv;
+    TcpSession ssn;
+
+    memset(&tv, 0x00, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    StreamTcpUTSetupStream(&ssn.client, 1);
+
+    /* nothing seen yet */
+    ssn.client.next_seq = 2;
+    FAIL_IF_NOT(StreamDataCarriedForProtoDetect(&ssn.client) == 0);
+
+    /* in order payload */
+    ssn.client.next_seq = 2 + 1000;
+    FAIL_IF_NOT(StreamDataCarriedForProtoDetect(&ssn.client) == 1000);
+
+    /* an accepted FIN included in next_seq takes a sequence number but
+     * carries no data */
+    ssn.client.next_seq = 2 + 1000 + 1;
+    ssn.client.ctrl_seq = 2 + 1000;
+    ssn.client.ctrl_seq_set = 1;
+    FAIL_IF_NOT(StreamDataCarriedForProtoDetect(&ssn.client) == 1000);
+
+    /* the to-server shape: the FIN is accepted but next_seq still sits on it,
+     * so nothing is discounted before the peer ACKs it */
+    ssn.client.next_seq = 2 + 1000;
+    ssn.client.ctrl_seq = 2 + 1000;
+    FAIL_IF_NOT(StreamDataCarriedForProtoDetect(&ssn.client) == 1000);
+
+    /* once the ACK moves next_seq past the FIN, the discount applies */
+    ssn.client.next_seq = 2 + 1000 + 1;
+    FAIL_IF_NOT(StreamDataCarriedForProtoDetect(&ssn.client) == 1000);
+
+    /* an observed but not accepted FIN must not discount payload either */
+    ssn.client.ctrl_seq_set = 0;
+    ssn.client.tcp_flags = TH_FIN;
+    ssn.client.next_seq = 2 + 1000;
+    FAIL_IF_NOT(StreamDataCarriedForProtoDetect(&ssn.client) == 1000);
+    ssn.client.tcp_flags = 0;
+
+    /* a bare FIN carries nothing, so the one-sided bail still sees an empty
+     * direction */
+    ssn.client.ctrl_seq = 2;
+    ssn.client.ctrl_seq_set = 1;
+    ssn.client.next_seq = 2 + 1;
+    FAIL_IF_NOT(StreamDataCarriedForProtoDetect(&ssn.client) == 0);
+    ssn.client.ctrl_seq_set = 0;
+
+    /* sequence space wraparound */
+    ssn.client.isn = 4294967289UL;
+    ssn.client.next_seq = ssn.client.isn + 1 + 500;
+    FAIL_IF_NOT(StreamDataCarriedForProtoDetect(&ssn.client) == 500);
+
+    /* data seen out of order beyond next_seq counts through the right edge */
+    uint8_t payload[] = { 'A', 'B', 'C', 'D', 'E' };
+    Packet *p = UTHBuildPacketReal(
+            payload, sizeof(payload), IPPROTO_TCP, "1.1.1.1", "2.2.2.2", 1024, 80);
+    FAIL_IF_NULL(p);
+    ssn.client.isn = 1;
+    ssn.client.next_seq = 2 + 10;
+    FAIL_IF(StreamTcpUTAddSegmentWithPayload(&tv, ra_ctx, &ssn.client, 102, payload, 5) == -1);
+    FAIL_IF_NOT(StreamDataCarriedForProtoDetect(&ssn.client) == 105);
+
+    /* a stale right edge must not be used once the tree is empty */
+    StreamTcpReturnStreamSegments(&ssn.client);
+    ssn.client.next_seq = 2 + 10;
+    FAIL_IF_NOT(StreamDataCarriedForProtoDetect(&ssn.client) == 10);
+
+    /* a stream left unanchored, as reset handling can do, carries a next_seq
+     * from somewhere else entirely. The distance is then unusable, which is
+     * why callers cap it with the byte counters of the flow. */
+    ssn.client.isn = 2417623903;
+    ssn.client.next_seq = 0;
+    FAIL_IF(StreamDataCarriedForProtoDetect(&ssn.client) < 100000);
+
+    UTHFreePacket(p);
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
 /** \test test insert with overlap
  */
 static int StreamTcpReassembleInsertTest01(void)
@@ -3878,6 +3994,8 @@ void StreamTcpReassembleRegisterTests(void)
                    StreamTcpReassembleTest46);
     UtRegisterTest("StreamTcpReassembleTest47 -- TCP Sequence Wraparound Test",
                    StreamTcpReassembleTest47);
+    UtRegisterTest("StreamTcpReassembleTestCarriedBytes -- bytes carried",
+            StreamTcpReassembleTestCarriedBytes);
 
     UtRegisterTest("StreamTcpReassembleInlineTest01 -- inline RAW ra",
                    StreamTcpReassembleInlineTest01);

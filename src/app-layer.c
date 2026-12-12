@@ -289,12 +289,24 @@ static void DisableAppLayer(ThreadVars *tv, Flow *f, Packet *p)
  * worth of segments before we see the opposing stream. This
  * leads to risks of resource starvation.
  *
- * Here a cutoff point is enforced. If we've stored 100k in
- * one direction and we've seen no data in the other direction,
- * we give up.
+ * Here a cutoff point is enforced. If a direction has carried
+ * more than its limit and we've seen no data in the other
+ * direction, we give up.
  *
  * Giving up means we disable applayer an set an applayer event
  */
+/* At least 100000 whatever the conditions, more when the window is bigger and
+ * the configuration allows it. Capped by the reassembly depth: reassembly stops
+ * storing beyond it, so a larger limit is out of reach and detection would
+ * stall undecided. Depth 0 means no reassembly limit, so only the floor. */
+static uint64_t ProtoDetectBailLimit(uint32_t window)
+{
+    if (stream_config.reassembly_depth == 0) {
+        return 100000;
+    }
+    return MIN(MAX(100000, window), stream_config.reassembly_depth);
+}
+
 static void TCPProtoDetectCheckBailConditions(ThreadVars *tv,
         Flow *f, TcpSession *ssn, Packet *p)
 {
@@ -303,16 +315,27 @@ static void TCPProtoDetectCheckBailConditions(ThreadVars *tv,
         return;
     }
 
-    const uint32_t size_ts = StreamDataAvailableForProtoDetect(&ssn->client);
-    const uint32_t size_tc = StreamDataAvailableForProtoDetect(&ssn->server);
-    SCLogDebug("size_ts %" PRIu32 ", size_tc %" PRIu32, size_ts, size_tc);
+    /* Buffered data is all the probing parsers can look at, so measuring
+     * only that lets a flow dodge the bail: data that is never ACKed stops
+     * being stored, so "available" stays flat, detection never concludes and
+     * alproto stays UNKNOWN for the life of the flow. In firewall mode an
+     * accept:hook rule on app-layer-protocol:unknown then carries that flow
+     * forever. Bytes carried on the wire keep counting either way.
+     *
+     * The flow byte counters cap the sequence space estimate. A stream left
+     * unanchored, which the reset path does, holds a foreign next_seq and the
+     * distance then reads as petabytes carried. A direction can never put more
+     * payload on the wire than the bytes it put on the wire, so the cap bounds
+     * the error without lowering a value that is right. FlowSwap() swaps these
+     * counters along with the streams, so reversed flows pair correctly too. */
+    const uint64_t size_ts = MAX((uint64_t)StreamDataAvailableForProtoDetect(&ssn->client),
+            MIN(StreamDataCarriedForProtoDetect(&ssn->client), f->todstbytecnt));
+    const uint64_t size_tc = MAX((uint64_t)StreamDataAvailableForProtoDetect(&ssn->server),
+            MIN(StreamDataCarriedForProtoDetect(&ssn->server), f->tosrcbytecnt));
+    SCLogDebug("size_ts %" PRIu64 ", size_tc %" PRIu64, size_ts, size_tc);
 
-    /* at least 100000 whatever the conditions
-     * and can be more if window is bigger and if configuration allows it */
-    const uint32_t size_tc_limit =
-            MAX(100000, MIN(ssn->client.window, stream_config.reassembly_depth));
-    const uint32_t size_ts_limit =
-            MAX(100000, MIN(ssn->server.window, stream_config.reassembly_depth));
+    const uint64_t size_tc_limit = ProtoDetectBailLimit(ssn->client.window);
+    const uint64_t size_ts_limit = ProtoDetectBailLimit(ssn->server.window);
 
     if (ProtoDetectDone(f, ssn, STREAM_TOSERVER) &&
         ProtoDetectDone(f, ssn, STREAM_TOCLIENT))

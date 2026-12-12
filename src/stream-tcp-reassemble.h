@@ -154,5 +154,6 @@ static inline bool STREAM_LASTACK_GT_BASESEQ(const TcpStream *stream)
 }
 
 uint32_t StreamDataAvailableForProtoDetect(TcpStream *stream);
+uint64_t StreamDataCarriedForProtoDetect(const TcpStream *stream);
 
 #endif /* SURICATA_STREAM_TCP_REASSEMBLE_H */

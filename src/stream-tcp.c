@@ -3056,9 +3056,6 @@ static int HandleEstablishedPacketToServer(
         STREAM_PKT_FLAG_SET(p, STREAM_PKT_FLAG_TCP_ZERO_WIN_PROBE);
         ssn->flags |= STREAMTCP_FLAG_ZWP_TS;
         StreamTcpReassembleHandleSegment(tv, stt->ra_ctx, ssn, &ssn->client, p);
-
-    } else if (SEQ_GEQ(seq + p->payload_len, ssn->client.next_seq)) {
-        StreamTcpUpdateNextSeq(ssn, &ssn->client, (seq + p->payload_len));
     }
 
     /* in window check */
@@ -3069,6 +3066,12 @@ static int HandleEstablishedPacketToServer(
         SCLogDebug("ssn %p: seq %" PRIu32 " in window, ssn->client.next_win "
                    "%" PRIu32 "",
                 ssn, seq, ssn->client.next_win);
+
+        /* Only accepted data moves next_seq. An out of window segment is
+         * rejected below, and advancing next_seq for it would inflate the
+         * carried byte estimate that bounds protocol detection. */
+        if (SEQ_GEQ(seq + p->payload_len, ssn->client.next_seq))
+            StreamTcpUpdateNextSeq(ssn, &ssn->client, (seq + p->payload_len));
 
         ssn->server.window = window << ssn->server.wscale;
         SCLogDebug("ssn %p: ssn->server.window %"PRIu32"", ssn,
@@ -3209,9 +3212,6 @@ static int HandleEstablishedPacketToClient(
 
         /* accept the segment */
         StreamTcpReassembleHandleSegment(tv, stt->ra_ctx, ssn, &ssn->server, p);
-
-    } else if (SEQ_GEQ(seq + p->payload_len, ssn->server.next_seq)) {
-        StreamTcpUpdateNextSeq(ssn, &ssn->server, (seq + p->payload_len));
     }
 
     if (zerowindowprobe) {
@@ -3221,6 +3221,8 @@ static int HandleEstablishedPacketToClient(
         SCLogDebug("ssn %p: seq %" PRIu32 " in window, ssn->server.next_win "
                    "%" PRIu32 "",
                 ssn, seq, ssn->server.next_win);
+        if (SEQ_GEQ(seq + p->payload_len, ssn->server.next_seq))
+            StreamTcpUpdateNextSeq(ssn, &ssn->server, (seq + p->payload_len));
         ssn->client.window = window << ssn->client.wscale;
         SCLogDebug("ssn %p: ssn->client.window %"PRIu32"", ssn,
                     ssn->client.window);
@@ -3507,6 +3509,8 @@ static int StreamTcpPacketStateEstablished(
             const bool ack_valid =
                     (tcph->th_flags & TH_ACK) && StreamTcpValidateAck(ssn, &ssn->client, p) == 0;
             ssn->server.next_seq = seq + p->payload_len + 1;
+            ssn->server.ctrl_seq = seq + p->payload_len; /* accepted RST */
+            ssn->server.ctrl_seq_set = 1;
             if (ack_valid && SEQ_LT(ssn->client.next_seq, ack))
                 ssn->client.next_seq = ack;
 
@@ -3711,6 +3715,8 @@ static int StreamTcpHandleFin(ThreadVars *tv, StreamTcpThread *stt, TcpSession *
 
         /* if we accept the FIN, next_seq needs to reflect the FIN */
         ssn->client.next_seq = seq + p->payload_len;
+        ssn->client.ctrl_seq = seq + p->payload_len; /* accepted FIN */
+        ssn->client.ctrl_seq_set = 1;
 
         SCLogDebug("ssn %p: ssn->client.next_seq %" PRIu32 "", ssn,
                     ssn->client.next_seq);
@@ -3764,6 +3770,8 @@ static int StreamTcpHandleFin(ThreadVars *tv, StreamTcpThread *stt, TcpSession *
 
         /* if we accept the FIN, next_seq needs to reflect the FIN */
         ssn->server.next_seq = seq + p->payload_len + 1;
+        ssn->server.ctrl_seq = seq + p->payload_len; /* accepted FIN */
+        ssn->server.ctrl_seq_set = 1;
         SCLogDebug("ssn %p: ssn->server.next_seq %" PRIu32 " updated", ssn, ssn->server.next_seq);
 
         ssn->client.window = window << ssn->client.wscale;
