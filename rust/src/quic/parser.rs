@@ -40,6 +40,7 @@ use std::convert::TryFrom;
 pub struct QuicVersion(pub u32);
 
 impl QuicVersion {
+    pub const Q039: QuicVersion = QuicVersion(0x51303339);
     pub const Q043: QuicVersion = QuicVersion(0x51303433);
     pub const Q044: QuicVersion = QuicVersion(0x51303434);
     pub const Q045: QuicVersion = QuicVersion(0x51303435);
@@ -47,7 +48,8 @@ impl QuicVersion {
     pub const V2: QuicVersion = QuicVersion(0x6b3343cf);
 
     pub(super) fn is_gquic(&self) -> bool {
-        *self == QuicVersion::Q043
+        *self == QuicVersion::Q039
+            || *self == QuicVersion::Q043
             || *self == QuicVersion::Q044
             || *self == QuicVersion::Q045
             || *self == QuicVersion::Q046
@@ -176,6 +178,8 @@ pub struct QuicHeader {
 #[derive(Debug, PartialEq)]
 pub(crate) struct QuicData {
     pub frames: Vec<Frame>,
+    /// Decrypted payload size, including bytes retained by unknown frames.
+    pub(crate) payload_len: usize,
 }
 
 impl QuicHeader {
@@ -420,7 +424,10 @@ impl QuicHeader {
 impl QuicData {
     pub(crate) fn from_bytes(input: &[u8]) -> Result<QuicData, QuicError> {
         let (_, frames) = Frame::decode_frames(input)?;
-        Ok(QuicData { frames })
+        Ok(QuicData {
+            frames,
+            payload_len: input.len(),
+        })
     }
 }
 
@@ -520,7 +527,8 @@ mod tests {
                         (StreamTag::Cfcw, vec![0x0, 0xc0, 0x0, 0x0]),
                         (StreamTag::Sfcw, vec![0x0, 0x80, 0x0, 0x0]),
                     ])
-                })]
+                })],
+                payload_len: rest.len(),
             },
             data,
         );

@@ -23,6 +23,7 @@ use tls_parser::parse_tls_message_handshake;
 
 /// A received CRYPTO byte range. Ranges are sorted and disjoint, so the
 /// buffered size only grows with the bytes actually received.
+#[derive(Clone)]
 struct CryptoRange {
     offset: u64,
     data: Vec<u8>,
@@ -37,16 +38,122 @@ const QUIC_MAX_CRYPTO_RANGES: usize = 32;
 const QUIC_MAX_CRYPTO_MERGE_BYTES: usize = 4 * QUIC_MAX_CRYPTO_FRAG_LEN as usize;
 
 /// Initial CRYPTO bytes for one direction of one connection.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct CryptoReassembly {
     ranges: Vec<CryptoRange>,
     merged: usize,
 }
 
+fn valid_client_hello_prefix(data: &[u8]) -> bool {
+    if data.len() < 45 || data[0] != 1 {
+        return false;
+    }
+    let declared = 4 + ((data[1] as usize) << 16) + ((data[2] as usize) << 8) + data[3] as usize;
+    if declared < 45 || declared > QUIC_MAX_CRYPTO_FRAG_LEN as usize {
+        return false;
+    }
+    let session_len = data[38] as usize;
+    let mut pos = 39usize.saturating_add(session_len);
+    if pos + 2 > data.len() {
+        return false;
+    }
+    let cipher_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+    pos += 2;
+    if cipher_len == 0 || cipher_len % 2 != 0 || pos + cipher_len + 1 > data.len() {
+        return false;
+    }
+    pos += cipher_len;
+    let compression_len = data[pos] as usize;
+    pos += 1;
+    if compression_len == 0 || pos + compression_len > data.len() {
+        return false;
+    }
+    pos += compression_len;
+    if pos > declared {
+        return false;
+    }
+    if pos + 2 <= data.len() {
+        let extensions_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+        if pos + 2 + extensions_len > declared {
+            return false;
+        }
+    } else if pos != data.len() {
+        return false;
+    }
+    true
+}
+
 impl CryptoReassembly {
+    /// The buffered byte ranges, sorted and disjoint.
+    pub(super) fn ranges_view(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        self.ranges.iter().map(|r| (r.offset, r.data.as_slice()))
+    }
+
     /// Bytes buffered for this direction.
     pub fn buffered(&self) -> usize {
         self.ranges.iter().map(|r| r.data.len()).sum()
+    }
+
+    /// Make the oldest candidate for a conflicting packet. A single range is
+    /// kept whole because it may be a tail needed by a later ClientHello
+    /// prefix. For mixed ranges, discard only ranges overlapping the new
+    /// fragments so a conflicting prefix cannot poison an otherwise useful
+    /// tail.
+    pub(super) fn conflict_backup<'a, I>(&self, fragments: I) -> Self
+    where
+        I: IntoIterator<Item = (u64, &'a [u8])>,
+    {
+        if self.ranges.len() <= 1 {
+            return self.clone();
+        }
+        let fragments: Vec<(u64, u64)> = fragments
+            .into_iter()
+            .map(|(offset, data)| (offset, offset.saturating_add(data.len() as u64)))
+            .collect();
+        let ranges = self
+            .ranges
+            .iter()
+            .filter(|range| {
+                let range_end = range.offset.saturating_add(range.data.len() as u64);
+                !fragments
+                    .iter()
+                    .any(|(start, end)| range.offset < *end && range_end > *start)
+            })
+            .cloned()
+            .collect();
+        Self {
+            ranges,
+            merged: self.merged,
+        }
+    }
+
+    /// Move ranges that do not overlap the incoming fragments into `other`.
+    /// The byte buffers are moved, not cloned, so candidate replacement stays
+    /// linear in the range count rather than the retained byte count.
+    pub(super) fn take_nonconflicting_into<'a, I>(&mut self, other: &mut Self, fragments: I)
+    where
+        I: IntoIterator<Item = (u64, &'a [u8])>,
+    {
+        let fragments: Vec<(u64, u64)> = fragments
+            .into_iter()
+            .map(|(offset, data)| (offset, offset.saturating_add(data.len() as u64)))
+            .collect();
+        let mut kept = Vec::new();
+        let mut moved = Vec::new();
+        for range in self.ranges.drain(..) {
+            let range_end = range.offset.saturating_add(range.data.len() as u64);
+            let overlaps = fragments
+                .iter()
+                .any(|(start, end)| range.offset < *end && range_end > *start);
+            if overlaps {
+                kept.push(range);
+            } else {
+                moved.push(range);
+            }
+        }
+        self.ranges = kept;
+        other.ranges.append(&mut moved);
+        other.ranges.sort_by_key(|range| range.offset);
     }
 
     /// Insert `data` at `offset`, merging it with adjacent and overlapping
@@ -55,10 +162,146 @@ impl CryptoReassembly {
     pub fn insert(
         &mut self, offset: u64, data: &[u8], budget: &mut usize,
     ) -> Result<(), QuicEvent> {
+        self.insert_inner(offset, data, budget, true)
+    }
+
+    /// Insert all CRYPTO fragments from one packet. Coalesce the packet first
+    /// so a shuffled but complete Hello does not hit the range limit merely
+    /// because of intermediate states. The state and budget are committed only
+    /// after every final range passes the normal limits.
+    pub fn insert_many<'a, I>(&mut self, fragments: I, budget: &mut usize) -> Result<(), QuicEvent>
+    where
+        I: IntoIterator<Item = (u64, &'a [u8])>,
+    {
+        let mut sorted: Vec<_> = fragments.into_iter().collect();
+        sorted.sort_by_key(|(offset, _)| *offset);
+        let preserve_boundaries = sorted.len() == 1;
+        let mut packet = Self::default();
+        for (offset, data) in sorted {
+            packet.push_fragment(offset, data)?;
+        }
+        self.check_conflicts(&packet.ranges)?;
+
+        let mut updated = self.clone();
+        let mut updated_budget = *budget;
+        for range in packet.ranges {
+            if preserve_boundaries {
+                updated.insert(range.offset, &range.data, &mut updated_budget)?;
+            } else {
+                updated.insert_inner(range.offset, &range.data, &mut updated_budget, false)?;
+            }
+        }
+        *self = updated;
+        *budget = updated_budget;
+        Ok(())
+    }
+
+    /// Reject conflicting overlaps before cloning the retained stream.
+    fn check_conflicts(&self, ranges: &[CryptoRange]) -> Result<(), QuicEvent> {
+        for range in ranges {
+            for old in &self.ranges {
+                let start = range.offset.max(old.offset);
+                let stop = (range.offset + range.data.len() as u64)
+                    .min(old.offset + old.data.len() as u64);
+                if start < stop {
+                    let base = (start - range.offset) as usize;
+                    let old_base = (start - old.offset) as usize;
+                    let len = (stop - start) as usize;
+                    if old.data[old_base..old_base + len] != range.data[base..base + len] {
+                        return Err(QuicEvent::ErrorOnData);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Append one sorted fragment without repeatedly copying the whole range.
+    fn push_fragment(&mut self, offset: u64, data: &[u8]) -> Result<(), QuicEvent> {
+        if data.is_empty() {
+            return Ok(());
+        }
         let end = offset
             .checked_add(data.len() as u64)
             .filter(|end| *end < QUIC_MAX_CRYPTO_FRAG_LEN)
             .ok_or(QuicEvent::CryptoFragTooLong)?;
+        let Some(last) = self.ranges.last_mut() else {
+            self.ranges.push(CryptoRange {
+                offset,
+                data: data.to_vec(),
+            });
+            return Ok(());
+        };
+        let last_end = last.offset + last.data.len() as u64;
+        if offset > last_end {
+            self.ranges.push(CryptoRange {
+                offset,
+                data: data.to_vec(),
+            });
+            return Ok(());
+        }
+        let start = offset.max(last.offset);
+        let stop = end.min(last_end);
+        if start < stop {
+            let base = (start - offset) as usize;
+            let rbase = (start - last.offset) as usize;
+            let len = (stop - start) as usize;
+            if last.data[rbase..rbase + len] != data[base..base + len] {
+                return Err(QuicEvent::ErrorOnData);
+            }
+        }
+        if end > last_end {
+            let base = (last_end - offset) as usize;
+            last.data.extend_from_slice(&data[base..]);
+        }
+        Ok(())
+    }
+
+    /// Whether this packet starts a plausible TLS ClientHello, even if it is
+    /// only a prefix of the full handshake message.
+    pub(super) fn has_client_hello_prefix<'a, I>(fragments: I) -> bool
+    where
+        I: IntoIterator<Item = (u64, &'a [u8])>,
+    {
+        let mut sorted: Vec<_> = fragments.into_iter().collect();
+        sorted.sort_by_key(|(offset, _)| *offset);
+        let mut packet = Self::default();
+        for (offset, data) in sorted {
+            if packet.push_fragment(offset, data).is_err() {
+                return false;
+            }
+        }
+        valid_client_hello_prefix(&packet.contiguous())
+    }
+
+    /// Free range slots by joining ranges without a gap between them.
+    fn join_touching(&mut self) {
+        let mut joined: Vec<CryptoRange> = Vec::with_capacity(self.ranges.len());
+        for range in self.ranges.drain(..) {
+            match joined.last_mut() {
+                Some(l)
+                    if l.offset + l.data.len() as u64 == range.offset
+                        && self.merged + range.data.len() <= QUIC_MAX_CRYPTO_MERGE_BYTES =>
+                {
+                    self.merged += range.data.len();
+                    l.data.extend_from_slice(&range.data);
+                }
+                _ => joined.push(range),
+            }
+        }
+        self.ranges = joined;
+    }
+
+    fn insert_inner(
+        &mut self, offset: u64, data: &[u8], budget: &mut usize, preserve_boundaries: bool,
+    ) -> Result<(), QuicEvent> {
+        let end = offset
+            .checked_add(data.len() as u64)
+            .filter(|end| *end < QUIC_MAX_CRYPTO_FRAG_LEN)
+            .ok_or(QuicEvent::CryptoFragTooLong)?;
+        if self.ranges.len() >= QUIC_MAX_CRYPTO_RANGES {
+            self.join_touching();
+        }
         // Ranges end in increasing order, so this finds the first one that
         // reaches the offset, including one that ends exactly there.
         let pos = self
@@ -79,6 +322,7 @@ impl CryptoReassembly {
         // Find the ranges the new one overlaps or touches, rejecting
         // conflicting retransmissions before modifying any buffered byte.
         let mut last = pos;
+        let mut overlaps = false;
         while last < self.ranges.len() && self.ranges[last].offset <= end {
             let range = &self.ranges[last];
             let range_end = range.offset + range.data.len() as u64;
@@ -86,6 +330,7 @@ impl CryptoReassembly {
             let stop = end.min(range_end);
             // Touching ranges are merged, not compared.
             if start < stop {
+                overlaps = true;
                 let base = (start - offset) as usize;
                 let rbase = (start - range.offset) as usize;
                 let len = (stop - start) as usize;
@@ -97,6 +342,36 @@ impl CryptoReassembly {
         }
         if self.ranges.len() - (last - pos) + 1 > QUIC_MAX_CRYPTO_RANGES {
             return Err(QuicEvent::CryptoFragTooLong);
+        }
+        // Keep non-overlapping fragments as separate ranges. This preserves
+        // piece boundaries needed when a later conflicting prefix arrives;
+        // overlapping inserts still use the merge path.
+        if preserve_boundaries
+            && data.len() > 1
+            && !overlaps
+            && self.ranges.len() < QUIC_MAX_CRYPTO_RANGES
+        {
+            let len = data.len();
+            let merged_len = self.ranges[pos..last]
+                .iter()
+                .map(|range| range.data.len())
+                .sum::<usize>()
+                + len;
+            if len > *budget || merged_len > QUIC_MAX_CRYPTO_MERGE_BYTES.saturating_sub(self.merged)
+            {
+                return Err(QuicEvent::CryptoFragTooLong);
+            }
+            *budget -= len;
+            self.merged += merged_len;
+            let insert_at = self.ranges.partition_point(|range| range.offset < offset);
+            self.ranges.insert(
+                insert_at,
+                CryptoRange {
+                    offset,
+                    data: data.to_vec(),
+                },
+            );
+            return Ok(());
         }
 
         let mut start = offset;
@@ -132,29 +407,25 @@ impl CryptoReassembly {
         Ok(())
     }
 
-    /// Remove and return the buffered ranges starting at or after `offset`,
-    /// giving their bytes back to `budget`.
-    pub fn take_from(&mut self, offset: u64, budget: &mut usize) -> Vec<(u64, Vec<u8>)> {
-        let mut kept = Vec::new();
-        let mut taken = Vec::new();
-        for range in std::mem::take(&mut self.ranges) {
-            if range.offset >= offset {
-                *budget += range.data.len();
-                taken.push((range.offset, range.data));
-            } else {
-                kept.push(range);
+    /// Join contiguous ranges from offset 0, retaining their original
+    /// boundaries until a gap-filling insert requires a merge.
+    fn contiguous(&self) -> Vec<u8> {
+        if self.ranges.first().is_none_or(|range| range.offset != 0) {
+            return Vec::new();
+        }
+        let mut output = Vec::new();
+        let mut next = 0u64;
+        for range in &self.ranges {
+            if range.offset > next {
+                break;
+            }
+            let skip = next.saturating_sub(range.offset) as usize;
+            if skip < range.data.len() {
+                output.extend_from_slice(&range.data[skip..]);
+                next = range.offset + range.data.len() as u64;
             }
         }
-        self.ranges = kept;
-        taken
-    }
-
-    /// Contiguous bytes from offset 0. Adjacent ranges are merged on insert.
-    fn contiguous(&self) -> &[u8] {
-        match self.ranges.first() {
-            Some(range) if range.offset == 0 => &range.data,
-            _ => &[],
-        }
+        output
     }
 
     /// The parsed Hello and the raw CRYPTO bytes it was parsed from.
@@ -200,7 +471,7 @@ mod tests {
         assert!(r.hello().unwrap().is_none());
         insert(&mut r, 4, &[5, 6, 7, 8]).unwrap();
         assert_eq!(r.contiguous().len(), 12);
-        assert_eq!(r.ranges.len(), 1);
+        assert_eq!(r.ranges.len(), 3);
     }
 
     #[test]
@@ -259,15 +530,29 @@ mod tests {
                 Err(e) => panic!("unexpected {e:?}"),
             }
         }
-        // Appending one byte at a time copies the range whole every time, so
-        // the work budget stops it far short of the fragment count.
+        // The work budget still stops appends far short of the fragment
+        // count. Adjacent inserts may retain separate ranges up to the cap.
         assert!(inserted < 1000, "{inserted}");
-        assert_eq!(r.ranges.len(), 1);
+        assert!(r.ranges.len() <= QUIC_MAX_CRYPTO_RANGES);
+        assert_eq!(r.contiguous().len(), inserted);
         assert_eq!(r.buffered(), inserted);
         assert!(matches!(
             insert(&mut r, inserted as u64, &[0x41]),
             Err(QuicEvent::CryptoFragTooLong)
         ));
+    }
+
+    #[test]
+    fn packet_coalescing_handles_many_fragments() {
+        let data = vec![0x41; 5000];
+        let fragments: Vec<_> = (0..data.len())
+            .map(|i| (i as u64, &data[i..i + 1]))
+            .collect();
+        let mut r = CryptoReassembly::default();
+        let mut budget = usize::MAX;
+        r.insert_many(fragments, &mut budget).unwrap();
+        assert_eq!(r.contiguous().len(), data.len());
+        assert!(r.contiguous().iter().all(|b| *b == 0x41));
     }
 
     #[test]

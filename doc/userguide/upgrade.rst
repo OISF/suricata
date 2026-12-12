@@ -47,11 +47,9 @@ Major Changes
 - Encrypted QUIC traffic bypass is now independently controlled through the
   ``app-layer.protocols.quic.encryption-handling`` setting (``bypass``,
   ``track-only`` or ``full``). See :ref:`quic-encryption-handling`.
-- Malformed QUIC datagrams no longer fail the QUIC parser, so
-  ``app-layer.error-policy`` (including the default ``exception-policy: auto``,
-  which drops the flow in IPS mode) no longer applies to them. They are
-  reported with the ``quic.error_on_header`` event instead, and parsing
-  continues.
+- Malformed QUIC datagrams no longer trigger ``app-layer.error-policy``
+  (including the default IPS flow drop); they raise QUIC parser events instead.
+  See :ref:`suricata-yaml-configure-quic`.
 - Default value for ``stream.reassembly.depth`` when the value is not specified in
   suricata.yaml is now 1 MiB instead of 0/unlimited.
 - Default value for ``app-layer.protocols.ftp.memcap`` when the value is not

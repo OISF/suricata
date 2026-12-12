@@ -1306,8 +1306,10 @@ app-layer:
     quic:
       enabled: yes
       # Maximum independent QUIC connections tracked per UDP flow.
+      # Must be a positive integer; 0 does not disable this limit.
       #max-connections: 64
       # Remove idle connections after this many seconds.
+      # Must be a positive integer; 0 does not disable idle expiry.
       #connection-idle-timeout: 60
       # one of "track-only", "bypass" or "full"; see the
       # "Encrypted traffic" section of the documentation

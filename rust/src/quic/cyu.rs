@@ -34,6 +34,7 @@ impl Cyu {
 
     pub(crate) fn generate(header: &QuicHeader, frames: &[Frame]) -> Vec<Cyu> {
         let version = match header.version {
+            QuicVersion::Q039 => Some("39"),
             QuicVersion::Q043 => Some("43"),
             QuicVersion::Q044 => Some("44"),
             QuicVersion::Q045 => Some("44"),

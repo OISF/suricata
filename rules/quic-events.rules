@@ -7,3 +7,4 @@ alert quic any any -> any any (msg:"SURICATA QUIC error on data"; app-layer-even
 alert quic any any -> any any (msg:"SURICATA QUIC crypto fragments too long"; app-layer-event:quic.crypto_frag_too_long; classtype:protocol-command-decode; sid:2231002; rev:1;)
 alert quic any any -> any any (msg:"SURICATA QUIC too many connections"; app-layer-event:quic.too_many_connections; classtype:protocol-command-decode; sid:2231003; rev:1;)
 alert quic any any -> any any (msg:"SURICATA QUIC error on header"; app-layer-event:quic.error_on_header; classtype:protocol-command-decode; sid:2231004; rev:1;)
+alert quic any any -> any any (msg:"SURICATA QUIC Retry not confirmed"; app-layer-event:quic.retry_unconfirmed; classtype:protocol-command-decode; sid:2231005; rev:1;)

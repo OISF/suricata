@@ -16,7 +16,7 @@
  */
 
 use super::{
-    connection::QuicConnection,
+    connection::{HelloCheck, QuicConnection, RetryDecision},
     crypto::{decrypt_initial, quic_keys_initial, QuicKeys},
     cyu::Cyu,
     frames::{Frame, QuicTlsExtension, StreamTag},
@@ -63,9 +63,12 @@ const QUIC_MAX_CRYPTO_BYTES: usize = 2 * QUIC_MAX_CRYPTO_FRAG_LEN as usize;
 /// reassembly budget so copies cannot starve a new handshake; bytes past it
 /// are unverifiable, so they prove neither reuse nor continuation.
 const QUIC_MAX_RETAINED_HELLOS: usize = 512 * 1024;
-/// Initials without a matching server Initial are trial-decrypted against at
-/// most this many candidate connections, most recent first.
-const QUIC_MAX_TRIAL_DECRYPTIONS: usize = 4;
+/// Maximum failed trial decryptions before exact/recent candidate limiting
+/// and an event.
+const QUIC_MAX_TRIAL_FAILURES: usize = 128;
+/// How often a limited flow gets one full candidate trial cycle. New
+/// connections also start a fresh cycle immediately.
+const QUIC_TRIAL_LIMIT_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(FromPrimitive, Debug, AppLayerEvent)]
 pub enum QuicEvent {
@@ -74,6 +77,10 @@ pub enum QuicEvent {
     ErrorOnHeader,
     CryptoFragTooLong,
     TooManyConnections,
+    /// A Retry was not confirmed: an uncertified complete hello was
+    /// inspected, pre-Retry keys authenticated, or an unconfirmed Retry
+    /// expired with held records.
+    RetryUnconfirmed,
 }
 
 #[derive(Debug)]
@@ -147,6 +154,12 @@ pub struct QuicState {
     connections: Vec<QuicConnection>,
     max_connections: usize,
     idle_timeout: Duration,
+    /// Whether this UDP flow has carried IETF QUIC, even after all contexts expire.
+    ietf_seen: bool,
+    failed_trials: usize,
+    max_failed_trials: usize,
+    trial_limit_reached: bool,
+    trial_limit_reset_at: Option<Duration>,
     transactions: VecDeque<QuicTransaction>,
 }
 
@@ -158,6 +171,11 @@ impl Default for QuicState {
             connections: Vec::new(),
             max_connections: unsafe { MAX_CONNECTIONS },
             idle_timeout: Duration::from_secs(unsafe { CONNECTION_IDLE_TIMEOUT }),
+            ietf_seen: false,
+            failed_trials: 0,
+            max_failed_trials: QUIC_MAX_TRIAL_FAILURES,
+            trial_limit_reached: false,
+            trial_limit_reset_at: None,
             transactions: VecDeque::new(),
         }
     }
@@ -198,7 +216,7 @@ impl QuicState {
         &mut self, header: QuicHeader, data: QuicData, sni: Option<Vec<u8>>, ua: Option<Vec<u8>>,
         extb: Vec<QuicTlsExtension>, ja3: Option<String>, ja4: Option<JA4>, client: bool,
         frag_long: bool,
-    ) {
+    ) -> u64 {
         let mut tx = QuicTransaction::new(header, data, sni, ua, extb, ja3, ja4, client);
         self.max_tx_id += 1;
         tx.tx_id = self.max_tx_id;
@@ -206,9 +224,10 @@ impl QuicState {
             tx.tx_data.set_event(QuicEvent::CryptoFragTooLong as u8);
         }
         self.transactions.push_back(tx);
+        self.max_tx_id
     }
 
-    fn handle_frames(&mut self, data: QuicData, header: QuicHeader, to_server: bool) {
+    fn handle_frames(&mut self, data: QuicData, header: QuicHeader, to_server: bool) -> u64 {
         let mut sni: Option<Vec<u8>> = None;
         let mut ua: Option<Vec<u8>> = None;
         let mut ja3: Option<String> = None;
@@ -252,7 +271,16 @@ impl QuicState {
                 _ => {}
             }
         }
-        self.new_tx(header, data, sni, ua, extv, ja3, ja4, to_server, false);
+        self.new_tx(header, data, sni, ua, extv, ja3, ja4, to_server, false)
+    }
+
+    fn handle_frames_with_event(
+        &mut self, data: QuicData, header: QuicHeader, to_server: bool, event: QuicEvent,
+    ) {
+        self.handle_frames(data, header, to_server);
+        if let Some(tx) = self.transactions.back_mut() {
+            tx.tx_data.set_event(event as u8);
+        }
     }
 
     fn set_event_notx(&mut self, event: QuicEvent, header: QuicHeader, client: bool) {
@@ -283,22 +311,60 @@ impl QuicState {
         QUIC_MAX_RETAINED_HELLOS.saturating_sub(used)
     }
 
-    /// Additional CRYPTO bytes the flow may buffer. Existing connections
-    /// include the one being processed, so used bytes are always counted once.
+    /// Additional CRYPTO and held-transaction bytes the flow may retain.
+    /// Existing connections include the one being processed, so used bytes
+    /// are always counted once.
     fn crypto_budget(&self) -> usize {
         let used: usize = self
             .connections
             .iter()
-            .map(QuicConnection::buffered_crypto)
+            .map(QuicConnection::retained_bytes)
             .sum();
         QUIC_MAX_CRYPTO_BYTES.saturating_sub(used)
+    }
+
+    fn reset_trial_limit(&mut self) {
+        self.trial_limit_reached = false;
+        self.failed_trials = 0;
+        self.trial_limit_reset_at = None;
+    }
+
+    fn maybe_reset_trial_limit(&mut self, now: Duration) {
+        if self.trial_limit_reached
+            && self
+                .trial_limit_reset_at
+                .is_some_and(|reset_at| now >= reset_at)
+        {
+            self.reset_trial_limit();
+        }
     }
 
     fn parse(
         &mut self, input: &[u8], to_server: bool, pstate: *mut AppLayerParserState, now: Duration,
     ) -> bool {
-        self.connections
-            .retain(|c| now.saturating_sub(c.last_seen) < self.idle_timeout);
+        self.maybe_reset_trial_limit(now);
+        let timeout = self.idle_timeout;
+        let mut held: Vec<_> = Vec::new();
+        let mut held_events = Vec::new();
+        self.connections.retain_mut(|c| {
+            let alive = now.saturating_sub(c.last_seen) < timeout;
+            if !alive {
+                if let Some(event) = c.take_unconfirmed_for_event() {
+                    held_events.push(event);
+                }
+                held.extend(c.take_pending_txs());
+            }
+            alive
+        });
+        for header in held_events {
+            // UDP detection inspects transactions in the current packet's
+            // direction. An expiry can be noticed on the opposite direction
+            // from the held record, so use this packet for the event.
+            self.set_event_notx(QuicEvent::RetryUnconfirmed, header, to_server);
+        }
+        for (h, d, ts) in held {
+            self.handle_frames(d, h, ts);
+        }
         let mut buf = input;
         let mut first = true;
         // Initial keys derived for coalesced Initials of this datagram, and
@@ -306,16 +372,14 @@ impl QuicState {
         // events are bounded until the datagram ends.
         let mut derived: Vec<(u32, Vec<u8>, QuicKeys)> = Vec::new();
         let mut failed_candidate = false;
+        let mut matched_failed = false;
         while !buf.is_empty() {
             // RFC 9287 grease_quic_bit: an IETF peer may clear the fixed bit on
             // a short-header packet. Once an IETF context exists such a
             // datagram is a short header, not a gQUIC public header; it is
             // skipped without an event.
             if let Some(first) = buf.first() {
-                if (first & 0x80) == 0
-                    && (first & 0x40) == 0
-                    && self.connections.iter().any(QuicConnection::is_ietf)
-                {
+                if (first & 0x80) == 0 && (first & 0x40) == 0 && self.ietf_seen {
                     break;
                 }
             }
@@ -334,7 +398,8 @@ impl QuicState {
             // or Version Negotiation packets. A gQUIC public header has no
             // long-header form bit either but still carries a plaintext CHLO,
             // so it keeps being parsed.
-            if header.ty == QuicType::Short || (!header.flags.is_long && !header.version.is_gquic())
+            if header.ty == QuicType::Short
+                || (!header.flags.is_long && header.version_buf.is_empty())
             {
                 break;
             }
@@ -344,17 +409,13 @@ impl QuicState {
             if header.ty == QuicType::Retry && !to_server {
                 // Cheap ID matching first, then the AEAD integrity check on the
                 // most recent candidates only.
-                let mut matches: Vec<_> = self
+                let matches: Vec<_> = self
                     .connections
                     .iter()
                     .enumerate()
                     .filter(|(_, c)| c.retry_candidate(&header))
                     .map(|(i, c)| (c.last_seen, i))
                     .collect();
-                if matches.len() > QUIC_MAX_TRIAL_DECRYPTIONS {
-                    matches.sort_unstable_by_key(|m| std::cmp::Reverse(m.0));
-                    matches.truncate(QUIC_MAX_TRIAL_DECRYPTIONS);
-                }
                 let verified: Vec<_> = matches
                     .into_iter()
                     .map(|(_, i)| i)
@@ -380,7 +441,10 @@ impl QuicState {
                 }
                 self.new_tx(
                     header,
-                    QuicData { frames: Vec::new() },
+                    QuicData {
+                        frames: Vec::new(),
+                        payload_len: 0,
+                    },
                     None,
                     None,
                     Vec::new(),
@@ -400,28 +464,52 @@ impl QuicState {
                 .filter(|(_, c)| c.matches(&header, to_server))
                 .map(|(i, c)| (c.last_seen, i))
                 .collect();
-            let mut seed: Vec<u8> = Vec::new();
-            let mut matched: Vec<(u64, Vec<u8>)> = Vec::new();
-            let mut carried: Vec<(u64, Vec<u8>)> = Vec::new();
             let mut reused: Option<QuicConnection> = None;
             if let [(_, i)] = candidates.as_slice() {
                 let i = *i;
-                if self.connections[i].hello_done(to_server) {
-                    // A retransmission repeats the CRYPTO bytes of the hello.
-                    // Different bytes mean a new connection reusing the IDs,
-                    // possibly after sending part of its own ClientHello.
-                    let mut new_keys: Option<QuicKeys> = None;
-                    let mut decoded = if to_server {
+                // While a Retry is unconfirmed and its hold is active, use
+                // the fallback decoder below. The reuse path must not discard
+                // its snapshot. After release, normal reuse rules apply.
+                if self.connections[i].hello_done(to_server)
+                    && (!self.connections[i].unconfirmed() || self.connections[i].retry_released())
+                {
+                    let decoded = if to_server {
                         self.connections[i]
                             .decode(&header, to_server, packet, payload, hlen)
                             .ok()
                     } else {
                         None
                     };
-                    if decoded.is_none() && to_server {
-                        // A connection reusing these IDs may derive its Initial
-                        // keys from another DCID: the server SCID, or its
-                        // pre-Retry DCID.
+                    if let Some(data) = decoded {
+                        // Same Initial keys: retransmission, continuation, or a
+                        // ClientHello changed at an offset already received.
+                        let check = self.connections[i].check_client_hello(&data);
+                        if check == HelloCheck::Same
+                            || (check == HelloCheck::Unverifiable && self.connections[i].settled())
+                        {
+                            self.connections[i].touch(now);
+                            buf = next;
+                            continue;
+                        }
+                        if check == HelloCheck::Changed {
+                            self.set_event_notx(QuicEvent::ErrorOnData, header.clone(), to_server);
+                        }
+                        // A new handshake on the same key context. Give it an
+                        // empty CRYPTO state: it must assemble from its own
+                        // bytes, never from the old transcript.
+                        let mut connection = self.connections.remove(i);
+                        connection.restart_with_keys(&header, now, None);
+                        reused = Some(connection);
+                        candidates.clear();
+                    }
+                    if reused.is_none() && to_server {
+                        // The context keys do not authenticate it: a new
+                        // client connection reusing the IDs with its own
+                        // DCID. Only a client starts a new handshake this
+                        // way: taking the path for a server Initial would
+                        // restart the context on repeated IDs that prove
+                        // nothing, then drop it while rejecting the packet,
+                        // losing an unfinished ClientHello without an event.
                         let version = u32::from(header.version);
                         let keys = derived
                             .iter()
@@ -439,49 +527,29 @@ impl QuicState {
                             if let Some(data) =
                                 decrypt_with_keys(&keys, &header, to_server, packet, payload, hlen)
                             {
-                                decoded = Some(data);
-                                new_keys = Some(keys);
+                                let check = self.connections[i].check_client_hello(&data);
+                                if check == HelloCheck::Same
+                                    || (check == HelloCheck::Unverifiable
+                                        && self.connections[i].settled())
+                                {
+                                    self.connections[i].touch(now);
+                                    buf = next;
+                                    continue;
+                                }
+                                if check == HelloCheck::Changed {
+                                    self.set_event_notx(
+                                        QuicEvent::ErrorOnData,
+                                        header.clone(),
+                                        to_server,
+                                    );
+                                }
+                                let mut connection = self.connections.remove(i);
+                                connection.restart_with_keys(&header, now, Some(keys));
+                                reused = Some(connection);
+                                candidates.clear();
                             }
                         }
                     }
-                    let reuse = decoded.as_ref().and_then(|data| {
-                        if self.connections[i].recorded_client_hello_len() == 0 {
-                            // No copy retained (flow budget spent): a client
-                            // Initial on a completed handshake cannot be
-                            // verified, so fail closed and inspect it as a new
-                            // connection.
-                            Some(0)
-                        } else {
-                            self.connections[i].check_client_hello(data)
-                        }
-                    });
-                    let Some(seed_len) = reuse else {
-                        // Bytes continuing the stream past the recorded Hello
-                        // are held: they are a HelloRetryRequest continuation or
-                        // the tail of a new connection sent before its head.
-                        if let Some(data) = decoded.as_ref() {
-                            let mut budget = self.crypto_budget();
-                            if let Err(e) = self.connections[i].hold_client_tail(data, &mut budget)
-                            {
-                                self.set_event_notx(e, header.clone(), to_server);
-                            }
-                        }
-                        // A matched retransmission is activity for the idle timeout.
-                        self.connections[i].touch(now);
-                        buf = next;
-                        continue;
-                    };
-                    let mut budget = self.crypto_budget();
-                    seed = self.connections[i].client_hello_prefix(seed_len);
-                    matched = decoded
-                        .as_ref()
-                        .map(|data| self.connections[i].matched_client_hello_parts(data))
-                        .unwrap_or_default();
-                    carried = self.connections[i].take_client_tail(&mut budget);
-                    let mut connection = self.connections.remove(i);
-                    connection.restart_with_keys(&header, now, new_keys);
-                    reused = Some(connection);
-                    candidates.clear();
                 }
             }
 
@@ -502,15 +570,28 @@ impl QuicState {
                         .map(|(i, c)| (c.last_seen, i)),
                 );
             }
-            // Matching can fan out: an empty client SCID matches every
-            // connection whose server SCID is unknown. Each trial costs a
-            // header protection removal and an AEAD open, so only the most
-            // recently active candidates are tried.
-            if candidates.len() > QUIC_MAX_TRIAL_DECRYPTIONS {
-                candidates.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));
-                candidates.truncate(QUIC_MAX_TRIAL_DECRYPTIONS);
-            }
-            for (_, i) in candidates {
+            // Try every matching connection before the failure limit. After
+            // it, prioritize exact ID matches and then four recent candidates
+            // to bound work without disabling new connections.
+            let trial_candidates = if self.trial_limit_reached {
+                let mut exact = Vec::new();
+                let mut recent = Vec::new();
+                for candidate in candidates {
+                    if self.connections[candidate.1].exact_id_match(&header, to_server) {
+                        exact.push(candidate);
+                    } else {
+                        recent.push(candidate);
+                    }
+                }
+                exact.sort_by_key(|(last_seen, _)| *last_seen);
+                exact.truncate(4);
+                recent.sort_by_key(|(last_seen, _)| std::cmp::Reverse(*last_seen));
+                recent.truncate(4);
+                exact.into_iter().chain(recent).collect()
+            } else {
+                candidates
+            };
+            for (_, i) in trial_candidates {
                 match self.connections[i]
                     .decode_with_retry_fallback(&header, to_server, packet, payload, hlen)
                 {
@@ -519,9 +600,35 @@ impl QuicState {
                             ambiguous = true;
                             break;
                         }
+                        if self.connections[i].take_retry_unconfirmed(false) {
+                            // The Retry was not confirmed: its packets were
+                            // held back from detection and EVE, and the hold
+                            // is dropped now. Only the event surfaces.
+                            self.set_event_notx(
+                                QuicEvent::RetryUnconfirmed,
+                                header.clone(),
+                                to_server,
+                            );
+                        }
                         selected = Some((i, data));
                     }
-                    Err(e) => error = e,
+                    Err(e) => {
+                        error = e;
+                        self.failed_trials = self.failed_trials.saturating_add(1);
+                        if self.failed_trials >= self.max_failed_trials && !self.trial_limit_reached
+                        {
+                            self.trial_limit_reached = true;
+                            self.trial_limit_reset_at =
+                                Some(now.saturating_add(QUIC_TRIAL_LIMIT_INTERVAL));
+                            matched_failed = true;
+                            self.set_event_notx(
+                                QuicEvent::FailedDecrypt,
+                                header.clone(),
+                                to_server,
+                            );
+                            break;
+                        }
+                    }
                 }
             }
             if ambiguous {
@@ -531,7 +638,7 @@ impl QuicState {
 
             let (i, mut data) = if let Some(found) = selected {
                 found
-            } else if !has_candidates && (to_server || !header.flags.is_long) {
+            } else if to_server || !header.flags.is_long {
                 let mut connection = match reused.take() {
                     Some(connection) => connection,
                     None => {
@@ -559,7 +666,10 @@ impl QuicState {
                 if !connection.supported(&header) {
                     self.new_tx(
                         header,
-                        QuicData { frames: Vec::new() },
+                        QuicData {
+                            frames: Vec::new(),
+                            payload_len: 0,
+                        },
                         None,
                         None,
                         Vec::new(),
@@ -576,7 +686,7 @@ impl QuicState {
                         // Keep parsing the rest of the datagram: a junk Initial
                         // must not hide a real one behind it. The event is
                         // bounded to one per datagram.
-                        if !failed_candidate {
+                        if !failed_candidate && !matched_failed {
                             self.set_event_notx(e, header, to_server);
                         }
                         failed_candidate = true;
@@ -587,16 +697,6 @@ impl QuicState {
                 // Validate before admitting a connection or evicting an old record.
                 let mut budget = self.crypto_budget();
                 let mut hello_budget = self.hello_budget();
-                if !seed.is_empty() {
-                    if let Err(e) = connection.seed_client_hello(&seed, &mut budget) {
-                        self.set_event_notx(e, header.clone(), to_server);
-                    }
-                }
-                for (offset, bytes) in matched.drain(..).chain(carried.drain(..)) {
-                    if let Err(e) = connection.seed_client_fragment(offset, &bytes, &mut budget) {
-                        self.set_event_notx(e, header.clone(), to_server);
-                    }
-                }
                 if let Err(e) = connection.ingest(
                     &mut data,
                     &header,
@@ -608,21 +708,47 @@ impl QuicState {
                     self.set_event_notx(e, header, to_server);
                     break;
                 }
+                if let Some(replace) = connection.take_conflict_pending() {
+                    self.set_event_notx(QuicEvent::ErrorOnData, header.clone(), to_server);
+                    if !replace {
+                        buf = next;
+                        continue;
+                    }
+                }
                 if self.connections.len() >= self.max_connections {
                     if let Some(oldest) = self
                         .connections
                         .iter()
                         .enumerate()
-                        .filter(|(_, c)| c.complete())
+                        .filter(|(_, c)| c.evictable())
                         .min_by_key(|(_, c)| c.last_seen)
                         .map(|(i, _)| i)
                     {
-                        self.connections.remove(oldest);
+                        let mut evicted = self.connections.remove(oldest);
+                        if evicted.unconfirmed() && !evicted.retry_released() {
+                            // Never expose uncertified held client records on
+                            // eviction. Emit if no earlier event was emitted.
+                            if let Some(event_header) = evicted.take_unconfirmed_for_event() {
+                                self.set_event_notx(
+                                    QuicEvent::RetryUnconfirmed,
+                                    event_header,
+                                    to_server,
+                                );
+                            }
+                        } else {
+                            for (h, d, ts) in evicted.take_pending_txs() {
+                                self.handle_frames(d, h, ts);
+                            }
+                        }
                     } else {
                         self.set_event_notx(QuicEvent::TooManyConnections, header, to_server);
                         break;
                     }
                 }
+                self.ietf_seen |= connection.is_ietf();
+                // A new handshake gets a fresh full trial cycle. This keeps
+                // older real connections reachable after a decoy fan-out.
+                self.reset_trial_limit();
                 self.connections.push(connection);
                 self.handle_frames(data, header, to_server);
                 buf = next;
@@ -631,14 +757,24 @@ impl QuicState {
                 // Without a matching client Initial, server Initial keys cannot
                 // be recovered. This is expected with partial captures.
                 if has_candidates {
-                    self.set_event_notx(error, header, to_server);
-                    break;
+                    // A matched Initial can fail authentication while a later
+                    // coalesced packet is valid. Report one event per datagram,
+                    // then continue at the known packet boundary.
+                    if !failed_candidate && !matched_failed && !self.trial_limit_reached {
+                        self.set_event_notx(error, header.clone(), to_server);
+                    }
+                    matched_failed = true;
+                    buf = next;
+                    continue;
                 }
                 buf = next;
                 continue;
             };
 
-            if !self.connections[i].hello_done(to_server) {
+            let held_now = self.connections[i].unconfirmed()
+                && !self.connections[i].retry_released()
+                && !self.connections[i].settled();
+            if !self.connections[i].hello_done(to_server) || held_now {
                 let mut budget = self.crypto_budget();
                 let mut hello_budget = self.hello_budget();
                 match self.connections[i].ingest(
@@ -649,7 +785,64 @@ impl QuicState {
                     &mut budget,
                     &mut hello_budget,
                 ) {
-                    Ok(()) => self.handle_frames(data, header, to_server),
+                    Ok(()) => {
+                        if let Some(replace) = self.connections[i].take_conflict_pending() {
+                            self.set_event_notx(QuicEvent::ErrorOnData, header.clone(), to_server);
+                            if !replace {
+                                buf = next;
+                                continue;
+                            }
+                        }
+                        if self.connections[i].unconfirmed()
+                            && !self.connections[i].retry_released()
+                        {
+                            // Client records under unconfirmed Retry keys stay
+                            // retractable: any attacker who forged the Retry can
+                            // forge their decryption. Server responses remain
+                            // visible while the client hello is incomplete. A
+                            // to-server packet whose CRYPTO continues the
+                            // pre-Retry stream can release the certified hold.
+                            match self.connections[i].retry_decision(to_server) {
+                                RetryDecision::Release => {
+                                    self.connections[i].release_retry();
+                                    for (h, d, ts) in self.connections[i].take_pending_txs() {
+                                        self.handle_frames(d, h, ts);
+                                    }
+                                    self.handle_frames(data, header, to_server);
+                                }
+                                RetryDecision::ReleaseServer => {
+                                    // The server response is visible, while
+                                    // incomplete client records stay held.
+                                    self.handle_frames(data, header, to_server);
+                                }
+                                RetryDecision::InspectUnconfirmed => {
+                                    if self.connections[i].take_retry_unconfirmed(true) {
+                                        self.handle_frames_with_event(
+                                            data,
+                                            header,
+                                            to_server,
+                                            QuicEvent::RetryUnconfirmed,
+                                        );
+                                    } else {
+                                        self.handle_frames(data, header, to_server);
+                                    }
+                                }
+                                RetryDecision::Hold => {
+                                    let flushed = self.connections[i].note_pending_tx(
+                                        header.clone(),
+                                        data,
+                                        to_server,
+                                        &mut budget,
+                                    );
+                                    for (h, d, ts) in flushed {
+                                        self.handle_frames(d, h, ts);
+                                    }
+                                }
+                            }
+                        } else {
+                            self.handle_frames(data, header, to_server);
+                        }
+                    }
                     Err(e) => {
                         self.set_event_notx(e, header, to_server);
                         break;

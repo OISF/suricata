@@ -350,12 +350,19 @@ pub(super) mod test_packets {
         version: u32, key_dcid: &[u8], dcid: &[u8], scid: &[u8], number: u32, client: bool,
         offset: usize, data: &[u8], token: &[u8],
     ) -> Vec<u8> {
-        let keys = quic_keys_initial(version, key_dcid).unwrap();
-        let keys = if client { keys.remote } else { keys.local };
         let mut plain = vec![6];
         plain.extend(varint(offset));
         plain.extend(varint(data.len()));
         plain.extend_from_slice(data);
+        initial_plain(version, key_dcid, dcid, scid, number, client, plain, token)
+    }
+
+    pub fn initial_plain(
+        version: u32, key_dcid: &[u8], dcid: &[u8], scid: &[u8], number: u32, client: bool,
+        mut plain: Vec<u8>, token: &[u8],
+    ) -> Vec<u8> {
+        let keys = quic_keys_initial(version, key_dcid).unwrap();
+        let keys = if client { keys.remote } else { keys.local };
         plain.resize(1160.max(plain.len()), 0);
         let mut packet = vec![if version == 0x6b3343cf { 0xd3 } else { 0xc3 }];
         packet.extend_from_slice(&version.to_be_bytes());
