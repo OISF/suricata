@@ -16,7 +16,7 @@
  */
 
 use super::{
-    connection::QuicConnection,
+    connection::{HelloCheck, QuicConnection},
     crypto::{decrypt_initial, quic_keys_initial, QuicKeys},
     cyu::Cyu,
     frames::{Frame, QuicTlsExtension, StreamTag},
@@ -400,28 +400,40 @@ impl QuicState {
                 .filter(|(_, c)| c.matches(&header, to_server))
                 .map(|(i, c)| (c.last_seen, i))
                 .collect();
-            let mut seed: Vec<u8> = Vec::new();
-            let mut matched: Vec<(u64, Vec<u8>)> = Vec::new();
-            let mut carried: Vec<(u64, Vec<u8>)> = Vec::new();
             let mut reused: Option<QuicConnection> = None;
             if let [(_, i)] = candidates.as_slice() {
                 let i = *i;
                 if self.connections[i].hello_done(to_server) {
-                    // A retransmission repeats the CRYPTO bytes of the hello.
-                    // Different bytes mean a new connection reusing the IDs,
-                    // possibly after sending part of its own ClientHello.
-                    let mut new_keys: Option<QuicKeys> = None;
-                    let mut decoded = if to_server {
+                    let decoded = if to_server {
                         self.connections[i]
                             .decode(&header, to_server, packet, payload, hlen)
                             .ok()
                     } else {
                         None
                     };
-                    if decoded.is_none() && to_server {
-                        // A connection reusing these IDs may derive its Initial
-                        // keys from another DCID: the server SCID, or its
-                        // pre-Retry DCID.
+                    if let Some(data) = decoded {
+                        // Same Initial keys: retransmission, continuation, or a
+                        // ClientHello changed at an offset already received.
+                        let check = self.connections[i].check_client_hello(&data);
+                        if check == HelloCheck::Same {
+                            self.connections[i].touch(now);
+                            buf = next;
+                            continue;
+                        }
+                        if check == HelloCheck::Changed {
+                            self.set_event_notx(QuicEvent::ErrorOnData, header.clone(), to_server);
+                        }
+                        // A new handshake on the same key context. Give it an
+                        // empty CRYPTO state: it must assemble from its own
+                        // bytes, never from the old transcript.
+                        let mut connection = self.connections.remove(i);
+                        connection.restart_with_keys(&header, now, None);
+                        reused = Some(connection);
+                        candidates.clear();
+                    }
+                    if reused.is_none() {
+                        // The context keys do not authenticate it: a new
+                        // connection reusing the IDs with its own DCID.
                         let version = u32::from(header.version);
                         let keys = derived
                             .iter()
@@ -436,52 +448,16 @@ impl QuicState {
                                 Some(keys)
                             });
                         if let Some(keys) = keys {
-                            if let Some(data) =
-                                decrypt_with_keys(&keys, &header, to_server, packet, payload, hlen)
+                            if decrypt_with_keys(&keys, &header, to_server, packet, payload, hlen)
+                                .is_some()
                             {
-                                decoded = Some(data);
-                                new_keys = Some(keys);
+                                let mut connection = self.connections.remove(i);
+                                connection.restart_with_keys(&header, now, Some(keys));
+                                reused = Some(connection);
+                                candidates.clear();
                             }
                         }
                     }
-                    let reuse = decoded.as_ref().and_then(|data| {
-                        if self.connections[i].recorded_client_hello_len() == 0 {
-                            // No copy retained (flow budget spent): a client
-                            // Initial on a completed handshake cannot be
-                            // verified, so fail closed and inspect it as a new
-                            // connection.
-                            Some(0)
-                        } else {
-                            self.connections[i].check_client_hello(data)
-                        }
-                    });
-                    let Some(seed_len) = reuse else {
-                        // Bytes continuing the stream past the recorded Hello
-                        // are held: they are a HelloRetryRequest continuation or
-                        // the tail of a new connection sent before its head.
-                        if let Some(data) = decoded.as_ref() {
-                            let mut budget = self.crypto_budget();
-                            if let Err(e) = self.connections[i].hold_client_tail(data, &mut budget)
-                            {
-                                self.set_event_notx(e, header.clone(), to_server);
-                            }
-                        }
-                        // A matched retransmission is activity for the idle timeout.
-                        self.connections[i].touch(now);
-                        buf = next;
-                        continue;
-                    };
-                    let mut budget = self.crypto_budget();
-                    seed = self.connections[i].client_hello_prefix(seed_len);
-                    matched = decoded
-                        .as_ref()
-                        .map(|data| self.connections[i].matched_client_hello_parts(data))
-                        .unwrap_or_default();
-                    carried = self.connections[i].take_client_tail(&mut budget);
-                    let mut connection = self.connections.remove(i);
-                    connection.restart_with_keys(&header, now, new_keys);
-                    reused = Some(connection);
-                    candidates.clear();
                 }
             }
 
@@ -585,16 +561,6 @@ impl QuicState {
                 // Validate before admitting a connection or evicting an old record.
                 let mut budget = self.crypto_budget();
                 let mut hello_budget = self.hello_budget();
-                if !seed.is_empty() {
-                    if let Err(e) = connection.seed_client_hello(&seed, &mut budget) {
-                        self.set_event_notx(e, header.clone(), to_server);
-                    }
-                }
-                for (offset, bytes) in matched.drain(..).chain(carried.drain(..)) {
-                    if let Err(e) = connection.seed_client_fragment(offset, &bytes, &mut budget) {
-                        self.set_event_notx(e, header.clone(), to_server);
-                    }
-                }
                 if let Err(e) = connection.ingest(
                     &mut data,
                     &header,

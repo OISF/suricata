@@ -132,23 +132,6 @@ impl CryptoReassembly {
         Ok(())
     }
 
-    /// Remove and return the buffered ranges starting at or after `offset`,
-    /// giving their bytes back to `budget`.
-    pub fn take_from(&mut self, offset: u64, budget: &mut usize) -> Vec<(u64, Vec<u8>)> {
-        let mut kept = Vec::new();
-        let mut taken = Vec::new();
-        for range in std::mem::take(&mut self.ranges) {
-            if range.offset >= offset {
-                *budget += range.data.len();
-                taken.push((range.offset, range.data));
-            } else {
-                kept.push(range);
-            }
-        }
-        self.ranges = kept;
-        taken
-    }
-
     /// Contiguous bytes from offset 0. Adjacent ranges are merged on insert.
     fn contiguous(&self) -> &[u8] {
         match self.ranges.first() {

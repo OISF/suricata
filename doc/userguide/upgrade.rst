@@ -49,9 +49,9 @@ Major Changes
   ``track-only`` or ``full``). See :ref:`quic-encryption-handling`.
 - Malformed QUIC datagrams no longer fail the QUIC parser, so
   ``app-layer.error-policy`` (including the default ``exception-policy: auto``,
-  which drops the flow in IPS mode) no longer applies to them. They are
-  reported with the ``quic.error_on_header`` event instead, and parsing
-  continues.
+  which drops the flow in IPS mode) no longer applies to them. They raise
+  ``quic.error_on_header``, ``quic.failed_decrypt`` or ``quic.error_on_data``
+  instead, and parsing continues.
 - Default value for ``stream.reassembly.depth`` when the value is not specified in
   suricata.yaml is now 1 MiB instead of 0/unlimited.
 - Default value for ``app-layer.protocols.ftp.memcap`` when the value is not
