@@ -299,16 +299,14 @@ int FlowGetPacketDirection(const Flow *f, const Packet *p)
                 return TOCLIENT ^ reverse;
             }
         }
-    } else if (p->proto == IPPROTO_ICMP || p->proto == IPPROTO_ICMPV6) {
-        if (CMP_ADDR(&f->src,&p->src)) {
-            return TOSERVER  ^ reverse;
-        } else {
-            return TOCLIENT ^ reverse;
-        }
     }
 
-    /* default to toserver */
-    return TOSERVER;
+    /* port-less protocols (ICMP, GRE, IP-in-IP, etc.): use the addresses */
+    if (CMP_ADDR(&f->src, &p->src)) {
+        return TOSERVER ^ reverse;
+    } else {
+        return TOCLIENT ^ reverse;
+    }
 }
 
 /**
@@ -1541,6 +1539,29 @@ static int FlowTest09 (void)
     return result;
 }
 
+/**
+ *  \test   Test packet direction for a port-less, non-ICMP protocol (GRE).
+ */
+static int FlowTest10(void)
+{
+    Flow *f = UTHBuildFlow(AF_INET, "1.2.3.4", "5.6.7.8", 0, 0);
+    FAIL_IF_NULL(f);
+    f->proto = IPPROTO_GRE;
+
+    Packet *p1 = UTHBuildPacketSrcDst(NULL, 0, IPPROTO_GRE, "1.2.3.4", "5.6.7.8");
+    FAIL_IF_NULL(p1);
+    Packet *p2 = UTHBuildPacketSrcDst(NULL, 0, IPPROTO_GRE, "5.6.7.8", "1.2.3.4");
+    FAIL_IF_NULL(p2);
+
+    FAIL_IF_NOT(FlowGetPacketDirection(f, p1) == TOSERVER);
+    FAIL_IF_NOT(FlowGetPacketDirection(f, p2) == TOCLIENT);
+
+    UTHFreePacket(p1);
+    UTHFreePacket(p2);
+    UTHFreeFlow(f);
+    PASS;
+}
+
 #endif /* UNITTESTS */
 
 /**
@@ -1558,6 +1579,7 @@ void FlowRegisterTests (void)
                    FlowTest08);
     UtRegisterTest("FlowTest09 -- Test flow Allocations when it reach memcap",
                    FlowTest09);
+    UtRegisterTest("FlowTest10 -- Packet direction for port-less protocols", FlowTest10);
 
     SCRegisterFlowStorageTests();
 #endif /* UNITTESTS */
