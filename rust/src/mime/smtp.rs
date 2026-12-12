@@ -82,6 +82,8 @@ pub struct MimeStateSMTP<'a> {
     // MIME_ANOM_MAX_HEADERS was already raised for this message
     max_headers_raised: bool,
     pub(crate) main_headers_nb: usize,
+    // set once the max-urls event has been raised for this message
+    max_urls_raised: bool,
     filename: Vec<u8>,
     pub(crate) attachments: Vec<Vec<u8>>,
     pub(crate) urls: Vec<Vec<u8>>,
@@ -124,6 +126,7 @@ pub fn mime_smtp_state_init(
         main_headers_nb: 0,
         header_dropped: false,
         max_headers_raised: false,
+        max_urls_raised: false,
         filename: Vec::new(),
         attachments: Vec::new(),
         urls: Vec::new(),
@@ -194,6 +197,7 @@ pub const MIME_ANOM_LONG_HEADER_VALUE: u32 = 0x20;
 pub const MIME_ANOM_LONG_BOUNDARY: u32 = 0x80;
 pub const MIME_ANOM_LONG_FILENAME: u32 = 0x100;
 pub const MIME_ANOM_MAX_HEADERS: u32 = 0x200;
+pub const MIME_ANOM_MAX_URLS: u32 = 0x400;
 
 fn mime_smtp_process_headers(ctx: &mut MimeStateSMTP) -> (u32, bool) {
     let mut warnings = 0;
@@ -299,7 +303,7 @@ fn mime_smtp_finish_url(input: &[u8]) -> &[u8] {
 }
 
 #[allow(static_mut_refs)]
-fn mime_smtp_extract_urls(urls: &mut Vec<Vec<u8>>, input_start: &[u8]) {
+fn mime_smtp_extract_urls(urls: &mut Vec<Vec<u8>>, input_start: &[u8]) -> u32 {
     //TODO optimize later : use mpm
     for s in unsafe { MIME_SMTP_CONFIG_EXTRACT_URL_SCHEMES.iter() } {
         let mut input = input_start;
@@ -312,6 +316,10 @@ fn mime_smtp_extract_urls(urls: &mut Vec<Vec<u8>>, input_start: &[u8]) {
             )
         };
         while (start as usize) < input.len() {
+            // a URL was found but the limit leaves no room to store it
+            if urls.len() >= MAX_MIME_URLS {
+                return MIME_ANOM_MAX_URLS;
+            }
             let url = mime_smtp_finish_url(&input[start as usize..]);
             let mut urlv = Vec::with_capacity(url.len());
             if unsafe { !MIME_SMTP_CONFIG_LOG_URL_SCHEME } {
@@ -331,11 +339,13 @@ fn mime_smtp_extract_urls(urls: &mut Vec<Vec<u8>>, input_start: &[u8]) {
             };
         }
     }
+    return 0;
 }
 
-fn mime_smtp_find_url_strings(ctx: &mut MimeStateSMTP, input_new: &[u8]) {
+fn mime_smtp_find_url_strings(ctx: &mut MimeStateSMTP, input_new: &[u8]) -> u32 {
+    let mut warnings = 0;
     if unsafe { !MIME_SMTP_CONFIG_EXTRACT_URLS } {
-        return;
+        return warnings;
     }
 
     let mut input = input_new;
@@ -347,12 +357,16 @@ fn mime_smtp_find_url_strings(ctx: &mut MimeStateSMTP, input_new: &[u8]) {
     }
     // no input, no url
     if input.is_empty() {
-        return;
+        return warnings;
     }
 
     if input[input.len() - 1] == b'\n' || input.len() > SMTP_MIME_MAX_DECODED_LINE_LENGTH {
         // easy case, no buffering to do
-        mime_smtp_extract_urls(&mut ctx.urls, input);
+        let w = mime_smtp_extract_urls(&mut ctx.urls, input);
+        if w != 0 && !ctx.max_urls_raised {
+            ctx.max_urls_raised = true;
+            warnings |= w;
+        }
         if !ctx.decoded_line.is_empty() {
             ctx.decoded_line.clear()
         }
@@ -360,7 +374,11 @@ fn mime_smtp_find_url_strings(ctx: &mut MimeStateSMTP, input_new: &[u8]) {
         // take the position in the not-reversed list
         let x = input.len() - 1 - x;
         input = &input[..x];
-        mime_smtp_extract_urls(&mut ctx.urls, input);
+        let w = mime_smtp_extract_urls(&mut ctx.urls, input);
+        if w != 0 && !ctx.max_urls_raised {
+            ctx.max_urls_raised = true;
+            warnings |= w;
+        }
         if !ctx.decoded_line.is_empty() {
             ctx.decoded_line.drain(0..x);
         } else {
@@ -369,6 +387,7 @@ fn mime_smtp_find_url_strings(ctx: &mut MimeStateSMTP, input_new: &[u8]) {
     } else if ctx.decoded_line.is_empty() {
         ctx.decoded_line.extend_from_slice(input_new);
     }
+    return warnings;
 }
 
 const MAX_LINE_LEN: u32 = 998; // Def in RFC 2045, excluding CRLF sequence
@@ -378,6 +397,9 @@ const MAX_HEADER_VALUE: usize = 2000; /* Default - arbitrary limit */
 const MAX_BOUNDARY_LEN: usize = 254;
 // Maximum number of headers stored per message section
 const MAX_MIME_HEADERS: usize = 100;
+/* Maximum number of URLs stored per message. Further URLs are dropped;
+ * the max-urls event is raised once per message. */
+const MAX_MIME_URLS: usize = 1000;
 
 // Append to a stored header value, keeping at most the header value limit.
 // Returns true only when this call is the first to drop bytes of the header,
@@ -527,10 +549,10 @@ fn mime_smtp_parse_line(
                 {
                     match ctx.encoding {
                         MimeSmtpEncoding::Plain => {
-                            mime_smtp_find_url_strings(ctx, full);
+                            warnings |= mime_smtp_find_url_strings(ctx, full);
                         }
                         MimeSmtpEncoding::QuotedPrintable => {
-                            mime_smtp_find_url_strings(ctx, full);
+                            warnings |= mime_smtp_find_url_strings(ctx, full);
                         }
                         MimeSmtpEncoding::Base64 => {
                             if unsafe { MIME_SMTP_CONFIG_DECODE_BASE64 } {
@@ -546,7 +568,7 @@ fn mime_smtp_parse_line(
                                     if base64::decode_rfc2045(decoder, i, &mut dec, &mut dec_len)
                                         .is_ok()
                                     {
-                                        mime_smtp_find_url_strings(ctx, &dec);
+                                        warnings |= mime_smtp_find_url_strings(ctx, &dec);
                                     } else {
                                         warnings |= MIME_ANOM_INVALID_BASE64;
                                     }
@@ -559,7 +581,7 @@ fn mime_smtp_parse_line(
             }
             match ctx.encoding {
                 MimeSmtpEncoding::Plain => {
-                    mime_smtp_find_url_strings(ctx, full);
+                    warnings |= mime_smtp_find_url_strings(ctx, full);
                     if ctx.bufeolen > 0 {
                         unsafe {
                             FileAppendData(
@@ -590,7 +612,7 @@ fn mime_smtp_parse_line(
                             let mut dec = vec![0; dec_size as usize];
                             let mut dec_len = 0;
                             if base64::decode_rfc2045(decoder, i, &mut dec, &mut dec_len).is_ok() {
-                                mime_smtp_find_url_strings(ctx, &dec);
+                                warnings |= mime_smtp_find_url_strings(ctx, &dec);
                                 unsafe {
                                     FileAppendData(ctx.files, ctx.sbcfg, dec.as_ptr(), dec_len);
                                 }
@@ -674,7 +696,7 @@ fn mime_smtp_parse_line(
                         } else if !eol_equal {
                             quoted_buffer.extend_from_slice(&full[i.len()..]);
                         }
-                        mime_smtp_find_url_strings(ctx, &quoted_buffer);
+                        warnings |= mime_smtp_find_url_strings(ctx, &quoted_buffer);
                         unsafe {
                             FileAppendData(
                                 ctx.files,
@@ -707,18 +729,26 @@ pub unsafe extern "C" fn SCSmtpMimeParseLine(
     return r;
 }
 
-fn mime_smtp_complete(ctx: &mut MimeStateSMTP) {
+// End of the message: the last line the decoder produced need not carry a
+// newline, so it is read here. The warnings of that read go back to the
+// caller, which raises them like the ones a line reports.
+fn mime_smtp_complete(ctx: &mut MimeStateSMTP) -> u32 {
     if ctx.md5_state == MimeSmtpMd5State::MimeSmtpMd5Started {
         ctx.md5_state = MimeSmtpMd5State::MimeSmtpMd5Completed;
         ctx.md5_result = ctx.md5.finalize_reset();
     }
     // look for url in the last unfinished line
-    mime_smtp_find_url_strings(ctx, b"\n");
+    mime_smtp_find_url_strings(ctx, b"\n")
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn SCSmtpMimeComplete(ctx: &mut MimeStateSMTP) {
     mime_smtp_complete(ctx);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn SCSmtpMimeCompleteWithEvents(ctx: &mut MimeStateSMTP, events: &mut u32) {
+    *events = mime_smtp_complete(ctx);
 }
 
 #[no_mangle]

@@ -158,6 +158,7 @@ SCEnumCharMap smtp_decoder_event_table[] = {
     { "MAX_RCPT_SIZE_EXCEEDED", SMTP_DECODER_EVENT_MAX_RCPT_SIZE_EXCEEDED },
     { "TOO_MANY_RECIPIENTS", SMTP_DECODER_EVENT_TOO_MANY_RECIPIENTS },
     { "MIME_MAX_HEADERS", SMTP_DECODER_EVENT_MIME_MAX_HEADERS },
+    { "MIME_MAX_URLS", SMTP_DECODER_EVENT_MIME_MAX_URLS },
     { NULL, -1 },
 };
 
@@ -869,6 +870,9 @@ static void SetMimeEvents(SMTPState *state, uint32_t events)
     if (events & MIME_ANOM_MAX_HEADERS) {
         SMTPSetEvent(state, SMTP_DECODER_EVENT_MIME_MAX_HEADERS);
     }
+    if (events & MIME_ANOM_MAX_URLS) {
+        SMTPSetEvent(state, SMTP_DECODER_EVENT_MIME_MAX_URLS);
+    }
 }
 
 static inline void SMTPTransactionComplete(SMTPTransaction *tx)
@@ -907,8 +911,12 @@ static int SMTPProcessCommandDATA(
             /* we use this as the signal that message data is complete. */
             FileCloseFile(&tx->files_ts, &smtp_config.sbcfg, NULL, 0, 0);
         } else if (smtp_config.decode_mime && tx->mime_state != NULL) {
-            /* Complete parsing task */
-            SCSmtpMimeComplete(tx->mime_state);
+            /* Complete parsing task. The last line the decoder produced may
+             * end without a newline, so the completion read can still drop a
+             * URL: its events are raised here like the per-line ones. */
+            uint32_t events = 0;
+            SCSmtpMimeCompleteWithEvents(tx->mime_state, &events);
+            SetMimeEvents(state, events);
             if (tx->files_ts.tail && tx->files_ts.tail->state == FILE_STATE_OPENED) {
                 FileCloseFile(&tx->files_ts, &smtp_config.sbcfg, NULL, 0,
                         FileFlowToFlags(f, STREAM_TOSERVER));

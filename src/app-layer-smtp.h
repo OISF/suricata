@@ -66,6 +66,7 @@ enum {
 
     /* MIME storage limits */
     SMTP_DECODER_EVENT_MIME_MAX_HEADERS,
+    SMTP_DECODER_EVENT_MIME_MAX_URLS,
 };
 
 typedef struct SMTPString_ {
