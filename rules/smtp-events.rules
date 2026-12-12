@@ -37,4 +37,6 @@ alert smtp any any -> any any (msg:"SURICATA SMTP too many recipients"; flow:est
 
 alert smtp any any -> any any (msg:"SURICATA SMTP Mime max headers stored"; flow:established,to_server; app-layer-event:smtp.mime_max_headers; flowint:smtp.anomaly.count,+,1; classtype:protocol-command-decode; sid:2220025; rev:1;)
 
-# next sid 2220026
+alert smtp any any -> any any (msg:"SURICATA SMTP Mime max URLs stored"; flow:established,to_server; app-layer-event:smtp.mime_max_urls; flowint:smtp.anomaly.count,+,1; classtype:protocol-command-decode; sid:2220026; rev:1;)
+
+# next sid 2220027

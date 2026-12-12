@@ -118,6 +118,8 @@ Major Changes
 - The SMTP/MIME parser stores at most 100 headers per message section;
   further headers are dropped and ``MIME_MAX_HEADERS`` is raised once per
   message.
+- The SMTP/MIME parser stores at most 1000 URLs per message and raises the
+  new ``MIME_MAX_URLS`` event for the URLs it drops.
 
 Logging Changes
 ~~~~~~~~~~~~~~~

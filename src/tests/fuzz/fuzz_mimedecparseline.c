@@ -49,7 +49,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
     }
     /* Completed */
-    (void)SCSmtpMimeComplete(state);
+    (void)SCSmtpMimeComplete(state, &events);
     /* De Init parser */
     SCMimeSmtpStateFree(state);
     FileContainerFree(files, &sbcfg);
