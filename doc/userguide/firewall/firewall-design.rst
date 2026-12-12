@@ -18,6 +18,8 @@ properties than the default "threat detection" rulesets:
 Concepts
 ========
 
+.. _firewall-vs-td:
+
 Firewall vs Threat Detection (TD)
 ---------------------------------
 
@@ -25,11 +27,12 @@ The interaction between firewall and TD is concepualized as if they are 2 sepera
 instances, where the firewall instance runs first, and it passes along to the TD
 instance what is accepted by the firewall.
 
-This is reflected in the stats, where a packet accepted by the firewall is counted
-as ``firewall.accepted``. If it was also allowed by TD, it will additionally be
-counted as ``ips.accepted``. If it was dropped by firewall, only ``firewall.blocked``
-will be incremented. No ``ips.*`` counter will be updated as conceptually the TD
-instance won't have seen the packet.
+This is reflected in the :ref:`stats<firewall mode stats>`, where a packet
+accepted by the firewall is counted as ``firewall.accepted``. If it was also
+allowed by TD, it will additionally be counted as ``ips.accepted``. If it was
+dropped by firewall, only ``firewall.blocked`` will be incremented. No
+``ips.*`` counter will be updated as conceptually the TD instance won't have
+seen the packet.
 
 .. note:: If a firewall rule uses the :ref:`bypass keyword<bypass-keyword>`, an
    accepted packet will not be passed along to the TD step of the pipeline.
