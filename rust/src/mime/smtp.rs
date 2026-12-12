@@ -568,7 +568,10 @@ fn mime_smtp_parse_line(
                                     if base64::decode_rfc2045(decoder, i, &mut dec, &mut dec_len)
                                         .is_ok()
                                     {
-                                        warnings |= mime_smtp_find_url_strings(ctx, &dec);
+                                        warnings |= mime_smtp_find_url_strings(
+                                            ctx,
+                                            &dec[..dec_len as usize],
+                                        );
                                     } else {
                                         warnings |= MIME_ANOM_INVALID_BASE64;
                                     }
@@ -612,7 +615,8 @@ fn mime_smtp_parse_line(
                             let mut dec = vec![0; dec_size as usize];
                             let mut dec_len = 0;
                             if base64::decode_rfc2045(decoder, i, &mut dec, &mut dec_len).is_ok() {
-                                warnings |= mime_smtp_find_url_strings(ctx, &dec);
+                                warnings |=
+                                    mime_smtp_find_url_strings(ctx, &dec[..dec_len as usize]);
                                 unsafe {
                                     FileAppendData(ctx.files, ctx.sbcfg, dec.as_ptr(), dec_len);
                                 }
