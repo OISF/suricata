@@ -105,6 +105,8 @@ Major Changes
   explicit rule that catches the SNI-less case if you want to keep the
   drop (the reference SNI example in :doc:`firewall/firewall-example`
   keeps the drop by having no certificate-state accept).
+- DPDK capture support now requires DPDK 21.11 or later;
+  ``./configure --enable-dpdk`` fails on older releases.
 
 Logging Changes
 ~~~~~~~~~~~~~~~
@@ -132,6 +134,10 @@ Logging Changes
   ``stats.app_layer.*.ftp-data`` becomes ``stats.app_layer.*.ftp_data``,
   and same for bittorrent_dht
 
+- DPDK: all packets of one RX burst carry the same timestamp, taken when the
+  burst was received, instead of a timestamp taken when the processing of each
+  packet started. This aims to improve performance while having none-to-minimal
+  impact on timestamp accuracy for most use cases.
 
 - MQTT user properties are now logged as a new object called ``user_properties``
   as an array of key-value pairs like ``[{"key":"mykey", "value":"myvalue"}]``

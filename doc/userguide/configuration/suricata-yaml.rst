@@ -2484,9 +2484,6 @@ offloads, each only when the NIC supports it:
 - ``MBUF_FAST_FREE`` (faster release of transmitted mbufs), unless
   ``tx-segmented-mbufs`` is enabled in the copy modes.
 
-With DPDK older than 21.11, an ``mtu`` above 1518 additionally requires the
-jumbo frame offload, which Suricata then enables.
-
 Other offloads cannot be enabled.
 
 Additionally, the list items in ``dpdk.interfaces`` contain DPDK specific
@@ -2599,8 +2596,7 @@ Other NICs using the same driver as mentioned above should work as well.
 The DPDK capture interface has not been tested neither with the virtual
 interfaces nor in the virtual environments like VMs, Docker or similar.
 
-The minimal supported DPDK is version 19.11 which should be available in most
-repositories of major distributions.
+The minimal supported DPDK version is 21.11.
 Alternatively, it is also possible to use ``meson`` and ``ninja`` to build and
 install DPDK from source files.
 It is required to have correctly configured tool ``pkg-config`` as it is used to
