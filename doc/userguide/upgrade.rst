@@ -75,6 +75,9 @@ Other Changes
   for the rest of the flow: the partial frame is dropped, open transactions
   in that direction are closed, and the parser resynchronizes on the next
   link-layer start bytes.
+- LDAP messages whose operation or top-level search filter uses an
+  indefinite-length encoding are now rejected, and LDAP parsing stops
+  for the rest of the flow.
 - With AF_PACKET ``bypass`` enabled, Suricata now checks the flow tables
   in the eBPF or XDP filter file at startup and exits if it can't use
   them, for example when ``use-percpu-hash`` is false but the XDP filter
