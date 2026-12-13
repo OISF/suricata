@@ -84,6 +84,9 @@ pub struct MimeStateSMTP<'a> {
     pub(crate) main_headers_nb: usize,
     // set once the max-urls event has been raised for this message
     max_urls_raised: bool,
+    // set once the boundary or attachment bound was reached
+    max_boundaries_raised: bool,
+    max_attachments_raised: bool,
     filename: Vec<u8>,
     pub(crate) attachments: Vec<Vec<u8>>,
     pub(crate) urls: Vec<Vec<u8>>,
@@ -101,6 +104,35 @@ pub struct MimeStateSMTP<'a> {
     md5: md5::Md5,
     pub(crate) md5_state: MimeSmtpMd5State,
     pub(crate) md5_result: GenericArray<u8, U16>,
+}
+
+// Keep a boundary for a section, up to the bound; the event is raised once
+// per message, like the header and URL caps.
+fn mime_smtp_add_boundary(
+    boundaries: &mut Vec<Vec<u8>>, raised: &mut bool, boundary: Vec<u8>, warnings: &mut u32,
+) {
+    if boundaries.len() >= MAX_MIME_BOUNDARIES {
+        if !*raised {
+            *warnings |= MIME_ANOM_MAX_BOUNDARIES;
+            *raised = true;
+        }
+        return;
+    }
+    boundaries.push(boundary);
+}
+
+// Keep an attachment name for the log, up to the bound.
+fn mime_smtp_add_attachment(
+    attachments: &mut Vec<Vec<u8>>, raised: &mut bool, name: Vec<u8>, warnings: &mut u32,
+) {
+    if attachments.len() >= MAX_MIME_ATTACHMENTS {
+        if !*raised {
+            *warnings |= MIME_ANOM_MAX_ATTACHMENTS;
+            *raised = true;
+        }
+        return;
+    }
+    attachments.push(name);
 }
 
 impl MimeStateSMTP<'_> {
@@ -127,6 +159,8 @@ pub fn mime_smtp_state_init(
         header_dropped: false,
         max_headers_raised: false,
         max_urls_raised: false,
+        max_boundaries_raised: false,
+        max_attachments_raised: false,
         filename: Vec::new(),
         attachments: Vec::new(),
         urls: Vec::new(),
@@ -198,6 +232,8 @@ pub const MIME_ANOM_LONG_BOUNDARY: u32 = 0x80;
 pub const MIME_ANOM_LONG_FILENAME: u32 = 0x100;
 pub const MIME_ANOM_MAX_HEADERS: u32 = 0x200;
 pub const MIME_ANOM_MAX_URLS: u32 = 0x400;
+pub const MIME_ANOM_MAX_BOUNDARIES: u32 = 0x800;
+pub const MIME_ANOM_MAX_ATTACHMENTS: u32 = 0x1000;
 
 fn mime_smtp_process_headers(ctx: &mut MimeStateSMTP) -> (u32, bool) {
     let mut warnings = 0;
@@ -212,7 +248,12 @@ fn mime_smtp_process_headers(ctx: &mut MimeStateSMTP) -> (u32, bool) {
                         value.shrink_to_fit();
                     }
                     ctx.filename.extend_from_slice(&value);
-                    ctx.attachments.push(value);
+                    mime_smtp_add_attachment(
+                        &mut ctx.attachments,
+                        &mut ctx.max_attachments_raised,
+                        value,
+                        &mut warnings,
+                    );
                 }
             }
         } else if mime::slice_equals_lowercase(&h.name, b"content-transfer-encoding") {
@@ -231,7 +272,12 @@ fn mime_smtp_process_headers(ctx: &mut MimeStateSMTP) -> (u32, bool) {
                         value.shrink_to_fit();
                     }
                     ctx.filename.extend_from_slice(&value);
-                    ctx.attachments.push(value);
+                    mime_smtp_add_attachment(
+                        &mut ctx.attachments,
+                        &mut ctx.max_attachments_raised,
+                        value,
+                        &mut warnings,
+                    );
                 }
             }
             if let Some(value) = mime::mime_find_header_token(&h.value, b"boundary") {
@@ -240,7 +286,12 @@ fn mime_smtp_process_headers(ctx: &mut MimeStateSMTP) -> (u32, bool) {
                 boundary.push(b'-');
                 boundary.push(b'-');
                 boundary.extend_from_slice(&value);
-                ctx.boundaries.push(boundary);
+                mime_smtp_add_boundary(
+                    &mut ctx.boundaries,
+                    &mut ctx.max_boundaries_raised,
+                    boundary,
+                    &mut warnings,
+                );
                 if value.len() > MAX_BOUNDARY_LEN {
                     warnings |= MIME_ANOM_LONG_BOUNDARY;
                 }
@@ -400,6 +451,11 @@ const MAX_MIME_HEADERS: usize = 100;
 /* Maximum number of URLs stored per message. Further URLs are dropped;
  * the max-urls event is raised once per message. */
 const MAX_MIME_URLS: usize = 1000;
+/* Maximum number of open MIME boundaries and of attachment names kept per
+ * message: a nested body pushes one boundary per Content-Type that only a
+ * closing delimiter pops, and every named part adds one. */
+const MAX_MIME_BOUNDARIES: usize = 100;
+const MAX_MIME_ATTACHMENTS: usize = 100;
 
 // Append to a stored header value, keeping at most the header value limit.
 // Returns true only when this call is the first to drop bytes of the header,

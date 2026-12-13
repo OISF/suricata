@@ -159,6 +159,8 @@ SCEnumCharMap smtp_decoder_event_table[] = {
     { "TOO_MANY_RECIPIENTS", SMTP_DECODER_EVENT_TOO_MANY_RECIPIENTS },
     { "MIME_MAX_HEADERS", SMTP_DECODER_EVENT_MIME_MAX_HEADERS },
     { "MIME_MAX_URLS", SMTP_DECODER_EVENT_MIME_MAX_URLS },
+    { "MIME_MAX_BOUNDARIES", SMTP_DECODER_EVENT_MIME_MAX_BOUNDARIES },
+    { "MIME_MAX_ATTACHMENTS", SMTP_DECODER_EVENT_MIME_MAX_ATTACHMENTS },
     { NULL, -1 },
 };
 
@@ -872,6 +874,12 @@ static void SetMimeEvents(SMTPState *state, uint32_t events)
     }
     if (events & MIME_ANOM_MAX_URLS) {
         SMTPSetEvent(state, SMTP_DECODER_EVENT_MIME_MAX_URLS);
+    }
+    if (events & MIME_ANOM_MAX_BOUNDARIES) {
+        SMTPSetEvent(state, SMTP_DECODER_EVENT_MIME_MAX_BOUNDARIES);
+    }
+    if (events & MIME_ANOM_MAX_ATTACHMENTS) {
+        SMTPSetEvent(state, SMTP_DECODER_EVENT_MIME_MAX_ATTACHMENTS);
     }
 }
 
