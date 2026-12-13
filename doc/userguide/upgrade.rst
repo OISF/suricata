@@ -120,6 +120,9 @@ Major Changes
   message.
 - The SMTP/MIME parser stores at most 1000 URLs per message and raises the
   new ``MIME_MAX_URLS`` event for the URLs it drops.
+- The SMTP/MIME parser keeps at most 100 open multipart boundaries and 100
+  attachment names per message, raising ``MIME_MAX_BOUNDARIES`` or
+  ``MIME_MAX_ATTACHMENTS`` once per message when a body exceeds either.
 
 Logging Changes
 ~~~~~~~~~~~~~~~
