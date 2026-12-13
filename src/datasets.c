@@ -856,8 +856,8 @@ static int IPv6AsAscii(const void *s, char *out, size_t out_size)
  * directory, which is a write directory.
  *
  * The rule can only be added on an existing file, so a missing state file is
- * created empty first. Otherwise the file created by the first save could
- * not be rewritten by the next ones.
+ * created empty by SCLandlockGrantFile(). Otherwise the file created by the
+ * first save could not be rewritten by the next ones.
  *
  * \param ruleset opaque landlock ruleset
  */
@@ -866,13 +866,8 @@ void DatasetsLandlockGrant(void *ruleset)
     DatasetLock();
     for (Dataset *set = sets; set != NULL; set = set->next) {
         if (set->from_yaml && strlen(set->save) > 0) {
-#ifdef HAVE_LINUX_LANDLOCK_H
-            /* create if missing, keep the content otherwise */
-            int fd = open(set->save, O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
-            if (fd >= 0)
-                close(fd);
-#endif
-            SCLandlockGrantTruncateFile(ruleset, set->save);
+            SCLandlockGrantFile(
+                    ruleset, set->save, SC_LANDLOCK_FILE_WRITE | SC_LANDLOCK_FILE_TRUNCATE);
         }
     }
     DatasetUnlock();

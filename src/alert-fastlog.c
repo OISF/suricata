@@ -39,6 +39,7 @@
 #include "util-print.h"
 #include "util-proto-name.h"
 #include "util-logopenfile.h"
+#include "util-landlock.h"
 #include "suricata.h"
 
 #include "action-globals.h"
@@ -61,6 +62,16 @@ static void AlertFastLogDeInitCtx(OutputCtx *);
 static bool AlertFastLogCondition(ThreadVars *tv, void *thread_data, const Packet *p);
 int AlertFastLogger(ThreadVars *tv, void *data, const Packet *p);
 
+static void AlertFastLogLandlockEnableInstance(void *ruleset, SCConfNode *conf)
+{
+    SCLandlockGrantLogFile(ruleset, conf, DEFAULT_LOG_FILENAME);
+}
+
+static void AlertFastLogLandlockEnable(void *ruleset)
+{
+    SCLandlockForEachOutput(ruleset, "fast", AlertFastLogLandlockEnableInstance);
+}
+
 void AlertFastLogRegister(void)
 {
     OutputPacketLoggerFunctions output_logger_functions = {
@@ -73,6 +84,10 @@ void AlertFastLogRegister(void)
 
     OutputRegisterPacketModule(
             LOGGER_ALERT_FAST, MODULE_NAME, "fast", AlertFastLogInitCtx, &output_logger_functions);
+    OutputModule *module = OutputGetModuleByConfName("fast");
+    if (module != NULL) {
+        module->LandlockEnable = AlertFastLogLandlockEnable;
+    }
     AlertFastLogRegisterTests();
 }
 

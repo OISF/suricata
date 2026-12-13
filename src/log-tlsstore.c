@@ -37,6 +37,7 @@
 #include "output.h"
 
 #include "util-conf.h"
+#include "util-landlock.h"
 #include "util-path.h"
 #include "util-print.h"
 
@@ -493,6 +494,42 @@ static OutputInitResult LogTlsStoreLogInitCtx(SCConfNode *conf)
     SCReturnCT(result, "OutputInitResult");
 }
 
+/* A certs-log-dir in the log directory is already granted. One elsewhere is
+ * created by the logging threads, after the sandbox is in place, but a
+ * landlock rule must be attached to an existing directory. */
+static void LogTlsStoreLandlockEnableInstance(void *ruleset, SCConfNode *conf)
+{
+    const char *s_base_dir = SCConfNodeLookupChildValue(conf, "certs-log-dir");
+    if (s_base_dir == NULL || strlen(s_base_dir) == 0)
+        return;
+    if (!PathIsAbsolute(s_base_dir) && !SCPathContainsTraversal(s_base_dir))
+        return;
+
+    char dir[PATH_MAX];
+    if (PathIsAbsolute(s_base_dir)) {
+        strlcpy(dir, s_base_dir, sizeof(dir));
+    } else if (PathMerge(dir, sizeof(dir), SCConfigGetLogDirectory(), s_base_dir) < 0) {
+        return;
+    }
+    if (!SCPathExists(dir) && SCCreateDirectoryTree(dir, true) != 0) {
+        SCLogWarning("Can't create certs drop directory %s: %s", dir, strerror(errno));
+        return;
+    }
+    SCLandlockGrantOutputDirectory(ruleset, dir, false);
+}
+
+static void LogTlsStoreLandlockEnable(void *ruleset)
+{
+    /* Same backward compatibility as RunModeInitializeOutputs(): with no
+     * tls-store entry, an enabled tls-log one sets up tls-store. */
+    SCConfNode *outputs = SCConfGetNode("outputs");
+    if (outputs != NULL && SCConfNodeLookupInSequence(outputs, "tls-store", NULL) == NULL) {
+        SCLandlockForEachOutput(ruleset, "tls-log", LogTlsStoreLandlockEnableInstance);
+        return;
+    }
+    SCLandlockForEachOutput(ruleset, "tls-store", LogTlsStoreLandlockEnableInstance);
+}
+
 void LogTlsStoreRegister (void)
 {
     OutputRegisterTxModuleWithCondition(LOGGER_TLS_STORE, MODULE_NAME, "tls-store",
@@ -502,6 +539,12 @@ void LogTlsStoreRegister (void)
     OutputRegisterTxModuleWithCondition(LOGGER_TLS_STORE_CLIENT, MODULE_NAME, "tls-store",
             LogTlsStoreLogInitCtx, ALPROTO_TLS, LogTlsStoreLoggerClient, LogTlsStoreConditionClient,
             LogTlsStoreLogThreadInit, LogTlsStoreLogThreadDeinit);
+
+    /* both modules share the configuration, declare the needs once */
+    OutputModule *module = OutputGetModuleByConfName("tls-store");
+    if (module != NULL) {
+        module->LandlockEnable = LogTlsStoreLandlockEnable;
+    }
 
     SC_ATOMIC_INIT(cert_id);
     SC_ATOMIC_SET(cert_id, 1);
