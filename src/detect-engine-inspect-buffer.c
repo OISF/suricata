@@ -1,4 +1,4 @@
-/* Copyright (C) 2025 Open Information Security Foundation
+/* Copyright (C) 2025-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -117,7 +117,7 @@ static InspectionBufferMultipleForList *SCInspectionBufferGetMulti(
 InspectionBuffer *InspectionBufferMultipleForListGet(
         DetectEngineThreadCtx *det_ctx, const int list_id, const uint32_t local_id)
 {
-    if (unlikely(local_id >= 1024)) {
+    if (unlikely(local_id >= INSPECTION_BUFFER_MULTI_MAX)) {
         DetectEngineSetEvent(det_ctx, DETECT_EVENT_TOO_MANY_BUFFERS);
         return NULL;
     }

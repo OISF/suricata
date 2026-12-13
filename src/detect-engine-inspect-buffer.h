@@ -1,4 +1,4 @@
-/* Copyright (C) 2025 Open Information Security Foundation
+/* Copyright (C) 2025-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -71,6 +71,9 @@ InspectionBuffer *SCInspectionBufferGet(DetectEngineThreadCtx *det_ctx, const in
 void InspectionBufferSetupMultiEmpty(InspectionBuffer *buffer);
 void InspectionBufferSetupMulti(DetectEngineThreadCtx *det_ctx, InspectionBuffer *buffer,
         const DetectEngineTransforms *transforms, const uint8_t *data, const uint32_t data_len);
+/** number of buffers of one type a transaction can have inspected */
+#define INSPECTION_BUFFER_MULTI_MAX 1024
+
 InspectionBuffer *InspectionBufferMultipleForListGet(
         DetectEngineThreadCtx *det_ctx, const int list_id, uint32_t local_id);
 bool SCInspectionBufferInPlace(const InspectionBuffer *buffer);
