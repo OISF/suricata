@@ -473,16 +473,7 @@ fn mime_smtp_parse_line(
                 ctx.md5_state = MimeSmtpMd5State::MimeSmtpMd5Inited;
             }
             if i.is_empty() {
-                let (w, encap_msg) = mime_smtp_process_headers(ctx);
-                warnings |= w;
-                if ctx.main_headers_nb == 0 {
-                    ctx.main_headers_nb = ctx.headers.len();
-                }
-                if encap_msg {
-                    // looks like we have 0 headers...
-                    ctx.restart();
-                    return (MimeSmtpParserResult::MimeSmtpNeedsMore, warnings);
-                }
+                // no header line was seen: there is nothing to process
                 ctx.state_flag = MimeSmtpParserState::MimeSmtpBody;
                 return (MimeSmtpParserResult::MimeSmtpFileOpen, warnings);
             } else if let Ok((value, name)) = mime::mime_parse_header_line(i) {
