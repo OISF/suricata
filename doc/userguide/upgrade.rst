@@ -101,6 +101,10 @@ Other Changes
 - SMTP now keeps at most 64 KiB and 1000 ``RCPT TO`` recipients per flow
   (``max-rcpt-size``, ``max-rcpt``); recipients past either limit are not
   logged or matched. See :ref:`suricata-yaml-configure-smtp`.
+- SMTP/MIME stored header values are bounded by ``header-value-depth``
+  (default 2000) and raise ``MIME_LONG_HEADER_VALUE`` past it; ``email.*``
+  logging and matching see at most that many bytes of a header value.
+  A value of 0 for ``header-value-depth`` will truncate all headers.
 
 - ``http2`` now limits headers per transaction for each direction (1024 by default).
 
