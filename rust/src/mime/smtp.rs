@@ -23,6 +23,7 @@ use digest::generic_array::{typenum::U16, GenericArray};
 use digest::Digest;
 use digest::Update;
 use md5::Md5;
+use std::collections::HashSet;
 use std::ffi::CStr;
 use std::os::raw::c_uchar;
 
@@ -97,6 +98,8 @@ pub struct MimeStateSMTP<'a> {
     max_headers_raised: bool,
     // the current header was not processed yet, its value may be folded
     header_pending: bool,
+    // the retained header names (lowercase) stored in this section
+    retained_stored: HashSet<Vec<u8>>,
     // a processed Content-Type of the section is an encapsulated message
     encap: bool,
     pub(crate) main_headers_nb: usize,
@@ -159,6 +162,7 @@ impl MimeStateSMTP<'_> {
         self.headers.truncate(self.main_headers_nb);
         self.dropped_header = None;
         self.header_pending = false;
+        self.retained_stored.clear();
         self.encap = false;
         self.encoding = MimeSmtpEncoding::Plain;
         self.decoder = None;
@@ -179,6 +183,7 @@ pub fn mime_smtp_state_init(
         dropped_header: None,
         max_headers_raised: false,
         header_pending: false,
+        retained_stored: HashSet::new(),
         encap: false,
         max_urls_raised: false,
         max_boundaries_raised: false,
@@ -491,7 +496,8 @@ const MAX_ENC_LINE_LEN: usize = 76; /* Def in RFC 2045, excluding CRLF sequence 
 const MAX_HEADER_NAME: usize = 75; /* 75 + ":" = 76 */
 const MAX_HEADER_VALUE: usize = 2000; /* Default - arbitrary limit */
 const MAX_BOUNDARY_LEN: usize = 254;
-// Maximum number of headers stored per message section
+// Maximum number of headers stored per message section, besides the first
+// of each header name the decoder reads, or the EVE email log reads
 const MAX_MIME_HEADERS: usize = 100;
 /* Maximum number of URLs stored per message. Further URLs are dropped;
  * the max-urls event is raised once per message. */
@@ -505,10 +511,49 @@ const MAX_MIME_ATTACHMENTS: usize = 100;
 // The headers the decoder reads: their value is read in full up to
 // MIME_PROCESSED_HEADER_VALUE_MIN, so that a boundary or a filename past the
 // stored limit is still seen.
+const MIME_TO_PROCESS_NAMES: [&[u8]; 3] = [
+    b"content-type",
+    b"content-transfer-encoding",
+    b"content-disposition",
+];
+
 fn mime_smtp_header_name_to_process(name: &[u8]) -> bool {
-    mime::slice_equals_lowercase(name, b"content-type")
-        || mime::slice_equals_lowercase(name, b"content-transfer-encoding")
-        || mime::slice_equals_lowercase(name, b"content-disposition")
+    MIME_TO_PROCESS_NAMES
+        .iter()
+        .any(|n| mime::slice_equals_lowercase(name, n))
+}
+
+// The names the EVE email log reads, from email_fields[] in
+// src/output-json-email-common.c plus the from/to/cc it opens with.
+const MIME_EMAIL_NAMES: [&[u8]; 19] = [
+    b"from",
+    b"to",
+    b"cc",
+    b"reply-to",
+    b"bcc",
+    b"message-id",
+    b"subject",
+    b"x-mailer",
+    b"user-agent",
+    b"received",
+    b"x-originating-ip",
+    b"in-reply-to",
+    b"references",
+    b"importance",
+    b"priority",
+    b"sensitivity",
+    b"organization",
+    b"content-md5",
+    b"date",
+];
+
+// The names kept past the per-section cap: the ones the decoder reads and the
+// ones the email keywords and log fields read.
+fn mime_smtp_retained_header_name(name: &[u8]) -> bool {
+    mime_smtp_header_name_to_process(name)
+        || MIME_EMAIL_NAMES
+            .iter()
+            .any(|n| mime::slice_equals_lowercase(name, n))
 }
 
 const MIME_PROCESSED_HEADER_VALUE_MIN: usize = 64 * 1024;
@@ -537,6 +582,20 @@ fn mime_smtp_append_header_value(h: &mut MimeHeader, add: &[u8]) -> u32 {
     0
 }
 
+// Past the per-section cap, the first header of each retained name is still
+// stored, so the stored set stays bounded.
+fn mime_smtp_cap_keeps(ctx: &MimeStateSMTP, h: &MimeHeader) -> bool {
+    mime_smtp_retained_header_name(&h.name)
+        && !ctx.retained_stored.contains(&h.name.to_ascii_lowercase())
+}
+
+fn mime_smtp_store_header(ctx: &mut MimeStateSMTP, h: MimeHeader) {
+    if mime_smtp_retained_header_name(&h.name) {
+        ctx.retained_stored.insert(h.name.to_ascii_lowercase());
+    }
+    ctx.headers.push(h);
+}
+
 fn mime_smtp_parse_line(
     ctx: &mut MimeStateSMTP, i: &[u8], full: &[u8],
 ) -> (MimeSmtpParserResult, u32) {
@@ -563,7 +622,7 @@ fn mime_smtp_parse_line(
                     warnings |= MIME_ANOM_LONG_HEADER_NAME;
                 }
                 warnings |= mime_smtp_append_header_value(&mut h, value);
-                ctx.headers.push(h);
+                mime_smtp_store_header(ctx, h);
                 ctx.header_pending = true;
             } // else event ?
         }
@@ -600,9 +659,13 @@ fn mime_smtp_parse_line(
                         ctx.max_headers_raised = true;
                         warnings |= MIME_ANOM_MAX_HEADERS;
                     }
-                    ctx.dropped_header = Some(h);
+                    if mime_smtp_cap_keeps(ctx, &h) {
+                        mime_smtp_store_header(ctx, h);
+                    } else {
+                        ctx.dropped_header = Some(h);
+                    }
                 } else {
-                    ctx.headers.push(h);
+                    mime_smtp_store_header(ctx, h);
                 }
                 ctx.header_pending = true;
             }
