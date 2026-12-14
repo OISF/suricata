@@ -4247,6 +4247,177 @@ static int DetectByteExtractTestDuplicateName01(void)
     PASS;
 }
 
+/** \brief load one rule and count the byte variable order warnings it gets */
+static uint32_t DetectByteExtractTestOrderWarnings(const char *rule)
+{
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    if (de_ctx == NULL)
+        return UINT32_MAX;
+    de_ctx->flags |= DE_QUIET;
+    uint32_t cnt = UINT32_MAX;
+    Signature *s = DetectEngineAppendSig(de_ctx, rule);
+    if (s != NULL && SigGroupBuild(de_ctx) == 0 &&
+            (s->app_inspect != NULL || s->pkt_inspect != NULL))
+        cnt = DetectByteVarsCheckOrder(de_ctx, s);
+    DetectEngineCtxFree(de_ctx);
+    return cnt;
+}
+
+/** \test a variable set in a buffer inspected after the one that reads it is
+ *        reported once; set before it is read, it is not */
+static int DetectByteExtractTestOrder01(void)
+{
+    /* file.data is inspected after http.uri */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (file.data; content:\"x\"; "
+                    "byte_extract:1,0,val,relative; http.uri; content:\"y\"; "
+                    "byte_test:1,=,val,0; sid:1;)") != 1);
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (http.uri; content:\"y\"; "
+                    "byte_extract:1,0,val,relative; file.data; content:\"x\"; "
+                    "byte_test:1,=,val,0; sid:1;)") != 0);
+    /* two readers of one variable: one warning */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (file.data; content:\"x\"; "
+                    "byte_extract:1,0,val,relative; http.uri; content:\"y\"; "
+                    "byte_test:1,=,val,0,relative; isdataat:val,relative; sid:1;)") != 1);
+    /* byte_math result read by a content distance */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (file.data; content:\"x\"; "
+                    "byte_math:bytes 1, offset 0, oper +, rvalue 1, result r, relative; "
+                    "http.uri; content:\"a\"; content:\"b\"; distance:r; sid:1;)") != 1);
+    PASS;
+}
+
+/** \test a '=>' rule: the toserver half is inspected before the toclient half */
+static int DetectByteExtractTestOrder02(void)
+{
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any => any any (http.stat_code; content:\"2\"; "
+                    "byte_extract:1,0,val,relative,string,dec; http.uri; content:\"/\"; "
+                    "byte_test:1,=,val,0,relative; sid:1;)") != 1);
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any => any any (http.uri; content:\"/\"; "
+                    "byte_extract:1,0,val,relative,string,dec; http.stat_code; content:\"2\"; "
+                    "byte_test:1,=,val,0,relative; sid:1;)") != 0);
+    /* the toserver buffer has the higher progress: still inspected first */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any => any any (http.request_body; content:\"size=\"; "
+                    "byte_extract:2,0,val,relative,string,dec; http.stat_code; content:\"2\"; "
+                    "byte_test:1,>,val,0,relative; sid:1;)") != 0);
+    /* with the fast pattern on a toclient buffer, the toclient pass inspects
+     * the engines in list order, starting with that buffer */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any => any any (http.uri; content:\"/o/\"; "
+                    "byte_extract:1,0,val,relative,string,dec; http.stat_code; content:\"2\"; "
+                    "fast_pattern; byte_test:1,=,val,0,string,dec; sid:1;)") != 1);
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any => any any (http.stat_code; content:\"2\"; "
+                    "fast_pattern; byte_extract:1,0,val,string,dec; http.uri; content:\"/o/\"; "
+                    "byte_test:1,=,val,0,relative,string,dec; sid:1;)") != 0);
+    /* HTTP/1's fast pattern engine isn't its first one, as HTTP/2 has one too */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any => any any (http.server; content:\"nginx\"; "
+                    "fast_pattern; http.host; byte_extract:3,0,val,string,dec; "
+                    "http.stat_code; byte_test:3,=,val,0,string,dec; sid:1;)") != 1);
+    PASS;
+}
+
+/** \test buffers with the same progress: the one holding the fast pattern is
+ *        inspected first */
+static int DetectByteExtractTestOrder03(void)
+{
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (flow:to_client; http.stat_code; "
+                    "content:\"2\"; byte_extract:1,0,val,string,dec; http.stat_msg; "
+                    "content:\"O\"; fast_pattern; isdataat:!val,relative; sid:1;)") != 1);
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (flow:to_client; http.stat_code; "
+                    "content:\"2\"; fast_pattern; byte_extract:1,0,val,string,dec; "
+                    "http.stat_msg; content:\"O\"; isdataat:!val,relative; sid:1;)") != 0);
+    PASS;
+}
+
+/** \test a variable with a local id above 63 */
+static int DetectByteExtractTestOrder04(void)
+{
+    const size_t size = 4096;
+    char *rule = SCCalloc(1, size);
+    FAIL_IF_NULL(rule);
+    strlcat(rule, "alert http any any -> any any (http.uri; content:\"/\"; ", size);
+    for (int i = 0; i < 70; i++) {
+        char var[48];
+        snprintf(var, sizeof(var), "byte_extract:1,0,v%d; ", i);
+        strlcat(rule, var, size);
+    }
+    /* late is local id 70 */
+    strlcat(rule,
+            "file.data; content:\"x\"; byte_extract:1,0,late,relative; http.uri; "
+            "content:\"y\"; byte_test:1,=,late,0; sid:1;)",
+            size);
+    const uint32_t cnt = DetectByteExtractTestOrderWarnings(rule);
+    SCFree(rule);
+    FAIL_IF(cnt != 1);
+    PASS;
+}
+
+/** \test every keyword that reads a byte variable is checked */
+static int DetectByteExtractTestOrder05(void)
+{
+    static const char *readers[] = {
+        "byte_test:1,=,val,0;",
+        "byte_test:1,=,1,val;",
+        "byte_test:val,=,1,0,string,dec;",
+        "byte_jump:1,val;",
+        "byte_jump:val,0,string,dec;",
+        "byte_math:bytes 1, offset 0, oper +, rvalue val, result r2;",
+        "byte_math:bytes val, offset 0, oper +, rvalue 1, result r2, string dec;",
+        "isdataat:val;",
+        "content:\"z\"; offset:val;",
+        "content:\"z\"; depth:val;",
+        "content:\"z\"; distance:val;",
+        "content:\"z\"; within:val;",
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(readers); i++) {
+        char rule[512];
+        snprintf(rule, sizeof(rule),
+                "alert http any any -> any any (file.data; content:\"x\"; "
+                "byte_extract:1,0,val,relative,string,dec; http.uri; content:\"y\"; %s sid:1;)",
+                readers[i]);
+        const uint32_t cnt = DetectByteExtractTestOrderWarnings(rule);
+        if (cnt != 1) {
+            SCLogNotice("reader \"%s\": %u warnings", readers[i], cnt);
+            FAIL;
+        }
+    }
+    PASS;
+}
+
+/** \test packet buffers: the one holding the fast pattern is inspected first */
+static int DetectByteExtractTestOrder06(void)
+{
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert tcp any any -> any any (ipv4.hdr; byte_extract:1,8,v; "
+                    "tcp.hdr; content:\"|50|\"; fast_pattern; byte_test:1,=,v,12; sid:1;)") != 1);
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert tcp any any -> any any (ipv4.hdr; content:\"|50|\"; fast_pattern; "
+                    "byte_extract:1,8,v; tcp.hdr; content:\"|50|\"; byte_test:1,=,v,12; sid:1;)") !=
+            0);
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert tcp any any -> any any (ipv4.hdr; byte_extract:1,8,v; "
+                    "tcp.hdr; byte_test:1,=,v,12; sid:1;)") != 0);
+    /* in an app-layer rule the payload is inspected before file.data */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (file.data; content:\"x\"; "
+                    "byte_extract:1,0,v,relative; pkt_data; content:\"z\"; fast_pattern; "
+                    "byte_test:1,=,v,0,relative; sid:1;)") != 1);
+    /* the payload engine runs after the packet buffers */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert tcp any any -> any any (content:\"a\"; byte_extract:1,0,v,relative; "
+                    "byte_test:1,=,v,0,relative; sid:1;)") != 0);
+    PASS;
+}
+
 static void DetectByteExtractRegisterTests(void)
 {
     g_file_data_buffer_id = DetectBufferTypeGetByName("file_data");
@@ -4331,5 +4502,11 @@ static void DetectByteExtractRegisterTests(void)
     UtRegisterTest("DetectByteExtractTestParseNoBase",
                    DetectByteExtractTestParseNoBase);
     UtRegisterTest("DetectByteExtractTestStringMaxBytes", DetectByteExtractTestStringMaxBytes);
+    UtRegisterTest("DetectByteExtractTestOrder01", DetectByteExtractTestOrder01);
+    UtRegisterTest("DetectByteExtractTestOrder02", DetectByteExtractTestOrder02);
+    UtRegisterTest("DetectByteExtractTestOrder03", DetectByteExtractTestOrder03);
+    UtRegisterTest("DetectByteExtractTestOrder04", DetectByteExtractTestOrder04);
+    UtRegisterTest("DetectByteExtractTestOrder05", DetectByteExtractTestOrder05);
+    UtRegisterTest("DetectByteExtractTestOrder06", DetectByteExtractTestOrder06);
 }
 #endif /* UNITTESTS */
