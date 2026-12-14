@@ -151,6 +151,7 @@ SCEnumCharMap smtp_decoder_event_table[] = {
     { "TRUNCATED_LINE", SMTP_DECODER_EVENT_TRUNCATED_LINE },
     { "MAX_RCPT_SIZE_EXCEEDED", SMTP_DECODER_EVENT_MAX_RCPT_SIZE_EXCEEDED },
     { "TOO_MANY_RECIPIENTS", SMTP_DECODER_EVENT_TOO_MANY_RECIPIENTS },
+    { "MIME_MAX_HEADERS", SMTP_DECODER_EVENT_MIME_MAX_HEADERS },
     { NULL, -1 },
 };
 
@@ -866,6 +867,9 @@ static void SetMimeEvents(SMTPState *state, uint32_t events)
     }
     if (events & MIME_ANOM_LONG_FILENAME) {
         SMTPSetEvent(state, SMTP_DECODER_EVENT_MIME_LONG_FILENAME);
+    }
+    if (events & MIME_ANOM_MAX_HEADERS) {
+        SMTPSetEvent(state, SMTP_DECODER_EVENT_MIME_MAX_HEADERS);
     }
 }
 
