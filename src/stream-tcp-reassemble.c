@@ -557,12 +557,10 @@ static int StreamTcpReassemblyConfig(bool quiet)
     if (seg) {
         uint32_t prealloc = 0;
         if (StringParseUint32(&prealloc, 10, (uint16_t)strlen(seg->val), seg->val) < 0) {
-            SCLogError("segment-prealloc of "
-                       "%s is invalid",
-                    seg->val);
-            return -1;
+            SCLogError("segment-prealloc of %s is invalid, using %u", seg->val, segment_prealloc);
+        } else {
+            segment_prealloc = prealloc;
         }
-        segment_prealloc = prealloc;
     }
     if (!quiet)
         SCLogConfig("stream.reassembly \"segment-prealloc\": %u", segment_prealloc);
@@ -582,10 +580,10 @@ static int StreamTcpReassemblyConfig(bool quiet)
     if (mr) {
         uint16_t max_r = 0;
         if (StringParseUint16(&max_r, 10, (uint16_t)strlen(mr->val), mr->val) < 0) {
-            SCLogError("max-regions %s is invalid", mr->val);
-            return -1;
+            SCLogError("max-regions %s is invalid, using %u", mr->val, max_regions);
+        } else {
+            max_regions = StreamTcpReassembleMaxRegionsCap(max_r);
         }
-        max_regions = StreamTcpReassembleMaxRegionsCap(max_r);
     }
     if (!quiet)
         SCLogConfig("stream.reassembly \"max-regions\": %u", max_regions);
