@@ -45,6 +45,19 @@ pub struct MimeHeader {
     pub value: Vec<u8>,
     // the value was cut at the limit, and the long value event raised
     truncated: bool,
+    // the decoder reads this header: until it is processed, its value is
+    // kept up to MIME_PROCESSED_HEADER_VALUE_MIN even past the stored limit
+    to_process: bool,
+}
+
+impl MimeHeader {
+    fn new(name: &[u8]) -> Self {
+        MimeHeader {
+            name: name.to_vec(),
+            to_process: mime_smtp_header_name_to_process(name),
+            ..Default::default()
+        }
+    }
 }
 
 #[repr(u8)]
@@ -241,6 +254,7 @@ pub const MIME_ANOM_MAX_HEADERS: u32 = 0x200;
 pub const MIME_ANOM_MAX_URLS: u32 = 0x400;
 pub const MIME_ANOM_MAX_BOUNDARIES: u32 = 0x800;
 pub const MIME_ANOM_MAX_ATTACHMENTS: u32 = 0x1000;
+pub const MIME_ANOM_TRUNCATED_HEADER_VALUE: u32 = 0x2000;
 
 // Process the current header, once it is complete: the next header line
 // or the end of the headers ends it, as folded lines extend it until then.
@@ -253,10 +267,16 @@ fn mime_smtp_process_last_header(ctx: &mut MimeStateSMTP) -> u32 {
         return mime_smtp_process_header(ctx, &h);
     }
     // the stored header is taken out to be read while ctx is updated
-    let Some(h) = ctx.headers.pop() else {
+    let Some(mut h) = ctx.headers.pop() else {
         return 0;
     };
     let warnings = mime_smtp_process_header(ctx, &h);
+    // the stored value is cut at the limit once it was read
+    if h.value.len() > unsafe { MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH as usize } {
+        h.value
+            .truncate(unsafe { MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH as usize });
+        h.value.shrink_to_fit();
+    }
     ctx.headers.push(h);
     return warnings;
 }
@@ -468,18 +488,39 @@ const MAX_MIME_URLS: usize = 1000;
 const MAX_MIME_BOUNDARIES: usize = 100;
 const MAX_MIME_ATTACHMENTS: usize = 100;
 
-// Append to a stored header value, keeping at most the header value limit.
-// Returns true only when this call is the first to drop bytes of the header,
-// so the long value event is raised once per header.
-fn mime_smtp_append_header_value(h: &mut MimeHeader, add: &[u8]) -> bool {
-    let depth = unsafe { MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH } as usize;
-    let room = depth.saturating_sub(h.value.len());
-    if add.len() > room {
-        h.value.extend_from_slice(&add[..room]);
-        return !std::mem::replace(&mut h.truncated, true);
+// The headers the decoder reads: their value is read in full up to
+// MIME_PROCESSED_HEADER_VALUE_MIN, so that a boundary or a filename past the
+// stored limit is still seen.
+fn mime_smtp_header_name_to_process(name: &[u8]) -> bool {
+    mime::slice_equals_lowercase(name, b"content-type")
+        || mime::slice_equals_lowercase(name, b"content-transfer-encoding")
+        || mime::slice_equals_lowercase(name, b"content-disposition")
+}
+
+const MIME_PROCESSED_HEADER_VALUE_MIN: usize = 64 * 1024;
+
+// Append to a header value, keeping at most the processing limit for the
+// headers the decoder reads, and the stored value limit for the others.
+// Returns true only when this call is the first to take the value past the
+// stored limit, so the long value event is raised once per header.
+fn mime_smtp_append_header_value(h: &mut MimeHeader, add: &[u8]) -> u32 {
+    let depth = unsafe { MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH as usize };
+    let limit = if h.to_process {
+        depth.max(MIME_PROCESSED_HEADER_VALUE_MIN)
+    } else {
+        depth
+    };
+    let room = limit.saturating_sub(h.value.len());
+    let past_limit = add.len() > room;
+    h.value.extend_from_slice(&add[..add.len().min(room)]);
+    if (past_limit || h.value.len() > depth) && !h.truncated {
+        h.truncated = true;
+        if h.to_process {
+            return MIME_ANOM_LONG_HEADER_VALUE | MIME_ANOM_TRUNCATED_HEADER_VALUE;
+        }
+        return MIME_ANOM_LONG_HEADER_VALUE;
     }
-    h.value.extend_from_slice(add);
-    false
+    0
 }
 
 fn mime_smtp_parse_line(
@@ -503,14 +544,11 @@ fn mime_smtp_parse_line(
                 return (MimeSmtpParserResult::MimeSmtpFileOpen, warnings);
             } else if let Ok((value, name)) = mime::mime_parse_header_line(i) {
                 ctx.state_flag = MimeSmtpParserState::MimeSmtpHeader;
-                let mut h = MimeHeader::default();
-                h.name.extend_from_slice(name);
+                let mut h = MimeHeader::new(name);
                 if h.name.len() > MAX_HEADER_NAME {
                     warnings |= MIME_ANOM_LONG_HEADER_NAME;
                 }
-                if mime_smtp_append_header_value(&mut h, value) {
-                    warnings |= MIME_ANOM_LONG_HEADER_VALUE;
-                }
+                warnings |= mime_smtp_append_header_value(&mut h, value);
                 ctx.headers.push(h);
                 ctx.header_pending = true;
             } // else event ?
@@ -535,19 +573,14 @@ fn mime_smtp_parse_line(
                         &mut ctx.headers[last]
                     }
                 };
-                if mime_smtp_append_header_value(h, &i[1..]) {
-                    warnings |= MIME_ANOM_LONG_HEADER_VALUE;
-                }
+                warnings |= mime_smtp_append_header_value(h, &i[1..]);
             } else if let Ok((value, name)) = mime::mime_parse_header_line(i) {
                 warnings |= mime_smtp_process_last_header(ctx);
-                let mut h = MimeHeader::default();
-                h.name.extend_from_slice(name);
+                let mut h = MimeHeader::new(name);
                 if h.name.len() > MAX_HEADER_NAME {
                     warnings |= MIME_ANOM_LONG_HEADER_NAME;
                 }
-                if mime_smtp_append_header_value(&mut h, value) {
-                    warnings |= MIME_ANOM_LONG_HEADER_VALUE;
-                }
+                warnings |= mime_smtp_append_header_value(&mut h, value);
                 if ctx.headers.len() >= ctx.main_headers_nb + MAX_MIME_HEADERS {
                     if !ctx.max_headers_raised {
                         ctx.max_headers_raised = true;
@@ -804,8 +837,20 @@ fn mime_smtp_complete(ctx: &mut MimeStateSMTP) -> u32 {
         let hash = ctx.md5.finalize_reset();
         ctx.md5_result = format!("{:x}", hash);
     }
+    let mut r = 0;
+    // the last header was not processed, it is stored cut at the limit
+    if ctx.header_pending && ctx.dropped_header.is_none() {
+        if let Some(h) = ctx.headers.last_mut() {
+            if h.value.len() > unsafe { MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH as usize } {
+                h.value
+                    .truncate(unsafe { MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH as usize });
+                h.value.shrink_to_fit();
+            }
+        }
+    }
     // look for url in the last unfinished line
-    mime_smtp_find_url_strings(ctx, b"\n")
+    r |= mime_smtp_find_url_strings(ctx, b"\n");
+    return r;
 }
 
 #[no_mangle]
