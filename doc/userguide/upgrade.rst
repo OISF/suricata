@@ -78,6 +78,10 @@ Other Changes
 - LDAP messages whose operation or top-level search filter uses an
   indefinite-length encoding are now rejected, and LDAP parsing stops
   for the rest of the flow.
+- ``ldap`` now skips messages whose declared content exceeds
+  ``max-message-size`` (1048576 bytes by default, ``0`` disables the
+  limit) and raises ``ldap.message_too_large``, so such messages are not
+  parsed, logged or inspected. See :ref:`suricata-yaml-configure-ldap`.
 - With AF_PACKET ``bypass`` enabled, Suricata now checks the flow tables
   in the eBPF or XDP filter file at startup and exits if it can't use
   them, for example when ``use-percpu-hash`` is false but the XDP filter

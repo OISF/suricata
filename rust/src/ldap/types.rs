@@ -18,7 +18,7 @@
 // Author: Giuseppe Longo <giuseppe@glongo.it>
 // Author: Pierre Chifflier <chifflier@wzdftpd.net>
 
-use ldap_parser::asn1_rs::{FromBer, Header, Length, ParseResult};
+use ldap_parser::asn1_rs::{FromBer, Header, Length, ParseResult, Tag};
 use ldap_parser::error::LdapError;
 use ldap_parser::ldap::{LdapMessage, Operation, ProtocolOp};
 use nom7 as nom;
@@ -189,7 +189,9 @@ pub fn ldap_is_response(message: &LdapMessage) -> bool {
     return !ldap_is_request(message);
 }
 
-pub fn ldap_parse_msg(input: &[u8]) -> ParseResult<'_, LdapMessage<'_>, LdapError> {
+pub fn ldap_parse_msg(
+    input: &[u8], max_message_size: usize,
+) -> ParseResult<'_, LdapMessage<'_>, LdapError> {
     // Parse the outer header with the decoder's own header parser: short
     // form, long form with any number of length octets (zero padding
     // allowed), high-tag form, any class. A header failure is a message
@@ -208,6 +210,12 @@ pub fn ldap_parse_msg(input: &[u8]) -> ParseResult<'_, LdapMessage<'_>, LdapErro
         // on attacker input.
         Length::Indefinite => Err(nom::Err::Error(LdapError::InvalidMessageType)),
         Length::Definite(len) => {
+            // cap: a declared outer above the allowed message size can
+            // never complete in the retained buffer - reject on the
+            // header alone (O(1)), before any content is awaited
+            if len > max_message_size {
+                return Err(nom::Err::Error(LdapError::InvalidMessageType));
+            }
             // All declared bytes present: the content is fixed, so an
             // Incomplete persisting at that boundary (a nested indefinite
             // element without its end-of-contents, or a structurally short
@@ -223,6 +231,28 @@ pub fn ldap_parse_msg(input: &[u8]) -> ParseResult<'_, LdapMessage<'_>, LdapErro
             }
             LdapMessage::from_ber(input)
         }
+    }
+}
+
+/// Header and total bytes of an over-cap message: its header length and
+/// header plus declared content. `None` unless the input starts with a
+/// complete definite-length constructed SEQUENCE header over the cap.
+pub fn ldap_oversize_skip(input: &[u8], max_message_size: usize) -> Option<(usize, usize)> {
+    let (after, hdr) = Header::from_ber(input).ok()?;
+    // Mirror the checks LdapMessage::from_ber makes (Sequence::try_from:
+    // tag number 16, constructed), so a header the parser rejects is never
+    // skipped as merely over-cap.
+    if hdr.tag() != Tag::Sequence || !hdr.constructed() {
+        return None;
+    }
+    match hdr.length() {
+        // a total that does not fit is not skippable: the parser rejects
+        // the declaration as over-cap instead of skipping a short region
+        Length::Definite(len) if len > max_message_size => {
+            let hdr_len = input.len() - after.len();
+            hdr_len.checked_add(len).map(|total| (hdr_len, total))
+        }
+        _ => None,
     }
 }
 
@@ -271,7 +301,7 @@ mod tests {
     #[test]
     fn parse_valid_bind() {
         let b = bytes(BIND);
-        let r = ldap_parse_msg(&b);
+        let r = ldap_parse_msg(&b, usize::MAX);
         assert!(matches!(r, Ok((_, _))));
     }
 
@@ -281,14 +311,14 @@ mod tests {
         // must not reject it - the rules key on the length form's kind
         // and on completeness, not on the encoding
         let b = bytes("3085000000000c020101600702010304008000");
-        assert!(matches!(ldap_parse_msg(&b), Ok((_, _))));
+        assert!(matches!(ldap_parse_msg(&b, usize::MAX), Ok((_, _))));
     }
 
     #[test]
     fn parse_bind_truncated() {
         // definite outer, content not fully present: incomplete, not rejected
         let b = bytes(BIND);
-        assert!(is_incomplete(&ldap_parse_msg(&b[..8])));
+        assert!(is_incomplete(&ldap_parse_msg(&b[..8], usize::MAX)));
     }
 
     #[test]
@@ -296,7 +326,7 @@ mod tests {
         // 30 ff: reserved leading octet in long-form length; 1f 80:
         // universal tag 31 is invalid. Neither can be fixed by data.
         for h in ["30ff", "1f80"] {
-            let e = ldap_parse_msg(&bytes(h)).unwrap_err();
+            let e = ldap_parse_msg(&bytes(h), usize::MAX).unwrap_err();
             assert!(matches!(e, Err::Error(LdapError::Ber(_))), "{h}");
         }
     }
@@ -318,24 +348,27 @@ mod tests {
         ] {
             let full = bytes(&format!("{prefix}{content}"));
             assert!(
-                is_invalid_msg_type(&ldap_parse_msg(&full)),
+                is_invalid_msg_type(&ldap_parse_msg(&full, usize::MAX)),
                 "full: {prefix}"
             );
             // complete header only: already decidable as indefinite
             assert!(
-                is_invalid_msg_type(&ldap_parse_msg(&bytes(prefix))),
+                is_invalid_msg_type(&ldap_parse_msg(&bytes(prefix), usize::MAX)),
                 "header only: {prefix}"
             );
         }
         // not enough to see the length octet yet: incomplete
-        assert!(is_incomplete(&ldap_parse_msg(&bytes(BIND_INDEFINITE)[..1])));
+        assert!(is_incomplete(&ldap_parse_msg(
+            &bytes(BIND_INDEFINITE)[..1],
+            usize::MAX
+        )));
         // high-tag form, length octet still missing
-        assert!(is_incomplete(&ldap_parse_msg(&bytes("3f10"))));
+        assert!(is_incomplete(&ldap_parse_msg(&bytes("3f10"), usize::MAX)));
         // content-independent decision: the reject is the same with or
         // without 50 KB of trailing bytes - it does not walk the content,
         // which is what bounds the cost of an incomplete message
         let big: Vec<u8> = [bytes("3080"), vec![0u8; 51200]].concat();
-        assert!(is_invalid_msg_type(&ldap_parse_msg(&big)));
+        assert!(is_invalid_msg_type(&ldap_parse_msg(&big, usize::MAX)));
     }
 
     #[test]
@@ -345,9 +378,9 @@ mod tests {
         // not the variant: after the crate fix the error is the crate's
         // own, passed through by the rule
         let b = bytes(NESTED_INDEFINITE);
-        assert!(is_hard_error(&ldap_parse_msg(&b)));
+        assert!(is_hard_error(&ldap_parse_msg(&b, usize::MAX)));
         // outer content not fully present yet: incomplete, not rejected
-        assert!(is_incomplete(&ldap_parse_msg(&b[..30])));
+        assert!(is_incomplete(&ldap_parse_msg(&b[..30], usize::MAX)));
     }
 
     #[test]
@@ -356,9 +389,9 @@ mod tests {
         // outer length: content present - hard error although the long
         // form exceeds 4 octets
         let b = bytes(ZERO_PADDED_OUTER);
-        assert!(is_hard_error(&ldap_parse_msg(&b)));
+        assert!(is_hard_error(&ldap_parse_msg(&b, usize::MAX)));
         // outer content not fully present: incomplete, not rejected
-        assert!(is_incomplete(&ldap_parse_msg(&b[..20])));
+        assert!(is_incomplete(&ldap_parse_msg(&b[..20], usize::MAX)));
     }
 
     #[test]
@@ -367,7 +400,79 @@ mod tests {
         // The decoder short-circuits at the outer boundary without descending
         // (O(1) per call), so the rule must not fire: the message is awaited.
         let b = bytes("30847fffffff0201016380a080040004000400");
-        assert!(is_incomplete(&ldap_parse_msg(&b)));
-        assert!(is_incomplete(&ldap_parse_msg(&b[..8])));
+        assert!(is_incomplete(&ldap_parse_msg(&b, usize::MAX)));
+        assert!(is_incomplete(&ldap_parse_msg(&b[..8], usize::MAX)));
+    }
+
+    #[test]
+    fn reject_oversized_declared_outer() {
+        // 2 GiB declared outer above the cap: rejected on the header
+        // alone - hard error, not incomplete, with no content present.
+        // A usize::MAX cap is unlimited: the same message stays awaited.
+        let b = bytes("30847fffffff");
+        assert!(is_invalid_msg_type(&ldap_parse_msg(&b, 1024)));
+        assert!(is_incomplete(&ldap_parse_msg(&b, usize::MAX)));
+        // a complete primitive-form tag 16 under the cap is a parse error
+        // (Sequence::try_from asserts constructed), so the same header
+        // over the cap must not be skipped either
+        assert!(is_hard_error(&ldap_parse_msg(
+            &bytes("100c020101600702010304008000"),
+            1024
+        )));
+    }
+
+    #[test]
+    fn declared_outer_at_cap_is_not_rejected() {
+        // a cap exactly at the declared outer must not reject (the
+        // message decodes); one byte below it must
+        let b = bytes(BIND);
+        let (_, hdr) = Header::from_ber(&b).unwrap();
+        let len = match hdr.length() {
+            Length::Definite(l) => l,
+            _ => panic!("BIND outer must be definite"),
+        };
+        assert!(ldap_parse_msg(&b, len).is_ok());
+        assert!(is_invalid_msg_type(&ldap_parse_msg(&b, len - 1)));
+        assert!(is_invalid_msg_type(&ldap_parse_msg(&b, 0)));
+    }
+
+    #[test]
+    fn oversize_skip_len_and_shapes() {
+        // 2 GiB declared outer, header only: 6 header octets plus the
+        // declared content - the skip consumes the declaration, not the
+        // bytes still to come
+        let b = bytes("30847fffffff");
+        assert_eq!(ldap_oversize_skip(&b, 1024), Some((6, 6 + 0x7fffffff)));
+        // an unlimited cap rejects nothing as over-cap
+        assert_eq!(ldap_oversize_skip(&b, usize::MAX), None);
+        // exactly at the cap is not over-cap; one byte below is
+        let bind = bytes(BIND);
+        let (_, hdr) = Header::from_ber(&bind).unwrap();
+        let len = match hdr.length() {
+            Length::Definite(l) => l,
+            _ => panic!("BIND outer must be definite"),
+        };
+        assert_eq!(ldap_oversize_skip(&bind, len), None);
+        assert_eq!(ldap_oversize_skip(&bind, len - 1), Some((2, 2 + len)));
+        // an indefinite outer has no length to skip: stays an error
+        assert_eq!(ldap_oversize_skip(&bytes("3080"), usize::MAX), None);
+        assert_eq!(ldap_oversize_skip(&bytes("308000"), 1), None);
+        // header incomplete: the message may yet turn out within cap
+        assert_eq!(ldap_oversize_skip(&bytes("3084"), 1024), None);
+        // a normal message under the cap
+        assert_eq!(ldap_oversize_skip(&bytes(BIND), 1024), None);
+        // only a SEQUENCE outer is skippable: LdapMessage::from_ber
+        // asserts tag number 16 and constructed, so another encoding
+        // stays a parse error at any declared size (0x04 OCTET STRING,
+        // 0x31 SET, 0x10 primitive tag 16)
+        assert_eq!(ldap_oversize_skip(&bytes("04847fffffff"), 1024), None);
+        assert_eq!(ldap_oversize_skip(&bytes("31847fffffff"), 1024), None);
+        assert_eq!(ldap_oversize_skip(&bytes("10847fffffff"), 1024), None);
+        // a total that does not fit in usize (8-octet length) is not
+        // skippable: the parser rejects it as over-cap
+        assert_eq!(
+            ldap_oversize_skip(&bytes("3088ffffffffffffffff"), 1024),
+            None
+        );
     }
 }

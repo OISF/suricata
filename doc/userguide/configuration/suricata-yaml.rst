@@ -2220,6 +2220,26 @@ When this cap is reached, new responses to the same transaction will not be push
 
 .. note:: For PGSQL, the `too_many_responses` event is issued only once per transaction.
 
+.. _suricata-yaml-configure-ldap:
+
+Maximum Message Size
+~~~~~~~~~~~~~~~~~~~~
+
+LDAP has a `max-message-size` parameter: the maximum declared outer
+content size (in bytes) of a single LDAP message. `0` disables the limit;
+the default is 1048576 bytes.
+
+A message declaring more than the value is skipped: the header and the
+declared content length are consumed from the stream without buffering,
+a `message_too_large` event is raised, and parsing resumes at the next
+message. The flow is not put into error, so the app-layer error policy
+does not apply to an over-cap declaration. The check uses the message
+header alone, so the skip starts as soon as the header is complete. A flow
+whose first message is already over cap is not identified as LDAP and
+records no event. Indefinite-length messages, forbidden by RFC 4511,
+remain parser errors. This applies to TCP; over UDP an over-cap datagram
+raises `invalid_data`, since a datagram is atomic.
+
 Engine Logging
 --------------
 

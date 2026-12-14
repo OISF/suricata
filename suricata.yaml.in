@@ -1302,6 +1302,12 @@ app-layer:
       # max-tx: 1024
       # Maximum number of responses per LDAP transaction
       # max-responses: 1024
+      # Maximum declared outer content size (in bytes) of a single LDAP
+      # message: a message declaring more is skipped - its declared
+      # bytes are consumed without being buffered - and raises a
+      # message_too_large event; parsing resumes at the next message.
+      # 0 disables the limit; default 1048576
+      # max-message-size: 1048576
 
     mdns:
       enabled: yes
