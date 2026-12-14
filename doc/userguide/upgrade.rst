@@ -111,6 +111,10 @@ Major Changes
 - With ``stream.reassembly.urgent.policy: oob`` the octet taken out of band is the one the
   urgent pointer aims at, not the segment's last octet; for ``linux`` and ``old-linux``
   host-os-policy also when it arrives in a later segment. See :ref:`tcp-urgent-handling`.
+- SMTP/MIME stored header values are bounded by ``header-value-depth``
+  (default 2000) and raise ``MIME_LONG_HEADER_VALUE`` past it; ``email.*``
+  logging and matching see at most that many bytes of a header value.
+  A value of 0 for ``header-value-depth`` will truncate all headers.
 
 Logging Changes
 ~~~~~~~~~~~~~~~

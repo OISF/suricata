@@ -43,6 +43,8 @@ impl Default for MimeSmtpParserState {
 pub struct MimeHeader {
     pub name: Vec<u8>,
     pub value: Vec<u8>,
+    // the value was cut at the limit, and the long value event raised
+    truncated: bool,
 }
 
 #[repr(u8)]
@@ -353,6 +355,20 @@ const MAX_HEADER_NAME: usize = 75; /* 75 + ":" = 76 */
 const MAX_HEADER_VALUE: usize = 2000; /* Default - arbitrary limit */
 const MAX_BOUNDARY_LEN: usize = 254;
 
+// Append to a stored header value, keeping at most the header value limit.
+// Returns true only when this call is the first to drop bytes of the header,
+// so the long value event is raised once per header.
+fn mime_smtp_append_header_value(h: &mut MimeHeader, add: &[u8]) -> bool {
+    let depth = unsafe { MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH } as usize;
+    let room = depth.saturating_sub(h.value.len());
+    if add.len() > room {
+        h.value.extend_from_slice(&add[..room]);
+        return !std::mem::replace(&mut h.truncated, true);
+    }
+    h.value.extend_from_slice(add);
+    false
+}
+
 fn mime_smtp_parse_line(
     ctx: &mut MimeStateSMTP, i: &[u8], full: &[u8],
 ) -> (MimeSmtpParserResult, u32) {
@@ -385,11 +401,10 @@ fn mime_smtp_parse_line(
                 ctx.state_flag = MimeSmtpParserState::MimeSmtpHeader;
                 let mut h = MimeHeader::default();
                 h.name.extend_from_slice(name);
-                h.value.extend_from_slice(value);
                 if h.name.len() > MAX_HEADER_NAME {
                     warnings |= MIME_ANOM_LONG_HEADER_NAME;
                 }
-                if h.value.len() > MAX_HEADER_VALUE {
+                if mime_smtp_append_header_value(&mut h, value) {
                     warnings |= MIME_ANOM_LONG_HEADER_VALUE;
                 }
                 ctx.headers.push(h);
@@ -410,15 +425,16 @@ fn mime_smtp_parse_line(
                 return (MimeSmtpParserResult::MimeSmtpFileOpen, warnings);
             } else if i[0] == b' ' || i[0] == b'\t' {
                 let last = ctx.headers.len() - 1;
-                ctx.headers[last].value.extend_from_slice(&i[1..]);
+                if mime_smtp_append_header_value(&mut ctx.headers[last], &i[1..]) {
+                    warnings |= MIME_ANOM_LONG_HEADER_VALUE;
+                }
             } else if let Ok((value, name)) = mime::mime_parse_header_line(i) {
                 let mut h = MimeHeader::default();
                 h.name.extend_from_slice(name);
-                h.value.extend_from_slice(value);
                 if h.name.len() > MAX_HEADER_NAME {
                     warnings |= MIME_ANOM_LONG_HEADER_NAME;
                 }
-                if h.value.len() > MAX_HEADER_VALUE {
+                if mime_smtp_append_header_value(&mut h, value) {
                     warnings |= MIME_ANOM_LONG_HEADER_VALUE;
                 }
                 ctx.headers.push(h);
@@ -737,7 +753,7 @@ static mut MIME_SMTP_CONFIG_DECODE_BASE64: bool = true;
 static mut MIME_SMTP_CONFIG_DECODE_QUOTED: bool = true;
 static mut MIME_SMTP_CONFIG_ENABLE_BODY_MD5: bool = false;
 static mut MIME_SMTP_CONFIG_DISABLE_BODY_MD5: bool = false;
-static mut MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH: u32 = 0;
+static mut MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH: u32 = MAX_HEADER_VALUE as u32;
 static mut MIME_SMTP_CONFIG_EXTRACT_URLS: bool = true;
 static mut MIME_SMTP_CONFIG_LOG_URL_SCHEME: bool = false;
 static mut MIME_SMTP_CONFIG_EXTRACT_URL_SCHEMES: Vec<&str> = Vec::new();
