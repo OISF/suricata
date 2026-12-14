@@ -206,6 +206,10 @@ Default Changes
 - An absent configuration value for ``stream.reassembly.urgent.oob-limit-policy`` is now treated as ``drop`` instead of ``inline``.
 - ``ldap`` has bound the maximum number of responses per transaction
   to 1024 by default.
+- ``ldap`` now skips messages whose declared content exceeds
+  ``max-message-size`` (1048576 bytes by default, ``0`` disables the
+  limit) and raises ``ldap.message_too_large``, so such messages are not
+  parsed, logged or inspected. See :ref:`suricata-yaml-configure-ldap`.
 - ``http2`` default value for max-streams is now 256 (instead of 4096).
 - ``ftp`` keeps at most 16 preliminary (``1xx``) responses per transaction
   by default, set with ``max-preliminary-responses``. Past the limit, the
