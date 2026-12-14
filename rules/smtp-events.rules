@@ -35,4 +35,6 @@ alert smtp any any -> any any (msg:"SURICATA SMTP invalid BDAT command"; flow:es
 alert smtp any any -> any any (msg:"SURICATA SMTP recipient size limit exceeded"; flow:established,to_server; app-layer-event:smtp.max_rcpt_size_exceeded; flowint:smtp.anomaly.count,+,1; classtype:protocol-command-decode; sid:2220023; rev:1;)
 alert smtp any any -> any any (msg:"SURICATA SMTP too many recipients"; flow:established,to_server; app-layer-event:smtp.too_many_recipients; flowint:smtp.anomaly.count,+,1; classtype:protocol-command-decode; sid:2220024; rev:1;)
 
-# next sid 2220025
+alert smtp any any -> any any (msg:"SURICATA SMTP Mime max headers stored"; flow:established,to_server; app-layer-event:smtp.mime_max_headers; flowint:smtp.anomaly.count,+,1; classtype:protocol-command-decode; sid:2220025; rev:1;)
+
+# next sid 2220026

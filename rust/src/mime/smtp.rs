@@ -77,6 +77,10 @@ impl Default for MimeSmtpContentType {
 pub struct MimeStateSMTP<'a> {
     pub(crate) state_flag: MimeSmtpParserState,
     pub(crate) headers: Vec<MimeHeader>,
+    // the current header line was dropped at the cap, so are its folded lines
+    header_dropped: bool,
+    // MIME_ANOM_MAX_HEADERS was already raised for this message
+    max_headers_raised: bool,
     pub(crate) main_headers_nb: usize,
     filename: Vec<u8>,
     pub(crate) attachments: Vec<Vec<u8>>,
@@ -101,6 +105,7 @@ impl MimeStateSMTP<'_> {
     fn restart(&mut self) {
         self.state_flag = MimeSmtpParserState::MimeSmtpStart;
         self.headers.truncate(self.main_headers_nb);
+        self.header_dropped = false;
         self.encoding = MimeSmtpEncoding::Plain;
         self.decoder = None;
         self.filename.clear();
@@ -117,6 +122,8 @@ pub fn mime_smtp_state_init(
         state_flag: MimeSmtpParserState::MimeSmtpStart,
         headers: Vec::new(),
         main_headers_nb: 0,
+        header_dropped: false,
+        max_headers_raised: false,
         filename: Vec::new(),
         attachments: Vec::new(),
         urls: Vec::new(),
@@ -186,6 +193,7 @@ pub const MIME_ANOM_LONG_HEADER_VALUE: u32 = 0x20;
 //unused pub const MIME_ANOM_MALFORMED_MSG: u32 = 0x40;
 pub const MIME_ANOM_LONG_BOUNDARY: u32 = 0x80;
 pub const MIME_ANOM_LONG_FILENAME: u32 = 0x100;
+pub const MIME_ANOM_MAX_HEADERS: u32 = 0x200;
 
 fn mime_smtp_process_headers(ctx: &mut MimeStateSMTP) -> (u32, bool) {
     let mut warnings = 0;
@@ -368,6 +376,8 @@ const MAX_ENC_LINE_LEN: usize = 76; /* Def in RFC 2045, excluding CRLF sequence 
 const MAX_HEADER_NAME: usize = 75; /* 75 + ":" = 76 */
 const MAX_HEADER_VALUE: usize = 2000; /* Default - arbitrary limit */
 const MAX_BOUNDARY_LEN: usize = 254;
+// Maximum number of headers stored per message section
+const MAX_MIME_HEADERS: usize = 100;
 
 // Append to a stored header value, keeping at most the header value limit.
 // Returns true only when this call is the first to drop bytes of the header,
@@ -438,11 +448,23 @@ fn mime_smtp_parse_line(
                 ctx.state_flag = MimeSmtpParserState::MimeSmtpBody;
                 return (MimeSmtpParserResult::MimeSmtpFileOpen, warnings);
             } else if i[0] == b' ' || i[0] == b'\t' {
+                if ctx.header_dropped {
+                    return (MimeSmtpParserResult::MimeSmtpNeedsMore, warnings);
+                }
                 let last = ctx.headers.len() - 1;
                 if mime_smtp_append_header_value(&mut ctx.headers[last], &i[1..]) {
                     warnings |= MIME_ANOM_LONG_HEADER_VALUE;
                 }
             } else if let Ok((value, name)) = mime::mime_parse_header_line(i) {
+                if ctx.headers.len() >= ctx.main_headers_nb + MAX_MIME_HEADERS {
+                    ctx.header_dropped = true;
+                    if !ctx.max_headers_raised {
+                        ctx.max_headers_raised = true;
+                        warnings |= MIME_ANOM_MAX_HEADERS;
+                    }
+                    return (MimeSmtpParserResult::MimeSmtpNeedsMore, warnings);
+                }
+                ctx.header_dropped = false;
                 let mut h = MimeHeader::default();
                 h.name.extend_from_slice(name);
                 if h.name.len() > MAX_HEADER_NAME {
