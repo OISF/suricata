@@ -40,4 +40,7 @@ alert smtp any any -> any any (msg:"SURICATA SMTP Mime max URLs stored"; flow:es
 alert smtp any any -> any any (msg:"SURICATA SMTP Mime max boundaries kept"; flow:established,to_server; app-layer-event:smtp.mime_max_boundaries; flowint:smtp.anomaly.count,+,1; classtype:protocol-command-decode; sid:2220027; rev:1;)
 alert smtp any any -> any any (msg:"SURICATA SMTP Mime max attachments kept"; flow:established,to_server; app-layer-event:smtp.mime_max_attachments; flowint:smtp.anomaly.count,+,1; classtype:protocol-command-decode; sid:2220028; rev:1;)
 
-# next sid 2220029
+# A mime header needed for later parsing was truncated as its value was over 65 KiB
+alert smtp any any -> any any (msg:"SURICATA SMTP Mime truncated header value"; flow:established,to_server; app-layer-event:smtp.mime_truncated_header_value; flowint:smtp.anomaly.count,+,1; classtype:protocol-command-decode; sid:2220029; rev:1;)
+
+# next sid 2220030
