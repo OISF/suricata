@@ -74,6 +74,7 @@ enum {
     TLS_DECODER_EVENT_ERROR_MSG_ENCOUNTERED,
     TLS_DECODER_EVENT_TOO_MANY_SUBJECT_ALTERNATIVE_NAMES,
     TLS_DECODER_EVENT_INVALID_SSL_RECORD,
+    TLS_DECODER_EVENT_FIRST_MESSAGE_NOT_CLIENT_HELLO,
 };
 
 enum TlsStateClient {
@@ -222,6 +223,8 @@ typedef struct SSLStateConnp_ {
      * legacy version but leaves this clear, so a later record must not turn
      * a partially decoded hello into a version match */
     bool hello_decoded;
+    /* client direction only: the first-message check has reached a verdict */
+    bool first_msg_checked;
     int64_t cert0_not_before;
     int64_t cert0_not_after;
     char *cert0_fingerprint;
