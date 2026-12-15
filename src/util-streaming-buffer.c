@@ -721,10 +721,13 @@ static void SBBPrune(StreamingBuffer *sb, const StreamingBufferConfig *cfg, cons
 {
     SCLogDebug("pruning %p to %" PRIu64 " (relocate %u)", sb, target, move_by);
     const bool sparse = !RB_EMPTY(&sb->sbb_tree);
+    const StreamingBufferBlock *first = NULL; /* first surviving block */
     StreamingBufferBlock *sbb = NULL, *safe = NULL;
     RB_FOREACH_SAFE(sbb, SBB, &sb->sbb_tree, safe) {
         /* completely beyond window, we're done */
         if (sbb->offset >= target) {
+            if (first == NULL)
+                first = sbb;
             if (move_by == 0)
                 break;
             /* blocks past this region belong to another region */
@@ -753,6 +756,7 @@ static void SBBPrune(StreamingBuffer *sb, const StreamingBufferConfig *cfg, cons
                 SCLogDebug("shrunk by %u", shrink_by);
                 DEBUG_VALIDATE_BUG_ON(sbb->offset != target);
             }
+            first = sbb;
             if (move_by == 0)
                 break;
             /* the survivor starts at the new region start, which sits at
@@ -776,10 +780,10 @@ static void SBBPrune(StreamingBuffer *sb, const StreamingBufferConfig *cfg, cons
          * path above visits every block and only the first one is contiguous
          * with the region start. A deferred slide leaves buf_offset where the
          * previous start was. Dense buffers have no blocks to derive it from. */
-        const StreamingBufferBlock *head = SBBHead(sb);
-        if (head != NULL && head->offset == target) {
-            DEBUG_VALIDATE_BUG_ON(head->len > sb->region.buf_size);
-            sb->region.buf_offset = head->len;
+        DEBUG_VALIDATE_BUG_ON(first != SBBHead(sb));
+        if (first != NULL && first->offset == target) {
+            DEBUG_VALIDATE_BUG_ON(first->len > sb->region.buf_size);
+            sb->region.buf_offset = first->len;
         } else {
             /* leading gap: nothing contiguous from the start */
             sb->region.buf_offset = 0;
@@ -814,6 +818,17 @@ static void ClampRegionToNext(const StreamingBufferConfig *cfg, StreamingBufferR
         r->buf_size = avail;
     }
 }
+
+#if defined(DEBUG) || defined(DEBUG_VALIDATION)
+/* sparse: buf_offset is the first block's len if it starts the region, else 0 */
+void StreamingBufferValidateBufOffset(const StreamingBuffer *sb)
+{
+    if (sb->defer != 0 || !SBBIsSparse(sb))
+        return;
+    const StreamingBufferBlock *head = SBBHead(sb);
+    BUG_ON(sb->region.buf_offset != ((head->offset == sb->region.stream_offset) ? head->len : 0));
+}
+#endif
 
 /** \brief physically compact a deferred slide
  *
@@ -1516,7 +1531,13 @@ int StreamingBufferAppend(StreamingBuffer *sb, const StreamingBufferConfig *cfg,
     sb->region.buf_offset += data_len;
 
     if (!RB_EMPTY(&sb->sbb_tree)) {
-        return SBBUpdate(sb, cfg, &sb->region, rel_offset, data_len);
+        if ((r = SBBUpdate(sb, cfg, &sb->region, rel_offset, data_len)) != SC_OK) {
+            /* not in the tree, so not contiguous either */
+            sb->region.buf_offset = rel_offset;
+            return r;
+        }
+        SB_VALIDATE_BUF_OFFSET(sb);
+        return SC_OK;
     } else {
         return 0;
     }
@@ -1557,7 +1578,13 @@ int StreamingBufferAppendNoTrack(StreamingBuffer *sb, const StreamingBufferConfi
     sb->region.buf_offset += data_len;
 
     if (!RB_EMPTY(&sb->sbb_tree)) {
-        return SBBUpdate(sb, cfg, &sb->region, rel_offset, data_len);
+        if ((r = SBBUpdate(sb, cfg, &sb->region, rel_offset, data_len)) != SC_OK) {
+            /* not in the tree, so not contiguous either */
+            sb->region.buf_offset = rel_offset;
+            return r;
+        }
+        SB_VALIDATE_BUF_OFFSET(sb);
+        return SC_OK;
     } else {
         return 0;
     }
@@ -1589,20 +1616,8 @@ static void Validate(const StreamingBuffer *sb)
     }
     /* buf_offset is relative to the physical base, defer holds consumed bytes
      * that a deferred slide left in place */
-    const uint64_t logical = sb->region.stream_offset + sb->defer;
     BUG_ON(sb->defer > sb->region.buf_size);
-    if (sb->defer == 0) {
-        // leading gap, so buf_offset should be 0?
-        if (SBBHead(sb) && SBBHead(sb)->offset > logical) {
-            SCLogDebug("leading gap of size %" PRIu64, SBBHead(sb)->offset - logical);
-            BUG_ON(sb->region.buf_offset != 0);
-        }
-
-        if (SBBHead(sb) && SBBHead(sb)->offset == logical) {
-            BUG_ON(SBBHead(sb)->len > sb->region.buf_offset);
-            BUG_ON(SBBHead(sb)->len < sb->region.buf_offset);
-        }
-    }
+    StreamingBufferValidateBufOffset(sb);
     BUG_ON(StreamingBufferRegionCount(sb) != cnt);
     BUG_ON(bail);
 }
@@ -1713,10 +1728,8 @@ static StreamingBufferRegion *BufferInsertAtRegionConsolidate(StreamingBuffer *s
         dst->buf_offset = 0;
     }
 
-    uint32_t new_offset = src_start->buf_offset;
-    if (data_offset == src_start->stream_offset + src_start->buf_offset) {
-        new_offset += data_len;
-    }
+    /* committed prefix only: the insert's SBBUpdate extends it once the block is in */
+    const uint32_t new_offset = src_start->buf_offset;
 
     bool start_is_main = false;
     if (src_start == &sb->region) {
@@ -1962,6 +1975,7 @@ int StreamingBufferInsertAt(StreamingBuffer *sb, const StreamingBufferConfig *cf
     if (offset < logical) {
         return SC_EINVAL;
     }
+    SB_VALIDATE_BUF_OFFSET(sb);
 
     g_region_size_capped = false;
     StreamingBufferRegion *region = BufferInsertAtRegion(sb, cfg, data_len, offset);
@@ -2071,13 +2085,9 @@ int StreamingBufferInsertAt(StreamingBuffer *sb, const StreamingBufferConfig *cf
     }
     DEBUG_VALIDATE_BUG_ON(!region_is_main && !SBBIsSparse(sb));
 
-    /* buf_offset is a cache of the data contiguous from the region start.
-     * Derive it from the head block on every insert so no insert path (merge,
-     * consolidate, extend) can leave it behind the head block's length. */
-    if (sb->defer == 0 && SBBIsSparse(sb)) {
-        const StreamingBufferBlock *head = SBBHead(sb);
-        sb->region.buf_offset = (head->offset == sb->region.stream_offset) ? head->len : 0;
-    }
+    /* buf_offset caches the data contiguous from the region start: SBBUpdate
+     * moves it when the first block changes */
+    SB_VALIDATE_BUF_OFFSET(sb);
     /* growing rounded up: the data never reaches the next region, the extent must not */
     ClampRegionToNext(cfg, region);
 
@@ -3532,6 +3542,82 @@ static int StreamingBufferTest39(void)
     PASS;
 }
 
+static bool sb_refuse_block = false;
+
+/* fails only the block allocations, as a reached memcap would */
+static void *SBBRefuseBlockCalloc(size_t n, size_t size)
+{
+    if (sb_refuse_block && n == 1 && size == sizeof(StreamingBufferBlock)) {
+        sc_errno = SC_ENOMEM;
+        return NULL;
+    }
+    return SCCalloc(n, size);
+}
+
+/** \test an append whose block could not be allocated is not contiguous data */
+static int StreamingBufferTest45(void)
+{
+    StreamingBufferConfig cfg = { 16, 4, 16, 0, SBBRefuseBlockCalloc, NULL, NULL };
+    for (int tracked = 0; tracked < 2; tracked++) {
+        StreamingBuffer *sb = StreamingBufferInit(&cfg);
+        FAIL_IF(sb == NULL);
+        StreamingBufferSegment seg;
+        FAIL_IF(StreamingBufferAppend(sb, &cfg, &seg, (const uint8_t *)"ab", 2) != SC_OK);
+        FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, (const uint8_t *)"ef", 2, 4) != SC_OK);
+        FAIL_IF(StreamingBufferGetConsecutiveDataRightEdge(sb) != 2);
+
+        sb_refuse_block = true;
+        int r = tracked ? StreamingBufferAppend(sb, &cfg, &seg, (const uint8_t *)"cd", 2)
+                        : StreamingBufferAppendNoTrack(sb, &cfg, (const uint8_t *)"cd", 2);
+        sb_refuse_block = false;
+        FAIL_IF(r != SC_ENOMEM);
+        FAIL_IF(sb->region.buf_offset != 2);
+        FAIL_IF(StreamingBufferGetConsecutiveDataRightEdge(sb) != 2);
+
+        r = tracked ? StreamingBufferAppend(sb, &cfg, &seg, (const uint8_t *)"cd", 2)
+                    : StreamingBufferAppendNoTrack(sb, &cfg, (const uint8_t *)"cd", 2);
+        FAIL_IF(r != SC_OK);
+        FAIL_IF(StreamingBufferGetConsecutiveDataRightEdge(sb) != 6);
+        FAIL_IF(SBBDataMatches(sb, 0, "abcdef", 6) != 1);
+        StreamingBufferFree(sb, &cfg);
+    }
+    PASS;
+}
+
+/** \test a merge moving main into a larger aux region keeps main's prefix when
+ *  the block allocation fails */
+static int StreamingBufferTest46(void)
+{
+    StreamingBufferConfig cfg = { 16, 4, 16, 0, SBBRefuseBlockCalloc, NULL, NULL };
+    StreamingBuffer *sb = StreamingBufferInit(&cfg);
+    FAIL_IF(sb == NULL);
+    char all[192];
+    memcpy(all, "ab", 2);
+    memset(all + 2, 'B', 126);
+    memset(all + 128, 'A', 64);
+    const uint8_t *bridge = (const uint8_t *)all + 2;
+    const uint8_t *aux = (const uint8_t *)all + 128;
+    StreamingBufferSegment seg;
+    FAIL_IF(StreamingBufferAppend(sb, &cfg, &seg, (const uint8_t *)"ab", 2) != SC_OK);
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, aux, 64, 128) != SC_OK);
+    FAIL_IF(sb->region.next == NULL);
+    FAIL_IF(sb->region.next->buf_size <= sb->region.buf_size);
+
+    sb_refuse_block = true;
+    const int r = StreamingBufferInsertAt(sb, &cfg, &seg, bridge, 126, 2);
+    sb_refuse_block = false;
+    FAIL_IF(r != SC_ENOMEM);
+    FAIL_IF(sb->region.next != NULL);
+    FAIL_IF(sb->region.buf_offset != 2);
+    FAIL_IF(StreamingBufferGetConsecutiveDataRightEdge(sb) != 2);
+
+    FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, bridge, 126, 2) != SC_OK);
+    FAIL_IF(StreamingBufferGetConsecutiveDataRightEdge(sb) != 192);
+    FAIL_IF(SBBDataMatches(sb, 0, all, sizeof(all)) != 1);
+    StreamingBufferFree(sb, &cfg);
+    PASS;
+}
+
 /** \test the buffer structs keep the layout the memuse baseline was made with
  *
  * Every StreamingBuffer lives twice per TcpSession, so growing these structs
@@ -3944,5 +4030,7 @@ void StreamingBufferRegisterTests(void)
     UtRegisterTest("StreamingBufferTest32 merge grow failure", StreamingBufferTest32);
     UtRegisterTest("StreamingBufferTest38 slide merge buf offset", StreamingBufferTest38);
     UtRegisterTest("StreamingBufferTest39 null buffer get data", StreamingBufferTest39);
+    UtRegisterTest("StreamingBufferTest45 append block alloc failure", StreamingBufferTest45);
+    UtRegisterTest("StreamingBufferTest46 merge block alloc failure", StreamingBufferTest46);
 #endif
 }
