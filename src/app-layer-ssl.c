@@ -43,6 +43,7 @@
 #include "util-ja3.h"
 #include "util-enum.h"
 #include "util-validate.h"
+#include "stream-tcp-private.h"
 
 static SCEnumCharMap tls_state_client_table[] = {
     {
@@ -164,6 +165,7 @@ SCEnumCharMap tls_decoder_event_table[] = {
     { "TOO_MANY_SUBJECT_ALTERNATIVE_NAMES", TLS_DECODER_EVENT_TOO_MANY_SUBJECT_ALTERNATIVE_NAMES },
     /* used as a generic error event */
     { "INVALID_SSL_RECORD", TLS_DECODER_EVENT_INVALID_SSL_RECORD },
+    { "FIRST_MESSAGE_NOT_CLIENT_HELLO", TLS_DECODER_EVENT_FIRST_MESSAGE_NOT_CLIENT_HELLO },
     { NULL, -1 },
 };
 
@@ -246,6 +248,8 @@ SslConfig ssl_config;
 #define SSLV3_RECORD_HDR_LEN 5
 /** max length according to RFC 5246 6.2.2 is 2^14 + 1024 */
 #define SSLV3_RECORD_MAX_LEN ((1 << 14) + 1024)
+/** max TLSPlaintext length, RFC 5246 6.2.1 / RFC 8446 5.1; a ClientHello is always plaintext */
+#define SSL_PLAINTEXT_MAX_LEN (1 << 14)
 
 #define SSLV3_CLIENT_HELLO_VERSION_LEN  2
 #define SSLV3_CLIENT_HELLO_RANDOM_LEN  32
@@ -2404,6 +2408,42 @@ static struct SSLDecoderResult SSLv2Decode(uint8_t direction, SSLState *ssl_stat
     return SSL_DECODER_OK((input - initial_input));
 }
 
+/* First-message check (RFC 8446 s4/s5.1, RFC 5246 s7.4): the client speaks
+ * first, and its first record must be a handshake record whose first
+ * handshake message is a ClientHello. The verdict needs at most the first
+ * 6 bytes of the client stream (record type + first body byte), so it is
+ * reached on a live packet regardless of TCP segmentation or record
+ * fragmentation. Event only: parsing is unchanged unless a rule uses
+ * app-layer-event:tls.first_message_not_client_hello.
+ * A first record longer than the 2^14 plaintext limit cannot carry a
+ * ClientHello, and a first record the parser rejects cannot carry one at
+ * all: both raise the event.
+ * Not evaluated for mid-stream pickups (the first bytes seen are not the
+ * start of the stream). */
+static bool SSLFirstMsgCheckPending(SSLState *ssl_state, uint8_t direction)
+{
+    if (direction != 0 || ssl_state->client_connp.first_msg_checked)
+        return false;
+    const Flow *f = ssl_state->f;
+    if (f == NULL)
+        return false;
+    const TcpSession *ssn = (f->proto == IPPROTO_TCP) ? (const TcpSession *)f->protoctx : NULL;
+    if (ssn != NULL && (ssn->flags & STREAMTCP_FLAG_MIDSTREAM)) {
+        ssl_state->client_connp.first_msg_checked = true; /* exempt */
+        return false;
+    }
+    return true;
+}
+
+static void SSLFirstMsgVerdict(SSLState *ssl_state, bool is_client_hello)
+{
+    ssl_state->client_connp.first_msg_checked = true;
+    if (!is_client_hello) {
+        SCLogDebug("first client message is not a ClientHello");
+        SSLSetEvent(ssl_state, TLS_DECODER_EVENT_FIRST_MESSAGE_NOT_CLIENT_HELLO);
+    }
+}
+
 static struct SSLDecoderResult SSLv3Decode(uint8_t direction, SSLState *ssl_state,
         AppLayerParserState *pstate, const uint8_t *input, const uint32_t input_len,
         const StreamSlice stream_slice)
@@ -2423,6 +2463,12 @@ static struct SSLDecoderResult SSLv3Decode(uint8_t direction, SSLState *ssl_stat
             return SSL_DECODER_ERROR(-1);
         }
         parsed = retval;
+
+        if (ssl_state->curr_connp->bytes_processed >= 1 &&
+                ssl_state->curr_connp->content_type != SSLV3_HANDSHAKE_PROTOCOL &&
+                SSLFirstMsgCheckPending(ssl_state, direction)) {
+            SSLFirstMsgVerdict(ssl_state, false);
+        }
 
         SCLogDebug("%s input %p record_length %u", (direction == 0) ? "toserver" : "toclient",
                 input, ssl_state->curr_connp->record_length);
@@ -2504,14 +2550,38 @@ static struct SSLDecoderResult SSLv3Decode(uint8_t direction, SSLState *ssl_stat
             return SSL_DECODER_ERROR(-1);
         }
         DEBUG_VALIDATE_BUG_ON(ssl_state->curr_connp->bytes_processed > SSLV3_RECORD_HDR_LEN);
+
+        /* first-message check, after the header validations above: a first record
+         * they reject takes the error path in SSLDecode and fails closed there */
+        if (ssl_state->curr_connp->content_type == SSLV3_HANDSHAKE_PROTOCOL &&
+                SSLFirstMsgCheckPending(ssl_state, direction)) {
+            if (ssl_state->curr_connp->record_length > SSL_PLAINTEXT_MAX_LEN) {
+                /* a ClientHello travels in TLSPlaintext, which is capped at 2^14 */
+                SSLFirstMsgVerdict(ssl_state, false);
+            } else if (input_len > parsed) {
+                SSLFirstMsgVerdict(ssl_state, input[parsed] == SSLV3_HS_CLIENT_HELLO);
+            }
+        }
     } else {
         ValidateRecordState(ssl_state->curr_connp);
 
         record_len = (ssl_state->curr_connp->record_length + SSLV3_RECORD_HDR_LEN)- ssl_state->curr_connp->bytes_processed;
         record_len = MIN(input_len, record_len);
+
+        if (ssl_state->curr_connp->bytes_processed == SSLV3_RECORD_HDR_LEN &&
+                ssl_state->curr_connp->content_type == SSLV3_HANDSHAKE_PROTOCOL && input_len >= 1 &&
+                SSLFirstMsgCheckPending(ssl_state, direction)) {
+            SSLFirstMsgVerdict(ssl_state, input[0] == SSLV3_HS_CLIENT_HELLO);
+        }
     }
     SCLogDebug("record length %u processed %u got %u",
             ssl_state->curr_connp->record_length, ssl_state->curr_connp->bytes_processed, record_len);
+
+    if (input_len == parsed && ssl_state->curr_connp->content_type == SSLV3_HANDSHAKE_PROTOCOL &&
+            SSLFirstMsgCheckPending(ssl_state, direction)) {
+        SCLogDebug("first client record: need 1 body byte for the first-message check");
+        return SSL_DECODER_INCOMPLETE(parsed, 1);
+    }
 
     /* if we don't have the full record, we return incomplete */
     if (ssl_state->curr_connp->record_length > input_len - parsed) {
@@ -2741,6 +2811,14 @@ static AppLayerResult SSLDecode(Flow *f, uint8_t direction, void *alstate,
                 ssl_state->curr_connp->bytes_processed, ssl_state->curr_connp->version, input_len);
 
         if (ssl_state->curr_connp->version == SSL_VERSION_2) {
+            if (ssl_state->curr_connp->bytes_processed == 0 &&
+                    SSLFirstMsgCheckPending(ssl_state, direction)) {
+                /* 2-byte header if the top bit is set, else 3-byte header */
+                const int32_t type_off = (input[0] & 0x80) ? 2 : 3;
+                if (input_len > type_off) {
+                    SSLFirstMsgVerdict(ssl_state, input[type_off] == SSLV2_MT_CLIENT_HELLO);
+                }
+            }
             if (ssl_state->curr_connp->bytes_processed == 0) {
                 SCLogDebug("New SSLv2 record parsing");
             } else {
@@ -2752,6 +2830,8 @@ static AppLayerResult SSLDecode(Flow *f, uint8_t direction, void *alstate,
                 DEBUG_VALIDATE_BUG_ON(r.retval > input_len);
                 SCLogDebug("Error parsing SSLv2. Resetting parser "
                            "state. Let's get outta here");
+                if (SSLFirstMsgCheckPending(ssl_state, direction))
+                    SSLFirstMsgVerdict(ssl_state, false);
                 SSLParserReset(ssl_state);
                 SSLSetEvent(ssl_state,
                         TLS_DECODER_EVENT_INVALID_SSL_RECORD);
@@ -2779,6 +2859,8 @@ static AppLayerResult SSLDecode(Flow *f, uint8_t direction, void *alstate,
                 DEBUG_VALIDATE_BUG_ON(r.retval > input_len);
                 SCLogDebug("Error parsing TLS. Resetting parser "
                            "state.  Let's get outta here");
+                if (SSLFirstMsgCheckPending(ssl_state, direction))
+                    SSLFirstMsgVerdict(ssl_state, false);
                 SSLParserReset(ssl_state);
                 return APP_LAYER_ERROR;
             } else if (r.needed) {
