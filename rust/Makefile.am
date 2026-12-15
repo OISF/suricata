@@ -9,6 +9,7 @@ EXTRA_DIST =	.cargo/audit.toml \
 		.cargo/config.toml.in \
 		Cargo.lock \
 		Cargo.toml \
+		build.rs \
 		cbindgen.toml \
 		deny.toml \
 		derive \
@@ -68,6 +69,9 @@ CARGO_ENV +=	@rustup_home@ \
 endif
 
 CARGO_ENV +=	LOCALSTATEDIR=$(e_localstatedir)
+
+# Workspace lockfile for --build-info; unset in crates.io builds.
+CARGO_ENV +=	SURICATA_CARGO_LOCK="$(abs_top_builddir)/rust/Cargo.lock"
 
 # To pass specific CFLAGS to Lua.
 CARGO_ENV +=	SURICATA_LUA_SYS_CFLAGS="$(SURICATA_LUA_SYS_CFLAGS)"
