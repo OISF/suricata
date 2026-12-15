@@ -460,7 +460,7 @@ static int WARN_UNUSED SBBInitLeadingGap(
 }
 
 static inline void ConsolidateFwd(StreamingBuffer *sb, const StreamingBufferConfig *cfg,
-        StreamingBufferRegion *region, struct SBB *tree, StreamingBufferBlock *sa)
+        struct SBB *tree, StreamingBufferBlock *sa)
 {
     uint64_t sa_re = sa->offset + sa->len;
     StreamingBufferBlock *tr, *s = sa;
@@ -508,19 +508,6 @@ static inline void ConsolidateFwd(StreamingBuffer *sb, const StreamingBufferConf
             sb->sbb_size -= tr->len;
             FREE(cfg, tr, sizeof(StreamingBufferBlock));
 
-            SCLogDebug("-> (fwd) tr %p %" PRIu64 "/%u region %p so %" PRIu64 " bo %u sz %u", sa,
-                    sa->offset, sa->len, region, region->stream_offset, region->buf_offset,
-                    region->buf_size);
-            if (sa->offset == region->stream_offset &&
-                    sa_re > (region->stream_offset + region->buf_offset)) {
-                DEBUG_VALIDATE_BUG_ON(sa_re < region->stream_offset);
-                DEBUG_VALIDATE_BUG_ON(sa_re - region->stream_offset > UINT32_MAX);
-                region->buf_offset = (uint32_t)(sa_re - region->stream_offset);
-                SCLogDebug("-> (fwd) tr %p %" PRIu64 "/%u region %p so %" PRIu64
-                           " bo %u sz %u BUF_OFFSET UPDATED",
-                        sa, sa->offset, sa->len, region, region->stream_offset, region->buf_offset,
-                        region->buf_size);
-            }
             /* new block (sa) extended by in tree block (tr)
                 sa: [         ]
                 tr:      [         ]
@@ -541,25 +528,12 @@ static inline void ConsolidateFwd(StreamingBuffer *sb, const StreamingBufferConf
             sb->sbb_size -= (combined_len - sa->len); // remove what we added twice
             FREE(cfg, tr, sizeof(StreamingBufferBlock));
             SCLogDebug("-> (fwd) tr %p %" PRIu64 "/%u RESULT", sa, sa->offset, sa->len);
-            SCLogDebug("-> (fwd) tr %p %" PRIu64 "/%u region %p so %" PRIu64 " bo %u sz %u", sa,
-                    sa->offset, sa->len, region, region->stream_offset, region->buf_offset,
-                    region->buf_size);
-            if (sa->offset == region->stream_offset &&
-                    sa_re > (region->stream_offset + region->buf_offset)) {
-                DEBUG_VALIDATE_BUG_ON(sa_re < region->stream_offset);
-                DEBUG_VALIDATE_BUG_ON(sa_re - region->stream_offset > UINT32_MAX);
-                region->buf_offset = (uint32_t)(sa_re - region->stream_offset);
-                SCLogDebug("-> (fwd) tr %p %" PRIu64 "/%u region %p so %" PRIu64
-                           " bo %u sz %u BUF_OFFSET UPDATED",
-                        sa, sa->offset, sa->len, region, region->stream_offset, region->buf_offset,
-                        region->buf_size);
-            }
         }
     }
 }
 
 static inline void ConsolidateBackward(StreamingBuffer *sb, const StreamingBufferConfig *cfg,
-        StreamingBufferRegion *region, struct SBB *tree, StreamingBufferBlock *sa)
+        struct SBB *tree, StreamingBufferBlock *sa)
 {
     uint64_t sa_re = sa->offset + sa->len;
     StreamingBufferBlock *tr, *s = sa;
@@ -608,21 +582,6 @@ static inline void ConsolidateBackward(StreamingBuffer *sb, const StreamingBuffe
             sb->sbb_size -= tr->len; // tr entirely eclipsed so remove double accounting
             FREE(cfg, tr, sizeof(StreamingBufferBlock));
 
-            SCLogDebug("-> (bwd) tr %p %" PRIu64 "/%u region %p so %" PRIu64 " bo %u sz %u", sa,
-                    sa->offset, sa->len, region, region->stream_offset, region->buf_offset,
-                    region->buf_size);
-
-            if (sa->offset == region->stream_offset &&
-                    sa_re > (region->stream_offset + region->buf_offset)) {
-                DEBUG_VALIDATE_BUG_ON(sa_re < region->stream_offset);
-                DEBUG_VALIDATE_BUG_ON(sa_re - region->stream_offset > UINT32_MAX);
-                region->buf_offset = (uint32_t)(sa_re - region->stream_offset);
-                SCLogDebug("-> (bwd) tr %p %" PRIu64 "/%u region %p so %" PRIu64
-                           " bo %u sz %u BUF_OFFSET UPDATED",
-                        sa, sa->offset, sa->len, region, region->stream_offset, region->buf_offset,
-                        region->buf_size);
-            }
-
             /* new block (sa) extends in tree block (tr)
                 sa:     [   ]
                 tr: [   ]
@@ -643,20 +602,6 @@ static inline void ConsolidateBackward(StreamingBuffer *sb, const StreamingBuffe
             SBB_RB_REMOVE(tree, tr);
             sb->sbb_size -= (combined_len - sa->len); // remove what we added twice
             FREE(cfg, tr, sizeof(StreamingBufferBlock));
-
-            SCLogDebug("-> (bwd) tr %p %" PRIu64 "/%u region %p so %" PRIu64 " bo %u sz %u", sa,
-                    sa->offset, sa->len, region, region->stream_offset, region->buf_offset,
-                    region->buf_size);
-            if (sa->offset == region->stream_offset &&
-                    sa_re > (region->stream_offset + region->buf_offset)) {
-                DEBUG_VALIDATE_BUG_ON(sa_re < region->stream_offset);
-                DEBUG_VALIDATE_BUG_ON(sa_re - region->stream_offset > UINT32_MAX);
-                region->buf_offset = (uint32_t)(sa_re - region->stream_offset);
-                SCLogDebug("-> (bwd) tr %p %" PRIu64 "/%u region %p so %" PRIu64
-                           " bo %u sz %u BUF_OFFSET UPDATED",
-                        sa, sa->offset, sa->len, region, region->stream_offset, region->buf_offset,
-                        region->buf_size);
-            }
         }
     }
 }
@@ -691,9 +636,9 @@ static int SBBUpdate(StreamingBuffer *sb, const StreamingBufferConfig *cfg,
     if (SBB_RB_PREV(sbb) == NULL) {
         sb->head = sbb;
     } else {
-        ConsolidateBackward(sb, cfg, region, tree, sbb);
+        ConsolidateBackward(sb, cfg, tree, sbb);
     }
-    ConsolidateFwd(sb, cfg, region, tree, sbb);
+    ConsolidateFwd(sb, cfg, tree, sbb);
 #ifdef DEBUG
     SBBPrintList(sb);
 #endif
