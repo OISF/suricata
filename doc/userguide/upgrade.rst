@@ -115,6 +115,9 @@ Major Changes
   (default 2000) and raise ``MIME_LONG_HEADER_VALUE`` past it; ``email.*``
   logging and matching see at most that many bytes of a header value.
   A value of 0 for ``header-value-depth`` will truncate all headers.
+  Content-Type, Content-Transfer-Encoding and Content-Disposition values are
+  processed up to 64 KiB first; a longer one is cut there and raises
+  ``MIME_TRUNCATED_HEADER_VALUE``.
 - The SMTP/MIME parser stores at most 100 headers per message section;
   further headers are dropped and ``MIME_MAX_HEADERS`` is raised once per
   message.
