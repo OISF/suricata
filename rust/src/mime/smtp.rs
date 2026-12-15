@@ -48,6 +48,8 @@ pub struct MimeHeader {
     // the decoder reads this header: until it is processed, its value is
     // kept up to MIME_PROCESSED_HEADER_VALUE_MIN even past the stored limit
     to_process: bool,
+    // the value was cut before it was processed, and its event raised
+    process_cut: bool,
 }
 
 impl MimeHeader {
@@ -545,8 +547,8 @@ const MIME_PROCESSED_HEADER_VALUE_MIN: usize = 64 * 1024;
 
 // Append to a header value, keeping at most the processing limit for the
 // headers the decoder reads, and the stored value limit for the others.
-// Returns true only when this call is the first to take the value past the
-// stored limit, so the long value event is raised once per header.
+// Each event is raised once per header; the truncated one only when a value
+// the decoder reads is cut before it is processed.
 fn mime_smtp_append_header_value(h: &mut MimeHeader, add: &[u8]) -> u32 {
     let depth = unsafe { MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH as usize };
     let limit = if h.to_process {
@@ -557,14 +559,16 @@ fn mime_smtp_append_header_value(h: &mut MimeHeader, add: &[u8]) -> u32 {
     let room = limit.saturating_sub(h.value.len());
     let past_limit = add.len() > room;
     h.value.extend_from_slice(&add[..add.len().min(room)]);
+    let mut warnings = 0;
     if (past_limit || h.value.len() > depth) && !h.truncated {
         h.truncated = true;
-        if h.to_process {
-            return MIME_ANOM_LONG_HEADER_VALUE | MIME_ANOM_TRUNCATED_HEADER_VALUE;
-        }
-        return MIME_ANOM_LONG_HEADER_VALUE;
+        warnings |= MIME_ANOM_LONG_HEADER_VALUE;
     }
-    0
+    if past_limit && h.to_process && !h.process_cut {
+        h.process_cut = true;
+        warnings |= MIME_ANOM_TRUNCATED_HEADER_VALUE;
+    }
+    warnings
 }
 
 // Past the per-section cap, the first header of each retained name is still
@@ -1047,4 +1051,43 @@ pub unsafe extern "C" fn SCMimeSmtpConfigExtractUrlsSchemeAdd(
         return 0;
     }
     return -1;
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_truncated_header_value_only_at_the_processing_cut() {
+        let mut h = MimeHeader::new(b"Content-Type");
+        let fold = [b'a'; 1024];
+        // past header-value-depth, inside the processing window
+        let mut w = 0;
+        for _ in 0..63 {
+            w |= mime_smtp_append_header_value(&mut h, &fold);
+        }
+        assert_eq!(w, MIME_ANOM_LONG_HEADER_VALUE);
+        // filling the window exactly cuts nothing
+        assert_eq!(mime_smtp_append_header_value(&mut h, &fold), 0);
+        assert_eq!(h.value.len(), MIME_PROCESSED_HEADER_VALUE_MIN);
+        assert_eq!(
+            mime_smtp_append_header_value(&mut h, b"b"),
+            MIME_ANOM_TRUNCATED_HEADER_VALUE
+        );
+        assert_eq!(mime_smtp_append_header_value(&mut h, &fold), 0);
+        assert_eq!(h.value.len(), MIME_PROCESSED_HEADER_VALUE_MIN);
+    }
+
+    #[test]
+    fn test_truncated_header_value_not_for_stored_only_headers() {
+        let mut h = MimeHeader::new(b"Subject");
+        let mut w = 0;
+        for _ in 0..80 {
+            w |= mime_smtp_append_header_value(&mut h, &[b'a'; 1024]);
+        }
+        assert_eq!(w, MIME_ANOM_LONG_HEADER_VALUE);
+        assert_eq!(h.value.len(), unsafe {
+            MIME_SMTP_CONFIG_HEADER_VALUE_DEPTH as usize
+        });
+    }
 }
