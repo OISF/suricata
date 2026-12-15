@@ -2303,7 +2303,9 @@ message. The flow is not put into error, so the app-layer error policy
 does not apply to an over-cap declaration. The check uses the message
 header alone, so the skip starts as soon as the header is complete. A flow
 whose first message is already over cap is not identified as LDAP and
-records no event. Indefinite-length messages, forbidden by RFC 4511,
+records no event. A flow that already holds `ldap.max-tx` transactions may
+also fail to record it: `message_too_large` is best effort in that corner.
+Indefinite-length messages, forbidden by RFC 4511,
 remain parser errors. This applies to TCP; over UDP an over-cap datagram
 raises `invalid_data`, since a datagram is atomic.
 
