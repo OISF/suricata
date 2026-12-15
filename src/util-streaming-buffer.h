@@ -143,8 +143,21 @@ static inline bool StreamingBufferHasData(const StreamingBuffer *sb)
             !RB_EMPTY(&sb->sbb_tree));
 }
 
+#if defined(DEBUG) || defined(DEBUG_VALIDATION)
+void StreamingBufferValidateBufOffset(const StreamingBuffer *sb);
+#define SB_VALIDATE_BUF_OFFSET(sb) StreamingBufferValidateBufOffset((sb))
+#else
+#define SB_VALIDATE_BUF_OFFSET(sb)
+#endif
+
 static inline uint64_t StreamingBufferGetConsecutiveDataRightEdge(const StreamingBuffer *sb)
 {
+    /* buf_offset covers the data contiguous from the start, so only a deferred
+     * slide needs the first block */
+    if (sb->defer == 0) {
+        SB_VALIDATE_BUF_OFFSET(sb);
+        return sb->region.stream_offset + sb->region.buf_offset;
+    }
     const uint64_t logical = sb->region.stream_offset + sb->defer;
     const StreamingBufferBlock *head = SBBHead(sb);
     if (head != NULL)
