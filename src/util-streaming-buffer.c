@@ -407,7 +407,6 @@ static int WARN_UNUSED SBBInit(StreamingBuffer *sb, const StreamingBufferConfig 
     sbb->offset = sb->region.stream_offset;
     sbb->len = sb->region.buf_offset;
     (void)SBB_RB_INSERT(&sb->sbb_tree, sbb);
-    sb->head = sbb;
     sb->sbb_size = sbb->len;
 
     StreamingBufferBlock *sbb2 = CALLOC(cfg, 1, sizeof(*sbb2));
@@ -448,7 +447,6 @@ static int WARN_UNUSED SBBInitLeadingGap(
     sbb->offset = offset;
     sbb->len = data_len;
 
-    sb->head = sbb;
     sb->sbb_size = sbb->len;
     (void)SBB_RB_INSERT(&sb->sbb_tree, sbb);
 
@@ -561,8 +559,6 @@ static inline void ConsolidateBackward(StreamingBuffer *sb, const StreamingBuffe
             sa_re = sa->offset + sa->len;
             SCLogDebug("-> (bwd) tr %p %" PRIu64 "/%u REMOVED ECLIPSED (sa overlapped by tr)", tr,
                     tr->offset, tr->len);
-            if (sb->head == tr)
-                sb->head = sa;
             SBB_RB_REMOVE(tree, tr);
             FREE(cfg, tr, sizeof(StreamingBufferBlock));
             /* new block (sa) entire eclipses in tree block (tr)
@@ -576,8 +572,6 @@ static inline void ConsolidateBackward(StreamingBuffer *sb, const StreamingBuffe
         } else if (sa->offset <= tr->offset && sa_re >= tr_re) {
             SCLogDebug("-> (bwd) tr %p %" PRIu64 "/%u REMOVED ECLIPSED (tr overlapped by sa)", tr,
                     tr->offset, tr->len);
-            if (sb->head == tr)
-                sb->head = sa;
             SBB_RB_REMOVE(tree, tr);
             sb->sbb_size -= tr->len; // tr entirely eclipsed so remove double accounting
             FREE(cfg, tr, sizeof(StreamingBufferBlock));
@@ -597,8 +591,6 @@ static inline void ConsolidateBackward(StreamingBuffer *sb, const StreamingBuffe
             sa->offset = tr->offset;
             sa_re = sa->offset + sa->len;
             SCLogDebug("-> (bwd) tr %p %" PRIu64 "/%u REMOVED MERGED", tr, tr->offset, tr->len);
-            if (sb->head == tr)
-                sb->head = sa;
             SBB_RB_REMOVE(tree, tr);
             sb->sbb_size -= (combined_len - sa->len); // remove what we added twice
             FREE(cfg, tr, sizeof(StreamingBufferBlock));
@@ -633,9 +625,7 @@ static int SBBUpdate(StreamingBuffer *sb, const StreamingBufferConfig *cfg,
     sb->sbb_size += len; // may adjust based on consolidation below
 
     /* handle backwards and forwards overlaps */
-    if (SBB_RB_PREV(sbb) == NULL) {
-        sb->head = sbb;
-    } else {
+    if (SBB_RB_PREV(sbb) != NULL) {
         ConsolidateBackward(sb, cfg, tree, sbb);
     }
     ConsolidateFwd(sb, cfg, tree, sbb);
@@ -657,7 +647,6 @@ static void SBBFree(StreamingBuffer *sb, const StreamingBufferConfig *cfg)
         sb->sbb_size -= sbb->len;
         FREE(cfg, sbb, sizeof(StreamingBufferBlock));
     }
-    sb->head = NULL;
 }
 
 /** \brief absolute end of the last SBB in `r`, 0 if it has none */
@@ -710,7 +699,7 @@ static inline uint32_t SBBCompactionThreshold(
  * Live data is tracked per buffer, which errs on the side of the memmove. */
 static inline bool SBBRelocateCheaper(const StreamingBuffer *sb, const uint32_t move)
 {
-    if (sb->head == NULL || move == 0)
+    if (!SBBIsSparse(sb) || move == 0)
         return false;
     return ((uint64_t)sb->sbb_size * 64) < (uint64_t)move;
 }
@@ -736,8 +725,6 @@ static void SBBPrune(StreamingBuffer *sb, const StreamingBufferConfig *cfg, cons
     RB_FOREACH_SAFE(sbb, SBB, &sb->sbb_tree, safe) {
         /* completely beyond window, we're done */
         if (sbb->offset >= target) {
-            if (sb->head == NULL)
-                sb->head = sbb;
             if (move_by == 0)
                 break;
             /* blocks past this region belong to another region */
@@ -766,7 +753,6 @@ static void SBBPrune(StreamingBuffer *sb, const StreamingBufferConfig *cfg, cons
                 SCLogDebug("shrunk by %u", shrink_by);
                 DEBUG_VALIDATE_BUG_ON(sbb->offset != target);
             }
-            sb->head = sbb;
             if (move_by == 0)
                 break;
             /* the survivor starts at the new region start, which sits at
@@ -781,8 +767,6 @@ static void SBBPrune(StreamingBuffer *sb, const StreamingBufferConfig *cfg, cons
         }
 
         SBB_RB_REMOVE(&sb->sbb_tree, sbb);
-        /* either we set it again for the next sbb, or there isn't any */
-        sb->head = NULL;
         sb->sbb_size -= sbb->len;
         SCLogDebug("sb %p removed %p %" PRIu64 ", %u", sb, sbb, sbb->offset, sbb->len);
         FREE(cfg, sbb, sizeof(StreamingBufferBlock));
@@ -792,9 +776,10 @@ static void SBBPrune(StreamingBuffer *sb, const StreamingBufferConfig *cfg, cons
          * path above visits every block and only the first one is contiguous
          * with the region start. A deferred slide leaves buf_offset where the
          * previous start was. Dense buffers have no blocks to derive it from. */
-        if (sb->head != NULL && sb->head->offset == target) {
-            DEBUG_VALIDATE_BUG_ON(sb->head->len > sb->region.buf_size);
-            sb->region.buf_offset = sb->head->len;
+        const StreamingBufferBlock *head = SBBHead(sb);
+        if (head != NULL && head->offset == target) {
+            DEBUG_VALIDATE_BUG_ON(head->len > sb->region.buf_size);
+            sb->region.buf_offset = head->len;
         } else {
             /* leading gap: nothing contiguous from the start */
             sb->region.buf_offset = 0;
@@ -843,7 +828,7 @@ static void SBBCompactBacklog(StreamingBuffer *sb, const StreamingBufferConfig *
     SCLogDebug("compacting deferred backlog of %u bytes", s);
     sb->defer = 0;
     r->stream_offset += s;
-    if (sb->head != NULL) {
+    if (SBBIsSparse(sb)) {
         /* buf_offset is relative to the old base, SBBPrune re-syncs it when
          * a block starts at the new one */
         if (r->buf_offset > s) {
@@ -964,7 +949,7 @@ static inline int WARN_UNUSED GrowRegionToSize(StreamingBuffer *sb,
         }
         uint64_t want = ToNextMultipleOf(size, SB_GAP_GROW_STEP);
         if (mode == SB_GROW_IN_ORDER && region == &sb->region && region->next == NULL &&
-                sb->head == NULL) {
+                !SBBIsSparse(sb)) {
             want = (uint64_t)region->buf_size + MIN(region->buf_size, SB_DENSE_STEP);
         }
         want = MIN(want, lim);
@@ -1308,7 +1293,7 @@ static inline uint32_t StreamingBufferSlideToOffsetWithRegions(StreamingBuffer *
 
         just_main:
             SCLogDebug("s %u new_data_size %u", s, new_data_size);
-            if (sb->head != NULL && s < SBBCompactionThreshold(to_shift, cfg)) {
+            if (SBBIsSparse(sb) && s < SBBCompactionThreshold(to_shift, cfg)) {
                 /* keep the data where it is: only the logical start moves */
                 sb->defer = s;
                 move_by = 0;
@@ -1365,12 +1350,12 @@ void StreamingBufferSlideToOffset(
 #endif
 
     if (sb->region.next) {
-        const bool was_sparse = (sb->head != NULL);
+        const bool was_sparse = SBBIsSparse(sb);
         uint32_t shrink_to = 0;
         const uint32_t move_by =
                 StreamingBufferSlideToOffsetWithRegions(sb, cfg, offset, &shrink_to);
         SBBPrune(sb, cfg, offset, move_by);
-        if (was_sparse && sb->head == NULL) {
+        if (was_sparse && !SBBIsSparse(sb)) {
             /* everything was consumed: nothing is left to relocate. Keep the
              * deferral, it is what records that the logical start moved; the
              * dense path advances the physical base on a later slide. */
@@ -1392,8 +1377,8 @@ void StreamingBufferSlideToOffset(
         DEBUG_VALIDATE_BUG_ON(sb->region.buf != NULL && sb->region.buf_size == 0);
         DEBUG_VALIDATE_BUG_ON(sb->region.buf_offset > sb->region.buf_size);
         DEBUG_VALIDATE_BUG_ON(offset > sb->region.stream_offset + sb->defer);
-        DEBUG_VALIDATE_BUG_ON(sb->head && sb->head->offset == sb->region.stream_offset &&
-                              sb->head->len > sb->region.buf_offset);
+        DEBUG_VALIDATE_BUG_ON(SBBHead(sb) && SBBHead(sb)->offset == sb->region.stream_offset &&
+                              SBBHead(sb)->len > sb->region.buf_offset);
         DEBUG_VALIDATE_BUG_ON(sb->region.stream_offset + sb->defer < offset);
         return;
     }
@@ -1401,7 +1386,7 @@ void StreamingBufferSlideToOffset(
     if (offset > sb->region.stream_offset) {
         DEBUG_VALIDATE_BUG_ON(offset - sb->region.stream_offset > UINT32_MAX);
         const uint32_t slide = (uint32_t)(offset - sb->region.stream_offset);
-        const bool was_sparse = (sb->head != NULL);
+        const bool was_sparse = SBBIsSparse(sb);
         uint32_t move_by = 0;
         uint32_t shrink_to = 0;
         if (was_sparse) {
@@ -1464,7 +1449,7 @@ void StreamingBufferSlideToOffset(
             }
         }
         SBBPrune(sb, cfg, offset, move_by);
-        if (was_sparse && sb->head == NULL) {
+        if (was_sparse && !SBBIsSparse(sb)) {
             /* everything was consumed: nothing is left to relocate. Keep the
              * deferral, it is what records that the logical start moved; the
              * dense path advances the physical base on a later slide. */
@@ -1608,14 +1593,14 @@ static void Validate(const StreamingBuffer *sb)
     BUG_ON(sb->defer > sb->region.buf_size);
     if (sb->defer == 0) {
         // leading gap, so buf_offset should be 0?
-        if (sb->head && sb->head->offset > logical) {
-            SCLogDebug("leading gap of size %" PRIu64, sb->head->offset - logical);
+        if (SBBHead(sb) && SBBHead(sb)->offset > logical) {
+            SCLogDebug("leading gap of size %" PRIu64, SBBHead(sb)->offset - logical);
             BUG_ON(sb->region.buf_offset != 0);
         }
 
-        if (sb->head && sb->head->offset == logical) {
-            BUG_ON(sb->head->len > sb->region.buf_offset);
-            BUG_ON(sb->head->len < sb->region.buf_offset);
+        if (SBBHead(sb) && SBBHead(sb)->offset == logical) {
+            BUG_ON(SBBHead(sb)->len > sb->region.buf_offset);
+            BUG_ON(SBBHead(sb)->len < sb->region.buf_offset);
         }
     }
     BUG_ON(StreamingBufferRegionCount(sb) != cnt);
@@ -2084,13 +2069,14 @@ int StreamingBufferInsertAt(StreamingBuffer *sb, const StreamingBufferConfig *cf
         if ((r = SBBUpdate(sb, cfg, region, rel_offset, data_len)) != SC_OK)
             return r;
     }
-    DEBUG_VALIDATE_BUG_ON(!region_is_main && sb->head == NULL);
+    DEBUG_VALIDATE_BUG_ON(!region_is_main && !SBBIsSparse(sb));
 
     /* buf_offset is a cache of the data contiguous from the region start.
      * Derive it from the head block on every insert so no insert path (merge,
      * consolidate, extend) can leave it behind the head block's length. */
-    if (sb->defer == 0 && sb->head != NULL) {
-        sb->region.buf_offset = (sb->head->offset == sb->region.stream_offset) ? sb->head->len : 0;
+    if (sb->defer == 0 && SBBIsSparse(sb)) {
+        const StreamingBufferBlock *head = SBBHead(sb);
+        sb->region.buf_offset = (head->offset == sb->region.stream_offset) ? head->len : 0;
     }
     /* growing rounded up: the data never reaches the next region, the extent must not */
     ClampRegionToNext(cfg, region);
@@ -2404,12 +2390,10 @@ static int StreamingBufferTest02(void)
     Dump(sb);
     DumpSegment(sb, &seg1);
     DumpSegment(sb, &seg2);
-    FAIL_IF_NOT_NULL(sb->head);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
+    FAIL_IF_NOT_NULL(SBBHead(sb));
 
     StreamingBufferSlideToOffset(sb, &cfg, 6);
-    FAIL_IF_NOT_NULL(sb->head);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
+    FAIL_IF_NOT_NULL(SBBHead(sb));
 
     StreamingBufferSegment seg3;
     FAIL_IF(StreamingBufferAppend(sb, &cfg, &seg3, (const uint8_t *)"QWERTY", 6) != 0);
@@ -2423,8 +2407,7 @@ static int StreamingBufferTest02(void)
     DumpSegment(sb, &seg1);
     DumpSegment(sb, &seg2);
     DumpSegment(sb, &seg3);
-    FAIL_IF_NOT_NULL(sb->head);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
+    FAIL_IF_NOT_NULL(SBBHead(sb));
 
     StreamingBufferSlideToOffset(sb, &cfg, 12);
     FAIL_IF(!StreamingBufferSegmentIsBeforeWindow(sb,&seg1));
@@ -2434,8 +2417,7 @@ static int StreamingBufferTest02(void)
     DumpSegment(sb, &seg1);
     DumpSegment(sb, &seg2);
     DumpSegment(sb, &seg3);
-    FAIL_IF_NOT_NULL(sb->head);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
+    FAIL_IF_NOT_NULL(SBBHead(sb));
 
     StreamingBufferFree(sb, &cfg);
     PASS;
@@ -2460,9 +2442,8 @@ static int StreamingBufferTest03(void)
     Dump(sb);
     DumpSegment(sb, &seg1);
     DumpSegment(sb, &seg2);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 16);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg3;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg3, (const uint8_t *)"QWERTY", 6, 8) != 0);
@@ -2476,9 +2457,8 @@ static int StreamingBufferTest03(void)
     DumpSegment(sb, &seg1);
     DumpSegment(sb, &seg2);
     DumpSegment(sb, &seg3);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 22);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSlideToOffset(sb, &cfg, 10);
     FAIL_IF(!StreamingBufferSegmentIsBeforeWindow(sb,&seg1));
@@ -2488,9 +2468,8 @@ static int StreamingBufferTest03(void)
     DumpSegment(sb, &seg1);
     DumpSegment(sb, &seg2);
     DumpSegment(sb, &seg3);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 12);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferFree(sb, &cfg);
     PASS;
@@ -2515,19 +2494,18 @@ static int StreamingBufferTest04(void)
     FAIL_IF(StreamingBufferSegmentIsBeforeWindow(sb,&seg2));
     FAIL_IF(RB_EMPTY(&sb->sbb_tree));
     StreamingBufferBlock *sbb1 = RB_MIN(SBB, &sb->sbb_tree);
-    FAIL_IF(sbb1 != sb->head);
+    FAIL_IF(sbb1 != SBBHead(sb));
     FAIL_IF_NULL(sbb1);
     FAIL_IF(sbb1->offset != 0);
     FAIL_IF(sbb1->len != 8);
     StreamingBufferBlock *sbb2 = SBB_RB_NEXT(sbb1);
     FAIL_IF_NULL(sbb2);
-    FAIL_IF(sbb2 == sb->head);
+    FAIL_IF(sbb2 == SBBHead(sb));
     FAIL_IF(sbb2->offset != 14);
     FAIL_IF(sbb2->len != 8);
     Dump(sb);
     DumpSegment(sb, &seg1);
     DumpSegment(sb, &seg2);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg3;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg3, (const uint8_t *)"QWERTY", 6, 8) != 0);
@@ -2539,7 +2517,7 @@ static int StreamingBufferTest04(void)
     FAIL_IF(StreamingBufferSegmentIsBeforeWindow(sb,&seg3));
     sbb1 = RB_MIN(SBB, &sb->sbb_tree);
     FAIL_IF_NULL(sbb1);
-    FAIL_IF(sbb1 != sb->head);
+    FAIL_IF(sbb1 != SBBHead(sb));
     FAIL_IF(sbb1->offset != 0);
     FAIL_IF(sbb1->len != 22);
     FAIL_IF(SBB_RB_NEXT(sbb1));
@@ -2547,9 +2525,8 @@ static int StreamingBufferTest04(void)
     DumpSegment(sb, &seg1);
     DumpSegment(sb, &seg2);
     DumpSegment(sb, &seg3);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 22);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     /* far ahead of curve: */
     StreamingBufferSegment seg4;
@@ -2564,7 +2541,7 @@ static int StreamingBufferTest04(void)
     FAIL_IF(StreamingBufferSegmentIsBeforeWindow(sb,&seg4));
     sbb1 = RB_MIN(SBB, &sb->sbb_tree);
     FAIL_IF_NULL(sbb1);
-    FAIL_IF(sbb1 != sb->head);
+    FAIL_IF(sbb1 != SBBHead(sb));
     FAIL_IF(sbb1->offset != 0);
     FAIL_IF(sbb1->len != 22);
     FAIL_IF(!SBB_RB_NEXT(sbb1));
@@ -2573,9 +2550,8 @@ static int StreamingBufferTest04(void)
     DumpSegment(sb, &seg2);
     DumpSegment(sb, &seg3);
     DumpSegment(sb, &seg4);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 25);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     FAIL_IF(!StreamingBufferSegmentCompareRawData(sb,&seg1,(const uint8_t *)"ABCDEFGH", 8));
     FAIL_IF(!StreamingBufferSegmentCompareRawData(sb,&seg2,(const uint8_t *)"01234567", 8));
@@ -2598,23 +2574,20 @@ static int StreamingBufferTest06(void)
     StreamingBufferSegment seg2;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg2, (const uint8_t *)"C", 1, 2) != 0);
     Dump(sb);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 2);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg3;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg3, (const uint8_t *)"F", 1, 5) != 0);
     Dump(sb);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 3);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg4;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg4, (const uint8_t *)"H", 1, 7) != 0);
     Dump(sb);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 4);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg5;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg5, (const uint8_t *)"ABCDEFGHIJ", 10, 0) != 0);
@@ -2624,9 +2597,8 @@ static int StreamingBufferTest06(void)
     FAIL_IF(sbb1->offset != 0);
     FAIL_IF(sbb1->len != 10);
     FAIL_IF(SBB_RB_NEXT(sbb1));
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 10);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg6;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg6, (const uint8_t *)"abcdefghij", 10, 0) != 0);
@@ -2636,9 +2608,8 @@ static int StreamingBufferTest06(void)
     FAIL_IF(sbb1->offset != 0);
     FAIL_IF(sbb1->len != 10);
     FAIL_IF(SBB_RB_NEXT(sbb1));
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 10);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferFree(sb, &cfg);
     PASS;
@@ -2656,23 +2627,20 @@ static int StreamingBufferTest07(void)
     StreamingBufferSegment seg2;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg2, (const uint8_t *)"D", 1, 3) != 0);
     Dump(sb);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 2);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg3;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg3, (const uint8_t *)"F", 1, 5) != 0);
     Dump(sb);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 3);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg4;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg4, (const uint8_t *)"H", 1, 7) != 0);
     Dump(sb);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 4);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg5;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg5, (const uint8_t *)"ABCDEFGHIJ", 10, 0) != 0);
@@ -2682,9 +2650,8 @@ static int StreamingBufferTest07(void)
     FAIL_IF(sbb1->offset != 0);
     FAIL_IF(sbb1->len != 10);
     FAIL_IF(SBB_RB_NEXT(sbb1));
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 10);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg6;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg6, (const uint8_t *)"abcdefghij", 10, 0) != 0);
@@ -2694,9 +2661,8 @@ static int StreamingBufferTest07(void)
     FAIL_IF(sbb1->offset != 0);
     FAIL_IF(sbb1->len != 10);
     FAIL_IF(SBB_RB_NEXT(sbb1));
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 10);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferFree(sb, &cfg);
     PASS;
@@ -2714,23 +2680,20 @@ static int StreamingBufferTest08(void)
     StreamingBufferSegment seg2;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg2, (const uint8_t *)"D", 1, 3) != 0);
     Dump(sb);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 2);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg3;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg3, (const uint8_t *)"F", 1, 5) != 0);
     Dump(sb);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 3);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg4;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg4, (const uint8_t *)"H", 1, 7) != 0);
     Dump(sb);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 4);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg5;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg5, (const uint8_t *)"ABCDEFGHIJ", 10, 0) != 0);
@@ -2740,9 +2703,8 @@ static int StreamingBufferTest08(void)
     FAIL_IF(sbb1->offset != 0);
     FAIL_IF(sbb1->len != 10);
     FAIL_IF(SBB_RB_NEXT(sbb1));
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 10);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg6;
     FAIL_IF(StreamingBufferAppend(sb, &cfg, &seg6, (const uint8_t *)"abcdefghij", 10) != 0);
@@ -2752,9 +2714,8 @@ static int StreamingBufferTest08(void)
     FAIL_IF(sbb1->offset != 0);
     FAIL_IF(sbb1->len != 20);
     FAIL_IF(SBB_RB_NEXT(sbb1));
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 20);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferFree(sb, &cfg);
     PASS;
@@ -2772,23 +2733,20 @@ static int StreamingBufferTest09(void)
     StreamingBufferSegment seg2;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg2, (const uint8_t *)"D", 1, 3) != 0);
     Dump(sb);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 2);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg3;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg3, (const uint8_t *)"H", 1, 7) != 0);
     Dump(sb);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 3);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg4;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg4, (const uint8_t *)"F", 1, 5) != 0);
     Dump(sb);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 4);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg5;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg5, (const uint8_t *)"ABCDEFGHIJ", 10, 0) != 0);
@@ -2798,9 +2756,8 @@ static int StreamingBufferTest09(void)
     FAIL_IF(sbb1->offset != 0);
     FAIL_IF(sbb1->len != 10);
     FAIL_IF(SBB_RB_NEXT(sbb1));
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 10);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferSegment seg6;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg6, (const uint8_t *)"abcdefghij", 10, 0) != 0);
@@ -2810,9 +2767,8 @@ static int StreamingBufferTest09(void)
     FAIL_IF(sbb1->offset != 0);
     FAIL_IF(sbb1->len != 10);
     FAIL_IF(SBB_RB_NEXT(sbb1));
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 10);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
 
     StreamingBufferFree(sb, &cfg);
     PASS;
@@ -2834,7 +2790,7 @@ static int StreamingBufferTest10(void)
     StreamingBufferSegment seg3;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg3, (const uint8_t *)"H", 1, 7) != 0);
     Dump(sb);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 3);
 
     StreamingBufferSegment seg4;
@@ -2846,8 +2802,7 @@ static int StreamingBufferTest10(void)
     StreamingBufferSegment seg6;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg6, (const uint8_t *)"G", 1, 6) != 0);
     Dump(sb);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 6);
 
     StreamingBufferSegment seg7;
@@ -2858,19 +2813,18 @@ static int StreamingBufferTest10(void)
     FAIL_IF(sbb1->offset != 0);
     FAIL_IF(sbb1->len != 10);
     FAIL_IF(SBB_RB_NEXT(sbb1));
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 10);
 
     StreamingBufferSegment seg8;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg8, (const uint8_t *)"abcdefghij", 10, 0) != 0);
     Dump(sb);
     sbb1 = RB_MIN(SBB, &sb->sbb_tree);
-    FAIL_IF_NOT(sb->head == RB_MIN(SBB, &sb->sbb_tree));
     FAIL_IF_NULL(sbb1);
     FAIL_IF(sbb1->offset != 0);
     FAIL_IF(sbb1->len != 10);
     FAIL_IF(SBB_RB_NEXT(sbb1));
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF_NOT(sb->sbb_size == 10);
 
     StreamingBufferFree(sb, &cfg);
@@ -2964,7 +2918,7 @@ static int StreamingBufferTest13(void)
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s[1], (const uint8_t *)"BBBBBB", 6, 5000) != SC_OK);
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s[2], (const uint8_t *)"CCCCCC", 6, 10000) != SC_OK);
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s[3], (const uint8_t *)"DDDDDD", 6, 15000) != SC_OK);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
     FAIL_IF(sb->sbb_size != 24);
     FAIL_IF(sb->region.buf_size < 15006);
 
@@ -2976,16 +2930,16 @@ static int StreamingBufferTest13(void)
     FAIL_IF(sb->region.stream_offset != 9000);
     FAIL_IF(sb->sbb_size != 12);
     FAIL_IF(sb->region.buf_size > 7000);
-    FAIL_IF_NOT(sb->head != NULL && sb->head->offset == 10000);
+    FAIL_IF_NOT(SBBHead(sb) != NULL && SBBHead(sb)->offset == 10000);
     FAIL_IF(SBBDataMatches(sb, 10000, "CCCCCC", 6) != 1);
     FAIL_IF(SBBDataMatches(sb, 15000, "DDDDDD", 6) != 1);
 
     /* partial consume of the last block, then slide past it */
     StreamingBufferSlideToOffset(sb, &cfg, 15003);
-    FAIL_IF_NOT(sb->head != NULL && sb->head->offset == 15003);
-    FAIL_IF_NOT(sb->head->len == 3);
+    FAIL_IF_NOT(SBBHead(sb) != NULL && SBBHead(sb)->offset == 15003);
+    FAIL_IF_NOT(SBBHead(sb)->len == 3);
     StreamingBufferSlideToOffset(sb, &cfg, 15006);
-    FAIL_IF_NOT(sb->head == NULL);
+    FAIL_IF_NOT(SBBHead(sb) == NULL);
     FAIL_IF_NOT(RB_EMPTY(&sb->sbb_tree));
     FAIL_IF_NOT(sb->sbb_size == 0);
 
@@ -3041,7 +2995,7 @@ static int StreamingBufferTest15(void)
         const uint64_t target = (uint64_t)step * 2000;
         StreamingBufferSlideToOffset(sb, &cfg, target);
         FAIL_IF(sb->region.stream_offset + sb->defer != target);
-        FAIL_IF(sb->head == NULL || sb->head->offset != target);
+        FAIL_IF(SBBHead(sb) == NULL || SBBHead(sb)->offset != target);
         for (int i = step; i < BLOCKS; i++) {
             FAIL_IF(SBBDataMatches(sb, (uint64_t)i * 2000, expect[i], 3) != 1);
         }
@@ -3071,7 +3025,7 @@ static int StreamingBufferTest19(void)
     FAIL_IF(sb->region.stream_offset != 0);
     FAIL_IF(sb->defer != 1000);
     FAIL_IF(sb->moved != moved_before);
-    FAIL_IF(sb->head == NULL || sb->head->offset != 5000);
+    FAIL_IF(SBBHead(sb) == NULL || SBBHead(sb)->offset != 5000);
     FAIL_IF(SBBDataMatches(sb, 5000, "BBBBBB", 6) != 1);
 
     /* a slide past the threshold compacts the backlog plus this step */
@@ -3081,7 +3035,7 @@ static int StreamingBufferTest19(void)
     FAIL_IF(sb->defer != 0);
     FAIL_IF(sb->region.stream_offset != 4500);
     FAIL_IF(sb->moved - moved_before != 6); /* only the live block */
-    FAIL_IF(sb->head == NULL || sb->head->offset != 5000);
+    FAIL_IF(SBBHead(sb) == NULL || SBBHead(sb)->offset != 5000);
     FAIL_IF(SBBDataMatches(sb, 5000, "BBBBBB", 6) != 1);
 
     /* the fully consumed head block was pruned, the rest is untouched */
@@ -3230,7 +3184,7 @@ static int StreamingBufferTest21(void)
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s1, (const uint8_t *)"AAAAAA", 6, 0) != SC_OK);
     StreamingBufferSegment s2;
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &s2, (const uint8_t *)"CCCCCC", 6, 5000) != SC_OK);
-    FAIL_IF_NULL(sb->head);
+    FAIL_IF_NULL(SBBHead(sb));
 
     /* below the compaction threshold: deferred, no data moved */
     StreamingBufferSlideToOffset(sb, &cfg, 1000);
@@ -3246,7 +3200,7 @@ static int StreamingBufferTest21(void)
 
     /* the rest of the block is consumed while the next slide is deferred */
     StreamingBufferSlideToOffset(sb, &cfg, 5006);
-    FAIL_IF_NOT(sb->head == NULL);
+    FAIL_IF_NOT(SBBHead(sb) == NULL);
     FAIL_IF_NOT(sb->sbb_size == 0);
     FAIL_IF(sb->region.buf_offset != 0);
     /* the logical start is still where the slide put it */
@@ -3364,8 +3318,8 @@ static int StreamingBufferTest27(void)
     FAIL_IF(sb->moved - moved_before != 50 + 6);
     FAIL_IF(sb->defer != 0);
     FAIL_IF(sb->region.stream_offset != 50);
-    FAIL_IF_NOT(sb->head != NULL && sb->head->offset == 50);
-    FAIL_IF_NOT(sb->head->len == 50);
+    FAIL_IF_NOT(SBBHead(sb) != NULL && SBBHead(sb)->offset == 50);
+    FAIL_IF_NOT(SBBHead(sb)->len == 50);
     FAIL_IF(SBBDataMatches(sb, 50, (const char *)&data[50], 50) != 1);
     FAIL_IF(SBBDataMatches(sb, 200, "CCCCCC", 6) != 1);
     FAIL_IF(SBBDataMatches(sb, 50000, "BBBBBB", 6) != 1);
@@ -3601,7 +3555,6 @@ static int StreamingBufferTest24(void)
     typedef struct {
         StreamingBufferRegion region;
         StreamingBufferBlock *sbb_tree; /**< RB_HEAD() is a single pointer */
-        StreamingBufferBlock *head;
         uint32_t sbb_size;
         uint32_t defer;
 #ifdef DEBUG
@@ -3630,15 +3583,15 @@ static int StreamingBufferTest23(void)
     /* below the threshold: deferred, the head is set by this prune */
     StreamingBufferSlideToOffset(sb, &cfg, 1000);
     FAIL_IF(sb->defer != 1000);
-    FAIL_IF_NOT(sb->head != NULL && sb->head->offset == 5000);
+    FAIL_IF_NOT(SBBHead(sb) != NULL && SBBHead(sb)->offset == 5000);
 
     /* compaction after a deferred slide: head is already set, buf_offset must
      * still follow the new start (Validate() checks exactly this) */
     StreamingBufferSlideToOffset(sb, &cfg, 5003);
     FAIL_IF(sb->defer != 0);
     FAIL_IF(sb->region.stream_offset != 5003);
-    FAIL_IF_NOT(sb->head != NULL && sb->head->offset == 5003);
-    FAIL_IF(sb->region.buf_offset != sb->head->len);
+    FAIL_IF_NOT(SBBHead(sb) != NULL && SBBHead(sb)->offset == 5003);
+    FAIL_IF(sb->region.buf_offset != SBBHead(sb)->len);
 
     StreamingBufferFree(sb, &cfg);
     PASS;
@@ -3682,7 +3635,7 @@ static int StreamingBufferTest16(void)
     StreamingBufferSegment seg;
     FAIL_IF(StreamingBufferAppend(sb, &cfg, &seg, (const uint8_t *)"ABCDEFGHIJ", 10) != 0);
     FAIL_IF_NOT(RB_EMPTY(&sb->sbb_tree));
-    FAIL_IF_NOT(sb->head == NULL);
+    FAIL_IF_NOT(SBBHead(sb) == NULL);
 
     const uint64_t moved_before = sb->moved;
     StreamingBufferSlideToOffset(sb, &cfg, 4);
@@ -3801,7 +3754,7 @@ static int StreamingBufferTest41(void)
     /* a gap: next page, not 16384 */
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, data, 100, 8292) != 0);
     FAIL_IF(sb->region.buf_size != 12288);
-    FAIL_IF(sb->head == NULL);
+    FAIL_IF(SBBHead(sb) == NULL);
     FAIL_IF_NOT(StreamingBufferSegmentCompareRawData(sb, &seg, data, 100));
     /* blocks: in-order data rounds to pages as well */
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, data, 8300, 4097) != 0);
@@ -3822,7 +3775,7 @@ static int StreamingBufferTest41(void)
     FAIL_IF(sb->region.buf_size != 3 * mib);
     FAIL_IF(StreamingBufferInsertAt(sb, &cfg, &seg, big, mib, 2 * mib + 1) != 0);
     FAIL_IF(sb->region.buf_size != 4 * mib);
-    FAIL_IF(sb->head != NULL);
+    FAIL_IF(SBBHead(sb) != NULL);
     StreamingBufferFree(sb, &cfg);
     SCFree(big);
 

@@ -857,7 +857,7 @@ uint32_t StreamDataAvailableForProtoDetect(TcpStream *stream)
         return stream->sb.region.buf_offset;
     }
 
-    DEBUG_VALIDATE_BUG_ON(stream->sb.head == NULL);
+    DEBUG_VALIDATE_BUG_ON(!SBBIsSparse(&stream->sb));
     DEBUG_VALIDATE_BUG_ON(stream->sb.sbb_size == 0);
     return stream->sb.sbb_size;
 }
@@ -1788,7 +1788,7 @@ static inline bool CheckGap(TcpSession *ssn, TcpStream *stream, Packet *p)
             }
             const uint64_t next_seq_abs =
                     STREAM_BASE_OFFSET(stream) + (stream->next_seq - stream->base_seq);
-            const StreamingBufferBlock *blk = stream->sb.head;
+            const StreamingBufferBlock *blk = SBBHead(&stream->sb);
             if (blk->offset > next_seq_abs && blk->offset < last_ack_abs) {
                 /* ack'd data after the gap */
                 SCLogDebug("packet %" PRIu64 ": GAP. "

@@ -109,8 +109,7 @@ StreamingBufferBlock *SBB_RB_FIND_INCLUSIVE(struct SBB *head, StreamingBufferBlo
 
 typedef struct StreamingBuffer_ {
     StreamingBufferRegion region;
-    struct SBB sbb_tree;    /**< red black tree of Stream Buffer Blocks */
-    StreamingBufferBlock *head; /**< head, should always be the same as RB_MIN */
+    struct SBB sbb_tree;        /**< red black tree of Stream Buffer Blocks */
     uint32_t sbb_size;          /**< data size covered by sbbs */
     uint32_t defer;             /**< bytes the main region consumed but has not
                                  *   physically compacted yet */
@@ -122,6 +121,22 @@ typedef struct StreamingBuffer_ {
 #endif
 } StreamingBuffer;
 
+/** \brief first block of the sparse tree, NULL when the buffer is dense */
+static inline StreamingBufferBlock *SBBHead(const StreamingBuffer *sb)
+{
+    StreamingBufferBlock *b = RB_ROOT(&sb->sbb_tree);
+    if (b != NULL) {
+        while (RB_LEFT(b, rb) != NULL)
+            b = RB_LEFT(b, rb);
+    }
+    return b;
+}
+
+static inline bool SBBIsSparse(const StreamingBuffer *sb)
+{
+    return !RB_EMPTY(&sb->sbb_tree);
+}
+
 static inline bool StreamingBufferHasData(const StreamingBuffer *sb)
 {
     return (sb->region.stream_offset || sb->region.buf_offset || sb->region.next != NULL ||
@@ -131,8 +146,9 @@ static inline bool StreamingBufferHasData(const StreamingBuffer *sb)
 static inline uint64_t StreamingBufferGetConsecutiveDataRightEdge(const StreamingBuffer *sb)
 {
     const uint64_t logical = sb->region.stream_offset + sb->defer;
-    if (sb->head != NULL)
-        return (sb->head->offset == logical) ? logical + sb->head->len : logical;
+    const StreamingBufferBlock *head = SBBHead(sb);
+    if (head != NULL)
+        return (head->offset == logical) ? logical + head->len : logical;
     /* no tracked blocks: dense data from the physical base, or nothing at all
      * after a deferred slide consumed everything. MAX() is not available to the
      * bindgen pass that parses this header. */
@@ -149,7 +165,6 @@ static inline uint64_t StreamingBufferGetOffset(const StreamingBuffer *sb)
     {                                                                                              \
         .region = STREAMING_BUFFER_REGION_INIT,                                                    \
         .sbb_tree = { NULL },                                                                      \
-        .head = NULL,                                                                              \
         .sbb_size = 0,                                                                             \
     };
 
