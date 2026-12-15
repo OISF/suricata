@@ -3633,21 +3633,40 @@ static int StreamingBufferTest39(void)
     PASS;
 }
 
-/** \test the buffer structs stay the size the memuse baseline was made with
+/** \test the buffer structs keep the layout the memuse baseline was made with
  *
  * Every StreamingBuffer lives twice per TcpSession, so growing these structs
- * changes per-session memory (and the QA memuse baseline). Pin the sizes so a
- * new field is a deliberate decision instead of a surprise in a QA report. */
+ * changes per-session memory (and the QA memuse baseline). Pin the layout so a
+ * new field is a deliberate decision instead of a surprise in a QA report.
+ *
+ * sizeof depends on the ABI (pointer size, how the 64 bit members align), so
+ * the expectation is the mirror of the fields below rather than a constant: a
+ * hard coded number only holds on the ABI it was written on. */
 static int StreamingBufferTest24(void)
 {
-    FAIL_IF(sizeof(StreamingBufferRegion) != 32);
-    /* 56 without --enable-unittests, 64 with the unittest-only 'moved' counter,
-     * 72 also with --enable-debug's buf_size_max */
+    typedef struct {
+        uint8_t *buf;
+        uint32_t buf_size;
+        uint32_t buf_offset;
+        uint64_t stream_offset;
+        StreamingBufferRegion *next;
+    } ExpectedRegion;
+    FAIL_IF(sizeof(StreamingBufferRegion) != sizeof(ExpectedRegion));
+
+    typedef struct {
+        StreamingBufferRegion region;
+        StreamingBufferBlock *sbb_tree; /**< RB_HEAD() is a single pointer */
+        StreamingBufferBlock *head;
+        uint32_t sbb_size;
+        uint32_t defer;
 #ifdef DEBUG
-    FAIL_IF(sizeof(StreamingBuffer) != 72);
-#else
-    FAIL_IF(sizeof(StreamingBuffer) != 64);
+        uint32_t buf_size_max;
 #endif
+#ifdef UNITTESTS
+        uint64_t moved;
+#endif
+    } ExpectedBuffer;
+    FAIL_IF(sizeof(StreamingBuffer) != sizeof(ExpectedBuffer));
     PASS;
 }
 
