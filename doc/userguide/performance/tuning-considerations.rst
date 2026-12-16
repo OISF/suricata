@@ -79,6 +79,9 @@ sure af-packet v3 is used it can specifically be enforced it in the
     ....
     tpacket-v3: yes
 
+The ``autofp`` runmode does not support af-packet v3: af-packet v2 is used
+there regardless of this setting.
+
 ring-size
 ~~~~~~~~~
 

@@ -321,10 +321,16 @@ static void *ParseAFPConfig(const char *iface)
             aconf->flags &= ~AFP_TPACKET_V3;
         }
     } else if (aconf->copy_mode == AFP_COPY_MODE_NONE) {
-        // If copy mode is none (passive IDS) and "tpacket-v3" is not
-        // present, default to TPACKET_V3.
-        SCLogConfig("%s: enabling tpacket v3", aconf->iface);
-        aconf->flags |= AFP_TPACKET_V3;
+        /* If "tpacket-v3" is not set and the runmode is not autofp: default to TPACKET_V3 in
+         * passive IDS mode. The autofp capture thread releases a block before the workers
+         * have processed its packets (Ticket: 9853). */
+        if (RunmodeIsAutofp()) {
+            SCLogConfig("%s: using tpacket v2 in 'autofp' runmode", aconf->iface);
+            aconf->flags &= ~AFP_TPACKET_V3;
+        } else {
+            SCLogConfig("%s: enabling tpacket v3", aconf->iface);
+            aconf->flags |= AFP_TPACKET_V3;
+        }
     }
 
     if (aconf->flags & AFP_TPACKET_V3 && aconf->copy_mode) {
@@ -771,9 +777,21 @@ finalize:
                 iface, MAX_PACKET_SIZE);
     }
 
-    /* Warn that if not-inline, tpacket-v3 is the better choice. */
     if (aconf->copy_mode == AFP_COPY_MODE_NONE && (aconf->flags & AFP_TPACKET_V3) == 0) {
-        SCLogWarning("%s: AF_PACKET tpacket-v3 is recommended for non-inline operation", iface);
+        if (!RunmodeIsAutofp()) {
+            /* Warn that if not-inline, tpacket-v3 is the better choice. */
+            SCLogWarning("%s: AF_PACKET tpacket-v3 is recommended for non-inline operation", iface);
+        } else if (aconf->threads > 1 && (aconf->cluster_type & PACKET_FANOUT_FLAG_DEFRAG)) {
+            /* autofp can't use tpacket-v3: tell what tpacket-v2 doesn't capture in full.
+             * The cluster type and its defrag are only used with several threads. */
+            const char *packet_size;
+            if (SCConfGetNonNull("default-packet-size", &packet_size) != 1) {
+                SCLogWarning("%s: AF_PACKET tpacket-v2 is used in 'autofp' runmode: packets longer "
+                             "than %d bytes are not inspected. Set 'default-packet-size' to %d or "
+                             "use the 'workers' runmode with tpacket-v3",
+                        iface, DEFAULT_TPACKET_DEFRAG_SNAPLEN, MAX_PACKET_SIZE);
+            }
+        }
     }
 
     return aconf;
