@@ -1449,83 +1449,6 @@ jobs:
       - run: TZ="Brazil/East" ./src/suricata -u -U CreateFormattedTimeStringTest01
       - run: TZ="Saskatchewan/Regina" ./src/suricata -u -U CreateFormattedTimeStringTest01
 
-  ubuntu-24-04-rust-vars:
-    name: Ubuntu 24.04 (RUSTC+CARGO vars)
-    runs-on: ubuntu-latest
-    container: ubuntu:24.04
-    needs: [prepare-deps]
-    steps:
-      - name: Cache ~/.cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cargo/registry
-          key: cargo-registry
-
-      - name: Determine number of CPUs
-        run: echo CPUS=$(nproc --all) >> $GITHUB_ENV
-
-      - name: Install dependencies
-        run: |
-          apt update
-          apt -y install \
-                autoconf \
-                automake \
-                build-essential \
-                cargo-1.85 \
-                cbindgen \
-                clang-14 \
-                dpdk-dev \
-                git \
-                hwloc \
-                libhwloc-dev \
-                jq \
-                libcap-ng-dev \
-                libevent-dev \
-                libevent-pthreads-2.1-7 \
-                libhiredis-dev \
-                libhyperscan-dev \
-                libjansson-dev \
-                libmagic-dev \
-                libnet1-dev \
-                libnetfilter-queue-dev \
-                libnetfilter-queue1 \
-                libnfnetlink-dev \
-                libnfnetlink0 \
-                libnuma-dev \
-                libpcap-dev \
-                libpcre2-dev \
-                libpython3.12 \
-                libtool \
-                libyaml-dev \
-                llvm-14-dev \
-                make \
-                parallel \
-                python-is-python3 \
-                python3-yaml \
-                rustc-1.82 \
-                software-properties-common \
-                zlib1g \
-                zlib1g-dev
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - run: git config --global --add safe.directory /__w/suricata/suricata
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: prep
-          path: prep
-      - run: tar xf prep/suricata-update.tar.gz
-      - run: tar xf prep/suricata-verify.tar.gz
-      - run: ./autogen.sh
-      - run: CARGO=cargo-1.85 RUSTC=rustc-1.85 RUSTDOC=rustdoc-1.85 ./configure --enable-unittests
-      - run: make -j ${{ env.CPUS }}
-      - run: make check
-      - run: make dist
-      - run: python3 ./suricata-verify/run.py -q --debug-failed
-        env:
-          CARGO: cargo-1.85
-      - run: make install
-      - run: make install-headers
-      - run: make install-library
-
   ubuntu-24-04-cov-ut:
     name: Ubuntu 24.04 (unittests coverage)
     runs-on: ubuntu-latest
@@ -2480,7 +2403,7 @@ jobs:
           flags: fuzzcorpus
 
   ubuntu-24-04-ndebug:
-    name: Ubuntu 24.04 (-DNDEBUG)
+    name: Ubuntu 24.04 (-DNDEBUG, Rust vars)
     runs-on: ubuntu-latest
     container: ubuntu:24.04
     needs: [prepare-deps, prepare-cbindgen]
@@ -2534,7 +2457,6 @@ jobs:
                 zlib1g-dev \
                 exuberant-ctags \
                 dpdk-dev
-      - run: echo "/usr/lib/rust-${RV}/bin" >> $GITHUB_PATH
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: git config --global --add safe.directory /__w/suricata/suricata
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -2544,7 +2466,12 @@ jobs:
       - run: tar xf prep/suricata-update.tar.gz
       - uses: ./.github/actions/install-cbindgen
       - run: ./autogen.sh
+      # Exercise versioned Rust tools without adding their directory to PATH.
       - run: CFLAGS="$DEFAULT_CFLAGS -DNDEBUG" ./configure --enable-warnings --enable-unittests
+        env:
+          CARGO: cargo-${{ env.RV }}
+          RUSTC: rustc-${{ env.RV }}
+          RUSTDOC: rustdoc-${{ env.RV }}
       - run: make -j ${{ env.CPUS }}
       - run: make check
       - run: make dist
@@ -2552,7 +2479,9 @@ jobs:
         run: tar xf prep/suricata-verify.tar.gz
       - name: Running suricata-verify
         run: python3 ./suricata-verify/run.py -q --debug-failed
-      # Now install and make sure headers and libraries aren't install
+        env:
+          CARGO: cargo-${{ env.RV }}
+      # Now install and make sure headers and libraries aren't installed
       # until requested.
       - run: make install
       - run: test ! -e /usr/local/lib/libsuricata_c.a
@@ -3081,99 +3010,6 @@ jobs:
             !suricata-verify/live/tests/**/output/sur
           if-no-files-found: ignore
 
-  debian-12:
-    name: Debian 12 (xdp)
-    runs-on: ubuntu-latest
-    container: debian:12
-    needs: [prepare-deps]
-    steps:
-      # Cache Rust stuff.
-      - name: Cache cargo registry
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cargo/registry
-          key: cargo-registry
-
-      - name: Determine number of CPUs
-        run: echo CPUS=$(nproc --all) >> $GITHUB_ENV
-
-      - run: apt update
-      - run: |
-          apt -y install \
-              autoconf \
-              automake \
-              build-essential \
-              cmake \
-              curl \
-              dpdk-dev \
-              git \
-              hwloc \
-              libhwloc-dev \
-              jq \
-              make \
-              libpcre3 \
-              libpcre3-dbg \
-              libpcre3-dev \
-              libpcre2-dev \
-              libtool \
-              libpcap-dev \
-              libnet1-dev \
-              libyaml-0-2 \
-              libyaml-dev \
-              libcap-ng-dev \
-              libcap-ng0 \
-              libmagic-dev \
-              libmaxminddb-dev \
-              libjansson-dev \
-              libjansson4 \
-              libnuma-dev \
-              liblz4-dev \
-              libssl-dev \
-              liblzma-dev \
-              pkg-config \
-              python3 \
-              python3-yaml \
-              sphinx-doc \
-              sphinx-common \
-              texlive-latex-base \
-              texlive-fonts-recommended \
-              texlive-fonts-extra \
-              texlive-latex-extra \
-              zlib1g \
-              zlib1g-dev \
-              clang \
-              libxdp-dev
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - run: git config --global --add safe.directory /__w/suricata/suricata
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: prep
-          path: prep
-      - name: Install Rust
-        run: curl https://sh.rustup.rs -sSf | sh -s -- --default-toolchain $(awk -F '"' '/^rust-version *=/ { print $2 }' rust/Cargo.toml.in) -y
-      - run: echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-      - uses: ./.github/actions/install-cbindgen
-      - run: tar xf prep/suricata-update.tar.gz
-      - run: tar xf prep/suricata-verify.tar.gz
-      - run: ./autogen.sh
-      - run: CFLAGS="${DEFAULT_CFLAGS}" ./configure --enable-warnings --enable-unittests --enable-qa-simulation --enable-ebpf --enable-ebpf-build
-      - run: make -j ${{ env.CPUS }}
-      - run: make check
-        # -j2 caused random failures during cargo vendor
-      - run: make distcheck
-        env:
-          DISTCHECK_CONFIGURE_FLAGS: "--enable-unittests --enable-debug --enable-geoip --enable-profiling --enable-profiling-locks --enable-dpdk --enable-ebpf --enable-ebpf-build"
-      - run: test -e doc/userguide/suricata.1
-      - run: test -e doc/userguide/userguide.pdf
-      - name: Building Rust documentation
-        run: make doc
-        working-directory: rust
-      - name: Running suricata-verify
-        run: python3 ./suricata-verify/run.py -q --debug-failed
-      - run: make install
-      - run: suricata-update -V
-      - run: suricatasc -h
-
   debian-13:
     name: Debian 13 (xdp, svlive)
     runs-on: ubuntu-latest
@@ -3378,7 +3214,7 @@ jobs:
           path: dist
 
   debian-12-msrv:
-    name: Debian 12 MSRV
+    name: Debian 12 (MSRV, XDP)
     runs-on: ubuntu-latest
     container: debian:12
     needs: [prepare-deps, prepare-cbindgen]
@@ -3436,7 +3272,9 @@ jobs:
               texlive-fonts-extra \
               texlive-latex-extra \
               zlib1g \
-              zlib1g-dev
+              zlib1g-dev \
+              clang \
+              libxdp-dev
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: git config --global --add safe.directory /__w/suricata/suricata
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -3450,9 +3288,16 @@ jobs:
       - run: tar xf prep/suricata-update.tar.gz
       - run: tar xf prep/suricata-verify.tar.gz
       - run: ./autogen.sh
-      - run: CFLAGS="${DEFAULT_CFLAGS}" ./configure --enable-warnings --enable-unittests --enable-debug --enable-qa-simulation --enable-geoip --enable-profiling --enable-profiling-locks --enable-dpdk
+      - run: CFLAGS="${DEFAULT_CFLAGS}" ./configure --enable-warnings --enable-unittests --enable-debug --enable-qa-simulation --enable-geoip --enable-profiling --enable-profiling-locks --enable-dpdk --enable-ebpf --enable-ebpf-build
       - run: make -j ${{ env.CPUS }}
+      - run: ./src/suricata --build-info | grep -E '^\s+XDP support:\s+yes'
       - run: make check
+        # -j2 caused random failures during cargo vendor
+      - run: make distcheck
+        env:
+          DISTCHECK_CONFIGURE_FLAGS: "--enable-unittests --enable-debug --enable-geoip --enable-profiling --enable-profiling-locks --enable-dpdk --enable-ebpf --enable-ebpf-build"
+      - run: test -e doc/userguide/suricata.1
+      - run: test -e doc/userguide/userguide.pdf
       - name: Building Rust documentation
         run: make doc
         working-directory: rust
