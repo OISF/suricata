@@ -30,7 +30,7 @@ edition = "2021"
 rust-version = "1.85.0"
 
 [workspace.dependencies]
-base64 = "~0.22.1"
+base64 = "~0.23.1"
 brotli = "~8.0.1"
 clap = { version = "~4.6.6", default-features = false, features = ["std", "derive", "help", "usage"] }
 flate2 = { version = "~1.1.10", features = ["zlib-default"], default-features = false }
@@ -63,13 +63,13 @@ ja4 = []
 [dependencies]
 nom7 = { version="7.1", package="nom" }
 nom8.workspace = true
-bitflags = "~1.3.2"
+bitflags = "~2.13.2"
 byteorder = "~1.5.0"
 uuid = { version = "~1.26.1", features = ["serde"] }
 crc = "~3.4.0"
 lzma-rs.workspace = true
 memchr = "~2.8.3"
-num-derive = "~0.4.2"
+num-derive = "~0.5.1"
 num-traits = "~0.2.19"
 flate2.workspace = true
 brotli.workspace = true
@@ -98,7 +98,7 @@ md-5 = "~0.11.0"
 regex.workspace = true
 lazy_static.workspace = true
 base64.workspace = true
-bendy = { version = "~0.3.3", default-features = false }
+bendy = { version = "~0.6.1", default-features = false }
 asn1-rs = { version = "~0.7.2" }
 humantime = "~2.4.0"
 ldap-parser = { version = "~0.5.2" }
@@ -118,5 +118,5 @@ suricata-lua-sys = { version = "5.4.8002" }
 htp = { package = "suricata-htp", path = "./htp", version = "@PACKAGE_VERSION@" }
 
 [dev-dependencies]
-test-case = "~3.3.1"
+test-case = "~3.4.1"
 suricata-ffi = { path = "./ffi", version = "@PACKAGE_VERSION@", features = ["testing"] }
