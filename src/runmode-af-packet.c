@@ -321,10 +321,16 @@ static void *ParseAFPConfig(const char *iface)
             aconf->flags &= ~AFP_TPACKET_V3;
         }
     } else if (aconf->copy_mode == AFP_COPY_MODE_NONE) {
-        // If copy mode is none (passive IDS) and "tpacket-v3" is not
-        // present, default to TPACKET_V3.
-        SCLogConfig("%s: enabling tpacket v3", aconf->iface);
-        aconf->flags |= AFP_TPACKET_V3;
+        /* If "tpacket-v3" is not set and the runmode is not autofp: default to TPACKET_V3 in
+         * passive IDS mode. The autofp capture thread releases a block before the workers
+         * have processed its packets (Ticket: 9853). */
+        if (RunmodeIsAutofp()) {
+            SCLogConfig("%s: using tpacket v2 in 'autofp' runmode", aconf->iface);
+            aconf->flags &= ~AFP_TPACKET_V3;
+        } else {
+            SCLogConfig("%s: enabling tpacket v3", aconf->iface);
+            aconf->flags |= AFP_TPACKET_V3;
+        }
     }
 
     if (aconf->flags & AFP_TPACKET_V3 && aconf->copy_mode) {
@@ -771,8 +777,10 @@ finalize:
                 iface, MAX_PACKET_SIZE);
     }
 
-    /* Warn that if not-inline, tpacket-v3 is the better choice. */
-    if (aconf->copy_mode == AFP_COPY_MODE_NONE && (aconf->flags & AFP_TPACKET_V3) == 0) {
+    /* Warn that if not-inline, tpacket-v3 is the better choice. Not in autofp, which can't
+     * use it. */
+    if (aconf->copy_mode == AFP_COPY_MODE_NONE && (aconf->flags & AFP_TPACKET_V3) == 0 &&
+            !RunmodeIsAutofp()) {
         SCLogWarning("%s: AF_PACKET tpacket-v3 is recommended for non-inline operation", iface);
     }
 

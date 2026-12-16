@@ -66,8 +66,10 @@ af-packet
 ~~~~~~~~~
 
 If using ``af-packet`` (default on Linux) it is recommended that af-packet v3 
-is used for IDS/NSM deployments. For IPS it is recommended af-packet v2. To make
-sure af-packet v3 is used it can specifically be enforced it in the 
+is used for IDS/NSM deployments in the ``workers`` runmode. For IPS it is
+recommended to use af-packet v2. The ``autofp`` runmode always uses af-packet
+v2, also with ``tpacket-v3: yes``. To make sure af-packet v3 is used in the
+``workers`` runmode it can specifically be enforced it in the 
 ``af-packet`` config section of suricata.yaml like so:
 
 ::

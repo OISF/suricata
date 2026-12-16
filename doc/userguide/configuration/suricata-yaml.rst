@@ -50,6 +50,11 @@ the packets on your network. It is possible that bigger packets have
 to be processed sometimes. The engine can still process these bigger
 packets, but processing it will lower the performance.
 
+AF_PACKET v2, which the ``autofp`` runmode always uses, truncates packets
+on capture that are larger than the default-packet-size. Truncated packets
+are not inspected. Use the ``workers`` runmode with AF_PACKET v3 to capture
+them in full.
+
 ::
 
   default-packet-size: 1514
