@@ -3830,8 +3830,8 @@ static int StreamTcpPacketStateEstablished(
             return -1;
         }
 
-        if (!(SEQ_EQ(ack, ssn->client.isn))) {
-            SCLogDebug("ssn %p: SYN with different SEQ on SYN_RECV state", ssn);
+        if (!(SEQ_EQ(seq, ssn->client.isn))) {
+            SCLogDebug("ssn %p: SYN with different SEQ on ESTABLISHED state", ssn);
 
             StreamTcpSetEvent(p, STREAM_EST_SYN_RESEND_DIFF_SEQ);
             return -1;
