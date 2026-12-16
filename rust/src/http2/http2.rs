@@ -648,6 +648,10 @@ impl HTTP2Transaction {
                 &mut stream_tx.progress_tc
             };
             match data {
+                HTTP2FrameTypeData::RSTSTREAM(_) => {
+                    stream_tx.progress_ts = HTTP2TxProgress::HTTP2ProgComplete;
+                    stream_tx.progress_tc = HTTP2TxProgress::HTTP2ProgComplete;
+                }
                 HTTP2FrameTypeData::CONTINUATION(c) => {
                     if c.end_stream && *state < HTTP2TxProgress::HTTP2ProgClosed {
                         *state = HTTP2TxProgress::HTTP2ProgClosed;
