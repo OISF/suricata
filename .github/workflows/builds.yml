@@ -586,7 +586,7 @@ jobs:
       matrix:
         container:
           - ghcr.io/almalinux/almalinux:9
-          - fedora:44
+          - quay.io/fedora/fedora:44
     env:
       skip: false
     steps:
@@ -637,7 +637,7 @@ jobs:
       # We need a step for each RPM upload as we can't use the
       # container name directly in an artifact, as artifacts can't
       # have ':' in the name.
-      - if: ${{ matrix.container == 'fedora:44' &&  env.skip != 'true' }}
+      - if: ${{ matrix.container == 'quay.io/fedora/fedora:44' &&  env.skip != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         name: Uploading RPMs
         with:
@@ -841,7 +841,7 @@ jobs:
   fedora-44-sv-codecov:
     name: Fedora 44 (Suricata Verify codecov)
     runs-on: ubuntu-latest
-    container: fedora:44
+    container: quay.io/fedora/fedora:44
     needs: [prepare-deps, prepare-cbindgen]
     steps:
 
@@ -943,7 +943,7 @@ jobs:
   fedora-44-clang:
     name: Fedora 44 (clang, debug, asan, wshadow, rust-strict, systemd)
     runs-on: ubuntu-latest
-    container: fedora:44
+    container: quay.io/fedora/fedora:44
     needs: [prepare-deps, prepare-cbindgen]
     steps:
 
@@ -1044,7 +1044,7 @@ jobs:
   fedora-44-gcc:
     name: Fedora 44 (gcc, debug, flto, asan, wshadow, rust-strict)
     runs-on: ubuntu-latest
-    container: fedora:44
+    container: quay.io/fedora/fedora:44
     needs: [prepare-deps, prepare-cbindgen]
     steps:
 
@@ -1137,7 +1137,7 @@ jobs:
   fedora-44-rust-asan:
     name: Fedora 44 (rust-asan, sv)
     runs-on: ubuntu-latest
-    container: fedora:44
+    container: quay.io/fedora/fedora:44
     needs: [prepare-deps]
     steps:
       - name: Cache cargo registry
@@ -1173,7 +1173,7 @@ jobs:
   fedora-non-root:
     name: Fedora 44 (non-root, debug, clang, asan, wshadow, rust-strict, no-ja)
     runs-on: ubuntu-latest
-    container: fedora:44
+    container: quay.io/fedora/fedora:44
     needs: [prepare-deps, prepare-cbindgen]
     steps:
       - name: Determine number of CPUs
