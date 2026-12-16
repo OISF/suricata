@@ -3473,6 +3473,141 @@ static int StreamTcpTest45b(void)
     PASS;
 }
 
+/** \test SYN/ACK candidates are freed once the 3WHS completes on one of them */
+static int StreamTcpTest45c(void)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+
+    StreamTcpUTInit(&stt.ra_ctx);
+    stream_config.max_synack_queued = 2;
+
+    FLOW_INITIALIZE(&f);
+    UTHSetTCPHdr(p, &tcph);
+    tcph.th_win = htons(5480);
+    p->flow = &f;
+
+    tcph.th_flags = TH_SYN;
+    tcph.th_seq = htonl(100);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* 500 becomes the session state, 1000 and 2000 are queued */
+    const uint32_t synacks[] = { 500, 1000, 2000 };
+    for (size_t i = 0; i < sizeof(synacks) / sizeof(synacks[0]); i++) {
+        tcph.th_seq = htonl(synacks[i]);
+        tcph.th_ack = htonl(101);
+        tcph.th_flags = TH_SYN | TH_ACK;
+        p->flowflags = FLOW_PKT_TOCLIENT;
+        FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    }
+    TcpSession *ssn = p->flow->protoctx;
+    FAIL_IF_NOT(ssn->hs_count == 2);
+
+    /* ACK for a queued candidate */
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(1001);
+    tcph.th_flags = TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    FAIL_IF_NOT(ssn->state == TCP_ESTABLISHED);
+    FAIL_IF_NOT(ssn->server.isn == 1000);
+    FAIL_IF_NOT(ssn->hs_count == 0);
+    FAIL_IF_NOT(ssn->exception == NULL);
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
+/** \test a RST in SYN_RECV that the server ignores: the queued SYN/ACKs survive the
+ *  CLOSED detour, so the ACK for one still completes the 3WHS */
+static int StreamTcpTest45d(void)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+
+    StreamTcpUTInit(&stt.ra_ctx);
+    stream_config.max_synack_queued = 2;
+
+    FLOW_INITIALIZE(&f);
+    UTHSetTCPHdr(p, &tcph);
+    tcph.th_win = htons(5480);
+    p->flow = &f;
+
+    tcph.th_flags = TH_SYN;
+    tcph.th_seq = htonl(100);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    /* 500 becomes the session state, 1000 is queued */
+    const uint32_t synacks[] = { 500, 1000 };
+    for (size_t i = 0; i < sizeof(synacks) / sizeof(synacks[0]); i++) {
+        tcph.th_seq = htonl(synacks[i]);
+        tcph.th_ack = htonl(101);
+        tcph.th_flags = TH_SYN | TH_ACK;
+        p->flowflags = FLOW_PKT_TOCLIENT;
+        FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    }
+    TcpSession *ssn = p->flow->protoctx;
+    FAIL_IF_NOT(ssn->hs_count == 1);
+
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = 0;
+    tcph.th_flags = TH_RST;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    FAIL_IF_NOT(ssn->state == TCP_CLOSED);
+    FAIL_IF_NOT(ssn->hs_count == 1);
+
+    /* ACK for the queued candidate: the session resumes from SYN_RECV */
+    p->events.cnt = 0;
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(1001);
+    tcph.th_flags = TH_ACK;
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    for (uint8_t i = 0; i < p->events.cnt; i++) {
+        FAIL_IF(p->events.events[i] == STREAM_3WHS_RIGHT_SEQ_WRONG_ACK_EVASION);
+    }
+    FAIL_IF_NOT(ssn->state == TCP_ESTABLISHED);
+    FAIL_IF_NOT(ssn->server.isn == 1000);
+    FAIL_IF_NOT(ssn->hs_count == 0);
+    FAIL_IF_NOT(ssn->exception == NULL);
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
 /**
  *  \brief A direction that stopped reassembling must keep tracking ACK's.
  *
@@ -5276,6 +5411,8 @@ void StreamTcpRegisterTests(void)
     UtRegisterTest("StreamTcpTest45 -- SYN/ACK queue", StreamTcpTest45);
     UtRegisterTest(
             "StreamTcpTest45b -- SYN/ACK queue rotation evicts the oldest", StreamTcpTest45b);
+    UtRegisterTest("StreamTcpTest45c -- SYN/ACK queue freed on ESTABLISHED", StreamTcpTest45c);
+    UtRegisterTest("StreamTcpTest45d -- SYN/ACK queue kept over an ignored RST", StreamTcpTest45d);
 
     UtRegisterTest("StreamTcpTest46 -- ACK tracking past a stale reassembly base", StreamTcpTest46);
     UtRegisterTest("StreamTcpTest47 -- ACK bound by base_seq while reassembling", StreamTcpTest47);
