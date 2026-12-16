@@ -292,6 +292,7 @@ pub struct HTTP2Transaction {
     tx_id: u64,
     pub stream_id: u32,
     pub progress: HTTP2Progress,
+    pub reset: bool,
     to_drop: bool,
     child_stream_id: u32,
 
@@ -335,6 +336,7 @@ impl HTTP2Transaction {
             stream_id: 0,
             child_stream_id: 0,
             progress: HTTP2Progress::STREAM(HTTP2StreamProgress::init()),
+            reset: false,
             to_drop: false,
             frames_tc: Vec::new(),
             frames_ts: Vec::new(),
@@ -648,6 +650,11 @@ impl HTTP2Transaction {
                 &mut stream_tx.progress_tc
             };
             match data {
+                HTTP2FrameTypeData::RSTSTREAM(_) => {
+                    stream_tx.progress_ts = HTTP2TxProgress::HTTP2ProgComplete;
+                    stream_tx.progress_tc = HTTP2TxProgress::HTTP2ProgComplete;
+                    self.reset = true;
+                }
                 HTTP2FrameTypeData::CONTINUATION(c) => {
                     if c.end_stream && *state < HTTP2TxProgress::HTTP2ProgClosed {
                         *state = HTTP2TxProgress::HTTP2ProgClosed;
@@ -1081,7 +1088,9 @@ impl HTTP2State {
         };
         let index = self.find_tx_index(sid);
         if index > 0 {
-            if self.transactions[index - 1].progress.is_complete() {
+            if self.transactions[index - 1].progress.is_complete()
+                && !self.transactions[index - 1].reset
+            {
                 //these frames can be received in this state for a short period
                 if header.ftype != parser::HTTP2FrameType::RstStream as u8
                     && header.ftype != parser::HTTP2FrameType::WindowUpdate as u8
