@@ -96,6 +96,7 @@ void DetectHTTP2RegisterTests (void);
 static int g_http2_match_buffer_id = 0;
 static int g_http2_complete_buffer_id = 0;
 static int g_http2_header_buffer_id = 0;
+static int g_http2_sizeupdate_buffer_id = 0;
 
 static void DetectHTTP2frameTypeListValues(SCJsonBuilder *jsb)
 {
@@ -229,6 +230,14 @@ void DetectHttp2Register(void)
             HTTP2TxTypeGlobal, HTTP2ProgGlobalComplete, DetectEngineInspectGenericList, NULL);
     DetectAppLayerInspectEngineRegisterSubState("http2:complete", ALPROTO_HTTP2, SIG_FLAG_TOCLIENT,
             HTTP2TxTypeGlobal, HTTP2ProgGlobalComplete, DetectEngineInspectGenericList, NULL);
+
+    g_http2_sizeupdate_buffer_id = DetectBufferTypeRegister("http2:size_update");
+    DetectAppLayerInspectEngineRegisterSubState("http2:size_update", ALPROTO_HTTP2,
+            SIG_FLAG_TOSERVER, HTTP2TxTypeStream, HTTP2ProgHeaders, DetectEngineInspectGenericList,
+            NULL);
+    DetectAppLayerInspectEngineRegisterSubState("http2:size_update", ALPROTO_HTTP2,
+            SIG_FLAG_TOCLIENT, HTTP2TxTypeStream, HTTP2ProgHeaders, DetectEngineInspectGenericList,
+            NULL);
 }
 
 /**
@@ -478,7 +487,7 @@ static int DetectHTTP2sizeUpdateSetup (DetectEngineCtx *de_ctx, Signature *s, co
         return -1;
 
     if (SCSigMatchAppendSMToList(de_ctx, s, DETECT_HTTP2_SIZEUPDATE, (SigMatchCtx *)su,
-                g_http2_header_buffer_id) == NULL) {
+                g_http2_sizeupdate_buffer_id) == NULL) {
         DetectHTTP2sizeUpdateFree(NULL, su);
         return -1;
     }
