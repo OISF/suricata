@@ -221,7 +221,7 @@ pub struct DNSRDataSRV {
 }
 
 bitflags! {
-    #[derive(Default)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct DNSNameFlags: u8 {
         const INFINITE_LOOP = 0b0000_0001;
         const TRUNCATED     = 0b0000_0010;
