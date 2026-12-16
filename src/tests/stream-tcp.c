@@ -3608,6 +3608,71 @@ static int StreamTcpTest45d(void)
     PASS;
 }
 
+/** \test SYN in ESTABLISHED: the resend events compare its SEQ with the ISN */
+static int StreamTcpTestEstSynResend(void)
+{
+    Flow f;
+    ThreadVars tv;
+    StreamTcpThread stt;
+    TCPHdr tcph;
+    PacketQueueNoLock pq;
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+
+    memset(&pq, 0, sizeof(PacketQueueNoLock));
+    memset(&f, 0, sizeof(Flow));
+    memset(&tv, 0, sizeof(ThreadVars));
+    memset(&stt, 0, sizeof(StreamTcpThread));
+    memset(&tcph, 0, sizeof(TCPHdr));
+
+    StreamTcpUTInit(&stt.ra_ctx);
+    FLOW_INITIALIZE(&f);
+    UTHSetTCPHdr(p, &tcph);
+    tcph.th_win = htons(5480);
+    p->flow = &f;
+
+    tcph.th_flags = TH_SYN;
+    tcph.th_seq = htonl(100);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    tcph.th_flags = TH_SYN | TH_ACK;
+    tcph.th_seq = htonl(500);
+    tcph.th_ack = htonl(101);
+    p->flowflags = FLOW_PKT_TOCLIENT;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+
+    tcph.th_flags = TH_ACK;
+    tcph.th_seq = htonl(101);
+    tcph.th_ack = htonl(501);
+    p->flowflags = FLOW_PKT_TOSERVER;
+    FAIL_IF(StreamTcpPacket(&tv, p, &stt, &pq) == -1);
+    TcpSession *ssn = p->flow->protoctx;
+    FAIL_IF_NOT(ssn->state == TCP_ESTABLISHED);
+
+    /* resend of the original SYN */
+    tcph.th_flags = TH_SYN;
+    tcph.th_seq = htonl(100);
+    tcph.th_ack = 0;
+    p->events.cnt = 0;
+    (void)StreamTcpPacket(&tv, p, &stt, &pq);
+    FAIL_IF_NOT(ENGINE_ISSET_EVENT(p, STREAM_EST_SYN_RESEND));
+    FAIL_IF(ENGINE_ISSET_EVENT(p, STREAM_EST_SYN_RESEND_DIFF_SEQ));
+
+    /* SYN with another SEQ */
+    tcph.th_seq = htonl(7000);
+    p->events.cnt = 0;
+    (void)StreamTcpPacket(&tv, p, &stt, &pq);
+    FAIL_IF_NOT(ENGINE_ISSET_EVENT(p, STREAM_EST_SYN_RESEND_DIFF_SEQ));
+    FAIL_IF(ENGINE_ISSET_EVENT(p, STREAM_EST_SYN_RESEND));
+
+    StreamTcpSessionClear(p->flow->protoctx);
+    PacketFree(p);
+    FLOW_DESTROY(&f);
+    StreamTcpUTDeinit(stt.ra_ctx);
+    PASS;
+}
+
 /**
  *  \brief A direction that stopped reassembling must keep tracking ACK's.
  *
@@ -5413,6 +5478,8 @@ void StreamTcpRegisterTests(void)
             "StreamTcpTest45b -- SYN/ACK queue rotation evicts the oldest", StreamTcpTest45b);
     UtRegisterTest("StreamTcpTest45c -- SYN/ACK queue freed on ESTABLISHED", StreamTcpTest45c);
     UtRegisterTest("StreamTcpTest45d -- SYN/ACK queue kept over an ignored RST", StreamTcpTest45d);
+    UtRegisterTest(
+            "StreamTcpTestEstSynResend -- SYN resend in ESTABLISHED", StreamTcpTestEstSynResend);
 
     UtRegisterTest("StreamTcpTest46 -- ACK tracking past a stale reassembly base", StreamTcpTest46);
     UtRegisterTest("StreamTcpTest47 -- ACK bound by base_seq while reassembling", StreamTcpTest47);
