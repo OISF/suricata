@@ -5945,12 +5945,18 @@ static inline int StreamTcpStateDispatch(
                 return -1;
             }
             break;
-        case TCP_SYN_RECV:
+        case TCP_SYN_RECV: {
             SCLogDebug("packet received on TCP_SYN_RECV state");
-            if (StreamTcpPacketStateSynRecv(tv, p, stt, ssn)) {
+            const int r = StreamTcpPacketStateSynRecv(tv, p, stt, ssn);
+            /* freed after the handler: it may still hold the candidate it acked.
+             * CLOSED is kept: an ignored RST resumes SYN_RECV from pstate */
+            if (ssn->state != TCP_SYN_RECV && ssn->state != TCP_CLOSED)
+                StreamTcp3whsFreeCandidates(ssn);
+            if (r) {
                 return -1;
             }
             break;
+        }
         case TCP_ESTABLISHED:
             SCLogDebug("packet received on TCP_ESTABLISHED state");
             if (StreamTcpPacketStateEstablished(tv, p, stt, ssn)) {
