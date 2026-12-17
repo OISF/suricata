@@ -427,9 +427,9 @@ unsafe extern "C" fn dcerpc_tx_get_stub_data(
             )
         };
         if tx.endianness > 0 {
-            (*buffer).flags |= DETECT_CI_FLAGS_DCE_LE;
+            (*buffer).flags = DETECT_CI_FLAGS_DCE_LE;
         } else {
-            (*buffer).flags |= DETECT_CI_FLAGS_DCE_BE;
+            (*buffer).flags = DETECT_CI_FLAGS_DCE_BE;
         }
 
         SCInspectionBufferSetupAndApplyTransforms(
