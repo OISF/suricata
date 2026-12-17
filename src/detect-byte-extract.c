@@ -30,6 +30,7 @@
 #include "detect-pcre.h"
 #include "detect-bytejump.h"
 #include "detect-bytetest.h"
+#include "detect-byte.h"
 #include "detect-byte-extract.h"
 #include "detect-isdataat.h"
 #include "detect-engine-build.h"
@@ -292,12 +293,21 @@ static int DetectByteExtractSetup(DetectEngineCtx *de_ctx, Signature *s, const c
         }
     }
 
-    SigMatch *prev_bed_sm = DetectGetLastSMByListId(s, sm_list,
-            DETECT_BYTE_EXTRACT, -1);
-    if (prev_bed_sm == NULL)
-        data->local_id = 0;
-    else
-        data->local_id = ((SCDetectByteExtractData *)prev_bed_sm->ctx)->local_id + 1;
+    /* readers resolve a name to its first definition, so a second one
+     * would never be read */
+    DetectByteIndexType dup_id;
+    if (DetectByteRetrieveSMVar(data->name, s, -1, &dup_id)) {
+        SCLogError("byte variable \"%s\" is already defined in this rule", data->name);
+        goto error;
+    }
+
+    if (s->init_data->byte_var_next_id > UINT8_MAX) {
+        SCLogError("too many byte_extract and byte_math variables in one rule; "
+                   "at most %d are supported",
+                UINT8_MAX + 1);
+        goto error;
+    }
+    data->local_id = (uint8_t)s->init_data->byte_var_next_id++;
     if (data->local_id > de_ctx->byte_extract_max_local_id)
         de_ctx->byte_extract_max_local_id = data->local_id;
 
@@ -1791,7 +1801,7 @@ static int DetectByteExtractTest42(void)
             bed->multiplier_value != DETECT_BYTE_EXTRACT_MULTIPLIER_DEFAULT) {
         goto end;
     }
-    if (bed->local_id != 1) {
+    if (bed->local_id != 2) {
         result = 0;
         goto end;
     }
@@ -1831,7 +1841,7 @@ static int DetectByteExtractTest42(void)
             bed->multiplier_value != DETECT_BYTE_EXTRACT_MULTIPLIER_DEFAULT) {
         goto end;
     }
-    if (bed->local_id != 0) {
+    if (bed->local_id != 1) {
         result = 0;
         goto end;
     }
@@ -3804,7 +3814,7 @@ static int DetectByteExtractTest60(void)
             bed1->multiplier_value != DETECT_BYTE_EXTRACT_MULTIPLIER_DEFAULT) {
         goto end;
     }
-    if (bed1->local_id != 0) {
+    if (bed1->local_id != 1) {
         result = 0;
         goto end;
     }
@@ -3925,7 +3935,7 @@ static int DetectByteExtractTest61(void)
             bed1->multiplier_value != DETECT_BYTE_EXTRACT_MULTIPLIER_DEFAULT) {
         goto end;
     }
-    if (bed1->local_id != 0) {
+    if (bed1->local_id != 1) {
         result = 0;
         goto end;
     }
@@ -4101,6 +4111,308 @@ end:
     return result;
 }
 
+/** \test byte_extract and byte_math in one signature take their local_id from
+ *        one counter, across keyword kinds and across buffers */
+static int DetectByteExtractTestLocalIdPerSignature(void)
+{
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    de_ctx->flags |= DE_QUIET;
+
+    Signature *s = de_ctx->sig_list = SigInit(de_ctx,
+            "alert tcp any any -> any any (content:\"one\"; "
+            "byte_extract:4,0,two,string,hex; "
+            "byte_math:bytes 4, offset 0, oper +, rvalue two, result three, string hex; "
+            "uricontent:\"four\"; "
+            "byte_extract:4,0,five,string,hex,relative; "
+            "sid:1;)");
+    FAIL_IF_NULL(s);
+
+    /* payload list: content, byte_extract "two", byte_math "three" */
+    SigMatch *sm = s->init_data->smlists[DETECT_SM_LIST_PMATCH];
+    FAIL_IF_NULL(sm);
+    sm = sm->next;
+    FAIL_IF_NULL(sm);
+    FAIL_IF(sm->type != DETECT_BYTE_EXTRACT);
+    FAIL_IF(((SCDetectByteExtractData *)sm->ctx)->local_id != 0);
+    sm = sm->next;
+    FAIL_IF_NULL(sm);
+    FAIL_IF(sm->type != DETECT_BYTEMATH);
+
+    /* uri buffer: content, byte_extract "five". "three" took id 1 */
+    sm = DetectBufferGetFirstSigMatch(s, g_http_uri_buffer_id);
+    FAIL_IF_NULL(sm);
+    sm = sm->next;
+    FAIL_IF_NULL(sm);
+    FAIL_IF(sm->type != DETECT_BYTE_EXTRACT);
+    FAIL_IF(((SCDetectByteExtractData *)sm->ctx)->local_id != 2);
+
+    FAIL_IF(s->byte_var_count != 3);
+    FAIL_IF(de_ctx->byte_extract_max_local_id != 2);
+
+    DetectEngineCtxFree(de_ctx);
+    PASS;
+}
+
+/** \brief signature text with \a n byte_extract keywords */
+static char *DetectByteExtractTestManyVars(const int n)
+{
+    const size_t size = 128 + (size_t)n * 32;
+    char *str = SCCalloc(1, size);
+    if (str == NULL)
+        return NULL;
+    strlcat(str, "alert tcp any any -> any any (content:\"one\"; ", size);
+    for (int i = 0; i < n; i++) {
+        char var[32];
+        snprintf(var, sizeof(var), "byte_extract:1,0,v%d; ", i);
+        strlcat(str, var, size);
+    }
+    strlcat(str, "sid:1;)", size);
+    return str;
+}
+
+/** \test local_id is a uint8_t: 256 byte variables load, the 257th is refused */
+static int DetectByteExtractTestMaxVars(void)
+{
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    de_ctx->flags |= DE_QUIET;
+
+    char *str = DetectByteExtractTestManyVars(256);
+    FAIL_IF_NULL(str);
+    Signature *s = SigInit(de_ctx, str);
+    SCFree(str);
+    FAIL_IF_NULL(s);
+    FAIL_IF(s->byte_var_count != 256);
+    FAIL_IF(de_ctx->byte_extract_max_local_id != 255);
+    SigFree(de_ctx, s);
+
+    str = DetectByteExtractTestManyVars(257);
+    FAIL_IF_NULL(str);
+    s = SigInit(de_ctx, str);
+    SCFree(str);
+    FAIL_IF_NOT_NULL(s);
+
+    DetectEngineCtxFree(de_ctx);
+    PASS;
+}
+
+static bool DetectByteExtractTestLoads(const char *rule)
+{
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    if (de_ctx == NULL)
+        return false;
+    de_ctx->flags |= DE_QUIET;
+    const bool ok = DetectEngineAppendSig(de_ctx, rule) != NULL;
+    DetectEngineCtxFree(de_ctx);
+    return ok;
+}
+
+/** \test a rule that defines a byte variable name twice is rejected,
+ *        whichever keywords and buffers define it */
+static int DetectByteExtractTestDuplicateName01(void)
+{
+    /* distinct names load */
+    FAIL_IF_NOT(DetectByteExtractTestLoads(
+            "alert http any any -> any any (http.uri; content:\"/\"; "
+            "byte_extract:1,0,a,relative; byte_math:bytes 1, offset 0, oper +, "
+            "rvalue 1, result b, relative; http.method; content:\"G\"; "
+            "byte_extract:1,0,c,relative; byte_test:1,=,a,0; sid:1;)"));
+    /* byte_extract twice in one buffer */
+    FAIL_IF(DetectByteExtractTestLoads(
+            "alert tcp any any -> any any (content:\"x\"; byte_extract:1,0,a,relative; "
+            "byte_extract:1,0,a,relative; sid:1;)"));
+    /* byte_extract in two buffers */
+    FAIL_IF(DetectByteExtractTestLoads("alert http any any -> any any (http.uri; content:\"/\"; "
+                                       "byte_extract:1,0,a,relative; http.method; content:\"G\"; "
+                                       "byte_extract:1,0,a,relative; sid:1;)"));
+    /* a byte_math result reusing a byte_extract name */
+    FAIL_IF(DetectByteExtractTestLoads(
+            "alert http any any -> any any (http.uri; content:\"/\"; "
+            "byte_extract:1,0,a,relative; byte_math:bytes 1, offset 0, oper +, "
+            "rvalue 1, result a, relative; sid:1;)"));
+    /* a byte_extract reusing a byte_math result name, in the payload */
+    FAIL_IF(DetectByteExtractTestLoads(
+            "alert tcp any any -> any any (content:\"x\"; byte_math:bytes 1, offset 0, "
+            "oper +, rvalue 1, result a, relative; byte_extract:1,0,a,relative; sid:1;)"));
+    /* byte_math twice */
+    FAIL_IF(DetectByteExtractTestLoads(
+            "alert tcp any any -> any any (content:\"x\"; byte_math:bytes 1, offset 0, "
+            "oper +, rvalue 1, result a, relative; byte_math:bytes 1, offset 0, oper +, "
+            "rvalue 2, result a, relative; sid:1;)"));
+    /* the payload and a sticky buffer */
+    FAIL_IF(DetectByteExtractTestLoads(
+            "alert http any any -> any any (content:\"x\"; byte_extract:1,0,a,relative; "
+            "http.uri; content:\"/\"; byte_extract:1,0,a,relative; sid:1;)"));
+    PASS;
+}
+
+/** \brief load one rule and count the byte variable order warnings it gets */
+static uint32_t DetectByteExtractTestOrderWarnings(const char *rule)
+{
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    if (de_ctx == NULL)
+        return UINT32_MAX;
+    de_ctx->flags |= DE_QUIET;
+    uint32_t cnt = UINT32_MAX;
+    Signature *s = DetectEngineAppendSig(de_ctx, rule);
+    if (s != NULL && SigGroupBuild(de_ctx) == 0 &&
+            (s->app_inspect != NULL || s->pkt_inspect != NULL))
+        cnt = DetectByteVarsCheckOrder(de_ctx, s);
+    DetectEngineCtxFree(de_ctx);
+    return cnt;
+}
+
+/** \test a variable set in a buffer inspected after the one that reads it is
+ *        reported once; set before it is read, it is not */
+static int DetectByteExtractTestOrder01(void)
+{
+    /* file.data is inspected after http.uri */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (file.data; content:\"x\"; "
+                    "byte_extract:1,0,val,relative; http.uri; content:\"y\"; "
+                    "byte_test:1,=,val,0; sid:1;)") != 1);
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (http.uri; content:\"y\"; "
+                    "byte_extract:1,0,val,relative; file.data; content:\"x\"; "
+                    "byte_test:1,=,val,0; sid:1;)") != 0);
+    /* two readers of one variable: one warning */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (file.data; content:\"x\"; "
+                    "byte_extract:1,0,val,relative; http.uri; content:\"y\"; "
+                    "byte_test:1,=,val,0,relative; isdataat:val,relative; sid:1;)") != 1);
+    /* byte_math result read by a content distance */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (file.data; content:\"x\"; "
+                    "byte_math:bytes 1, offset 0, oper +, rvalue 1, result r, relative; "
+                    "http.uri; content:\"a\"; content:\"b\"; distance:r; sid:1;)") != 1);
+    PASS;
+}
+
+/** \test a '=>' rule: the toserver half is inspected before the toclient half */
+static int DetectByteExtractTestOrder02(void)
+{
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any => any any (http.stat_code; content:\"2\"; "
+                    "byte_extract:1,0,val,relative,string,dec; http.uri; content:\"/\"; "
+                    "byte_test:1,=,val,0,relative; sid:1;)") != 1);
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any => any any (http.uri; content:\"/\"; "
+                    "byte_extract:1,0,val,relative,string,dec; http.stat_code; content:\"2\"; "
+                    "byte_test:1,=,val,0,relative; sid:1;)") != 0);
+    /* the toserver buffer has the higher progress: still inspected first */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any => any any (http.request_body; content:\"size=\"; "
+                    "byte_extract:2,0,val,relative,string,dec; http.stat_code; content:\"2\"; "
+                    "byte_test:1,>,val,0,relative; sid:1;)") != 0);
+    /* with the fast pattern on a toclient buffer, the toclient pass inspects
+     * the engines in list order, starting with that buffer */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any => any any (http.uri; content:\"/o/\"; "
+                    "byte_extract:1,0,val,relative,string,dec; http.stat_code; content:\"2\"; "
+                    "fast_pattern; byte_test:1,=,val,0,string,dec; sid:1;)") != 1);
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any => any any (http.stat_code; content:\"2\"; "
+                    "fast_pattern; byte_extract:1,0,val,string,dec; http.uri; content:\"/o/\"; "
+                    "byte_test:1,=,val,0,relative,string,dec; sid:1;)") != 0);
+    PASS;
+}
+
+/** \test buffers with the same progress: the one holding the fast pattern is
+ *        inspected first */
+static int DetectByteExtractTestOrder03(void)
+{
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (flow:to_client; http.stat_code; "
+                    "content:\"2\"; byte_extract:1,0,val,string,dec; http.stat_msg; "
+                    "content:\"O\"; fast_pattern; isdataat:!val,relative; sid:1;)") != 1);
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (flow:to_client; http.stat_code; "
+                    "content:\"2\"; fast_pattern; byte_extract:1,0,val,string,dec; "
+                    "http.stat_msg; content:\"O\"; isdataat:!val,relative; sid:1;)") != 0);
+    PASS;
+}
+
+/** \test a variable with a local id above 63 */
+static int DetectByteExtractTestOrder04(void)
+{
+    const size_t size = 4096;
+    char *rule = SCCalloc(1, size);
+    FAIL_IF_NULL(rule);
+    strlcat(rule, "alert http any any -> any any (http.uri; content:\"/\"; ", size);
+    for (int i = 0; i < 70; i++) {
+        char var[48];
+        snprintf(var, sizeof(var), "byte_extract:1,0,v%d; ", i);
+        strlcat(rule, var, size);
+    }
+    /* late is local id 70 */
+    strlcat(rule,
+            "file.data; content:\"x\"; byte_extract:1,0,late,relative; http.uri; "
+            "content:\"y\"; byte_test:1,=,late,0; sid:1;)",
+            size);
+    const uint32_t cnt = DetectByteExtractTestOrderWarnings(rule);
+    SCFree(rule);
+    FAIL_IF(cnt != 1);
+    PASS;
+}
+
+/** \test every keyword that reads a byte variable is checked */
+static int DetectByteExtractTestOrder05(void)
+{
+    static const char *readers[] = {
+        "byte_test:1,=,val,0;",
+        "byte_test:1,=,1,val;",
+        "byte_test:val,=,1,0,string,dec;",
+        "byte_jump:1,val;",
+        "byte_jump:val,0,string,dec;",
+        "byte_math:bytes 1, offset 0, oper +, rvalue val, result r2;",
+        "byte_math:bytes val, offset 0, oper +, rvalue 1, result r2, string dec;",
+        "isdataat:val;",
+        "content:\"z\"; offset:val;",
+        "content:\"z\"; depth:val;",
+        "content:\"z\"; distance:val;",
+        "content:\"z\"; within:val;",
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(readers); i++) {
+        char rule[512];
+        snprintf(rule, sizeof(rule),
+                "alert http any any -> any any (file.data; content:\"x\"; "
+                "byte_extract:1,0,val,relative,string,dec; http.uri; content:\"y\"; %s sid:1;)",
+                readers[i]);
+        const uint32_t cnt = DetectByteExtractTestOrderWarnings(rule);
+        if (cnt != 1) {
+            SCLogNotice("reader \"%s\": %u warnings", readers[i], cnt);
+            FAIL;
+        }
+    }
+    PASS;
+}
+
+/** \test packet buffers: the one holding the fast pattern is inspected first */
+static int DetectByteExtractTestOrder06(void)
+{
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert tcp any any -> any any (ipv4.hdr; byte_extract:1,8,v; "
+                    "tcp.hdr; content:\"|50|\"; fast_pattern; byte_test:1,=,v,12; sid:1;)") != 1);
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert tcp any any -> any any (ipv4.hdr; content:\"|50|\"; fast_pattern; "
+                    "byte_extract:1,8,v; tcp.hdr; content:\"|50|\"; byte_test:1,=,v,12; sid:1;)") !=
+            0);
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert tcp any any -> any any (ipv4.hdr; byte_extract:1,8,v; "
+                    "tcp.hdr; byte_test:1,=,v,12; sid:1;)") != 0);
+    /* in an app-layer rule the payload is inspected before file.data */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (file.data; content:\"x\"; "
+                    "byte_extract:1,0,v,relative; pkt_data; content:\"z\"; fast_pattern; "
+                    "byte_test:1,=,v,0,relative; sid:1;)") != 1);
+    /* the payload engine runs after the packet buffers */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert tcp any any -> any any (content:\"a\"; byte_extract:1,0,v,relative; "
+                    "byte_test:1,=,v,0,relative; sid:1;)") != 0);
+    PASS;
+}
+
 static void DetectByteExtractRegisterTests(void)
 {
     g_file_data_buffer_id = DetectBufferTypeGetByName("file_data");
@@ -4177,9 +4489,19 @@ static void DetectByteExtractRegisterTests(void)
     UtRegisterTest("DetectByteExtractTest61", DetectByteExtractTest61);
     UtRegisterTest("DetectByteExtractTest62", DetectByteExtractTest62);
     UtRegisterTest("DetectByteExtractTest63", DetectByteExtractTest63);
+    UtRegisterTest(
+            "DetectByteExtractTestLocalIdPerSignature", DetectByteExtractTestLocalIdPerSignature);
+    UtRegisterTest("DetectByteExtractTestMaxVars", DetectByteExtractTestMaxVars);
+    UtRegisterTest("DetectByteExtractTestDuplicateName01", DetectByteExtractTestDuplicateName01);
 
     UtRegisterTest("DetectByteExtractTestParseNoBase",
                    DetectByteExtractTestParseNoBase);
     UtRegisterTest("DetectByteExtractTestStringMaxBytes", DetectByteExtractTestStringMaxBytes);
+    UtRegisterTest("DetectByteExtractTestOrder01", DetectByteExtractTestOrder01);
+    UtRegisterTest("DetectByteExtractTestOrder02", DetectByteExtractTestOrder02);
+    UtRegisterTest("DetectByteExtractTestOrder03", DetectByteExtractTestOrder03);
+    UtRegisterTest("DetectByteExtractTestOrder04", DetectByteExtractTestOrder04);
+    UtRegisterTest("DetectByteExtractTestOrder05", DetectByteExtractTestOrder05);
+    UtRegisterTest("DetectByteExtractTestOrder06", DetectByteExtractTestOrder06);
 }
 #endif /* UNITTESTS */
