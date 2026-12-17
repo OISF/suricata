@@ -136,7 +136,9 @@ def check_rule_with_suricata(
                 "-c", str(suricata_yaml),
                 "--data-dir="+tmpdir,
                 *load_args,
-                '--strict-rule-keywords=all',
+                # Every keyword with a strict mode except flowbits: rules are
+                # loaded one by one, so a flowbit is never set by another rule
+                "--strict-rule-keywords=classtype,reference,app-layer-event,decode-event",
                 "-l", tmpdir,
             ]
             proc = subprocess.run(

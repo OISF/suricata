@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2025 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -55,6 +55,8 @@
 #include "util-unittest-helper.h"
 #include "detect-engine-alert.h"
 #endif
+
+SC_ATOMIC_EXTERN(unsigned int, engine_stage);
 
 #define PARSE_REGEX         "^([a-z]+)(?:,\\s*(.*))?"
 static DetectParseRegex parse_regex;
@@ -618,11 +620,100 @@ int DetectFlowbitsAnalyzeSignature(const Signature *s, struct FBAnalyzer *fba)
     return 0;
 }
 
+/**
+ * \brief Build the flowbit dependency graph from the loaded signatures
+ *
+ * isnotset is left out: it holds when a flow starts.
+ */
+static int CreateGraphFromSignatures(FlowbitSidStore *graph, const DetectEngineCtx *de_ctx)
+{
+    for (uint32_t i = 0; i < de_ctx->sig_array_len; i++) {
+        const Signature *s = de_ctx->sig_array[i];
+        if (s == NULL || s->init_data == NULL)
+            continue;
+
+        for (const SigMatch *sm = s->init_data->smlists[DETECT_SM_LIST_MATCH]; sm != NULL;
+                sm = sm->next) {
+            if (sm->type != DETECT_FLOWBITS)
+                continue;
+            const DetectFlowbitsData *fb = (DetectFlowbitsData *)sm->ctx;
+            if (fb->cmd != DETECT_FLOWBITS_CMD_ISSET)
+                continue;
+            int64_t r;
+            if (fb->or_list_size > 0) {
+                r = SCFlowbitGraphAddRequirement(
+                        graph, s->iid, s->id, fb->or_list, fb->or_list_size);
+            } else {
+                r = SCFlowbitGraphAddRequirement(graph, s->iid, s->id, &fb->idx, 1);
+            }
+            if (r < 0)
+                return -1;
+        }
+        for (const SigMatch *sm = s->init_data->smlists[DETECT_SM_LIST_POSTMATCH]; sm != NULL;
+                sm = sm->next) {
+            if (sm->type != DETECT_FLOWBITS)
+                continue;
+            const DetectFlowbitsData *fb = (DetectFlowbitsData *)sm->ctx;
+            if (fb->cmd != DETECT_FLOWBITS_CMD_SET)
+                continue;
+            if (SCFlowbitGraphAddSetter(graph, s->iid, s->id, fb->idx) < 0)
+                return -1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * \brief Check flowbit dependencies for issues
+ *
+ * Builds the flowbit dependency graph from the loaded signatures and checks
+ * it for dependencies that cannot be met at runtime.
+ *
+ * \param de_ctx detection engine context with the loaded signatures
+ * \param strict true if strict parsing is enabled for flowbits
+ *
+ * \retval 0 if no issues were found
+ * \retval -1 if signatures that can never match were found, or on error
+ */
+static int DetectFlowbitsCheckDependencies(const DetectEngineCtx *de_ctx, const bool strict)
+{
+    FlowbitSidStore *graph = SCFlowbitGraphNew();
+    if (CreateGraphFromSignatures(graph, de_ctx) < 0) {
+        goto error;
+    }
+    if (SCFlowbitGraphCheckDependencies(graph, strict) < 0) {
+        /* the signatures that can never match were logged already */
+        SCFlowbitGraphFree(graph);
+        return -1;
+    }
+
+    SCFlowbitGraphFree(graph);
+    return 0;
+
+error:
+    if (strict) {
+        SCLogError("Error resolving flowbit dependencies");
+    } else {
+        SCLogWarning("Error resolving flowbit dependencies");
+    }
+    SCFlowbitGraphFree(graph);
+    return -1;
+}
+
 int DetectFlowbitsAnalyze(DetectEngineCtx *de_ctx)
 {
     const uint32_t max_fb_id = de_ctx->max_fb_id;
     if (max_fb_id == 0)
         return 0;
+
+    /* check for flowbit dependencies that cannot be met at runtime; only
+     * fatal if strict parsing was requested for flowbits, and only at
+     * startup so that a rule reload does not take the engine down */
+    const bool strict = SigMatchStrictEnabled(DETECT_FLOWBITS);
+    if (DetectFlowbitsCheckDependencies(de_ctx, strict) < 0 && strict &&
+            SC_ATOMIC_GET(engine_stage) == SURICATA_INIT) {
+        return -1;
+    }
 
     struct FBAnalyzer fba = { .array = NULL, .array_size = 0 };
     const uint32_t array_size = max_fb_id + 1;
@@ -660,9 +751,8 @@ int DetectFlowbitsAnalyze(DetectEngineCtx *de_ctx)
                 array[i].cnts[DETECT_FLOWBITS_CMD_SET] == 0) {
 
             const Signature *s = de_ctx->sig_array[array[i].isset_iids[0].iid];
-            SCLogWarning("flowbit '%s' is checked but not "
-                         "set. Checked in %u and %u other sigs",
-                    varname, s->id, array[i].isset_iids_idx - 1);
+            SCLogWarning(
+                    "flowbit '%s' is checked in sid: %u but not set in any rule", varname, s->id);
         }
         if (array[i].state_cnts[DETECT_FLOWBITS_CMD_ISSET] &&
             array[i].state_cnts[DETECT_FLOWBITS_CMD_SET] == 0)
