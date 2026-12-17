@@ -131,6 +131,9 @@ Major Changes
 - The SMTP/MIME parser keeps at most 100 open multipart boundaries and 100
   attachment names per message, raising ``MIME_MAX_BOUNDARIES`` or
   ``MIME_MAX_ATTACHMENTS`` once per message when a body exceeds either.
+- Unix socket ``pcap-file`` mode: threshold tracking state is reset between
+  submitted jobs; it persists only within one job (a directory run or a
+  ``pcap-file-continuous`` watch).
 
 Logging Changes
 ~~~~~~~~~~~~~~~

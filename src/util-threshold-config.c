@@ -2863,6 +2863,69 @@ static int SCThresholdConfTest26(void)
     StatsThreadCleanup(&th_v.stats);
     PASS;
 }
+
+/**
+ * \test Check that ThresholdReset() drops threshold tracking state so the
+ *       next match starts a fresh window, while the threshold definition on
+ *       the rule keeps applying. Regression test for bug 8603 (pcap-file
+ *       mode kept threshold state across separately submitted pcaps).
+ */
+static int SCThresholdConfTest27(void)
+{
+    ThresholdInit();
+
+    Packet *p = UTHBuildPacket((uint8_t *)"lalala", 6, IPPROTO_TCP);
+    FAIL_IF_NULL(p);
+
+    ThreadVars th_v;
+    memset(&th_v, 0, sizeof(th_v));
+    StatsThreadInit(&th_v.stats);
+
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    de_ctx->flags |= DE_QUIET;
+    DetectEngineThreadCtx *det_ctx = NULL;
+
+    Signature *s = DetectEngineAppendSig(de_ctx,
+            "alert tcp any any -> any any (msg:\"Threshold reset test\"; "
+            "threshold:type limit, track by_src, count 1, seconds 60; "
+            "gid:1; sid:10;)");
+    FAIL_IF_NULL(s);
+
+    SigGroupBuild(de_ctx);
+    DetectEngineThreadCtxInit(&th_v, (void *)de_ctx, (void *)&det_ctx);
+
+    /* use a fixed timestamp; all matches are inside the 60s window */
+    p->ts.secs = 1000000000;
+    p->ts.usecs = 0;
+
+    /* first event alerts and opens the window */
+    SigMatchSignatures(&th_v, de_ctx, det_ctx, p);
+    FAIL_IF_NOT(PacketAlertCheck(p, 10) == 1);
+
+    /* further events are suppressed within the window */
+    SigMatchSignatures(&th_v, de_ctx, det_ctx, p);
+    FAIL_IF_NOT(PacketAlertCheck(p, 10) == 0);
+
+    /* simulates the job boundary of unix socket pcap-file mode: threshold
+     * tracking state does not cross it */
+    ThresholdReset();
+
+    /* even with the same timestamp, the first event after the reset must alert */
+    SigMatchSignatures(&th_v, de_ctx, det_ctx, p);
+    FAIL_IF_NOT(PacketAlertCheck(p, 10) == 1);
+
+    /* and the threshold is still in effect: the next event is suppressed */
+    SigMatchSignatures(&th_v, de_ctx, det_ctx, p);
+    FAIL_IF_NOT(PacketAlertCheck(p, 10) == 0);
+
+    UTHFreePacket(p);
+    DetectEngineThreadCtxDeinit(&th_v, (void *)det_ctx);
+    DetectEngineCtxFree(de_ctx);
+    ThresholdDestroy();
+    StatsThreadCleanup(&th_v.stats);
+    PASS;
+}
 #endif /* UNITTESTS */
 
 /**
@@ -2911,6 +2974,8 @@ void SCThresholdConfRegisterTests(void)
     UtRegisterTest("SCThresholdConfTest24 - rate_filter timeout expiry", SCThresholdConfTest24);
     UtRegisterTest("SCThresholdConfTest25 - rate_filter timeout in window", SCThresholdConfTest25);
     UtRegisterTest("SCThresholdConfTest26 - rate_filter timeout sub-second", SCThresholdConfTest26);
+    UtRegisterTest(
+            "SCThresholdConfTest27 - ThresholdReset drops tracking state", SCThresholdConfTest27);
 
 #endif /* UNITTESTS */
 }

@@ -155,6 +155,15 @@ using ``pcap-file-continuous`` and passing in a directory, the directory will
 be monitored for new files being added until you use ``pcap-interrupt`` or
 delete/move the directory.
 
+Threshold tracking state (counters and time windows from the ``threshold:``
+rule keyword and from ``threshold.config``) is reset between submitted jobs:
+each ``pcap-file`` submission is processed with clean threshold state, so
+alerts in one file cannot be suppressed by matching traffic in an earlier
+submission. Within a single job, state persists across the files it
+processes: a directory passed to ``pcap-file``, or a ``pcap-file-continuous``
+watch, keeps threshold state across all the files it works through until it
+finishes or is interrupted.
+
 To display how many files are waiting to get processed, you can do: ::
 
   >>> pcap-file-number
