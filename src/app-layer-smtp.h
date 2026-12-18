@@ -70,6 +70,10 @@ enum {
     SMTP_DECODER_EVENT_MIME_MAX_BOUNDARIES,
     SMTP_DECODER_EVENT_MIME_MAX_ATTACHMENTS,
     SMTP_DECODER_EVENT_MIME_TRUNCATED_HEADER_VALUE,
+
+    SMTP_DECODER_EVENT_BDAT_LAST_MISSING,
+    SMTP_DECODER_EVENT_BDAT_INCOMPLETE_CHUNK,
+    SMTP_DECODER_EVENT_BDAT_MAX_CHUNK_LEN_EXCEEDED,
 };
 
 typedef struct SMTPString_ {
@@ -109,6 +113,17 @@ typedef struct SMTPTransaction_ {
     bool rcpt_to_limit_reached;
     /** the mime decoding parser state */
     MimeStateSMTP *mime_state;
+    /** the mime parser belongs to a BDAT message, not to a DATA one */
+    bool bdat_mime;
+    /** BDAT body line under assembly: chunk octets are not line delimited, so a MIME
+     *  line can straddle a chunk or segment edge. Owned by the tx. */
+    uint8_t *bdat_line;
+    uint32_t bdat_line_len;
+    bool bdat_discard; /* rest of a line past SMTP_LINE_BUFFER_LIMIT, dropped to its LF */
+    /** a chunk of the current message declared more octets than max-bdat-chunk-len: its
+     *  octets are counted and skipped as data, but never MIME parsed nor file extracted.
+     *  Set for a command that parses, and ends with the message it was declared in. */
+    bool bdat_oversize;
 
     /* MAIL FROM parameters */
     uint8_t *mail_from;
@@ -135,6 +150,8 @@ typedef struct SMTPConfig {
     uint64_t max_tx;
     /** limit on the memory used by recipients of a flow's live transactions, 0 for no limit */
     uint32_t max_rcpt_size;
+    /** 0 means no limit on the octet count a BDAT command may declare */
+    uint32_t max_bdat_chunk_len;
 
     bool raw_extraction;
     /** limit on the number of recipients of a flow's live transactions, 0 for no limit */
@@ -166,6 +183,10 @@ typedef struct SMTPState_ {
     uint32_t bdat_chunk_idx;
     /** memory used by the recipients of all live transactions */
     uint32_t rcpt_to_size;
+    /** a chunked message is waiting for the "BDAT <n> LAST" that ends it. Not
+     * derived from current_command: a command that changes no mail transaction
+     * state (NOOP, VRFY, EXPN, HELP) overwrites that while leaving the message. */
+    bool bdat_message_open;
 
     /* the request commands are store here and the reply handler uses these
      * stored command in the buffer to match the reply(ies) with the command */
