@@ -237,14 +237,14 @@ static inline void TcpStreamFlowSwap(Flow *f)
 
 /** \brief swap the flow's direction
  *  \note leaves the 'header' untouched. Interpret that based
- *        on FLOW_DIR_REVERSED flag.
+ *        on SC_FLOW_DIR_REVERSED flag.
  *  \warning: only valid before applayer parsing started. This
  *            function doesn't swap anything in Flow::alparser,
  *            Flow::alstate
  */
 void FlowSwap(Flow *f)
 {
-    f->flags |= FLOW_DIR_REVERSED;
+    f->flags |= SC_FLOW_DIR_REVERSED;
 
     SWAP_VARS(uint32_t, f->probing_parser_toserver_alproto_masks,
                    f->probing_parser_toclient_alproto_masks);
@@ -284,7 +284,7 @@ void FlowSwap(Flow *f)
  */
 int FlowGetPacketDirection(const Flow *f, const Packet *p)
 {
-    const int reverse = (f->flags & FLOW_DIR_REVERSED) != 0;
+    const int reverse = (f->flags & SC_FLOW_DIR_REVERSED) != 0;
 
     if (p->proto == IPPROTO_TCP || p->proto == IPPROTO_UDP || p->proto == IPPROTO_SCTP) {
         if (!(CMP_PORT(p->sp,p->dp))) {

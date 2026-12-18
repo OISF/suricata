@@ -54,7 +54,7 @@ static int CustomFlowLogger(ThreadVars *tv, void *thread_data, Flow *f)
     char src_ip[46] = { 0 }, dst_ip[46] = { 0 };
     Port sp, dp;
 
-    if ((SCFlowGetFlags(f) & FLOW_DIR_REVERSED) == 0) {
+    if ((SCFlowGetFlags(f) & SC_FLOW_DIR_REVERSED) == 0) {
         if (SCFlowIsIPv4(f)) {
             PrintInet(AF_INET, (const void *)SCFlowGetSourceAddressAsRawPtr(f), src_ip,
                     sizeof(src_ip));

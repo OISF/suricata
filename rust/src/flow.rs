@@ -16,7 +16,7 @@
  */
 
 // Flow flags
-pub const FLOW_DIR_REVERSED: u64 = BIT_U64!(26);
+pub const SC_FLOW_DIR_REVERSED: u64 = suricata_sys::sys::SC_FLOW_DIR_REVERSED as u64;
 
 /// Opaque flow type (defined in C)
 pub(crate) use suricata_sys::sys::{

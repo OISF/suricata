@@ -44,7 +44,6 @@
 #include "output-json-mqtt.h"
 #include "rust.h"
 
-#define MQTT_LOG_PASSWORDS BIT_U32(0)
 #define MQTT_DEFAULT_FLAGS     (MQTT_LOG_PASSWORDS)
 #define MQTT_DEFAULT_MAXLOGLEN 1024
 

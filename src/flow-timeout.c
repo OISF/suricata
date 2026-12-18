@@ -107,7 +107,7 @@ static inline Packet *FlowPseudoPacketSetup(
     p->payload_len = 0;
 
     /* apply reversed flow logic after setting direction to the packet */
-    direction ^= ((f->flags & FLOW_DIR_REVERSED) != 0);
+    direction ^= ((f->flags & SC_FLOW_DIR_REVERSED) != 0);
 
     if (FLOW_IS_IPV4(f)) {
         if (direction == 0) {
@@ -351,7 +351,7 @@ void FlowSendToLocalThread(Flow *f)
 {
     // Choose the thread_id based on whether the flow has been
     // reversed.
-    int idx = f->flags & FLOW_DIR_REVERSED ? 1 : 0;
+    int idx = f->flags & SC_FLOW_DIR_REVERSED ? 1 : 0;
     TmThreadsInjectFlowById(f, (const int)f->thread_id[idx]);
 }
 

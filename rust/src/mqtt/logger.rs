@@ -24,7 +24,7 @@ use crate::mqtt::mqtt_property::MQTTProperty;
 use crate::mqtt::parser::FixedHeader;
 use std;
 
-pub const MQTT_LOG_PASSWORDS: u32 = BIT_U32!(0);
+pub const MQTT_LOG_PASSWORDS: u32 = 1; // BIT_U32!(0) only flag for now
 
 #[inline]
 fn log_mqtt_topic(

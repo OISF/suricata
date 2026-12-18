@@ -49,7 +49,7 @@ use crate::conf::*;
 use crate::core::*;
 use crate::direction::Direction;
 use crate::filecontainer::FileContainerWrapper;
-use crate::flow::{flow_get_flags, flow_get_last_time, flow_get_ports, Flow, FLOW_DIR_REVERSED};
+use crate::flow::{flow_get_flags, flow_get_last_time, flow_get_ports, Flow, SC_FLOW_DIR_REVERSED};
 use crate::frames::*;
 
 use crate::smb::nbss_records::*;
@@ -2717,12 +2717,12 @@ unsafe extern "C" fn smb3_probe_tcp(
     }
     let (sp, dp) = flow_get_ports(f);
     let flags = flow_get_flags(f);
-    let fsp = if (flags & FLOW_DIR_REVERSED) != 0 {
+    let fsp = if (flags & SC_FLOW_DIR_REVERSED) != 0 {
         dp
     } else {
         sp
     };
-    let fdp = if (flags & FLOW_DIR_REVERSED) != 0 {
+    let fdp = if (flags & SC_FLOW_DIR_REVERSED) != 0 {
         sp
     } else {
         dp

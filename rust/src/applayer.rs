@@ -246,10 +246,6 @@ pub use suricata_ffi::applayer::{
     APP_LAYER_TX_SKIP_INSPECT_TS,
 };
 
-pub const _APP_LAYER_TX_INSPECTED_TS: u8 = BIT_U8!(2);
-pub const _APP_LAYER_TX_INSPECTED_TC: u8 = BIT_U8!(3);
-pub const APP_LAYER_TX_ACCEPT: u8 = BIT_U8!(4);
-
 pub use suricata_ffi::applayer::{state_get_tx_iterator, State, Transaction};
 
 /// AppLayerFrameType trait.

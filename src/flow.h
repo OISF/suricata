@@ -107,8 +107,6 @@ typedef struct AppLayerParserState_ AppLayerParserState;
 #define FLOW_CHANGE_PROTO BIT_U64(24)
 
 #define FLOW_WRONG_THREAD BIT_U64(25)
-/** Protocol detection told us flow is picked up in wrong direction (midstream) */
-#define FLOW_DIR_REVERSED BIT_U64(26)
 /** Indicate that the flow did trigger an expectation creation */
 #define FLOW_HAS_EXPECTATION BIT_U64(27)
 
@@ -175,10 +173,8 @@ typedef struct AppLayerParserState_ AppLayerParserState;
 #define FLOW_IS_IPV6(f) \
     (((f)->flags & FLOW_IPV6) == FLOW_IPV6)
 
-#define FLOW_GET_SP(f)  \
-    ((f)->flags & FLOW_DIR_REVERSED) ? (f)->dp : (f)->sp;
-#define FLOW_GET_DP(f)  \
-    ((f)->flags & FLOW_DIR_REVERSED) ? (f)->sp : (f)->dp;
+#define FLOW_GET_SP(f) ((f)->flags & SC_FLOW_DIR_REVERSED) ? (f)->dp : (f)->sp;
+#define FLOW_GET_DP(f) ((f)->flags & SC_FLOW_DIR_REVERSED) ? (f)->sp : (f)->dp;
 
 #define FLOW_COPY_IPV4_ADDR_TO_PACKET(fa, pa) do {      \
         (pa)->family = AF_INET;                         \
