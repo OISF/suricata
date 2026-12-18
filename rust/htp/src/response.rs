@@ -1189,7 +1189,7 @@ impl ConnectionParser {
                     if let Some(ce) = &ce {
                         let mut layers = 0;
                         let mut lzma_layers = 0;
-                        for encoding in ce.split(|c| *c == b',' || *c == b' ') {
+                        for encoding in ce.split(|c| *c == b',' || *c == b' ' || *c == b'\t') {
                             if encoding.is_empty() {
                                 continue;
                             }
