@@ -684,6 +684,112 @@ static int TelnetParserTest13(void)
     PASS;
 }
 
+/** \test A capped suboption swallows data, but its terminator is
+ *  still seen when the IAC and the SE split across segments, and the
+ *  hard stop is a byte boundary inside one big slice. */
+static int TelnetParserTest14(void)
+{
+    Flow f;
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    TelnetParserTestUtilInit(&f, &ssn);
+
+    /* login in, the session is a shell: client lines are commands */
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"login: ", strlen("login: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"root\r\n", strlen("root\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Password: ", strlen("Password: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"secret\r\n", strlen("secret\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Last login: Mon Nov 17 10:00:00 2026\r\n",
+            strlen("Last login: Mon Nov 17 10:00:00 2026\r\n")));
+
+    /* one command opens the command tx counter: login is tx 0 */
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"ls\r\n", strlen("ls\r\n")));
+    FAIL_IF(AppLayerParserGetTxCnt(&f, f.alstate) != 2);
+
+    /* a suboption past the hold cap, ending on the lone IAC of its
+     * terminator: the payload is discarded ... */
+    uint8_t sb[4 + 1100];
+    sb[0] = 0xff;
+    sb[1] = 0xfa;
+    sb[2] = 0x18;
+    sb[3] = 0x00;
+    memset(&sb[4], 'A', 1100);
+    sb[sizeof(sb) - 1] = 0xff;
+    FAIL_IF(AppLayerParserParse(
+            NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER, sb, sizeof(sb)));
+    /* ... and the SE that follows closes it: the line after the
+     * terminator is the next command, not discarded payload */
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"\xf0uname -a\r\n", strlen("\xf0uname -a\r\n")));
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, f.alstate, 2);
+    FAIL_IF_NULL(tx);
+    FAIL_IF(!SCTelnetTxIsCommand(tx));
+
+    /* a big open slice: the discard stops at its byte budget inside
+     * the slice, the bytes past the cap are parsed where they are */
+    static uint8_t big[4 + 4300 + 7];
+    static int big_init = 0;
+    if (!big_init) {
+        big[0] = 0xff;
+        big[1] = 0xfa;
+        big[2] = 0x18;
+        big[3] = 0x00;
+        memset(&big[4], 'Z', 4300);
+        memcpy(&big[4 + 4300], "ping\r\n", 7);
+        big_init = 1;
+    }
+    FAIL_IF(AppLayerParserParse(
+            NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER, big, sizeof(big)));
+    tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, f.alstate, 3);
+    FAIL_IF_NULL(tx);
+    FAIL_IF(!SCTelnetTxIsCommand(tx));
+
+    TelnetParserTestUtilCleanup(&f, alp_tctx);
+    PASS;
+}
+
+/** \test A login whose result line the server never prints stays
+ *  undecided: a typing client does not invent a success, no command
+ *  transaction opens, and the result stays absent to the policy. */
+static int TelnetParserTest15(void)
+{
+    Flow f;
+    TcpSession ssn;
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+    TelnetParserTestUtilInit(&f, &ssn);
+
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"login: ", strlen("login: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"bob\r\n", strlen("bob\r\n")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+            (uint8_t *)"Password: ", strlen("Password: ")));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"pw\r\n", strlen("pw\r\n")));
+    /* the failure window runs out with no marker at all */
+    for (int i = 0; i < 14; i++) {
+        FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
+                (uint8_t *)"mOTD line 42\r\n", strlen("mOTD line 42\r\n")));
+    }
+    /* the client types: no success is inferred */
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"ls\r\n", strlen("ls\r\n")));
+    FAIL_IF(AppLayerParserGetTxCnt(&f, f.alstate) != 1);
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, f.alstate, 0);
+    FAIL_IF_NULL(tx);
+    FAIL_IF(SCTelnetTxGetAuthResult(tx) != TELNET_AUTH_PENDING);
+    FAIL_IF(SCTelnetTxIsCommand(tx));
+
+    TelnetParserTestUtilCleanup(&f, alp_tctx);
+    PASS;
+}
+
 void TelnetParserRegisterTests(void)
 {
     UtRegisterTest("TelnetParserTest01 - realistic login success", TelnetParserTest01);
@@ -699,6 +805,8 @@ void TelnetParserRegisterTests(void)
     UtRegisterTest("TelnetParserTest11 - post-auth command transactions", TelnetParserTest11);
     UtRegisterTest("TelnetParserTest12 - firewall progress values", TelnetParserTest12);
     UtRegisterTest("TelnetParserTest13 - midstream pickup progress", TelnetParserTest13);
+    UtRegisterTest("TelnetParserTest14 - suboption discard continuation", TelnetParserTest14);
+    UtRegisterTest("TelnetParserTest15 - typing invents no outcome", TelnetParserTest15);
 }
 
 #endif /* UNITTESTS */

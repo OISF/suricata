@@ -27,7 +27,9 @@ use crate::flow::Flow;
 
 #[cfg(not(test))]
 use std::os::raw::c_void;
-use suricata_sys::sys::{SCAppLayerFrameAddEventById, SCAppLayerFrameSetLengthById};
+use suricata_sys::sys::SCAppLayerFrameAddEventById;
+#[cfg(not(test))]
+use suricata_sys::sys::SCAppLayerFrameSetLengthById;
 #[cfg(not(test))]
 use suricata_sys::sys::{SCAppLayerFrameNewByRelativeOffset, SCAppLayerFrameSetTxIdById};
 
@@ -104,6 +106,7 @@ impl Frame {
         }
     }
 
+    #[cfg(not(test))]
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn set_len(&self, flow: *const Flow, len: i64) {
         unsafe {
@@ -124,6 +127,14 @@ impl Frame {
     /// linkage.
     #[cfg(test)]
     pub fn set_tx(&self, _flow: *const Flow, _tx_id: u64) {}
+
+    /// For use when running Rust unit tests: the length setter is a C
+    /// call that a test binary has no way to link (there is no frame
+    /// store), but the code that flushes a held prompt reaches it
+    /// whatever the test flow is.
+    #[cfg(test)]
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn set_len(&self, _flow: *const Flow, _len: i64) {}
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn add_event(&self, flow: *const Flow, event: u8) {

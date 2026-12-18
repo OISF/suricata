@@ -37,11 +37,13 @@ pub enum TelnetMessageType<'a> {
     Control(&'a [u8]),
     /// A complete data line; the terminator is consumed.
     Data(&'a [u8]),
-    /// The discarded rest of a suboption that went past TELNET_SB_MAX
-    /// without an IAC SE. `open`: no IAC SE in this buffer, the
-    /// discard continues - each byte is scanned once, nothing is
-    /// held (the line tail-discard semantics).
-    SubDiscard(bool),
+    /// The discarded rest of a suboption that went past TELNET_SB_MAX:
+    /// (open, pending IAC). `open`: no IAC SE was in the budget, the
+    /// discard continues; `pending`: the consumed bytes ended on an
+    /// IAC whose command byte is in the next call, so a split
+    /// terminator is still recognised. Nothing is held (the line
+    /// tail-discard semantics).
+    SubDiscard(bool, bool),
     /// A data line clipped at max-line-length. `open`: no line end was in
     /// the buffer; the tail is discarded as it arrives, up to the next
     /// line end (the FTP max-line-length semantics).
@@ -210,8 +212,9 @@ pub fn is_login_prompt(line: &[u8]) -> bool {
 /// Stricter re-login evidence for a session that already reached an
 /// auth result: the line must sit at column 0 and end in the waiting
 /// form of a login prompt (the colon-space the server sends when it
-/// stops and waits). Shell output cannot print a trailing space and a
-/// line end together, so `echo login:` and indented YAML keys
+/// stops and waits). It is consulted only for a held line, one that
+/// arrived without a line end: a completed line is printed output
+/// whatever it looks like, so `echo login: ` and indented keys
 /// (`  user:`) stay data and do not reset the session.
 pub fn is_relogin_prompt(line: &[u8]) -> bool {
     let Ok(s) = std::str::from_utf8(line) else {
@@ -323,35 +326,59 @@ fn line_terminator_end(i: &[u8]) -> Option<usize> {
 }
 
 /// The end (exclusive) of an IAC SE, past doubled IAC escapes, or
-/// None when the buffer holds no terminator.
-fn find_se_end(i: &[u8]) -> Option<usize> {
+/// None when the buffer holds no terminator. The second value says
+/// the buffer ends with an IAC whose command byte has not arrived:
+/// the caller keeps that flag and hands it back on the next call,
+/// so a terminator split across segments is still seen.
+fn find_se_end(i: &[u8], prev_iac: bool) -> (Option<usize>, bool) {
     let mut pos = 0;
+    if prev_iac {
+        match i.first() {
+            // the pending IAC plus this SE completes the suboption
+            Some(&0xf0) => return (Some(1), false),
+            // IAC IAC: an escaped data byte, scanned from the next
+            Some(&0xff) => pos = 1,
+            // IAC and some other command: payload either way
+            _ => {}
+        }
+    }
     while pos < i.len() {
         if i[pos] != 0xff {
             pos += 1;
             continue;
         }
         if pos + 1 >= i.len() {
-            return None;
+            return (None, true);
         }
         if i[pos + 1] == 0xf0 {
-            return Some(pos + 2);
+            return (Some(pos + 2), false);
         }
         pos += 2;
     }
-    None
+    (None, false)
+}
+
+/// Discard mode: consume the rest of a capped suboption up to the
+/// next IAC SE, ctl or not, without reading past the remaining
+/// budget. The scan only ever sees `budget` bytes, so the hard stop
+/// is a byte boundary; the terminator of a split IAC sequence is
+/// carried in the pending flag across calls.
+fn scan_discard(i: &[u8], budget: usize, prev_iac: bool) -> (&[u8], TelnetMessageType<'_>) {
+    let cut = budget.min(i.len());
+    match find_se_end(&i[..cut], prev_iac) {
+        (Some(end), _) => (&i[end..], TelnetMessageType::SubDiscard(false, false)),
+        (None, pending) => (&i[cut..], TelnetMessageType::SubDiscard(true, pending)),
+    }
 }
 
 pub fn parse_message(
-    i: &[u8], max_line: usize, tail_discard: bool, tail_prev_cr: bool, sb_discard: bool,
+    i: &[u8], max_line: usize, tail_discard: bool, tail_prev_cr: bool, sb_discard: Option<usize>,
+    sb_prev_iac: bool,
 ) -> IResult<&[u8], TelnetMessageType<'_>> {
-    if sb_discard {
-        // the rest of a capped suboption: consumed up to the next
-        // IAC SE, ctl or not, scanned once
-        return match find_se_end(i) {
-            Some(end) => Ok((&i[end..], TelnetMessageType::SubDiscard(false))),
-            None => Ok((&i[i.len()..], TelnetMessageType::SubDiscard(true))),
-        };
+    if let Some(budget) = sb_discard {
+        // the rest of a capped suboption, within the discard budget
+        let (rem, m) = scan_discard(i, budget, sb_prev_iac);
+        return Ok((rem, m));
     }
     let (i, v) = peek(le_u8).parse(i)?;
     if tail_discard {
@@ -374,7 +401,10 @@ pub fn parse_message(
             Err(nom8::Err::Incomplete(_))
                 if i.len() > 2 && i[1] == 250 && i.len() - 2 >= TELNET_SB_MAX =>
             {
-                Ok((&i[i.len()..], TelnetMessageType::SubDiscard(true)))
+                // stop buffering: discard the payload within the
+                // hard stop, the bytes past it are parsed as lines
+                let (rem, m) = scan_discard(i, TELNET_SB_DISCARD_MAX as usize, false);
+                Ok((rem, m))
             }
             Err(e) => Err(e),
         }
@@ -456,7 +486,7 @@ mod tests {
             (b"\r\n", b"", 0),
         ];
         for (data, line, expect) in cases {
-            let (rem, msg) = parse_message(data, 4096, false, false, false).unwrap();
+            let (rem, msg) = parse_message(data, 4096, false, false, None, false).unwrap();
             match msg {
                 TelnetMessageType::Data(l) => assert_eq!(l, line),
                 _ => panic!("expected a data line"),
@@ -465,12 +495,12 @@ mod tests {
         }
         // a trailing bare CR: not a terminator yet, the next byte
         // decides
-        match parse_message(b"abc\r", 4096, false, false, false) {
+        match parse_message(b"abc\r", 4096, false, false, None, false) {
             Err(nom8::Err::Incomplete(_)) => {}
             _ => panic!("expected incomplete for a trailing bare CR"),
         }
         // no line end at all: not a data line
-        match parse_message(b"abc", 4096, false, false, false) {
+        match parse_message(b"abc", 4096, false, false, None, false) {
             Err(nom8::Err::Incomplete(_)) => {}
             _ => panic!("expected incomplete for a line without an end"),
         }
@@ -482,7 +512,7 @@ mod tests {
         // terminates it and nothing carries over
         let mut over = b"A".repeat(4100);
         over.push(b'\n');
-        let (rem, msg) = parse_message(&over, 4096, false, false, false).unwrap();
+        let (rem, msg) = parse_message(&over, 4096, false, false, None, false).unwrap();
         assert!(rem.is_empty());
         let clipped = b"A".repeat(4096);
         assert_eq!(
@@ -493,7 +523,7 @@ mod tests {
         // a line at exactly the limit is not truncated
         let mut at = b"A".repeat(4096);
         at.push(b'\n');
-        let (rem, msg) = parse_message(&at, 4096, false, false, false).unwrap();
+        let (rem, msg) = parse_message(&at, 4096, false, false, None, false).unwrap();
         assert!(rem.is_empty());
         let full = b"A".repeat(4096);
         assert_eq!(msg, TelnetMessageType::Data(full.as_slice()));
@@ -502,7 +532,7 @@ mod tests {
         // decides whether the line ends there or runs past it
         let open = b"A".repeat(4096);
         assert!(matches!(
-            parse_message(open.as_slice(), 4096, false, false, false),
+            parse_message(open.as_slice(), 4096, false, false, None, false),
             Err(nom8::Err::Incomplete(_))
         ));
 
@@ -510,7 +540,7 @@ mod tests {
         let mut at_cr = b"A".repeat(4096);
         at_cr.push(b'\r');
         assert!(matches!(
-            parse_message(at_cr.as_slice(), 4096, false, false, false),
+            parse_message(at_cr.as_slice(), 4096, false, false, None, false),
             Err(nom8::Err::Incomplete(_))
         ));
 
@@ -518,13 +548,15 @@ mod tests {
         // limit, untruncated
         let mut at_crlf = b"A".repeat(4096);
         at_crlf.extend_from_slice(b"\r\n");
-        let (rem, msg) = parse_message(at_crlf.as_slice(), 4096, false, false, false).unwrap();
+        let (rem, msg) =
+            parse_message(at_crlf.as_slice(), 4096, false, false, None, false).unwrap();
         assert!(rem.is_empty());
         assert_eq!(msg, TelnetMessageType::Data(b"A".repeat(4096).as_slice()));
 
         let mut at_crnul = b"A".repeat(4096);
         at_crnul.extend_from_slice(b"\r\x00");
-        let (rem, msg) = parse_message(at_crnul.as_slice(), 4096, false, false, false).unwrap();
+        let (rem, msg) =
+            parse_message(at_crnul.as_slice(), 4096, false, false, None, false).unwrap();
         assert!(rem.is_empty());
         assert_eq!(msg, TelnetMessageType::Data(b"A".repeat(4096).as_slice()));
 
@@ -532,7 +564,8 @@ mod tests {
         // discarded as it arrives, up to the next line end
         let mut over_cr = b"A".repeat(4096);
         over_cr.extend_from_slice(b"\rA");
-        let (rem, msg) = parse_message(over_cr.as_slice(), 4096, false, false, false).unwrap();
+        let (rem, msg) =
+            parse_message(over_cr.as_slice(), 4096, false, false, None, false).unwrap();
         assert!(rem.is_empty());
         assert_eq!(
             msg,
@@ -542,12 +575,13 @@ mod tests {
         // the tail is consumed as it arrives: nothing is held, each
         // byte is scanned once
         let tail = b"A".repeat(100);
-        let (rem, msg) = parse_message(tail.as_slice(), 4096, true, false, false).unwrap();
+        let (rem, msg) = parse_message(tail.as_slice(), 4096, true, false, None, false).unwrap();
         assert!(rem.is_empty());
         assert_eq!(msg, TelnetMessageType::TailDiscard(true));
 
         // the tail discard runs to the line end, ctl or not
-        let (rem, msg) = parse_message(b"\xff\xf1tail\r\nrest", 4096, true, false, false).unwrap();
+        let (rem, msg) =
+            parse_message(b"\xff\xf1tail\r\nrest", 4096, true, false, None, false).unwrap();
         assert_eq!(rem, b"rest");
         assert_eq!(msg, TelnetMessageType::TailDiscard(false));
 
@@ -556,20 +590,20 @@ mod tests {
         let mut split = b"A".repeat(4095);
         split.push(b'\r');
         assert!(matches!(
-            parse_message(split.as_slice(), 4096, false, false, false),
+            parse_message(split.as_slice(), 4096, false, false, None, false),
             Err(nom8::Err::Incomplete(_))
         ));
         let mut whole = split.clone();
         whole.push(b'\x00');
-        let (rem, msg) = parse_message(whole.as_slice(), 4096, false, false, false).unwrap();
+        let (rem, msg) = parse_message(whole.as_slice(), 4096, false, false, None, false).unwrap();
         assert!(rem.is_empty());
         assert_eq!(msg, TelnetMessageType::Data(b"A".repeat(4095).as_slice()));
 
         // a tail chunk ending in a bare CR: the NUL alone ends the tail
-        let (rem, msg) = parse_message(b"xy\r", 4096, true, false, false).unwrap();
+        let (rem, msg) = parse_message(b"xy\r", 4096, true, false, None, false).unwrap();
         assert!(rem.is_empty());
         assert_eq!(msg, TelnetMessageType::TailDiscard(true));
-        let (rem, msg) = parse_message(b"\x00rest", 4096, true, true, false).unwrap();
+        let (rem, msg) = parse_message(b"\x00rest", 4096, true, true, None, false).unwrap();
         assert_eq!(rem, b"rest");
         assert_eq!(msg, TelnetMessageType::TailDiscard(false));
     }
@@ -661,7 +695,8 @@ mod tests {
     #[test]
     fn test_message_data_line() {
         // the trailing newline is consumed, not part of the line
-        let (rem, msg) = parse_message(b"victor\nand more", 4096, false, false, false).unwrap();
+        let (rem, msg) =
+            parse_message(b"victor\nand more", 4096, false, false, None, false).unwrap();
         assert_eq!(rem, b"and more");
         assert_eq!(msg, TelnetMessageType::Data(b"victor"));
     }
@@ -672,32 +707,34 @@ mod tests {
         // data: the line bytes up to it are a partial line, the
         // control message follows as the next message
         let (rem, msg) =
-            parse_message(b"Passwort: \xff\xfb\x01", 4096, false, false, false).unwrap();
+            parse_message(b"Passwort: \xff\xfb\x01", 4096, false, false, None, false).unwrap();
         assert_eq!(msg, TelnetMessageType::PartialData(b"Passwort: "));
         assert_eq!(rem, b"\xff\xfb\x01");
-        let (rem, msg) = parse_message(rem, 4096, false, false, false).unwrap();
+        let (rem, msg) = parse_message(rem, 4096, false, false, None, false).unwrap();
         assert!(matches!(msg, TelnetMessageType::Control(_)));
         assert!(rem.is_empty());
 
         // a doubled IAC is the data byte 255: it stays in the line,
         // un-decoded here, the record decodes it
-        let (rem, msg) = parse_message(b"AB\xff\xffCD\r\n", 4096, false, false, false).unwrap();
+        let (rem, msg) =
+            parse_message(b"AB\xff\xffCD\r\n", 4096, false, false, None, false).unwrap();
         assert_eq!(msg, TelnetMessageType::Data(b"AB\xff\xffCD"));
         assert!(rem.is_empty());
 
         // a line end before the control: the line is complete and
         // the control follows it as its own message
-        let (rem, msg) = parse_message(b"AB\r\n\xff\xfb\x01", 4096, false, false, false).unwrap();
+        let (rem, msg) =
+            parse_message(b"AB\r\n\xff\xfb\x01", 4096, false, false, None, false).unwrap();
         assert_eq!(msg, TelnetMessageType::Data(b"AB"));
-        let (_, msg) = parse_message(rem, 4096, false, false, false).unwrap();
+        let (_, msg) = parse_message(rem, 4096, false, false, None, false).unwrap();
         assert!(matches!(msg, TelnetMessageType::Control(_)));
 
         // a trailing lone IAC: partial line bytes and an incomplete
         // control, decided together when the command byte arrives
-        let (rem, msg) = parse_message(b"AB\xff", 4096, false, false, false).unwrap();
+        let (rem, msg) = parse_message(b"AB\xff", 4096, false, false, None, false).unwrap();
         assert_eq!(msg, TelnetMessageType::PartialData(b"AB"));
         assert_eq!(rem, b"\xff");
-        match parse_message(rem, 4096, false, false, false) {
+        match parse_message(rem, 4096, false, false, None, false) {
             Err(nom8::Err::Incomplete(_)) => {}
             _ => panic!("expected incomplete for a split IAC"),
         }
@@ -706,7 +743,7 @@ mod tests {
     #[test]
     fn test_message_data_incomplete() {
         assert!(matches!(
-            parse_message(b"victo", 4096, false, false, false),
+            parse_message(b"victo", 4096, false, false, None, false),
             Err(nom8::Err::Incomplete(_))
         ));
     }
@@ -718,18 +755,18 @@ mod tests {
         // stream decides it, so the segmentation cannot change the
         // outcome
         assert!(matches!(
-            parse_message(b"login: ", 4096, false, false, false),
+            parse_message(b"login: ", 4096, false, false, None, false),
             Err(nom8::Err::Incomplete(_))
         ));
         assert!(matches!(
-            parse_message(b"Password: x", 4096, false, false, false),
+            parse_message(b"Password: x", 4096, false, false, None, false),
             Err(nom8::Err::Incomplete(_))
         ));
         // blanks that pad a prompt are not part of the line: the
         // blank trailing a prompt split at its colon arrives as the
         // next segment, and the settle still recognizes the prompt
         assert!(matches!(
-            parse_message(b" Password: ", 4096, false, false, false),
+            parse_message(b" Password: ", 4096, false, false, None, false),
             Err(nom8::Err::Incomplete(_))
         ));
         assert_eq!(
@@ -744,12 +781,12 @@ mod tests {
         // from a word: a segment boundary tells nothing, so how the
         // segments fall cannot decide whether a prompt is recognised
         assert!(matches!(
-            parse_message(b"login:", 4096, false, false, false),
+            parse_message(b"login:", 4096, false, false, None, false),
             Err(nom8::Err::Incomplete(_))
         ));
         // undecided as a word, held until the line end decides
         assert!(matches!(
-            parse_message(b"login:admin", 4096, false, false, false),
+            parse_message(b"login:admin", 4096, false, false, None, false),
             Err(nom8::Err::Incomplete(_))
         ));
         // at the end of the stream the deciding byte never arrives
@@ -762,11 +799,11 @@ mod tests {
     #[test]
     fn test_message_mixed() {
         let input = b"\xff\xfb\x01\xff\xfa\x18\x01\xff\xf0user\n";
-        let (rem, m1) = parse_message(input, 4096, false, false, false).unwrap();
+        let (rem, m1) = parse_message(input, 4096, false, false, None, false).unwrap();
         assert_eq!(m1, TelnetMessageType::Control(b"\xff\xfb\x01"));
-        let (rem, m2) = parse_message(rem, 4096, false, false, false).unwrap();
+        let (rem, m2) = parse_message(rem, 4096, false, false, None, false).unwrap();
         assert_eq!(m2, TelnetMessageType::Control(b"\xff\xfa\x18\x01\xff\xf0"));
-        let (rem, m3) = parse_message(rem, 4096, false, false, false).unwrap();
+        let (rem, m3) = parse_message(rem, 4096, false, false, None, false).unwrap();
         assert!(rem.is_empty());
         assert_eq!(m3, TelnetMessageType::Data(b"user"));
     }
@@ -777,28 +814,86 @@ mod tests {
         // discarded as it arrives, scanned once per byte
         let mut msg = b"\xff\xfa".to_vec();
         msg.extend_from_slice(&[b'A'; TELNET_SB_MAX]);
-        let (rem, m) = parse_message(&msg, 4096, false, false, false).unwrap();
+        let (rem, m) = parse_message(&msg, 4096, false, false, None, false).unwrap();
         assert!(rem.is_empty());
-        assert_eq!(m, TelnetMessageType::SubDiscard(true));
+        assert_eq!(m, TelnetMessageType::SubDiscard(true, false));
         // the discard continues over the next segments without
         // holding anything
         let tail = vec![b'B'; 2000];
-        let (rem, m) = parse_message(&tail, 4096, false, false, true).unwrap();
+        let (rem, m) = parse_message(
+            &tail,
+            4096,
+            false,
+            false,
+            Some(TELNET_SB_DISCARD_MAX as usize),
+            false,
+        )
+        .unwrap();
         assert!(rem.is_empty());
-        assert_eq!(m, TelnetMessageType::SubDiscard(true));
+        assert_eq!(m, TelnetMessageType::SubDiscard(true, false));
         // the IAC SE ends the discard, the data after it parses
-        let (rem, m) = parse_message(b"junk\xff\xf0user\n", 4096, false, false, true).unwrap();
-        assert_eq!(m, TelnetMessageType::SubDiscard(false));
+        let (rem, m) = parse_message(
+            b"junk\xff\xf0user\n",
+            4096,
+            false,
+            false,
+            Some(TELNET_SB_DISCARD_MAX as usize),
+            false,
+        )
+        .unwrap();
+        assert_eq!(m, TelnetMessageType::SubDiscard(false, false));
         assert_eq!(rem, b"user\n");
         // an escaped IAC inside the discarded data is not the SE, and
         // a trailing lone IAC decides with the next segment
-        let (rem, m) = parse_message(b"\xff\xff\xf0data\xff", 4096, false, false, true).unwrap();
+        let (rem, m) = parse_message(
+            b"\xff\xff\xf0data\xff",
+            4096,
+            false,
+            false,
+            Some(TELNET_SB_DISCARD_MAX as usize),
+            false,
+        )
+        .unwrap();
         assert!(rem.is_empty());
-        assert_eq!(m, TelnetMessageType::SubDiscard(true));
+        assert_eq!(m, TelnetMessageType::SubDiscard(true, true));
+        // the same, with the SE itself split across the segment cut:
+        // the pending IAC is carried into the next call and the
+        // discard closes, it does not swallow what follows
+        let (rem, m) = parse_message(
+            b"junk\xff",
+            4096,
+            false,
+            false,
+            Some(TELNET_SB_DISCARD_MAX as usize),
+            false,
+        )
+        .unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(m, TelnetMessageType::SubDiscard(true, true));
+        let (rem, m) = parse_message(
+            b"\xf0user\n",
+            4096,
+            false,
+            false,
+            Some(TELNET_SB_DISCARD_MAX as usize),
+            true,
+        )
+        .unwrap();
+        assert_eq!(m, TelnetMessageType::SubDiscard(false, false));
+        assert_eq!(rem, b"user\n");
+        // the hard stop is a byte boundary: a big slice in discard
+        // mode consumes at most the budget, the rest parses on
+        let mut big = b"junk".to_vec();
+        for n in 0..600 {
+            big.extend_from_slice(format!("echo bulk{n}\r\n").as_bytes());
+        }
+        let (rem, m) = parse_message(&big, 4096, false, false, Some(4), false).unwrap();
+        assert_eq!(m, TelnetMessageType::SubDiscard(true, false));
+        assert_eq!(rem, &big[4..]);
         // below the cap the SB is still held (legit split suboptions)
         let small = b"\xff\xfa\x18\x01".to_vec();
         assert!(matches!(
-            parse_message(&small, 4096, false, false, false),
+            parse_message(&small, 4096, false, false, None, false),
             Err(nom8::Err::Incomplete(_))
         ));
     }

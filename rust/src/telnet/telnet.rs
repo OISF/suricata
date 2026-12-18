@@ -347,6 +347,9 @@ pub struct TelnetState {
     /// bytes swallowed by the open suboption discard
     request_sb_len: u32,
     response_sb_len: u32,
+    /// the discarded bytes ended on an IAC whose SE has not arrived
+    request_sb_prev_iac: bool,
+    response_sb_prev_iac: bool,
     /// length accumulated by a still-open tail frame
     request_tail_len: i64,
     response_tail_len: i64,
@@ -435,6 +438,8 @@ impl TelnetState {
             response_sb_discard: false,
             request_sb_len: 0,
             response_sb_len: 0,
+            request_sb_prev_iac: false,
+            response_sb_prev_iac: false,
             request_tail_len: 0,
             response_tail_len: 0,
             request_tail_prev_cr: false,
@@ -537,7 +542,7 @@ impl TelnetState {
         let whole_is_prompt = !matches!(parser::parse_prompt(&held, true), Some((_, l)) if l == held.len())
             && parser::is_login_prompt(&held);
         match parser::parse_prompt(&held, true) {
-            Some((p, len)) if len == held.len() => {
+            Some((_, len)) if len == held.len() => {
                 if !self.cmd_frame {
                     // the response frames opened for the prompt end
                     // with it
@@ -550,7 +555,7 @@ impl TelnetState {
                         self.response_specific_frame = None;
                     }
                 }
-                self.process_response_line(p, false);
+                self.process_response_line(&held, false, true);
                 if self.cmd_frame && !self.command_tx_open() {
                     // the prompt closed the command: its streaming
                     // frame ends here, as it did when the prompt was
@@ -573,7 +578,7 @@ impl TelnetState {
                         self.response_specific_frame = None;
                     }
                 }
-                self.process_response_line(&held, false);
+                self.process_response_line(&held, false, true);
                 if self.cmd_frame && !self.command_tx_open() {
                     self.close_cmd_response_frame(flow);
                 }
@@ -583,10 +588,14 @@ impl TelnetState {
             // the sudo, ssh and passwd wordings are not in the exact
             // prompt table; loose match so the client line that
             // answers them is redacted. Only a line that is just a
-            // prompt, and only in a command session: a missed match
-            // logs a password in clear, a false one redacts a
-            // command, and the clear one is the worse error
-            _ if self.command_tx_open() && parser::is_password_prompt_loose(&held) => {
+            // prompt, and in an authenticated session (a command is
+            // open, or a login succeeded and its first prompt is
+            // next): a missed match logs a password in clear, a
+            // false one redacts a command, and the clear one is the
+            // worse error
+            _ if (self.command_tx_open() || self.last_auth == Some(TelnetAuth::Success))
+                && parser::is_password_prompt_loose(&held) =>
+            {
                 if !self.cmd_frame {
                     if let Some(frame) = &self.response_frame {
                         frame.set_len(flow, held.len() as i64);
@@ -597,7 +606,7 @@ impl TelnetState {
                         self.response_specific_frame = None;
                     }
                 }
-                self.process_response_line(&held, false);
+                self.process_response_line(&held, false, true);
                 self.response_held = Vec::new();
                 return;
             }
@@ -614,7 +623,7 @@ impl TelnetState {
                         self.response_specific_frame = None;
                     }
                 }
-                self.process_response_line(&held[..max_line], true);
+                self.process_response_line(&held[..max_line], true, true);
                 self.response_held = Vec::new();
                 return;
             }
@@ -643,7 +652,6 @@ impl TelnetState {
             return self.process_command_line(line, clipped);
         }
 
-        let mut promote = false;
         if let Some(tx) = self.active_tx() {
             tx.tx_data.0.updated_ts = true;
             let st = tx.state;
@@ -677,18 +685,14 @@ impl TelnetState {
                     tx.progress_ts = TelnetLoginTs::Complete as u8;
                 }
                 // past the failure window with no result marker at
-                // all: a typing client is the success the server
-                // never printed; inside the window this is a repeated
-                // password and nothing changes
-                TelnetProtocolState::PasswordSent if tx.result_window == 0 => {
-                    tx.complete(TelnetAuth::Success);
-                    promote = true;
-                }
+                // all: what the server never said, the parser does
+                // not invent. The login stays undecided: the line is
+                // not part of the exchange (as inside the window),
+                // no policy-visible result appears and no command
+                // state opens; session lines stay in the frames.
                 _ => {}
             }
-            if !promote {
-                return None;
-            }
+            return None;
         } else {
             // client data before a recognized prompt: open the tx on
             // it. The line has no proven identity (a midstream capture
@@ -707,11 +711,6 @@ impl TelnetState {
             }
             return None;
         }
-        // promote: the exchange completed as a success on this line,
-        // which is then the first command
-        self.last_auth = Some(TelnetAuth::Success);
-        self.echo_at_success = self.server_echo;
-        return self.process_command_line(line, clipped);
     }
 
     /// The open command transaction, if any: the last retained tx
@@ -795,8 +794,10 @@ impl TelnetState {
     }
 
     /// Handle a server data line. A clipped line is flagged on the
-    /// tx that stores it.
-    fn process_response_line(&mut self, line: &[u8], clipped: bool) {
+    /// tx that stores it. `from_held` says the line arrived without
+    /// a line end (the waiting-prompt context); a completed line is
+    /// printed output whatever it looks like.
+    fn process_response_line(&mut self, line: &[u8], clipped: bool, from_held: bool) {
         let decoded;
         let line = if line.contains(&b'\xff') {
             decoded = decode_ctl_escapes(line);
@@ -820,10 +821,11 @@ impl TelnetState {
                 // a login prompt ends the command: a re-login starts,
                 // so the next client line is a login name again; the
                 // new exchange opens here with the prompt as its
-                // first line. Only the waiting shape counts: a bare
-                // `login:` printed by the command (`echo login:`) or
-                // an indented YAML key is output, not a prompt.
-                if parser::is_relogin_prompt(line) {
+                // first line. Only the waiting shape counts, and only
+                // in the waiting context: a prompt the command
+                // printed (`echo login: `, an indented YAML key) ends
+                // at a line end and is output, not a prompt.
+                if from_held && parser::is_relogin_prompt(line) {
                     tx.complete(TelnetAuth::Pending);
                     self.last_auth = None;
                     // the held partial line belongs to the command
@@ -932,7 +934,7 @@ impl TelnetState {
                 // a re-login prompt closes it and starts a new
                 // exchange
                 TelnetProtocolState::AuthOk => {
-                    if parser::is_relogin_prompt(line) {
+                    if from_held && parser::is_relogin_prompt(line) {
                         tx.complete(TelnetAuth::Success);
                         self.last_auth = None;
                         // the held partial line belongs to the span
@@ -1069,20 +1071,27 @@ impl TelnetState {
                 }
             }
             // app-layer-frame-documentation tag start: update frame_len
-            // the suboption discard is given up past its own cap: if
-            // no IAC SE showed, resume line parsing where it is
-            let sb_discard =
-                self.request_sb_discard && self.request_sb_len <= parser::TELNET_SB_DISCARD_MAX;
-            if !sb_discard {
-                self.request_sb_discard = false;
-                self.request_sb_len = 0;
+            // the suboption discard is given up at its cap: the
+            // budget stops the scan at a byte boundary, the bytes
+            // past it are parsed as lines
+            let mut sb_budget = None;
+            if self.request_sb_discard {
+                let b = parser::TELNET_SB_DISCARD_MAX.saturating_sub(self.request_sb_len);
+                if b == 0 {
+                    self.request_sb_discard = false;
+                    self.request_sb_len = 0;
+                    self.request_sb_prev_iac = false;
+                } else {
+                    sb_budget = Some(b as usize);
+                }
             }
             match parser::parse_message(
                 start,
                 max_line,
                 self.request_tail_discard,
                 self.request_tail_prev_cr,
-                sb_discard,
+                sb_budget,
+                self.request_sb_prev_iac,
             ) {
                 Ok((rem, request)) => {
                     let consumed = start.len() - rem.len();
@@ -1092,8 +1101,9 @@ impl TelnetState {
                     let end_cr = consumed > 0 && start[consumed - 1] == b'\r';
                     start = rem;
 
-                    if let parser::TelnetMessageType::SubDiscard(open) = request {
+                    if let parser::TelnetMessageType::SubDiscard(open, pending) = request {
                         self.request_sb_discard = open;
+                        self.request_sb_prev_iac = open && pending;
                         if !open {
                             self.request_sb_len = 0;
                         }
@@ -1105,7 +1115,7 @@ impl TelnetState {
                     let open_tail = matches!(
                         request,
                         parser::TelnetMessageType::TailDiscard(true)
-                            | parser::TelnetMessageType::SubDiscard(true)
+                            | parser::TelnetMessageType::SubDiscard(true, _)
                     );
                     if open_tail {
                         // a still-open tail: keep the frames open and
@@ -1159,7 +1169,7 @@ impl TelnetState {
                                 }
                                 None
                             }
-                            parser::TelnetMessageType::SubDiscard(_open) => {
+                            parser::TelnetMessageType::SubDiscard(_, _) => {
                                 // the flag and the discard length are
                                 // kept at the message head: no line,
                                 // no command, no tx change
@@ -1369,18 +1379,24 @@ impl TelnetState {
             }
 
             let r = {
-                let sb_discard = self.response_sb_discard
-                    && self.response_sb_len <= parser::TELNET_SB_DISCARD_MAX;
-                if !sb_discard {
-                    self.response_sb_discard = false;
-                    self.response_sb_len = 0;
+                let mut sb_budget = None;
+                if self.response_sb_discard {
+                    let b = parser::TELNET_SB_DISCARD_MAX.saturating_sub(self.response_sb_len);
+                    if b == 0 {
+                        self.response_sb_discard = false;
+                        self.response_sb_len = 0;
+                        self.response_sb_prev_iac = false;
+                    } else {
+                        sb_budget = Some(b as usize);
+                    }
                 }
                 parser::parse_message(
                     start,
                     max_line,
                     self.response_tail_discard,
                     self.response_tail_prev_cr,
-                    sb_discard,
+                    sb_budget,
+                    self.response_sb_prev_iac,
                 )
             };
             match r {
@@ -1392,8 +1408,9 @@ impl TelnetState {
                     let end_cr = consumed > 0 && start[consumed - 1] == b'\r';
                     start = rem;
 
-                    if let parser::TelnetMessageType::SubDiscard(open) = response {
+                    if let parser::TelnetMessageType::SubDiscard(open, pending) = response {
                         self.response_sb_discard = open;
+                        self.response_sb_prev_iac = open && pending;
                         if !open {
                             self.response_sb_len = 0;
                         }
@@ -1419,7 +1436,7 @@ impl TelnetState {
                     let open_tail = matches!(
                         response,
                         parser::TelnetMessageType::TailDiscard(true)
-                            | parser::TelnetMessageType::SubDiscard(true)
+                            | parser::TelnetMessageType::SubDiscard(true, _)
                     );
                     if open_tail {
                         self.response_tail_len += consumed as i64;
@@ -1436,9 +1453,9 @@ impl TelnetState {
                                 joined.extend_from_slice(d);
                                 if joined.len() > max_line {
                                     joined.truncate(max_line);
-                                    self.process_response_line(&joined, true);
+                                    self.process_response_line(&joined, true, false);
                                 } else if !joined.is_empty() {
-                                    self.process_response_line(&joined, false);
+                                    self.process_response_line(&joined, false, false);
                                 }
                             }
                             parser::TelnetMessageType::TruncatedData(d, open) => {
@@ -1455,7 +1472,7 @@ impl TelnetState {
                                 if joined.len() > max_line {
                                     joined.truncate(max_line);
                                 }
-                                self.process_response_line(&joined, true);
+                                self.process_response_line(&joined, true, false);
                             }
                             parser::TelnetMessageType::TailDiscard(open) => {
                                 if !open {
@@ -1465,7 +1482,7 @@ impl TelnetState {
                                     line_prefix.clear();
                                 }
                             }
-                            parser::TelnetMessageType::SubDiscard(_open) => {
+                            parser::TelnetMessageType::SubDiscard(_, _) => {
                                 // the flag and the discard length are
                                 // kept at the message head
                             }
@@ -1537,7 +1554,7 @@ impl TelnetState {
                         // a line past the cap with a control sequence
                         // inside it: commit the clipped part, the tail
                         // is discarded as it arrives
-                        self.process_response_line(&h[..max_line], true);
+                        self.process_response_line(&h[..max_line], true, true);
                         self.response_tail_discard = true;
                         self.response_tail_prev_cr = h.last() == Some(&b'\r');
                         self.response_held.clear();
@@ -1565,12 +1582,20 @@ impl TelnetState {
         self.request_gap = true;
         // a gap is a line end: the held partial line is over
         self.request_held.clear();
+        // and it breaks any IAC sequence: a pending terminator lead
+        // is gone with the bytes before it
+        self.request_sb_discard = false;
+        self.request_sb_len = 0;
+        self.request_sb_prev_iac = false;
     }
 
     fn on_response_gap(&mut self, _size: u32) {
         self.response_gap = true;
         // a gap is a line end: the held partial line is over
         self.response_held.clear();
+        self.response_sb_discard = false;
+        self.response_sb_len = 0;
+        self.response_sb_prev_iac = false;
     }
 }
 
@@ -1898,19 +1923,19 @@ mod tests {
     /// the client answers before the line end arrives; the prompt is
     /// re-presented with the server's echo.
     fn realistic_login(s: &mut TelnetState) {
-        s.process_response_line(b"login: ", false);
+        s.process_response_line(b"login: ", false, false);
 
         s.process_request_line(b"root", false);
 
-        s.process_response_line(b"login: root", false);
+        s.process_response_line(b"login: root", false, false);
 
-        s.process_response_line(b"Password: ", false);
+        s.process_response_line(b"Password: ", false, false);
 
         s.process_request_line(b"secret", false);
 
-        s.process_response_line(b"Password: \r", false);
+        s.process_response_line(b"Password: \r", false, false);
 
-        s.process_response_line(b"Last login: Mon Nov 17 10:00:00 2026", false);
+        s.process_response_line(b"Last login: Mon Nov 17 10:00:00 2026", false, false);
     }
 
     #[test]
@@ -1947,8 +1972,8 @@ mod tests {
         // line, is logged with the login exchange
         let mut s = TelnetState::new();
         realistic_login(&mut s);
-        s.process_response_line(b"Welcome to the network", false);
-        s.process_response_line(b"Have a nice day", false);
+        s.process_response_line(b"Welcome to the network", false, false);
+        s.process_response_line(b"Have a nice day", false, false);
         let tx = last_tx(&s);
         assert!(!tx.complete);
         let lines: Vec<&[u8]> = tx.response.split(|&b| b == b'\n').collect();
@@ -1980,7 +2005,7 @@ mod tests {
         // shell traffic after the login: one tx per client line
         s.process_request_line(b"cat /etc/shadow", false);
 
-        s.process_response_line(b"cat: /etc/shadow: Permission denied", false);
+        s.process_response_line(b"cat: /etc/shadow: Permission denied", false, false);
 
         let tx = last_tx(&s);
         assert_eq!(s.tx_id, 2);
@@ -1991,15 +2016,15 @@ mod tests {
     #[test]
     fn test_login_fail() {
         let mut s = TelnetState::new();
-        s.process_response_line(b"login: ", false);
+        s.process_response_line(b"login: ", false, false);
 
         s.process_request_line(b"root", false);
 
-        s.process_response_line(b"Password: ", false);
+        s.process_response_line(b"Password: ", false, false);
 
         s.process_request_line(b"wrong", false);
 
-        s.process_response_line(b"Login incorrect", false);
+        s.process_response_line(b"Login incorrect", false, false);
 
         let tx = last_tx(&s);
         assert!(tx.complete);
@@ -2008,7 +2033,7 @@ mod tests {
         assert_eq!(s.last_auth, Some(TelnetAuth::Failure));
 
         // the server re-prompts: a new exchange starts
-        s.process_response_line(b"login: ", false);
+        s.process_response_line(b"login: ", false, false);
 
         assert_eq!(s.tx_id, 2);
         assert_eq!(last_tx(&s).state, TelnetProtocolState::LoginPrompt);
@@ -2018,11 +2043,11 @@ mod tests {
     #[test]
     fn test_login_fail_without_password() {
         let mut s = TelnetState::new();
-        s.process_response_line(b"login: ", false);
+        s.process_response_line(b"login: ", false, false);
 
         s.process_request_line(b"root", false);
 
-        s.process_response_line(b"Login incorrect", false);
+        s.process_response_line(b"Login incorrect", false, false);
 
         let tx = last_tx(&s);
         assert!(tx.complete);
@@ -2034,13 +2059,13 @@ mod tests {
         // the server asks only for a password: the password line must
         // not be stored as the login name
         let mut s = TelnetState::new();
-        s.process_response_line(b"User Access Verification", false);
+        s.process_response_line(b"User Access Verification", false, false);
 
-        s.process_response_line(b"Password: ", false);
+        s.process_response_line(b"Password: ", false, false);
 
         s.process_request_line(b"wrong", false);
 
-        s.process_response_line(b"Login incorrect", false);
+        s.process_response_line(b"Login incorrect", false, false);
 
         assert_eq!(s.tx_id, 1);
         let tx = last_tx(&s);
@@ -2049,7 +2074,7 @@ mod tests {
         assert_eq!(tx.login.as_deref(), None);
 
         // the password-only re-prompt: no login here either
-        s.process_response_line(b"Password: ", false);
+        s.process_response_line(b"Password: ", false, false);
 
         s.process_request_line(b"right", false);
 
@@ -2065,20 +2090,20 @@ mod tests {
         // a prompt the parser doesn't list: the client line stays a
         // candidate, not the login name
         let mut s = TelnetState::new();
-        s.process_response_line(b"Enter password: ", false);
+        s.process_response_line(b"Enter password: ", false, false);
 
         s.process_request_line(b"wrong", false);
 
         assert_eq!(s.tx_id, 1);
         assert_eq!(last_tx(&s).login.as_deref(), None);
-        s.process_response_line(b"% Bad passwords", false);
+        s.process_response_line(b"% Bad passwords", false, false);
 
         assert!(last_tx(&s).complete);
         assert_eq!(last_tx(&s).result, TelnetAuth::Failure);
         assert_eq!(last_tx(&s).login.as_deref(), None);
 
         // the re-prompt: again no login
-        s.process_response_line(b"Enter password: ", false);
+        s.process_response_line(b"Enter password: ", false, false);
 
         s.process_request_line(b"right", false);
 
@@ -2091,7 +2116,7 @@ mod tests {
         // a line sent before any prompt the parser recognised is a
         // possible password: the logged request redacts it
         let mut s = TelnetState::new();
-        s.process_response_line(b"Enter password: ", false);
+        s.process_response_line(b"Enter password: ", false, false);
 
         s.process_request_line(b"wrong", false);
 
@@ -2107,23 +2132,23 @@ mod tests {
         // exchange stays pending, and the session must not leak into
         // the exchange lines - incl. an in-session password prompt
         let mut s = TelnetState::new();
-        s.process_response_line(b"login: ", false);
+        s.process_response_line(b"login: ", false, false);
 
         s.process_request_line(b"admin", false);
 
-        s.process_response_line(b"admin\r", false);
+        s.process_response_line(b"admin\r", false, false);
 
-        s.process_response_line(b"Password: ", false);
+        s.process_response_line(b"Password: ", false, false);
 
         s.process_request_line(b"pw", false);
 
-        s.process_response_line(b"# ", false);
+        s.process_response_line(b"# ", false, false);
 
         s.process_request_line(b"id", false);
 
-        s.process_response_line(b"uid=0(root) gid=0(root)", false);
+        s.process_response_line(b"uid=0(root) gid=0(root)", false, false);
 
-        s.process_response_line(b"Password: ", false);
+        s.process_response_line(b"Password: ", false, false);
 
         s.process_request_line(b"backup-pw", false);
 
@@ -2141,22 +2166,22 @@ mod tests {
     fn test_login_retry_password_only() {
         // login exchange, then a password-only re-prompt after a failure
         let mut s = TelnetState::new();
-        s.process_response_line(b"login: ", false);
+        s.process_response_line(b"login: ", false, false);
 
         s.process_request_line(b"admin", false);
 
-        s.process_response_line(b"Login incorrect", false);
+        s.process_response_line(b"Login incorrect", false, false);
 
         assert_eq!(last_tx(&s).login.as_deref(), Some("admin"));
         assert_eq!(last_tx(&s).result, TelnetAuth::Failure);
 
-        s.process_response_line(b"Password: ", false);
+        s.process_response_line(b"Password: ", false, false);
 
         s.process_request_line(b"right", false);
 
         assert_eq!(s.tx_id, 2);
         assert_eq!(last_tx(&s).login.as_deref(), None);
-        s.process_response_line(b"Last login: Mon Nov 17 10:00:00 2026", false);
+        s.process_response_line(b"Last login: Mon Nov 17 10:00:00 2026", false, false);
 
         s.process_request_line(b"ls", false);
         let tx = &s.transactions[1];
@@ -2178,14 +2203,14 @@ mod tests {
         // stays unset even when a password prompt follows
         assert_eq!(tx.login.as_deref(), None);
 
-        s.process_response_line(b"Password: ", false);
+        s.process_response_line(b"Password: ", false, false);
 
         assert_eq!(last_tx(&s).state, TelnetProtocolState::PasswordPrompt);
         assert_eq!(last_tx(&s).login.as_deref(), None);
         s.process_request_line(b"secret", false);
 
         assert_eq!(last_tx(&s).state, TelnetProtocolState::PasswordSent);
-        s.process_response_line(b"Last login: Mon Jan 1 00:00:00 UTC 2024", false);
+        s.process_response_line(b"Last login: Mon Jan 1 00:00:00 UTC 2024", false, false);
 
         s.process_request_line(b"ls", false);
         let tx = &s.transactions[0];
@@ -2198,13 +2223,13 @@ mod tests {
         // an empty first line at the login prompt: the server
         // re-prompts and the exchange re-arms for the login name
         let mut s = TelnetState::new();
-        s.process_response_line(b"login: ", false);
+        s.process_response_line(b"login: ", false, false);
 
         s.process_request_line(b"", false);
 
         assert_eq!(last_tx(&s).login.as_deref(), None);
         assert_eq!(last_tx(&s).state, TelnetProtocolState::LoginSent);
-        s.process_response_line(b"login: ", false);
+        s.process_response_line(b"login: ", false, false);
 
         s.process_request_line(b"admin", false);
 
@@ -2220,14 +2245,15 @@ mod tests {
         // shell traffic: one tx per command line
         s.process_request_line(b"ls -la", false);
 
-        s.process_response_line(b"total 0", false);
+        s.process_response_line(b"total 0", false, false);
 
         assert_eq!(s.tx_id, 2);
         assert!(last_tx(&s).command);
 
         // re-login prompt: it closes the command and opens a new
         // login exchange; the next client line is a login name again
-        s.process_response_line(b"login: ", false);
+        // (a waiting prompt: held, without a line end)
+        s.process_response_line(b"login: ", false, true);
 
         assert_eq!(s.tx_id, 3);
         assert!(!last_tx(&s).command);
@@ -2239,7 +2265,7 @@ mod tests {
         assert!(!last_tx(&s).command);
         assert_eq!(last_tx(&s).state, TelnetProtocolState::LoginSent);
 
-        s.process_response_line(b"Password: ", false);
+        s.process_response_line(b"Password: ", false, false);
 
         assert_eq!(last_tx(&s).login.as_deref(), Some("bob"));
     }
@@ -2274,7 +2300,7 @@ mod tests {
         }
         s.tx_id = TELNET_RETAINED_MAX as u64;
         s.last_auth = Some(TelnetAuth::Success);
-        s.process_response_line(b"login: \r", false);
+        s.process_response_line(b"login: \r", false, false);
 
         assert_eq!(s.tx_id, TELNET_RETAINED_MAX as u64);
         assert_eq!(s.transactions.len(), TELNET_RETAINED_MAX);
@@ -2299,7 +2325,7 @@ mod tests {
     fn test_firewall_state_phases() {
         // the per-direction phases the firewall mode walks
         let mut s = TelnetState::new();
-        s.process_response_line(b"login: ", false);
+        s.process_response_line(b"login: ", false, false);
         let tx = last_tx(&s);
         assert_eq!(tx.progress_ts, TelnetLoginTs::Login as u8);
         // the login prompt is done: the password prompt phase is active
@@ -2311,7 +2337,7 @@ mod tests {
         // the client line does not move the to_client side
         assert_eq!(tx.progress_tc, TelnetLoginTc::PasswordPrompt as u8);
 
-        s.process_response_line(b"Password: ", false);
+        s.process_response_line(b"Password: ", false, false);
         let tx = last_tx(&s);
         // the password prompt stays the active phase until the result
         // line arrives
@@ -2325,7 +2351,7 @@ mod tests {
         assert_eq!(tx.progress_ts, TelnetLoginTs::Complete as u8);
         assert_eq!(tx.progress_tc, TelnetLoginTc::PasswordPrompt as u8);
 
-        s.process_response_line(b"Last login: Tue Apr 5 12:00:00 2022", false);
+        s.process_response_line(b"Last login: Tue Apr 5 12:00:00 2022", false, false);
         let tx = last_tx(&s);
         assert_eq!(tx.progress_tc, TelnetLoginTc::Result as u8);
 
@@ -2340,7 +2366,7 @@ mod tests {
         assert_eq!(cmd.progress_tc, TelnetCommandTc::Response as u8);
 
         // the next client line closes the command's response span
-        s.process_response_line(b"a b c", false);
+        s.process_response_line(b"a b c", false, false);
         s.process_request_line(b"id", false);
         let cmd = &s.transactions[1];
         assert_eq!(cmd.progress_tc, TelnetCommandTc::Complete as u8);
@@ -2351,7 +2377,7 @@ mod tests {
         // a password-only device: the exchange opens at the password
         // prompt, so `result` still starts on the result line
         let mut s = TelnetState::new();
-        s.process_response_line(b"Password: ", false);
+        s.process_response_line(b"Password: ", false, false);
         let tx = last_tx(&s);
         assert_eq!(tx.progress_ts, TelnetLoginTs::Password as u8);
         assert_eq!(tx.progress_tc, TelnetLoginTc::PasswordPrompt as u8);
@@ -2362,7 +2388,7 @@ mod tests {
         // the to_client side waits for the result line
         assert_eq!(tx.progress_tc, TelnetLoginTc::PasswordPrompt as u8);
 
-        s.process_response_line(b"Last login: Tue Apr 5 12:00:00 2022", false);
+        s.process_response_line(b"Last login: Tue Apr 5 12:00:00 2022", false, false);
         let tx = last_tx(&s);
         assert_eq!(tx.progress_tc, TelnetLoginTc::Result as u8);
     }
@@ -2370,7 +2396,7 @@ mod tests {
     #[test]
     fn test_eof_finalizes_open_tx() {
         let mut s = TelnetState::new();
-        s.process_response_line(b"login: ", false);
+        s.process_response_line(b"login: ", false, false);
 
         s.process_request_line(b"root", false);
 
@@ -2402,7 +2428,7 @@ mod tests {
 
         // one tx per command line, response lines appended
         s.process_request_line(b"id", false);
-        s.process_response_line(b"uid=0(root) gid=0(root)", false);
+        s.process_response_line(b"uid=0(root) gid=0(root)", false, false);
         let tx = last_tx(&s);
         assert!(tx.command);
         assert!(!tx.complete);
@@ -2425,13 +2451,13 @@ mod tests {
         s.server_echo = false;
 
         // a password prompt without ECHO redacts too
-        s.process_response_line(b"Password: ", false);
+        s.process_response_line(b"Password: ", false, false);
         s.process_request_line(b"again", false);
         assert_eq!(last_tx(&s).redacted, vec![0]);
 
         // a login prompt closes the command and opens a new login
         // exchange
-        s.process_response_line(b"login: ", false);
+        s.process_response_line(b"login: ", false, true);
         let n = s.transactions.len();
         assert!(s.transactions[n - 2].complete);
         assert_eq!(
@@ -2458,9 +2484,9 @@ mod tests {
         let big = vec![b'C'; 5000];
         let mut s = TelnetState::new();
         realistic_login(&mut s);
-        s.process_response_line(b"login: ", false);
+        s.process_response_line(b"login: ", false, true);
         s.process_request_line(b"root", false);
-        s.process_response_line(b"Password: ", false);
+        s.process_response_line(b"Password: ", false, false);
         s.process_request_line(b"secret", false);
         s.process_request_line(&big, true);
         assert!(!last_tx(&s).truncated);
@@ -2469,12 +2495,12 @@ mod tests {
         let big = vec![b'B'; 5000];
         let mut s = TelnetState::new();
         s.process_request_line(b"root", false);
-        s.process_response_line(&big, true);
+        s.process_response_line(&big, true, false);
         assert!(last_tx(&s).truncated);
 
         // a complete line sets no flag
         let mut s = TelnetState::new();
-        s.process_response_line(b"login: ", false);
+        s.process_response_line(b"login: ", false, false);
         s.process_request_line(b"root", false);
         assert!(!last_tx(&s).truncated);
     }
@@ -2487,13 +2513,13 @@ mod tests {
         let mut s = TelnetState::new();
         realistic_login(&mut s);
         s.process_request_line(b"su - bob", false);
-        s.process_response_line(b"[sudo] password for bob: ", false);
+        s.process_response_line(b"[sudo] password for bob: ", false, false);
         s.process_request_line(b"topsecret", false);
         assert_eq!(last_tx(&s).redacted, vec![0]);
 
         // passwd.compromise is not in the list at all: the loose
         // match catches it in session
-        s.process_response_line(b"New password: ", false);
+        s.process_response_line(b"New password: ", false, false);
         s.process_request_line(b"hunter2", false);
         assert_eq!(last_tx(&s).redacted, vec![0]);
     }
@@ -2504,7 +2530,7 @@ mod tests {
         // stays in the pending redaction of the open command
         let mut s = TelnetState::new();
         realistic_login(&mut s);
-        s.process_response_line(b"Enter passphrase for key: ", false);
+        s.process_response_line(b"Enter passphrase for key: ", false, false);
         s.process_request_line(b"sshkeypass", false);
         let tx = last_tx(&s);
         assert!(tx.command);
@@ -2517,11 +2543,11 @@ mod tests {
         // Debian's bannered prompt opens the exchange and the answer
         // is the login, not a redacted line
         let mut s = TelnetState::new();
-        s.process_response_line(b"Debian GNU/Linux 12 login: ", false);
+        s.process_response_line(b"Debian GNU/Linux 12 login: ", false, false);
         assert_eq!(last_tx(&s).state, TelnetProtocolState::LoginPrompt);
         s.process_request_line(b"victor", false);
         assert_eq!(last_tx(&s).login.as_deref(), Some("victor"));
-        s.process_response_line(b"Password: ", false);
+        s.process_response_line(b"Password: ", false, false);
         s.process_request_line(b"pw", false);
         assert_eq!(last_tx(&s).redacted, vec![1]);
     }
@@ -2532,49 +2558,55 @@ mod tests {
         // a failure word outside the window after the password is
         // shell output, not the login verdict
         let mut s = TelnetState::new();
-        s.process_response_line(b"host login: ", false);
+        s.process_response_line(b"host login: ", false, false);
         s.process_request_line(b"root", false);
-        s.process_response_line(b"Password: ", false);
+        s.process_response_line(b"Password: ", false, false);
         s.process_request_line(b"pw", false);
         for _ in 0..14 {
-            s.process_response_line(b"some banner line", false);
+            s.process_response_line(b"some banner line", false, false);
         }
-        s.process_response_line(b"cat: /etc/shadow: Permission denied", false);
+        s.process_response_line(b"cat: /etc/shadow: Permission denied", false, false);
         assert_eq!(s.transactions[0].result, TelnetAuth::Pending);
         assert_eq!(s.transactions[0].state, TelnetProtocolState::PasswordSent);
     }
 
     #[test]
-    fn test_typing_after_the_window_is_the_success() {
-        // a server that never prints a result line: when the failure
-        // window elapses and the client types, the session is in the
-        // shell and the line is a command
+    fn test_typing_after_the_window_infers_no_outcome() {
+        // a server that never prints a result line: the outcome the
+        // server never told is not invented on the client's behalf.
+        // When the failure window elapses the login stays undecided:
+        // no result for the policy, no command state, the typed line
+        // is not part of the exchange (frames only)
         let mut s = TelnetState::new();
-        s.process_response_line(b"host login: ", false);
+        s.process_response_line(b"host login: ", false, false);
         s.process_request_line(b"root", false);
-        s.process_response_line(b"Password: ", false);
+        s.process_response_line(b"Password: ", false, false);
         s.process_request_line(b"pw", false);
         for _ in 0..14 {
-            s.process_response_line(b"some banner line", false);
+            s.process_response_line(b"some banner line", false, false);
         }
         s.process_request_line(b"uname -a", false);
-        assert_eq!(s.transactions[0].result, TelnetAuth::Success);
-        assert_eq!(s.transactions[0].state, TelnetProtocolState::AuthOk);
-        let tx = last_tx(&s);
-        assert!(tx.command);
-        assert_eq!(tx.request, b"uname -a");
-        assert_eq!(s.last_auth, Some(TelnetAuth::Success));
+        assert_eq!(s.transactions[0].result, TelnetAuth::Pending);
+        assert_eq!(s.last_auth, None);
+        assert!(!last_tx(&s).command);
+        assert_eq!(s.transactions[0].request, b"root\npw");
+        // the localized failure shape inside the window is still the
+        // recognized one, and a re-login prompt after the window
+        // still re-arms the exchange (a waiting prompt, from held)
+        s.process_response_line(b"login: ", false, true);
+        assert!(!last_tx(&s).command);
+        assert_eq!(last_tx(&s).state, TelnetProtocolState::LoginPrompt);
     }
 
     #[test]
     fn test_reprompt_inside_the_window_is_the_failure() {
         // the in-window re-prompt is the no-result-line failure shape
         let mut s = TelnetState::new();
-        s.process_response_line(b"host login: ", false);
+        s.process_response_line(b"host login: ", false, false);
         s.process_request_line(b"root", false);
-        s.process_response_line(b"Password: ", false);
+        s.process_response_line(b"Password: ", false, false);
         s.process_request_line(b"pw", false);
-        s.process_response_line(b"Login incorrect", false);
+        s.process_response_line(b"Login incorrect", false, false);
         assert_eq!(s.transactions[0].result, TelnetAuth::Failure);
     }
 
@@ -2585,7 +2617,7 @@ mod tests {
         let mut s = TelnetState::new();
         realistic_login(&mut s);
         s.process_request_line(b"echo login:", false);
-        s.process_response_line(b"login:", false);
+        s.process_response_line(b"login:", false, false);
         s.process_request_line(b"whoami", false);
         let tx = last_tx(&s);
         assert!(tx.command);
@@ -2594,8 +2626,8 @@ mod tests {
 
         // the indented user: shape of command output never re-arms
         s.process_request_line(b"cat /etc/passwd", false);
-        s.process_response_line(b"  root:x:0:0:root:/root:/bin/bash", false);
-        s.process_response_line(b"  tel:x:20:20:tel::/home/tel:/bin/sh", false);
+        s.process_response_line(b"  root:x:0:0:root:/root:/bin/bash", false, false);
+        s.process_response_line(b"  tel:x:20:20:tel::/home/tel:/bin/sh", false, false);
         assert_eq!(s.last_auth, Some(TelnetAuth::Success));
     }
 
@@ -2607,12 +2639,48 @@ mod tests {
         realistic_login(&mut s);
         s.process_request_line(b"passwd", false);
         assert!(!last_tx(&s).complete);
-        s.process_response_line(b"login: ", false);
+        s.process_response_line(b"login: ", false, true);
         assert!(s.transactions[s.transactions.len() - 2].complete);
         let tx = last_tx(&s);
         assert!(!tx.command);
         assert_eq!(tx.state, TelnetProtocolState::LoginPrompt);
         s.process_request_line(b"bob", false);
         assert_eq!(last_tx(&s).login.as_deref(), Some("bob"));
+    }
+
+    #[test]
+    fn test_held_prompt_before_first_command_redacts() {
+        // the success banner is up, no command yet, and the server
+        // holds an in-session password prompt without a line end:
+        // the client line that answers it must not reach the log
+        let mut s = TelnetState::new();
+        realistic_login(&mut s);
+        assert!(!s.command_tx_open());
+        s.response_held = b"Enter PASSCODE: ".to_vec();
+        s.flush_held_prompt(std::ptr::null_mut());
+        s.process_request_line(b"secretanswer", false);
+        let tx = last_tx(&s);
+        assert!(tx.command);
+        assert_eq!(tx.redacted.len(), 1);
+    }
+
+    #[test]
+    fn test_printed_login_line_is_not_a_relogin() {
+        // `cat notes` prints a line that ends in a prompt shape: the
+        // line is completed, with a terminator, so it is output; the
+        // session stays a shell and the next client line is a command
+        let mut s = TelnetState::new();
+        realistic_login(&mut s);
+        s.process_request_line(b"cat notes", false);
+        s.process_response_line(b"please login: ", false, false);
+        assert!(last_tx(&s).command);
+        assert_eq!(s.last_auth, Some(TelnetAuth::Success));
+        s.process_request_line(b"whoami", false);
+        assert_eq!(last_tx(&s).request, b"whoami");
+        // the same prompt without a line end is the waiting prompt:
+        // it reopens the exchange
+        s.process_response_line(b"login: ", false, true);
+        assert!(!last_tx(&s).command);
+        assert_eq!(last_tx(&s).state, TelnetProtocolState::LoginPrompt);
     }
 }

@@ -3395,9 +3395,10 @@ an excerpt of the lines seen.
   ended before a result line was seen. Failure markers are only
   evaluated in a bounded window of server lines after the password,
   so shell output that merely says "permission denied" cannot fail a
-  login; when the window elapses with no marker at all and the
-  client types again, that typing is taken as the success the server
-  never printed.
+  login. When the window elapses with no marker at all, the parser
+  does not invent the outcome the server never printed: the login
+  stays "pending", client lines do not open command transactions,
+  and only a re-login prompt re-arms the exchange.
 - "request" (optional, array of strings): the client-side lines of
   the exchange, line ends stripped. Present when the exchange saw
   client lines. For a command transaction the client line is the
