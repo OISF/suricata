@@ -1842,8 +1842,11 @@ use of libhtp.
        # Data is decompressed until dictionary reaches this size
        #lzma-memlimit: 1 Mb
        # Maximum decompressed size with a compression ratio
-       # above 2048 (only reachable by LZMA)
+       # above 2048 (reachable by lzma, br, zstd and stacked layers)
        #compression-bomb-limit: 1 Mb
+       # Number of compression bombs in a flow after which no more
+       # decompression happens for the rest of that flow
+       #compression-bomb-count: 3
        # Maximum time spent decompressing a single transaction in usec
        #decompression-time-limit: 100000
        # Maximum number of live transactions per flow
@@ -1868,6 +1871,21 @@ In case the time limit is reached,
 the app-layer event ``http.compression_bomb`` is set
 (this event can also set from other conditions).
 This can happen on slow configurations (hardware, ASAN, etc...)
+
+compression-bomb-limit and compression-bomb-count
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A request or response body that decompresses to more than
+``compression-bomb-limit`` (1 MiB by default) at a ratio above 2048 is a
+compression bomb and sets the app-layer event ``http.compression_bomb``. Not
+only lzma reaches that ratio: br, zstd and two stacked gzip or deflate layers
+do so with bodies of less than 100 bytes.
+
+After ``compression-bomb-count`` bombs in a flow (3 by default, 1 to 255),
+decompression is skipped for the rest of the flow and the app-layer event
+``http.compression_bomb_limit_reached`` is set. Later request and response
+bodies of that flow are inspected as sent, still compressed, by
+``http.request_body``, ``http.response_body`` and ``file.data``.
 
 Configure SMB
 ~~~~~~~~~~~~~
