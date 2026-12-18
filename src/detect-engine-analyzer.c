@@ -2326,7 +2326,7 @@ int FirewallAnalyzer(const DetectEngineCtx *de_ctx)
     for (Signature *s = de_ctx->sig_list; s != NULL; s = s->next) {
         if ((s->flags & SIG_FLAG_FIREWALL) == 0)
             break;
-        if (s->type != SIG_TYPE_PKT)
+        if (!DetectTableIsFirewallPacketTable(s->detect_table))
             continue;
         /* don't double list <> sigs */
         if (last_sid == s->id)
