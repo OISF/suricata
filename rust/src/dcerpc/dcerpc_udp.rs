@@ -18,8 +18,9 @@
 use crate::applayer::{self, *};
 use crate::core;
 use crate::dcerpc::dcerpc::{
-    cfg_max_stub_size, get_alstate_progress, DCERPCTransaction, ALPROTO_DCERPC, DCERPC_MAX_TX,
-    DCERPC_TYPE_REQUEST, DCERPC_TYPE_RESPONSE, PARSER_NAME, PFCL1_FRAG, PFCL1_LASTFRAG,
+    cfg_max_stub_size, get_alstate_progress, DCERPCRawHdr, DCERPCTransaction, ALPROTO_DCERPC,
+    DCERPC_MAX_TX, DCERPC_TYPE_REQUEST, DCERPC_TYPE_RESPONSE, PARSER_NAME, PFCL1_FRAG,
+    PFCL1_LASTFRAG,
 };
 use crate::dcerpc::parser;
 use crate::direction::{Direction, DIR_BOTH};
@@ -82,13 +83,10 @@ impl DCERPCUDPState {
         Default::default()
     }
 
-    fn create_tx(&mut self, hdr: &DCERPCHdrUdp) -> DCERPCTransaction {
+    fn create_tx(&mut self) -> DCERPCTransaction {
         let mut tx = DCERPCTransaction::new();
         self.tx_id += 1;
         tx.id = self.tx_id;
-        tx.endianness = hdr.drep[0] & 0x10;
-        tx.activityuuid = hdr.activityuuid.to_vec();
-        tx.seqnum = hdr.seqnum;
         if self.transactions.len() > unsafe { DCERPC_MAX_TX } {
             let mut index = self.tx_index_completed;
             for tx_old in &mut self.transactions.range_mut(self.tx_index_completed..) {
@@ -149,14 +147,18 @@ impl DCERPCUDPState {
 
     fn find_incomplete_tx(&mut self, hdr: &DCERPCHdrUdp) -> Option<&mut DCERPCTransaction> {
         return self.transactions.iter_mut().find(|tx| {
-            tx.seqnum == hdr.seqnum
-                && tx.activityuuid == hdr.activityuuid
+            tx.seqnum() == hdr.seqnum
+                && tx
+                    .activityuuid()
+                    .is_some_and(|u| u[..] == hdr.activityuuid[..])
                 && ((hdr.pkt_type == DCERPC_TYPE_REQUEST && !tx.req_done)
                     || (hdr.pkt_type == DCERPC_TYPE_RESPONSE && !tx.resp_done))
         });
     }
 
-    pub fn handle_fragment_data(&mut self, hdr: &DCERPCHdrUdp, input: &[u8]) -> bool {
+    pub fn handle_fragment_data(
+        &mut self, hdr: &DCERPCHdrUdp, hdr_bytes: &[u8; DCERPC_UDP_HDR_LEN as usize], input: &[u8],
+    ) -> bool {
         if hdr.pkt_type != DCERPC_TYPE_REQUEST && hdr.pkt_type != DCERPC_TYPE_RESPONSE {
             SCLogDebug!("Unrecognized packet type");
             return false;
@@ -164,13 +166,13 @@ impl DCERPCUDPState {
 
         let mut otx = self.find_incomplete_tx(hdr);
         if otx.is_none() {
-            let ntx = self.create_tx(hdr);
+            let ntx = self.create_tx();
             SCLogDebug!(
                 "new tx id {}, last tx_id {}, {} {}",
                 ntx.id,
                 self.tx_id,
-                ntx.seqnum,
-                ntx.activityuuid[0]
+                hdr.seqnum,
+                hdr.activityuuid[0]
             );
             self.transactions.push_back(ntx);
             otx = self.transactions.back_mut();
@@ -184,8 +186,7 @@ impl DCERPCUDPState {
             let max_size = cfg_max_stub_size() as usize;
             match hdr.pkt_type {
                 DCERPC_TYPE_REQUEST => {
-                    tx.req_cmd = hdr.pkt_type;
-                    tx.req_seen = true;
+                    DCERPCRawHdr::set_udp(&mut tx.req_hdr, hdr_bytes);
                     tx.frag_cnt_ts = tx.frag_cnt_ts.saturating_add(1);
                     if input.len() + tx.stub_data_buffer_ts.len() < max_size {
                         tx.stub_data_buffer_ts.extend_from_slice(input);
@@ -199,8 +200,7 @@ impl DCERPCUDPState {
                     return true;
                 }
                 DCERPC_TYPE_RESPONSE => {
-                    tx.resp_cmd = hdr.pkt_type;
-                    tx.resp_seen = true;
+                    DCERPCRawHdr::set_udp(&mut tx.resp_hdr, hdr_bytes);
                     tx.frag_cnt_tc = tx.frag_cnt_tc.saturating_add(1);
                     if input.len() + tx.stub_data_buffer_tc.len() < max_size {
                         tx.stub_data_buffer_tc.extend_from_slice(input);
@@ -242,7 +242,15 @@ impl DCERPCUDPState {
                     );
                     return AppLayerResult::err();
                 }
-                if !self.handle_fragment_data(&header, &leftover_bytes[..header.fraglen as usize]) {
+                // input is at least DCERPC_UDP_HDR_LEN long, checked above
+                let Some(hdr_bytes) = input.first_chunk::<{ DCERPC_UDP_HDR_LEN as usize }>() else {
+                    return AppLayerResult::err();
+                };
+                if !self.handle_fragment_data(
+                    &header,
+                    hdr_bytes,
+                    &leftover_bytes[..header.fraglen as usize],
+                ) {
                     return AppLayerResult::err();
                 }
             }
