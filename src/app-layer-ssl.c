@@ -984,11 +984,11 @@ invalid_length:
     return -1;
 }
 
-static inline int TLSDecodeHSHelloExtensionSni(SSLState *ssl_state,
-                                           const uint8_t * const initial_input,
-                                           const uint32_t input_len)
+static inline int TLSDecodeHSHelloExtensionSni(
+        SSLState *ssl_state, const uint8_t *const initial_input, const uint32_t ext_len)
 {
     uint8_t *input = (uint8_t *)initial_input;
+    uint32_t input_len = ext_len;
 
     /* Empty extension */
     if (input_len == 0)
@@ -997,8 +997,13 @@ static inline int TLSDecodeHSHelloExtensionSni(SSLState *ssl_state,
     if (!(HAS_SPACE(2)))
         goto invalid_length;
 
-    /* Skip sni_list_length */
+    const uint16_t list_len = (uint16_t)(*input << 8) | *(input + 1);
     input += 2;
+
+    /* names are read from the list only, not from bytes after it */
+    if (!(HAS_SPACE(list_len)))
+        goto invalid_length;
+    input_len = 2 + list_len;
 
     if (!(HAS_SPACE(1)))
         goto invalid_length;
@@ -1006,20 +1011,29 @@ static inline int TLSDecodeHSHelloExtensionSni(SSLState *ssl_state,
     uint8_t sni_type = *input;
     input += 1;
 
-    /* Currently the only type allowed is host_name
-       (RFC6066 section 3). */
-    if (sni_type != SSL_SNI_TYPE_HOST_NAME) {
-        SCLogDebug("Unknown SNI type");
-        SSLSetEvent(ssl_state,
-                TLS_DECODER_EVENT_INVALID_SNI_TYPE);
-        return -1;
-    }
-
     if (!(HAS_SPACE(2)))
         goto invalid_length;
 
     uint16_t sni_len = (uint16_t)(*input << 8) | *(input + 1);
     input += 2;
+
+    /* Currently the only type allowed is host_name (RFC6066 section 3).
+     * Go skips names of other types and uses the host_name after them */
+    if (sni_type != SSL_SNI_TYPE_HOST_NAME) {
+        SCLogDebug("Unknown SNI type");
+        SSLSetEvent(ssl_state, TLS_DECODER_EVENT_INVALID_SNI_TYPE);
+    }
+    while (sni_type != SSL_SNI_TYPE_HOST_NAME) {
+        if (!(HAS_SPACE(sni_len)))
+            goto invalid_length;
+        input += sni_len;
+        /* end of the list */
+        if (!(HAS_SPACE(3)))
+            return -1;
+        sni_type = *input;
+        sni_len = (uint16_t)(*(input + 1) << 8) | *(input + 2);
+        input += 3;
+    }
 
     /* host_name contains the fully qualified domain name,
        and should therefore be limited by the maximum domain
@@ -1040,7 +1054,6 @@ static inline int TLSDecodeHSHelloExtensionSni(SSLState *ssl_state,
         return (int)(input - initial_input);
     }
 
-    ssl_state->curr_connp->sni_len = sni_len;
     ssl_state->curr_connp->sni = SCMalloc(sni_len);
     if (unlikely(ssl_state->curr_connp->sni == NULL))
         return -1;
@@ -1052,6 +1065,7 @@ static inline int TLSDecodeHSHelloExtensionSni(SSLState *ssl_state,
         ssl_state->curr_connp->sni = NULL;
         return -1;
     }
+    ssl_state->curr_connp->sni_len = sni_len;
     input += sni_len;
 
     return (int)(input - initial_input);
@@ -1400,11 +1414,10 @@ static inline int TLSDecodeHSHelloExtensions(SSLState *ssl_state,
         switch (ext_type) {
             case SSL_EXTENSION_SNI:
             {
+                /* a rejected SNI sets its event and is skipped: its
+                 * length is known (Go accepts lists the decoder rejects) */
                 /* coverity[tainted_data] */
-                ret = TLSDecodeHSHelloExtensionSni(ssl_state, input,
-                                                   ext_len);
-                if (ret < 0)
-                    goto end;
+                (void)TLSDecodeHSHelloExtensionSni(ssl_state, input, ext_len);
 
                 input += ext_len;
 
