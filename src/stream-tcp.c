@@ -7698,7 +7698,8 @@ bool StreamTcpInlineMode(void)
 
 void TcpSessionSetReassemblyDepth(TcpSession *ssn, uint32_t size)
 {
-    if (size > ssn->reassembly_depth || size == 0) {
+    /* only ever raise it, 0 being unlimited */
+    if (ssn->reassembly_depth != 0 && (size > ssn->reassembly_depth || size == 0)) {
         ssn->reassembly_depth = size;
     }
 }
