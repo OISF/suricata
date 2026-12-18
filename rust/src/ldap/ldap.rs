@@ -306,10 +306,9 @@ impl LdapState {
             return AppLayerResult::ok();
         }
 
+        // the upgrade was requested with the StartTLS response; if it was
+        // refused, what follows is not LDAP
         if self.has_starttls {
-            unsafe {
-                SCAppLayerRequestProtocolTLSUpgrade(flow);
-            }
             return AppLayerResult::ok();
         }
 
@@ -463,6 +462,10 @@ impl LdapState {
                             if response.result.result_code == ResultCode(0) {
                                 SCLogDebug!("LDAP: STARTTLS detected");
                                 self.has_starttls = true;
+                                // before the client's next bytes, its ClientHello
+                                unsafe {
+                                    SCAppLayerRequestProtocolTLSUpgrade(flow);
+                                }
                             }
                             self.request_tls = false;
                         }
