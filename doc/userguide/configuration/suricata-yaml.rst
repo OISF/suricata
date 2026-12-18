@@ -2128,6 +2128,77 @@ present, and ``encryption-handling`` is not, ``false`` is interpreted as
 ``encryption-handling: track-only`` and ``true`` is interpreted as
 ``encryption-handling: bypass``.
 
+.. _quic-encryption-handling:
+
+QUIC
+""""
+
+The ``app-layer.protocols.quic.encryption-handling`` setting controls
+inspection after Suricata parses both QUIC Hello messages:
+
+* ``track-only`` (default) stops raw payload inspection and keeps QUIC
+  parsing enabled for later connections on the same UDP flow.
+* ``full`` keeps raw payload inspection and QUIC parsing enabled.
+* ``bypass`` stops inspection for the entire UDP flow, including later
+  connections that reuse it. Suricata offloads the bypass when supported
+  by the capture method and enabled in its configuration.
+
+For a flow with several connections, the policy applies once every tracked
+connection has completed both Hellos.
+
+.. _suricata-yaml-configure-quic:
+
+QUIC
+~~~~
+
+Several QUIC connections can share a UDP five-tuple. Suricata tracks and
+inspects each handshake in such a flow independently.
+
+::
+
+    quic:
+      enabled: yes
+      max-connections: 64
+      connection-idle-timeout: 60
+      encryption-handling: track-only
+
+``max-connections`` is the maximum number of connections tracked per UDP
+flow. Connections whose handshake has completed can be replaced to track a
+new one. If all tracked connections are still handshaking, the new one is not
+tracked and the ``quic.too_many_connections`` event is raised. A handshake
+that exceeds the CRYPTO reassembly limits, for example one that is split into
+many small fragments, is not reassembled and raises
+``quic.crypto_frag_too_long``.
+
+A client that reuses the connection IDs of a tracked connection without a new
+Destination Connection ID changes CRYPTO data at offsets already sent, which
+RFC 9000 forbids. Suricata reports ``quic.error_on_data`` when a reusing
+Initial changes data already received under the same Initial keys, and then
+rebuilds the handshake in place with empty CRYPTO state: the new ClientHello
+must assemble from its own Initial packets, never from the bytes of the
+previous connection. It is therefore inspected when those packets carry the
+whole ClientHello, and not inspected when they need data that was only seen
+before the reuse. When the retained copy was cut short by the per-flow
+ClientHello budget, the change cannot be verified and such a handshake is
+neither inspected nor reported with ``quic.error_on_data``. A new connection
+that arrives with its own Destination Connection ID is inspected normally,
+which covers sequential reuse of the five-tuple.
+
+The previous connection is retained for ``connection-idle-timeout`` even when
+the server's own idle timeout, which the client controls, has already discarded
+it. In that window the reuse is handled as described above. Rules on
+``quic.error_on_data`` (sid 2231001) and strict SNI allow-lists still cover the
+flow, except for the unverifiable cut-copy case; SNI-based deny rules do not
+see such a handshake.
+
+``connection-idle-timeout`` is the number of seconds, based on packet
+timestamps, after a connection's last Initial packet before the connection is
+dropped from the flow. All tracked connections are freed together with the
+UDP flow.
+
+Connections are tracked per UDP flow. Migration and association of a
+connection with a different UDP flow are not supported.
+
 SSH
 ~~~
 

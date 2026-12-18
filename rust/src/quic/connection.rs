@@ -1,0 +1,284 @@
+/* Copyright (C) 2026 Open Information Security Foundation
+ *
+ * You can copy, redistribute or modify this Program under the terms of
+ * the GNU General Public License version 2 as published by the Free
+ * Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * version 2 along with this program; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
+ * 02110-1301, USA.
+ */
+
+use super::{
+    crypto::{decrypt_initial, quic_keys_initial, verify_retry, QuicKeys},
+    frames::Frame,
+    parser::{QuicData, QuicHeader},
+    quic::QuicEvent,
+    reassembly::CryptoReassembly,
+};
+use std::time::Duration;
+
+/// A connection is local to its UDP flow; CID migration across flows is not tracked.
+/// How a client Initial under retained keys relates to the ClientHello.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum HelloCheck {
+    Same,
+    Changed,
+    Unverifiable,
+}
+
+pub(super) struct QuicConnection {
+    pub version: u32,
+    pub client_scid: Vec<u8>,
+    pub original_dcid: Vec<u8>,
+    initial_dcid: Vec<u8>,
+    server_scid: Option<Vec<u8>>,
+    keys: Option<QuicKeys>,
+    crypto: [CryptoReassembly; 2],
+    /// Raw client CRYPTO stream bytes the ClientHello was parsed from. A new
+    /// connection reusing the IDs of this one carries different bytes.
+    client_hello: Vec<u8>,
+    /// Length of the ClientHello the peer sent, even if the copy is truncated.
+    client_hello_len: usize,
+    /// Whether the whole ClientHello was retained (not cut by the flow budget).
+    client_hello_complete: bool,
+    hello: [bool; 2],
+    has_retried: bool,
+    pub last_seen: Duration,
+}
+
+impl QuicConnection {
+    pub fn new(header: &QuicHeader, now: Duration) -> Self {
+        let keys = quic_keys_initial(header.version.into(), &header.dcid);
+        Self::with_keys(header, now, keys)
+    }
+
+    /// Build a connection with already derived Initial keys. Coalesced
+    /// Initials of one datagram share the derivation per DCID.
+    pub fn with_keys(header: &QuicHeader, now: Duration, keys: Option<QuicKeys>) -> Self {
+        Self {
+            version: header.version.into(),
+            client_scid: header.scid.clone(),
+            original_dcid: header.dcid.clone(),
+            initial_dcid: header.dcid.clone(),
+            server_scid: None,
+            keys,
+            crypto: Default::default(),
+            client_hello: Vec::new(),
+            client_hello_len: 0,
+            client_hello_complete: false,
+            hello: [false; 2],
+            has_retried: false,
+            last_seen: now,
+        }
+    }
+
+    /// Start a new handshake on this context because a new connection reuses
+    /// its connection IDs. Without `keys` the Initial keys stay: the client
+    /// continues to use the keys derived from the original DCID. With `keys`
+    /// the reusing connection derives them from another DCID (the server SCID,
+    /// or its pre-Retry DCID), so the ID state moves with them.
+    pub fn restart_with_keys(
+        &mut self, header: &QuicHeader, now: Duration, keys: Option<QuicKeys>,
+    ) {
+        self.version = header.version.into();
+        self.client_scid.clone_from(&header.scid);
+        self.server_scid = None;
+        self.crypto = Default::default();
+        self.client_hello = Vec::new();
+        self.client_hello_len = 0;
+        self.client_hello_complete = false;
+        self.hello = [false; 2];
+        self.has_retried = false;
+        self.last_seen = now;
+        if let Some(keys) = keys {
+            self.keys = Some(keys);
+            self.initial_dcid.clone_from(&header.dcid);
+            self.original_dcid.clone_from(&header.dcid);
+        }
+    }
+
+    /// Initial keys of this connection, for per-datagram reuse.
+    pub fn initial_keys(&self) -> Option<&QuicKeys> {
+        self.keys.as_ref()
+    }
+
+    /// Initial keys exist only for IETF QUIC versions.
+    pub fn is_ietf(&self) -> bool {
+        self.keys.is_some()
+    }
+
+    /// Size of the retained ClientHello copy.
+    pub fn recorded_client_hello_len(&self) -> usize {
+        self.client_hello.len()
+    }
+
+    pub fn supported(&self, header: &QuicHeader) -> bool {
+        self.keys.is_some() || header.version.is_gquic() || !header.flags.is_long
+    }
+
+    pub fn matches(&self, header: &QuicHeader, to_server: bool) -> bool {
+        if self.version != u32::from(header.version) {
+            return false;
+        }
+        if self.keys.is_none() {
+            // Legacy gQUIC has no Initial key derivation and may omit SCIDs.
+            return self.initial_dcid == header.dcid
+                || (!to_server && self.initial_dcid == header.scid);
+        }
+        if to_server {
+            self.client_scid == header.scid
+                && (self.initial_dcid == header.dcid
+                    || self.original_dcid == header.dcid
+                    || self.server_scid.as_deref() == Some(header.dcid.as_slice()))
+        } else {
+            self.client_scid == header.dcid
+                && self
+                    .server_scid
+                    .as_deref()
+                    .is_none_or(|scid| scid == header.scid)
+        }
+    }
+
+    pub fn hello_done(&self, to_server: bool) -> bool {
+        self.hello[usize::from(!to_server)]
+    }
+
+    /// A client may already use a server SCID whose Initial was not captured.
+    /// Matching only the client SCID requires successful trial decryption.
+    pub fn may_match_client_initial(&self, header: &QuicHeader) -> bool {
+        self.keys.is_some()
+            && self.server_scid.is_none()
+            && self.version == u32::from(header.version)
+            && self.client_scid == header.scid
+    }
+
+    /// RFC 9000 2.2: data at a given stream offset must not change. Compares
+    /// the packet's client CRYPTO bytes inside the ClientHello the peer sent.
+    pub fn check_client_hello(&self, data: &QuicData) -> HelloCheck {
+        let len = self.client_hello_len as u64;
+        if len == 0 {
+            return HelloCheck::Same;
+        }
+        let mut check = HelloCheck::Same;
+        for frame in &data.frames {
+            let Frame::CryptoFrag(frag) = frame else {
+                continue;
+            };
+            if frag.offset >= len {
+                // Past the ClientHello: a continuation (e.g. HRR CH2).
+                continue;
+            }
+            // After a HelloRetryRequest one frame can resend CH1's tail with
+            // CH2's head: only the part inside the ClientHello is compared.
+            let end = (frag.offset + frag.data.len() as u64).min(len);
+            if end > self.client_hello.len() as u64 {
+                // The copy is truncated: the byte cannot be verified.
+                check = HelloCheck::Unverifiable;
+                continue;
+            }
+            let (start, end) = (frag.offset as usize, end as usize);
+            if self.client_hello[start..end] != frag.data[..end - start] {
+                return HelloCheck::Changed;
+            }
+        }
+        check
+    }
+
+    pub fn complete(&self) -> bool {
+        self.hello[0] && self.hello[1]
+    }
+
+    /// Refresh the idle timeout on accepted traffic.
+    pub fn touch(&mut self, now: Duration) {
+        self.last_seen = self.last_seen.max(now);
+    }
+
+    /// Bytes currently buffered for CRYPTO reassembly, both directions.
+    pub fn buffered_crypto(&self) -> usize {
+        self.crypto.iter().map(CryptoReassembly::buffered).sum()
+    }
+
+    pub fn decode(
+        &self, header: &QuicHeader, to_server: bool, packet: &[u8], payload: &[u8], hlen: usize,
+    ) -> Result<QuicData, QuicEvent> {
+        let mut output = Vec::new();
+        let data = if let Some(keys) = &self.keys {
+            let len = decrypt_initial(keys, to_server, header, payload, packet, hlen, &mut output)
+                .map_err(|_| QuicEvent::FailedDecrypt)?;
+            output.truncate(len);
+            output.as_slice()
+        } else {
+            payload
+        };
+        QuicData::from_bytes(data).map_err(|_| QuicEvent::ErrorOnData)
+    }
+
+    /// `budget` is the remaining CRYPTO buffer space of the flow. It is
+    /// reduced by the bytes the fragments of this packet actually add.
+    pub fn ingest(
+        &mut self, data: &mut QuicData, header: &QuicHeader, to_server: bool, now: Duration,
+        budget: &mut usize, hello_budget: &mut usize,
+    ) -> Result<(), QuicEvent> {
+        let dir = usize::from(!to_server);
+        if !data.frames.iter().any(|f| matches!(f, Frame::Crypto(_))) {
+            for frame in &data.frames {
+                if let Frame::CryptoFrag(frag) = frame {
+                    self.crypto[dir].insert(frag.offset, &frag.data, budget)?;
+                }
+            }
+            if let Some((hello, raw)) = self.crypto[dir].hello()? {
+                if dir == 0 {
+                    let keep = raw.len().min(*hello_budget);
+                    self.client_hello_complete = keep == raw.len();
+                    self.client_hello_len = raw.len();
+                    self.client_hello = raw[..keep].to_vec();
+                    *hello_budget -= keep;
+                }
+                data.frames.push(hello);
+            }
+        }
+        if data.frames.iter().any(|f| matches!(f, Frame::Crypto(_))) {
+            self.hello[dir] = true;
+            self.crypto[dir].clear();
+        }
+        if !to_server && self.keys.is_some() {
+            self.server_scid = Some(header.scid.clone());
+        }
+        self.last_seen = self.last_seen.max(now);
+        Ok(())
+    }
+
+    /// Cheap part of Retry matching, before the integrity check.
+    pub fn retry_candidate(&self, header: &QuicHeader) -> bool {
+        self.version == u32::from(header.version)
+            && header.dcid == self.client_scid
+            && !self.has_retried
+            && self.server_scid.is_none()
+            && header.scid != self.initial_dcid
+    }
+
+    pub fn accepts_retry(&self, header: &QuicHeader, packet: &[u8]) -> bool {
+        self.version == u32::from(header.version)
+            && header.dcid == self.client_scid
+            && !self.has_retried
+            && self.server_scid.is_none()
+            && header.scid != self.initial_dcid
+            && verify_retry(self.version, &self.original_dcid, packet)
+    }
+
+    pub fn retry(&mut self, header: &QuicHeader, now: Duration) {
+        self.initial_dcid.clone_from(&header.scid);
+        self.keys = quic_keys_initial(self.version, &self.initial_dcid);
+        self.crypto = Default::default();
+        self.hello = [false; 2];
+        self.has_retried = true;
+        self.last_seen = self.last_seen.max(now);
+    }
+}
