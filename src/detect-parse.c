@@ -2876,6 +2876,24 @@ SigMatchData* SigMatchList2DataArray(SigMatch *head)
 
 extern int g_skip_prefilter;
 
+/** \internal
+ *  \brief check for app-layer and frame buffers
+ *
+ *  The rule type can't tell: a rule with a packet buffer like ip.src, or an ether rule, is a
+ *  packet rule by type even if it also uses app-layer buffers.
+ *
+ *  \retval true if the rule uses an app-layer or frame buffer
+ */
+static bool SigHasAppOrFrameBuffer(const DetectEngineCtx *de_ctx, const Signature *s)
+{
+    for (uint32_t x = 0; x < s->init_data->buffer_index; x++) {
+        if (!DetectEngineBufferTypeSupportsPacketGetById(de_ctx, s->init_data->buffers[x].id)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void SigSetupPrefilter(DetectEngineCtx *de_ctx, Signature *s)
 {
     SCEnter();
@@ -2884,6 +2902,16 @@ static void SigSetupPrefilter(DetectEngineCtx *de_ctx, Signature *s)
 
     if (s->flags & SIG_FLAG_FW_HOOK_LTE) {
         SCLogDebug("no prefilter for SIG_FLAG_FW_HOOK_LTE sig");
+        SCReturn;
+    }
+
+    /* the flow_start hook is enforced by the packet:flow_start:non_pf engine: a packet rule that
+     * is selected by its fast pattern or prefilter keyword would run on every packet. */
+    if (s->init_data->hook.type == SIGNATURE_HOOK_TYPE_PKT &&
+            s->init_data->hook.t.pkt.ph == SIGNATURE_HOOK_PKT_FLOW_START &&
+            !SigHasAppOrFrameBuffer(de_ctx, s)) {
+        SCLogDebug("no prefilter for flow_start hook sig");
+        s->init_data->prefilter_sm = NULL;
         SCReturn;
     }
 
