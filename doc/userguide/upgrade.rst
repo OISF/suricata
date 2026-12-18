@@ -59,38 +59,11 @@ Major Changes
 - IMAP is now parsed and logged by default, with unlimited reassembly unless
   ``app-layer.protocols.imap.stream-depth`` is set. Configurations that keep
   ``enabled: detection-only`` are unchanged. See :ref:`suricata-yaml-configure-imap`.
-- HTTP trailer fields are no longer part of the header buffers. They have buffers of
-  their own: ``http.trailer``, ``http.trailer.raw`` and ``http.trailer_names``. A rule
-  that matched trailer content through ``http.header``, ``http.header.raw``,
-  ``http.header_names`` or a field keyword such as ``http.user_agent`` stops matching
-  and needs one of the trailer buffers. This also closes a hole where a trailer could
-  extend a header value that detection and logging had already accepted.
-  EVE output still covers them: with ``dump-all-headers`` set they appear in the
-  ``http.request_headers`` and ``http.response_headers`` arrays as entries of their own,
-  instead of being appended to the value of a header field that shares their name. So a name
-  used in both blocks is listed twice, once per block. No EVE key for trailer fields exists
-  yet.
-  The Lua http library has accessors of its own for them now: ``tx:request_trailer()``,
-  ``tx:request_trailers()``, ``tx:request_trailers_raw()`` and the response twins, next to
-  the header functions that keep reading the header section only.
+- HTTP trailer fields are no longer matched by the header buffers: they gained
+  buffers, keywords, stream states and Lua accessors of their own, and an HTTP/1
+  header block spanning packets is now inspected once per transaction. See the
+  Keyword changes and Logging changes sections below.
 
-- A HTTP/1 header block spanning several packets is no longer re-inspected while it is still
-  arriving: a rule on ``http.header`` or ``http.header.raw`` now alerts once per transaction
-  instead of once per inspection round. Which transactions alert is unchanged, so alert counts
-  drop on captures where such a block arrived in pieces. This is what makes a negated match or a
-  ``within:`` distance on a header buffer decide on the whole block.
-
-- HTTP/2 gained a transaction state for the trailer block,
-  ``http2:stream:request_trailers`` and ``http2:stream:response_trailers``, between
-  ``..._data`` and ``..._closed``. Firewall rules with a state range spanning them (for
-  example ``http2:stream:request_complete<``) now cover one more state. The new states
-  start out with the built-in default policy ``accept:hook`` instead of ``drop:flow``,
-  so streams carrying trailers are not blocked before a policy is chosen.
-
-- HTTP/2 trailer fields keep being logged in the ``http.request_headers`` and
-  ``http.response_headers`` arrays, as with HTTP/1: what changed for them is detection only,
-  through the buffers and the new stream states above. As with HTTP/1 there is no EVE key for
-  trailer fields yet.
 - ``pgsql`` is no longer enabled by default. Previously, if the
   ``app-layer.protocols.pgsql`` section was absent from suricata.yaml, the
   parser would be enabled. It's now disabled by default. Simply enabling its EVE
@@ -198,6 +171,11 @@ Logging Changes
   ``src_ip``/``src_port`` where 8.x logged the packet's addresses. Filters
   that matched responses on ``src_port 2049`` need ``dest_port 2049`` now.
 
+- HTTP trailer fields are logged in dedicated ``http.request_trailers`` and
+  ``http.response_trailers`` arrays instead of being appended to a header field
+  of the same name. HTTP/1 writes these arrays only with ``dump-all-headers``,
+  or with ``custom`` and the arrays listed; HTTP/2 always logs them.
+
 Removals
 ~~~~~~~~
 
@@ -237,6 +215,27 @@ Keyword Changes
   are capped at 4294967295 and floored at 0. See :ref:`flowint`.
 
 - Packet keywords such as ``dsize`` are no longer accepted in app-hook rules.
+- HTTP trailer fields are no longer part of the header buffers. A rule that
+  matched them through a header keyword or a header field keyword needs one of
+  the trailer buffers instead; see :ref:`http.trailer`. The Lua http library has
+  matching accessors.
+
+- HTTP/2 gained ``http2:stream:request_trailers`` and
+  ``http2:stream:response_trailers``, which drop-by-default rulesets have to
+  accept: they only get the built-in ``accept:hook`` when no
+  ``default-policy`` covers the hook. See :ref:`firewall-default-policies`.
+
+- A HTTP/1 header block spanning several packets is inspected once per
+  transaction instead of once per reassembly round, so alert counts drop on
+  captures where such a block arrives in pieces. Which transactions alert is
+  unchanged.
+
+- The ``http.header.raw`` keyword is now inspected at the state where the HTTP/1
+  header block completes, where it was registered one state later before. Rules
+  that pair ``http.header.raw`` with a ``request_body`` or ``response_body``
+  state hook, threat and firewall alike (including the ``<request_body`` form),
+  no longer load; hook them at ``request_headers`` or ``response_headers``
+  instead. Unhooked rules matching ``http.header.raw`` are unaffected.
 
 - HTTP keywords that are only to server (like http.accept) no longer accept
   an optional argument (they were never meant to).
