@@ -949,8 +949,10 @@ app-layer:
   protocols:
     telnet:
       enabled: yes
-      # Maximum number of live telnet transactions per flow
-      # max-tx: 32
+      # Maximum number of open telnet transactions per flow; completed
+      # transactions do not consume the limit, so a pasted block of
+      # commands raises no event below it
+      # max-tx: 256
       # Max line length. A longer line is clipped to this length,
       # flagged with "truncated": true, and the rest of the line is
       # dropped up to the next line end
@@ -959,6 +961,11 @@ app-layer:
                                  # If a password line is seen but this setting
                                  # is disabled, it is redacted and
                                  # "password_redacted": true is logged
+      # log-command-output: yes  # log the command response lines in the
+                                 # eve records. Disabled by default: the
+                                 # output of a command is session payload
+                                 # like file data. The response_len field
+                                 # is logged either way
     rfb:
       enabled: yes
       detection-ports:

@@ -9464,7 +9464,12 @@
             "properties": {
                 "auth_result": {
                     "type": "string",
-                    "description": "Login result: success, failure, or pending"
+                    "description": "Login result: success, failure, or pending",
+                    "suricata": {
+                        "keywords": [
+                            "telnet.auth_result"
+                        ]
+                    }
                 },
                 "login": {
                     "type": "string",
@@ -9483,7 +9488,7 @@
                 },
                 "response": {
                     "type": "array",
-                    "description": "Server-side lines of the exchange (prompts, banner and result lines); a login exchange also carries the server lines up to the first client line after the result line; for a command transaction a capped excerpt of the response. Line ends stripped",
+                    "description": "Server-side lines of the exchange (prompts, banner and result lines); a login exchange also carries the server lines up to the first client line after the result line; for a command transaction an excerpt, logged only when app-layer.protocols.telnet.log-command-output is enabled. Line ends stripped",
                     "items": {
                         "type": "string"
                     }

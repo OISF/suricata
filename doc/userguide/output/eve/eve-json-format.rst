@@ -3376,9 +3376,11 @@ One record is written per login exchange, and - after a successful
 login - one per client line (command). The post-login session is a
 raw shell: there is no protocol to delimit a command's response, so
 a command transaction stays open until the next client line, a
-re-login prompt, or the end of the flow; the response is not
-buffered in the transaction, the record keeps a capped excerpt of
-the lines seen and the full length of the span.
+re-login prompt (the waiting `login: ` shape, not a prompt line
+printed by output), or the end of the flow; the response is not
+buffered in the transaction, the record keeps the full length of the
+span and, when command output logging is enabled,
+an excerpt of the lines seen.
 
 - "login" (optional, login exchanges only): the login name. A
   client line becomes the login only when a login prompt preceded
@@ -3390,7 +3392,12 @@ the lines seen and the full length of the span.
   password) has no login field.
 - "auth_result" (string, login exchanges only): the login result,
   one of "success", "failure" or "pending". "pending" when the flow
-  ended before a result line was seen.
+  ended before a result line was seen. Failure markers are only
+  evaluated in a bounded window of server lines after the password,
+  so shell output that merely says "permission denied" cannot fail a
+  login; when the window elapses with no marker at all and the
+  client types again, that typing is taken as the success the server
+  never printed.
 - "request" (optional, array of strings): the client-side lines of
   the exchange, line ends stripped. Present when the exchange saw
   client lines. For a command transaction the client line is the
@@ -3410,7 +3417,10 @@ the lines seen and the full length of the span.
   stripped. Present when the exchange saw server lines. A login
   exchange also carries the server lines up to the first client line
   after the result line (the post-login banner). For a command
-  transaction a capped excerpt of the response lines.
+  transaction the excerpt of the response lines is only logged when
+  app-layer.protocols.telnet.log-command-output is enabled (off by
+  default: command output is session payload like file data; the
+  full length stays in "response_len").
   The line buffers are capped (8 KiB, per direction); when a
   buffer is cut the record carries "truncated".
 - "response_len" (optional, integer, command transactions only):
@@ -3447,8 +3457,10 @@ with the exchange):
   }
 
 Example of a post-login command transaction and the redacted line
-that answers its password prompt. The prompt is part of the record
-of the command that drew it; the shell prompt closing a command's
+that answers its password prompt (shown with
+app-layer.protocols.telnet.log-command-output enabled). The prompt
+is part of the record of the command that drew it; the shell prompt
+closing a command's
 span has no line end yet, so it counts in "response_len" but not
 in "response":
 

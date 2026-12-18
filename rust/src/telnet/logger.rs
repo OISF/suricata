@@ -17,7 +17,9 @@
 
 //! eve-log writer for the telnet transaction.
 
-use super::telnet::{TelnetAuth, TelnetTransaction, TELNET_LOG_PASSWORDS};
+use super::telnet::{
+    TelnetAuth, TelnetTransaction, TELNET_LOG_COMMAND_OUTPUT, TELNET_LOG_PASSWORDS,
+};
 use crate::jsonbuilder::{JsonBuilder, JsonError};
 
 /// marker replacing the password line when passwords logging is off
@@ -78,7 +80,12 @@ fn log_telnet(tx: &TelnetTransaction, js: &mut JsonBuilder) -> Result<(), JsonEr
             &tx.redacted
         };
         let redacted = log_lines(js, "request", &tx.request, redact)?;
-        log_lines(js, "response", &tx.response, &[])?;
+        // the command output is session payload like file data: the
+        // excerpt is logged only when it is asked for, the length is
+        // always there
+        if unsafe { TELNET_LOG_COMMAND_OUTPUT } {
+            log_lines(js, "response", &tx.response, &[])?;
+        }
         if tx.response_len > 0 {
             js.set_uint("response_len", tx.response_len as u64)?;
         }
@@ -124,4 +131,39 @@ fn log_telnet(tx: &TelnetTransaction, js: &mut JsonBuilder) -> Result<(), JsonEr
 #[no_mangle]
 pub extern "C" fn SCTelnetLogJson(tx: &TelnetTransaction, js: &mut JsonBuilder) -> bool {
     log_telnet(tx, js).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::telnet::{TelnetTransaction, TELNET_LOG_COMMAND_OUTPUT};
+    use super::log_telnet;
+    use crate::jsonbuilder::JsonBuilder;
+
+    fn logged(tx: &TelnetTransaction) -> String {
+        let mut js = JsonBuilder::try_new_object().unwrap();
+        log_telnet(tx, &mut js).unwrap();
+        js.close().unwrap();
+        format!("{js:?}")
+    }
+
+    #[test]
+    fn command_output_is_opt_in() {
+        let mut tx = TelnetTransaction::new(1);
+        tx.command = true;
+        tx.request.extend_from_slice(b"id");
+        tx.response.extend_from_slice(b"uid=0(root) gid=0(root)");
+        tx.response_len = 42;
+
+        // off by default: the payload stays out, the length is there
+        let out = logged(&tx);
+        assert!(out.contains("request"));
+        assert!(!out.contains("uid=0"));
+        assert!(out.contains("response_len"));
+
+        // on request, the excerpt is logged as before
+        unsafe { TELNET_LOG_COMMAND_OUTPUT = true };
+        let out = logged(&tx);
+        unsafe { TELNET_LOG_COMMAND_OUTPUT = false };
+        assert!(out.contains("uid=0(root) gid=0(root)"));
+    }
 }

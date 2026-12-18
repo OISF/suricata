@@ -324,10 +324,14 @@ static int TelnetParserTest07(void)
     Flow f;
     TcpSession ssn;
     AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
-    SCTelnetMaxTxSet(1);
     TelnetParserTestUtilInit(&f, &ssn);
 
-    /* a completed login: the single retained tx */
+    /* max-tx counts open transactions: a completed exchange does not
+       consume the limit, so a burst of commands allocates them all
+       and raises no event. With max-tx=1 the old code overflowed on
+       the second line; a pasted block of commands must not alert. */
+    SCTelnetMaxTxSet(1);
+
     FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
             (uint8_t *)"login: ", strlen("login: ")));
     FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
@@ -344,35 +348,36 @@ static int TelnetParserTest07(void)
     FAIL_IF_NULL(state);
     FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
 
-    /* the re-login prompt is held until a client line decides it;
-       the overflow drop and its event happen on that answer */
-    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOCLIENT,
-            (uint8_t *)"login: ", strlen("login: ")));
-    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
+    /* the command burst: every line gets its transaction, no event,
+       only the last is open at any time */
+    for (int i = 0; i < 64; i++) {
+        FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+                (uint8_t *)"ls\r\n", strlen("ls\r\n")));
+    }
+    SCTelnetMaxTxSet(32);
+    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 65);
+    for (uint64_t i = 0; i < AppLayerParserGetTxCnt(&f, state); i++) {
+        void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, i);
+        FAIL_IF_NULL(tx);
+        FAIL_IF_NOT_NULL(AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_TELNET, tx));
+    }
 
-    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, 0);
+    /* the retained ceiling: transactions awaiting detection are kept
+       up to TELNET_RETAINED_MAX (4096); past it the exchange drops
+       and the overflow is surfaced on the last tx, set once */
+    for (int i = 0; i < 4200; i++) {
+        FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+                (uint8_t *)"id\r\n", strlen("id\r\n")));
+    }
+    uint64_t txcnt = AppLayerParserGetTxCnt(&f, state);
+    FAIL_IF(txcnt != 4096);
+    void *tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, state, txcnt - 1);
     FAIL_IF_NULL(tx);
-    FAIL_IF(SCTelnetTxGetAuthResult(tx) != TELNET_AUTH_SUCCESS);
-
-    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
-            (uint8_t *)"ls\r\n", strlen("ls\r\n")));
-    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
-
     AppLayerDecoderEvents *devents = AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_TELNET, tx);
-    FAIL_IF_NULL(devents);
-    FAIL_IF(devents->cnt < 1);
-    FAIL_IF(devents->events[0] != TELNET_EVENT_TOO_MANY_TRANSACTIONS);
-
-    /* one more dropped tx: the event is set once */
-    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
-            (uint8_t *)"id\r\n", strlen("id\r\n")));
-    FAIL_IF(AppLayerParserGetTxCnt(&f, state) != 1);
-    devents = AppLayerParserGetEventsByTx(IPPROTO_TCP, ALPROTO_TELNET, tx);
     FAIL_IF_NULL(devents);
     FAIL_IF(devents->cnt != 1);
     FAIL_IF(devents->events[0] != TELNET_EVENT_TOO_MANY_TRANSACTIONS);
 
-    SCTelnetMaxTxSet(32);
     TelnetParserTestUtilCleanup(&f, alp_tctx);
     PASS;
 }
