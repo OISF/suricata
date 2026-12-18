@@ -20,6 +20,10 @@ struct Args {
     #[arg(long, short)]
     command: Option<String>,
 
+    /// List the commands known locally and exit, without connecting to Suricata
+    #[arg(long, conflicts_with = "command")]
+    list_commands: bool,
+
     /// Optional path to Suricata unix socket
     socket: Option<String>,
 }
@@ -28,6 +32,13 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let localstatedir = option_env!("LOCALSTATEDIR");
 
     let args = Args::parse();
+
+    if args.list_commands {
+        for name in Commands::local_command_names() {
+            println!("{}", name);
+        }
+        return Ok(());
+    }
 
     let socket_filename = if let Some(filename) = args.socket {
         filename.to_string()

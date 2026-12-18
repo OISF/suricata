@@ -59,6 +59,13 @@ impl Commands {
     pub fn is_valid(&self, command: &str) -> bool {
         self.server_commands.iter().any(|c| c == command)
     }
+
+    /// Sorted names of the commands known locally, without asking Suricata.
+    pub fn local_command_names() -> Vec<String> {
+        let mut names: Vec<String> = command_defs().unwrap().into_keys().collect();
+        names.sort();
+        names
+    }
 }
 
 pub struct CommandParser<'a> {
