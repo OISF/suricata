@@ -824,11 +824,10 @@ int SCSigOrderSignatures(DetectEngineCtx *de_ctx)
 
         /* Push signature wrapper onto a list, order doesn't matter here. */
         if (sig->init_data->firewall_rule) {
-            if (sig->type == SIG_TYPE_PKT) {
+            if (sig->detect_table != DETECT_TABLE_APP_FILTER) {
                 sigw->next = fw_pf_sigw_list;
                 fw_pf_sigw_list = sigw;
             } else {
-                // TODO review types.
                 sigw->next = fw_af_sigw_list;
                 fw_af_sigw_list = sigw;
             }
