@@ -1678,9 +1678,9 @@ void MpmStoreFree(DetectEngineCtx *de_ctx)
     de_ctx->mpm_hash_table = NULL;
 }
 
-/* One warning per streaming option per run: the option and the matcher are
- * configured independently, and a ruleset can reach this with any number of
- * stores. SC_ATOMIC_ADD returns the previous value, so the first caller warns. */
+/* The frame streaming option and the matcher are configured independently, so a run can
+ * reach here with any number of stores; SC_ATOMIC_ADD returns the previous value, so the
+ * first caller is the one that warns. */
 static SC_ATOMIC_DECL_AND_INIT(unsigned, frame_stream_nomatch_warned);
 
 static void MpmStoreStreamMatcherWarn(const char *knob, uint8_t mpm_type)
@@ -1689,23 +1689,6 @@ static void MpmStoreStreamMatcherWarn(const char *knob, uint8_t mpm_type)
     SCLogWarning("%s needs the Hyperscan matcher, which is set to '%s' here: using the block "
                  "prefilter instead",
             knob, name ? name : "unset");
-}
-
-/**
- * \brief Check that the matcher in use can support a streaming prefilter.
- *
- * The stream state and the stream-mode database are Hyperscan only, so a
- * streaming flag must never end up on a context that uses another matcher: the
- * prefilter would then read the Hyperscan context of an Aho-Corasick one.
- *
- * \param ms store being set up; its mpm_ctx is already initialized
- *
- * \retval true  the matcher supports streaming
- * \retval false streaming stays off for this context
- */
-static bool MpmStoreStreamMatcherSupported(const MpmStore *ms)
-{
-    return ms->mpm_ctx->mpm_type == MPM_HS;
 }
 
 static void MpmStoreSetup(const DetectEngineCtx *de_ctx, MpmStore *ms)
@@ -1750,11 +1733,7 @@ static void MpmStoreSetup(const DetectEngineCtx *de_ctx, MpmStore *ms)
 
     MpmInitCtx(ms->mpm_ctx, de_ctx->mpm_matcher);
     if (ms->mpm_stream) {
-        if (MpmStoreStreamMatcherSupported(ms)) {
-            ms->mpm_ctx->flags |= MPMCTX_FLAGS_MPM_STREAM;
-        } else if (SC_ATOMIC_ADD(frame_stream_nomatch_warned, 1) == 0) {
-            MpmStoreStreamMatcherWarn("detect.mpm.frame.streaming", ms->mpm_ctx->mpm_type);
-        }
+        ms->mpm_ctx->flags |= MPMCTX_FLAGS_MPM_STREAM;
     }
 
     if (de_ctx->mpm_cfg && de_ctx->mpm_cfg->cache_dir_path)
@@ -1999,6 +1978,8 @@ static MpmStore *MpmStorePrepareBufferAppLayer(DetectEngineCtx *de_ctx, SigGroup
         copy->sm_list = am->sm_list;
         copy->sgh_mpm_context = am->sgh_mpm_context;
         copy->alproto = am->app_v2.alproto;
+        copy->mpm_stream = am->transforms.cnt == 0 && strcmp(am->name, "file_data") == 0 &&
+                           de_ctx->mpm_matcher == MPM_HS;
 
         MpmStoreSetup(de_ctx, copy);
         MpmStoreAdd(de_ctx, copy);
@@ -2091,6 +2072,13 @@ static MpmStore *MpmStorePrepareBufferFrame(DetectEngineCtx *de_ctx, SigGroupHea
         (void)SCConfGetBool("detect.mpm.frame.streaming", &streaming);
         copy->mpm_stream =
                 streaming != 0 && am->transforms.cnt == 0 && am->frame_v1.type == FRAME_STREAM_TYPE;
+        if (copy->mpm_stream && de_ctx->mpm_matcher != MPM_HS) {
+            /* the option asks for it, so say why it cannot be had */
+            copy->mpm_stream = false;
+            if (SC_ATOMIC_ADD(frame_stream_nomatch_warned, 1) == 0) {
+                MpmStoreStreamMatcherWarn("detect.mpm.frame.streaming", de_ctx->mpm_matcher);
+            }
+        }
 
         MpmStoreSetup(de_ctx, copy);
         MpmStoreAdd(de_ctx, copy);

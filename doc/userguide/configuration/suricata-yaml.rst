@@ -806,6 +806,56 @@ is warned about once per option at startup. The setting is disabled by default:
         #streaming-memcap: 256mb
         #streaming-flow-memcap: 256kb
 
+.. _suricata-yaml-filedata-mpm-streaming:
+
+File data MPM streaming
+~~~~~~~~~~~~~~~~~~~~~~~
+
+The same stream-mode approach used for ``frame:stream`` is available for the
+``file_data`` buffer. Instead of re-scanning the current inspection window of
+a file with the block-mode MPM at every file update, the file bytes are fed
+to a Hyperscan/Vectorscan stream database once, in order, and the resulting
+pattern matches are replayed into the candidate list for the window the block
+prefilter would have scanned. Long files transferred in many chunks scan
+their data once instead of up to twice (or more).
+
+Only the plain ``file_data`` buffer uses this path. Lists with
+transformations stay on the block path, as do files whose stored data cannot
+be fed to the stream from offset 0. The stream is also given up for good on a
+file once its match table is full, once a single feed reports more matches than
+the per-feed budget, once the stream memory cap is reached, and when the
+ruleset or the MPM list changes while the file is open. In each of those cases
+the file falls back to the block MPM for the rest of its data, so the alerts do
+not depend on the stream having worked. Fast pattern ``offset``/``depth`` are
+compiled relative to the start of the file.
+
+Because the stream database runs over the raw file bytes, files whose
+inspection buffer is replaced with decompressed data are not streamed: with
+``swf-decompression`` enabled for HTTP/1 responses, those responses stay on
+the block path.
+
+There is no switch for this one: a stream-mode database is used for the
+``file_data`` buffer whenever the matcher can do streaming, which means the
+conditions of :ref:`suricata-yaml-frame-mpm-streaming` for the matcher apply —
+``mpm-algo`` of ``hs``, or ``auto`` in a build where that resolves to Hyperscan.
+With ``ac`` or ``ac-ks`` the block prefilter is used, as it is for the other
+buffers, and nothing is warned about since nothing was asked for. To keep
+``file_data`` on the block path in a Hyperscan build, set ``mpm-algo`` to ``ac``.
+
+::
+
+  detect:
+    mpm:
+      filedata:
+        # optional memory cap for the per-file stream state, 0 means unlimited
+        #streaming-memcap: 256mb
+
+The global counters ``detect.filedata_stream.memuse`` and
+``detect.filedata_stream.streams`` report the memory in use by open file
+stream states and how many are currently open. Both are gauges, so they show
+what the streaming path is holding, not how often it was given up in favour of
+the block path.
+
 .. _suricata-yaml-thresholds:
 
 Thresholding Settings

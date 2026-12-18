@@ -37,6 +37,12 @@
 #include "util-validate.h"
 #include "rust.h"
 
+/* Frees the detection-layer file.data streaming MPM state held in
+ * File::stream_ctx. Defined in detect-file-data.c (and as a no-op stub when
+ * built without Hyperscan). Declared here to avoid a detect-include in this
+ * low-level file. */
+void FileMpmStreamCtxFree(void *ptr);
+
 extern int g_detect_disabled;
 
 /** \brief mask of file flags we'll not set
@@ -588,6 +594,8 @@ static void FileFree(File *ff, const StreamingBufferConfig *sbcfg)
         SCSha1Free(ff->sha1_ctx);
     if (ff->sha256_ctx)
         SCSha256Free(ff->sha256_ctx);
+    FileMpmStreamCtxFree(ff->stream_ctx);
+    ff->stream_ctx = NULL;
     SCFree(ff);
 }
 

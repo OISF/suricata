@@ -52,6 +52,13 @@
 #include "util-unittest-helper.h"
 #include "util-file-decompression.h"
 #include "util-profiling.h"
+#include "util-prefilter.h"
+#include "counters.h"
+#include "conf.h"
+#include "util-misc.h"
+#ifdef BUILD_HYPERSCAN
+#include "util-mpm-hs-core.h"
+#endif
 
 static int DetectFiledataSetup (DetectEngineCtx *, Signature *, const char *);
 #ifdef UNITTESTS
@@ -544,11 +551,523 @@ uint8_t DetectEngineInspectFiledata(DetectEngineCtx *de_ctx, DetectEngineThreadC
     return DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
 }
 
+#ifdef BUILD_HYPERSCAN
+
+/*
+ * Streaming MPM prefilter for file.data.
+ *
+ * The legacy block prefilter re-runs the MPM over an overlapping window on
+ * every file update, so a file is scanned many times as it grows. The
+ * streaming path instead feeds each byte of the file to a Hyperscan stream
+ * exactly once and keeps the latest match end per pattern in a small table.
+ * On every prefilter pass the sids whose match end is still at or beyond the
+ * start of the window the block MPM would have scanned are replayed into pmq;
+ * expired entries are dropped. The rule inspector still runs on the legacy
+ * block window, so alerts match the block path.
+ *
+ * This mirrors the frame:stream design (see detect-engine-frame.c); the
+ * stream-DB primitives in util-mpm-hs.c are shared.
+ */
+
+#define FILEDATA_MPM_STREAM_MAX_MATCHES      2048
+#define FILEDATA_MPM_STREAM_MAX_FEED_MATCHES 4096
+#define FILEDATA_MPM_STREAM_MATCH_INIT       16
+
+/* Shared across the detection threads: the stream states live in files that
+ * are freed without a thread context, and the cap bounds the total rather than
+ * a single workers share. One struct instead of a set of file scope variables. */
+typedef struct FiledataMpmStreamGlobal_ {
+    SC_ATOMIC_DECLARE(uint64_t, memuse);  /**< bytes charged to stream states */
+    SC_ATOMIC_DECLARE(uint64_t, streams); /**< stream states open right now */
+    uint64_t memcap; /**< 0 means unlimited, so it cannot double as the init flag */
+    bool init;
+    bool counters_registered;
+} FiledataMpmStreamGlobal;
+static FiledataMpmStreamGlobal g_filedata_stream;
+
+/** One pattern's latest match end in the file stream. */
+typedef struct FileMpmStreamMatch_ {
+    uint32_t pat_id;    /**< index into the stream pattern database */
+    uint32_t used;      /**< open-addressing slot state */
+    uint64_t match_end; /**< stream offset one past the match */
+} FileMpmStreamMatch;
+
+/**
+ * Per-file state for the file.data streaming MPM.
+ *
+ * Stored in File::stream_ctx and freed when the file is freed. The pattern
+ * database reference keeps the stream database alive while the state lives.
+ */
+typedef struct FileMpmStreamState_ {
+    uint16_t sm_list; /**< file.data MPM list this state was opened for */
+    bool closed;      /**< file complete and stream closed */
+    bool broken;      /**< fall back to the block MPM for this file */
+
+    PatternDatabase *pd; /**< reference-held stream pattern database */
+    hs_stream_t *hs;     /**< open stream, NULL before open and after close */
+    uint64_t fed;        /**< bytes of file data fed so far */
+    uint64_t mem;        /**< charged so far: state, stream state, match table */
+
+    FileMpmStreamMatch *matches; /**< pattern -> latest match end hash table */
+    uint32_t match_cnt;          /**< used slots */
+    uint32_t match_size;         /**< table size, power of two */
+} FileMpmStreamState;
+
+static uint64_t FiledataMpmStreamMemuseGlobalCounter(void)
+{
+    return SC_ATOMIC_GET(g_filedata_stream.memuse);
+}
+
+static uint64_t FiledataMpmStreamsGlobalCounter(void)
+{
+    return SC_ATOMIC_GET(g_filedata_stream.streams);
+}
+
+void FiledataStreamInitCtx(void)
+{
+    if (g_filedata_stream.init)
+        return;
+    g_filedata_stream.init = true;
+
+    SC_ATOMIC_INIT(g_filedata_stream.memuse);
+    SC_ATOMIC_INIT(g_filedata_stream.streams);
+    g_filedata_stream.memcap = 256ULL * 1024 * 1024;
+
+    const char *val = NULL;
+    if (SCConfGet("detect.mpm.filedata.streaming-memcap", &val) == 1 && val != NULL) {
+        if (ParseSizeStringU64(val, &g_filedata_stream.memcap) < 0) {
+            SCLogError("invalid detect.mpm.filedata.streaming-memcap: %s", val);
+        }
+    }
+}
+
+void FiledataStreamRegisterGlobalCounters(void)
+{
+    if (g_filedata_stream.counters_registered)
+        return;
+    g_filedata_stream.counters_registered = true;
+    StatsRegisterGlobalCounter(
+            "detect.filedata_stream.memuse", FiledataMpmStreamMemuseGlobalCounter);
+    StatsRegisterGlobalCounter("detect.filedata_stream.streams", FiledataMpmStreamsGlobalCounter);
+}
+
+/* The state struct, the HS stream state and the match table are charged
+ * against the global cap. Once the cap is hit the state is marked broken and
+ * the file uses the block path, so traffic can only fill up to the configured
+ * limit. Unlike the frame path there is no per-flow charge: files have no
+ * natural per-direction counter, the global cap bounds the total. */
+/** Advisory check; FiledataMpmStreamMemAdd() reserves globally with CAS. */
+static bool FiledataMpmStreamMemCanAdd(uint64_t delta)
+{
+    const uint64_t global = SC_ATOMIC_GET(g_filedata_stream.memuse) + delta;
+    return !(g_filedata_stream.memcap != 0 && global > g_filedata_stream.memcap);
+}
+
+/** Charge memory to the global stream cap.
+ *
+ * The global charge is reserved with CAS so concurrent detection workers
+ * cannot all pass a check against the same value and then overshoot the cap.
+ */
+static bool FiledataMpmStreamMemAdd(FileMpmStreamState *state, uint64_t delta)
+{
+    if (delta == 0)
+        return true;
+    if (g_filedata_stream.memcap != 0) {
+        uint64_t cur = SC_ATOMIC_GET(g_filedata_stream.memuse);
+        while (cur <= g_filedata_stream.memcap && delta <= g_filedata_stream.memcap - cur) {
+            if (SC_ATOMIC_CAS(&g_filedata_stream.memuse, cur, cur + delta)) {
+                state->mem += delta;
+                return true;
+            }
+            /* Re-read: the non-C11 CAS fallback does not update cur. */
+            cur = SC_ATOMIC_GET(g_filedata_stream.memuse);
+        }
+        return false;
+    }
+    state->mem += delta;
+    (void)SC_ATOMIC_ADD(g_filedata_stream.memuse, delta);
+    return true;
+}
+
+/** Release memory charged by FiledataMpmStreamMemAdd(). */
+static void FiledataMpmStreamMemSub(FileMpmStreamState *state, uint64_t delta)
+{
+    if (delta == 0)
+        return;
+    if (delta > state->mem)
+        delta = state->mem;
+    state->mem -= delta;
+    (void)SC_ATOMIC_SUB(g_filedata_stream.memuse, delta);
+}
+
+static uint32_t FiledataMpmStreamMatchHash(uint32_t pat_id, uint32_t size)
+{
+    return (pat_id * 2654435761u) & (size - 1);
+}
+
+/** Free the match table and release its charge. */
+static void FiledataMpmStreamMatchesFree(FileMpmStreamState *state)
+{
+    if (state->matches != NULL) {
+        FiledataMpmStreamMemSub(state, (uint64_t)state->match_size * sizeof(*state->matches));
+        SCFree(state->matches);
+        state->matches = NULL;
+    }
+    state->match_cnt = 0;
+    state->match_size = 0;
+}
+
+/** Grow and rehash the match table, respecting the memory cap. */
+static bool FiledataMpmStreamMatchGrow(FileMpmStreamState *state)
+{
+    const uint32_t new_size =
+            state->match_size == 0 ? FILEDATA_MPM_STREAM_MATCH_INIT : state->match_size * 2;
+    if (new_size > FILEDATA_MPM_STREAM_MAX_MATCHES)
+        return false;
+    const uint64_t old_bytes = (uint64_t)state->match_size * sizeof(*state->matches);
+    const uint64_t new_bytes = (uint64_t)new_size * sizeof(*state->matches);
+    if (!FiledataMpmStreamMemAdd(state, new_bytes - old_bytes))
+        return false;
+
+    FileMpmStreamMatch *m = SCCalloc(new_size, sizeof(*m));
+    if (m == NULL) {
+        FiledataMpmStreamMemSub(state, new_bytes - old_bytes);
+        return false;
+    }
+    for (uint32_t i = 0; i < state->match_size; i++) {
+        if (!state->matches[i].used)
+            continue;
+        uint32_t idx = FiledataMpmStreamMatchHash(state->matches[i].pat_id, new_size);
+        while (m[idx].used)
+            idx = (idx + 1) & (new_size - 1);
+        m[idx] = state->matches[i];
+    }
+    SCFree(state->matches);
+    state->matches = m;
+    state->match_size = new_size;
+    return true;
+}
+
+/**
+ * Record the latest match end for a pattern.
+ *
+ * The stream reports a match once, but the rule inspector still runs on the
+ * legacy block window. A rule whose fast pattern matched in an earlier pass
+ * must stay a candidate while that match is still inside the window. The match
+ * end lets replay re-add the sids on those passes and expire them once the
+ * window has moved past the match. Without the table the rule would only be
+ * seen on the reporting pass and alerts would differ from the block path.
+ *
+ * The table is keyed by the stream pattern id, not by sid, so a match costs
+ * one hash update regardless of how many sids the pattern expands to. If the
+ * table or the memory cap is exhausted the state is marked broken so the file
+ * falls back to the block MPM.
+ */
+static void FiledataMpmStreamAddMatch(
+        FileMpmStreamState *state, uint32_t pat_id, uint64_t match_end)
+{
+    if (state->match_size == 0 || (state->match_size < FILEDATA_MPM_STREAM_MAX_MATCHES &&
+                                          (state->match_cnt + 1) * 10 >= state->match_size * 7)) {
+        if (!FiledataMpmStreamMatchGrow(state)) {
+            state->broken = true;
+            return;
+        }
+    }
+    /* Keep one slot empty: the deletion walk needs an empty slot to stop. */
+    if (state->match_cnt + 1 >= state->match_size) {
+        state->broken = true;
+        return;
+    }
+
+    uint32_t idx = FiledataMpmStreamMatchHash(pat_id, state->match_size);
+    uint32_t probes = 0;
+    while (state->matches[idx].used && state->matches[idx].pat_id != pat_id) {
+        idx = (idx + 1) & (state->match_size - 1);
+        if (++probes >= state->match_size) {
+            state->broken = true;
+            return;
+        }
+    }
+
+    if (state->matches[idx].used) {
+        state->matches[idx].match_end = MAX(state->matches[idx].match_end, match_end);
+    } else {
+        state->matches[idx].used = 1;
+        state->matches[idx].pat_id = pat_id;
+        state->matches[idx].match_end = match_end;
+        state->match_cnt++;
+    }
+}
+
+/**
+ * Remove a slot from the linear-probing table, shifting later entries back
+ * so a lookup does not stop at a hole and insert a duplicate.
+ */
+static void FiledataMpmStreamMatchRemove(FileMpmStreamState *state, uint32_t idx)
+{
+    const uint32_t mask = state->match_size - 1;
+    uint32_t hole = idx;
+    uint32_t next = (hole + 1) & mask;
+    uint32_t probes = 0;
+    while (state->matches[next].used && probes++ < state->match_size) {
+        const uint32_t home =
+                FiledataMpmStreamMatchHash(state->matches[next].pat_id, state->match_size);
+        bool move;
+        if (hole < next)
+            move = home <= hole || home > next;
+        else
+            move = home <= hole && home > next;
+        if (move) {
+            state->matches[hole] = state->matches[next];
+            hole = next;
+        }
+        next = (next + 1) & mask;
+    }
+    if (probes >= state->match_size) {
+        /* Defensive: a full table has no hole. AddMatch() prevents this, but
+         * do not let a corrupt table spin the worker. */
+        state->matches[idx].used = 0;
+        state->match_cnt--;
+        return;
+    }
+    state->matches[hole].used = 0;
+    state->match_cnt--;
+}
+
+static void FiledataMpmStreamCloseHs(FileMpmStreamState *state, MpmThreadCtx *mtc)
+{
+    if (state->hs != NULL) {
+        SCHSStreamClose(state->hs, mtc, NULL, NULL);
+        state->hs = NULL;
+        (void)SC_ATOMIC_SUB(g_filedata_stream.streams, 1);
+        /* the charge is the size the open took, so release the same number */
+        if (state->pd != NULL) {
+            FiledataMpmStreamMemSub(state, SCHSStreamSize(state->pd));
+        }
+    }
+    state->closed = true;
+}
+
+void FileMpmStreamCtxFree(void *ptr)
+{
+    FileMpmStreamState *state = ptr;
+    if (state == NULL)
+        return;
+    FiledataMpmStreamCloseHs(state, NULL);
+    FiledataMpmStreamMatchesFree(state);
+    if (state->pd != NULL) {
+        SCHSStreamRelease(state->pd);
+        state->pd = NULL;
+    }
+    FiledataMpmStreamMemSub(state, state->mem);
+    SCFree(state);
+}
+
+static FileMpmStreamState *FileMpmStreamStateGet(
+        File *file, const MpmCtx *mpm_ctx, const int list_id, const bool de_ctx_changed)
+{
+    FileMpmStreamState *state = file->stream_ctx;
+    const PatternDatabase *pd = SCHSStreamGetPd(mpm_ctx);
+    const bool had_state = state != NULL;
+    if (state != NULL && (de_ctx_changed || state->sm_list != list_id ||
+                                 (state->pd != NULL && state->pd != pd))) {
+        /* ruleset / SGH change: drop the stream, let the block path handle
+         * the rest of this file. */
+        FileMpmStreamCtxFree(state);
+        file->stream_ctx = NULL;
+        state = NULL;
+    }
+    if (state == NULL) {
+        state = SCCalloc(1, sizeof(*state));
+        if (state == NULL)
+            return NULL;
+        state->sm_list = (uint16_t)list_id;
+        state->fed = 0;
+        state->broken = had_state;
+        if (!FiledataMpmStreamMemAdd(state, sizeof(*state))) {
+            SCFree(state);
+            return NULL;
+        }
+        file->stream_ctx = state;
+    }
+    return state;
+}
+
+/** Feed data to the stream for the current pass. */
+typedef struct FileMpmFeedCtx_ {
+    FileMpmStreamState *state; /**< stream state being fed */
+    uint32_t feed_matches;     /**< callback budget for this feed */
+} FileMpmFeedCtx;
+
+static int FileMpmStreamMatchEvent(unsigned int pat_id, unsigned long long to, void *cb_data)
+{
+    FileMpmFeedCtx *fc = cb_data;
+    FileMpmStreamState *state = fc->state;
+    /* stream offsets are file offsets: the stream starts at the file start */
+    const uint64_t match_end = to;
+    if (++fc->feed_matches > FILEDATA_MPM_STREAM_MAX_FEED_MATCHES) {
+        state->broken = true;
+        return 1;
+    }
+    FiledataMpmStreamAddMatch(state, pat_id, match_end);
+    return state->broken ? 1 : 0;
+}
+
+static bool FileMpmStreamFeed(FileMpmStreamState *state, File *file, DetectEngineThreadCtx *det_ctx,
+        const MpmCtx *mpm_ctx, bool file_done)
+{
+    if (state->broken)
+        return false;
+    if (state->closed)
+        return true;
+
+    if (state->hs == NULL) {
+        /* The stream DB compiles offsets relative to the file, so the stream
+         * must start at the file start. A state that is not at the file start
+         * (e.g. after a drop) cannot be streamed. */
+        if (state->fed != 0) {
+            state->broken = true;
+            return false;
+        }
+        const uint64_t size = SCHSStreamSize(SCHSStreamGetPd(mpm_ctx));
+        if (!FiledataMpmStreamMemCanAdd(size)) {
+            state->broken = true;
+            return false;
+        }
+        PatternDatabase *pd = NULL;
+        if (SCHSStreamOpen(mpm_ctx, &state->hs, &pd) != 0) {
+            state->broken = true;
+            return false;
+        }
+        if (!FiledataMpmStreamMemAdd(state, size)) {
+            SCHSStreamClose(state->hs, &det_ctx->mtc, NULL, NULL);
+            SCHSStreamRelease(pd);
+            state->hs = NULL;
+            state->broken = true;
+            return false;
+        }
+        state->pd = pd;
+        (void)SC_ATOMIC_ADD(g_filedata_stream.streams, 1);
+    }
+
+    const uint64_t file_size = FileDataSize(file);
+    FileMpmFeedCtx fc = { state, 0 };
+    while (state->fed < file_size) {
+        const uint8_t *data;
+        uint32_t data_len;
+        if (file->sb == NULL ||
+                StreamingBufferGetDataAtOffset(file->sb, &data, &data_len, state->fed) != 1 ||
+                data_len == 0) {
+            /* the file start slid out of the buffer or a reassembly gap: the
+             * stream can no longer be fed contiguously from the start */
+            state->broken = true;
+            break;
+        }
+        uint32_t len = data_len;
+        if (state->fed + len > file_size) {
+            len = (uint32_t)(file_size - state->fed);
+        }
+        if (len == 0)
+            break;
+        const int r =
+                SCHSStreamScan(state->hs, &det_ctx->mtc, data, len, FileMpmStreamMatchEvent, &fc);
+        if (r < 0) {
+            state->broken = true;
+            break;
+        }
+        state->fed += len;
+        if (r > 0 || state->broken) {
+            break;
+        }
+    }
+
+    if (state->broken) {
+        FiledataMpmStreamCloseHs(state, &det_ctx->mtc);
+        FiledataMpmStreamMatchesFree(state);
+        if (state->pd != NULL) {
+            SCHSStreamRelease(state->pd);
+            state->pd = NULL;
+        }
+        return false;
+    }
+
+    /* the file is complete and fully fed: release the stream state */
+    if (file_done && state->fed >= file_size) {
+        FiledataMpmStreamCloseHs(state, &det_ctx->mtc);
+    }
+    return true;
+}
+
+/** Replay live pattern sids for the block window and drop expired entries. */
+static void FileMpmStreamReplay(
+        FileMpmStreamState *state, const uint64_t win_start, PrefilterRuleStore *pmq)
+{
+    if (state->pd == NULL || state->matches == NULL)
+        return;
+    uint32_t i = 0;
+    while (i < state->match_size) {
+        FileMpmStreamMatch *m = &state->matches[i];
+        if (!m->used) {
+            i++;
+            continue;
+        }
+        if (m->match_end <= win_start) {
+            FiledataMpmStreamMatchRemove(state, i);
+            continue;
+        }
+        const SigIntId *sids = NULL;
+        uint32_t sids_size = 0;
+        if (SCHSStreamPatternSids(state->pd, m->pat_id, &sids, &sids_size))
+            PrefilterAddSids(pmq, sids, sids_size);
+        i++;
+    }
+    SCLogDebug("filedata stream replay: win_start %" PRIu64 " -> %u patterns", win_start,
+            state->match_cnt);
+}
+
+/**
+ * \brief true if the file_data buffer may hold data other than the raw file
+ *
+ * The stream database runs over the bytes as they are stored in the file
+ * buffer, so it can only be used as a prefilter if the inspection buffer is
+ * exactly that data. SWF decompression (HTTP/1 responses only, off by
+ * default) replaces the buffer contents with decompressed data, so the
+ * streaming path is skipped for those and the block MPM keeps running over
+ * the decompressed window.
+ */
+static bool FiledataBufferIsRawData(const Flow *f, const uint8_t flags)
+{
+    if (f->alproto == ALPROTO_HTTP1 && (flags & STREAM_TOCLIENT) && f->alstate != NULL) {
+        const HtpState *htp_state = f->alstate;
+        if (htp_state->cfg != NULL && htp_state->cfg->swf_decompression_enabled)
+            return false;
+    }
+    return true;
+}
+
+#else /* !BUILD_HYPERSCAN */
+
+void FiledataStreamInitCtx(void)
+{
+}
+
+void FiledataStreamRegisterGlobalCounters(void)
+{
+}
+
+void FileMpmStreamCtxFree(void *ptr)
+{
+    (void)ptr;
+}
+
+#endif /* BUILD_HYPERSCAN */
+
 typedef struct PrefilterMpmFiledata {
     int list_id;
     int base_list_id;
     const MpmCtx *mpm_ctx;
     const DetectEngineTransforms *transforms;
+    bool streaming; /**< use the streaming MPM path when a stream DB is ready */
 } PrefilterMpmFiledata;
 
 /** \brief Filedata Filedata Mpm prefilter callback
@@ -586,15 +1105,37 @@ static void PrefilterTxFiledata(DetectEngineThreadCtx *det_ctx, const void *pect
             }
             SCLogDebug("[%" PRIu64 "] buffer size %u", PcapPacketCntGet(p), buffer->inspect_len);
 
-            if (buffer->inspect_len >= mpm_ctx->minlen) {
-                uint32_t prev_rule_id_array_cnt = det_ctx->pmq.rule_id_array_cnt;
-                (void)mpm_table[mpm_ctx->mpm_type].Search(mpm_ctx, &det_ctx->mtc, &det_ctx->pmq,
-                        buffer->inspect, buffer->inspect_len);
-                PREFILTER_PROFILING_ADD_BYTES(det_ctx, buffer->inspect_len);
+#ifdef BUILD_HYPERSCAN
+            FileMpmStreamState *stream_state = NULL;
+            if (ctx->streaming && FiledataBufferIsRawData(f, flags) && SCHSHasStreamDb(mpm_ctx)) {
+                stream_state =
+                        FileMpmStreamStateGet(file, mpm_ctx, list_id, det_ctx->de_ctx_changed);
+                if (stream_state != NULL && !stream_state->broken) {
+                    const bool file_done = (file->state > FILE_STATE_OPENED);
+                    if (!FileMpmStreamFeed(stream_state, file, det_ctx, mpm_ctx, file_done)) {
+                        stream_state = NULL;
+                    }
+                }
+            }
+#endif
 
-                if (det_ctx->pmq.rule_id_array_cnt > prev_rule_id_array_cnt) {
-                    SCLogDebug(
-                            "%u matches", det_ctx->pmq.rule_id_array_cnt - prev_rule_id_array_cnt);
+            if (buffer->inspect_len >= mpm_ctx->minlen) {
+#ifdef BUILD_HYPERSCAN
+                if (stream_state != NULL && !stream_state->broken) {
+                    FileMpmStreamReplay(stream_state, buffer->inspect_offset, &det_ctx->pmq);
+                    SCLogDebug("det_ctx->pmq.rule_id_array_cnt %u", det_ctx->pmq.rule_id_array_cnt);
+                } else
+#endif
+                {
+                    uint32_t prev_rule_id_array_cnt = det_ctx->pmq.rule_id_array_cnt;
+                    (void)mpm_table[mpm_ctx->mpm_type].Search(mpm_ctx, &det_ctx->mtc, &det_ctx->pmq,
+                            buffer->inspect, buffer->inspect_len);
+                    PREFILTER_PROFILING_ADD_BYTES(det_ctx, buffer->inspect_len);
+
+                    if (det_ctx->pmq.rule_id_array_cnt > prev_rule_id_array_cnt) {
+                        SCLogDebug("%u matches",
+                                det_ctx->pmq.rule_id_array_cnt - prev_rule_id_array_cnt);
+                    }
                 }
             }
             local_file_id++;
@@ -612,6 +1153,17 @@ int PrefilterMpmFiledataRegister(DetectEngineCtx *de_ctx, SigGroupHead *sgh, Mpm
     pectx->base_list_id = mpm_reg->sm_list_base;
     pectx->mpm_ctx = mpm_ctx;
     pectx->transforms = &mpm_reg->transforms;
+#ifdef BUILD_HYPERSCAN
+    /* Streaming is not a separate switch: with the Hyperscan matcher the
+     * stream database is used, with any other matcher it is not. The flag says
+     * which is which; the stream DB itself is compiled during MpmCtx prepare,
+     * which for shared contexts happens after this registration, so the run
+     * path also checks that the database is there. */
+    pectx->streaming =
+            mpm_reg->transforms.cnt == 0 && (mpm_ctx->flags & MPMCTX_FLAGS_MPM_STREAM) != 0;
+#else
+    pectx->streaming = false;
+#endif
 
     return PrefilterAppendTxEngineSubState(de_ctx, sgh, PrefilterTxFiledata,
             mpm_reg->app_v2.alproto, mpm_reg->app_v2.sub_state, mpm_reg->app_v2.tx_min_progress,

@@ -1946,6 +1946,18 @@ detect:
       # Memory caps for the per-flow stream state. 0 means unlimited.
       #streaming-memcap: 256mb
       #streaming-flow-memcap: 256kb
+    filedata:
+      # The file_data prefilter uses a stream-mode Hyperscan/Vectorscan
+      # database whenever the Hyperscan matcher is in use (mpm-algo: hs
+      # or auto in a Hyperscan build); other matchers use the block
+      # prefilter. Only the file_data buffer is affected; offset/depth
+      # are file-relative.
+      # Transform lists stay on the block-mode path, as do files whose
+      # data cannot be fed to the stream from the start: a reassembly
+      # gap, the stream memory cap, a full match table, the per-feed
+      # match budget, or a ruleset change while the file is open.
+      # Memory cap for the per-file stream state. 0 means unlimited.
+      #streaming-memcap: 256mb
 
   # the grouping values above control how many groups are created per
   # direction. Port priority setting forces that port to get its own group.
