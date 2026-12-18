@@ -88,6 +88,9 @@ typedef struct PcapFileFileVars_
      * cleaned up or the file deleted before all dependent processing that may
      * still raise alerts has completed. */
     SC_ATOMIC_DECLARE(uint32_t, ref_cnt);
+    /* Set when cleanup is requested while references are still held, so the
+     * release of the last reference does the cleanup. ref_cnt and this flag
+     * are only accessed while the lock in source-pcap-file-helper.c is held. */
     bool cleanup_requested;
 
     /* fields used to get the first packet's timestamp early,
@@ -137,7 +140,11 @@ const char *PcapFileGetFilename(void);
 
 bool PcapFileShouldDeletePcapFile(PcapFileFileVars *pfv);
 
-void PcapFileFinalizePacket(PcapFileFileVars *pfv);
+/** \brief Drop a reference on a pcap file.
+ *  \retval true cleanup of the file was requested and this was its last
+ *  reference: the caller must not use the file again, as it is freed by
+ *  this call or its cleanup is left to the taker of a new reference */
+bool PcapFileReleaseRef(PcapFileFileVars *pfv);
 
 PcapFileDeleteMode PcapFileParseDeleteMode(void);
 

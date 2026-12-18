@@ -233,15 +233,14 @@ TmEcode ReceivePcapFileLoop(ThreadVars *tv, void *data, void *slot)
 
     status = PcapFileExit(status, &ptv->shared.last_processed);
 
-    /* Release the hold set before dispatch and trigger deferred cleanup
-     * if requested and this was the final reference. */
+    /* Release the hold set before dispatch. True means cleanup was requested
+     * and this was the last reference, so the file is either freed by the
+     * call, or its cleanup is left to the release of a later reference. */
     if (ptv->is_directory == 0) {
         /* Ensure current pfv global is set for any pseudo packets emitted
          * during EngineStop/flow drain. */
         PcapFileSetCurrentPfv(ptv->behavior.file);
-        uint32_t prev = SC_ATOMIC_SUB(ptv->behavior.file->ref_cnt, 1);
-        if (prev == 1 && ptv->behavior.file->cleanup_requested) {
-            CleanupPcapFileFileVars(ptv->behavior.file);
+        if (PcapFileReleaseRef(ptv->behavior.file)) {
             ptv->behavior.file = NULL;
         }
     }

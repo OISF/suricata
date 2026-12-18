@@ -38,15 +38,38 @@ extern uint32_t max_pending_packets;
 extern PcapFileGlobalVars pcap_g;
 
 static PcapFileFileVars *pcap_current_pfv = NULL;
+/* Held to read or update pcap_current_pfv, and to take or drop a reference
+ * on a file: a reference count, its cleanup request and the current file
+ * pointer are only accessed while it is held, so a release of the last
+ * reference and a cleanup request cannot miss each other. Pcap file reading
+ * is not performance critical, so a lock on the packet release path is
+ * preferred over a lock-free protocol. */
+static SCMutex pfv_lock = SCMUTEX_INITIALIZER;
 
 static void PcapFileCallbackLoop(char *user, struct pcap_pkthdr *h, u_char *pkt);
 
+bool PcapFileReleaseRef(PcapFileFileVars *pfv)
+{
+    if (pfv == NULL) {
+        return false;
+    }
+
+    SCMutexLock(&pfv_lock);
+    /* decrease ref count as the user of the file is done with it */
+    SC_ATOMIC_SUB(pfv->ref_cnt, 1);
+    const bool cleanup = pfv->cleanup_requested && SC_ATOMIC_GET(pfv->ref_cnt) == 0;
+    SCMutexUnlock(&pfv_lock);
+    if (cleanup) {
+        /* no reference is left and cleanup was requested, so no other
+         * thread frees the file: it is done with here */
+        CleanupPcapFileFileVars(pfv);
+    }
+    return cleanup;
+}
+
 static void PcapFileReleasePacket(Packet *p)
 {
-    PcapFileFileVars *pfv = p->pcap_v.pfv;
-    if (pfv != NULL) {
-        PcapFileFinalizePacket(pfv);
-    }
+    PcapFileReleaseRef(p->pcap_v.pfv);
 
     p->pcap_v.pfv = NULL;
     PacketFreeOrRelease(p);
@@ -54,15 +77,9 @@ static void PcapFileReleasePacket(Packet *p)
 
 void PcapFileReleasePseudoPacket(Packet *p)
 {
-    PcapFileFileVars *pfv = p->pcap_v.pfv;
     /* Alerts are counted in PacketAlertFinalize via PcapFileAddAlertCount, so
      * avoid double-counting here. Decrement refcount if we held one. */
-    if (pfv != NULL) {
-        uint32_t prev = SC_ATOMIC_SUB(pfv->ref_cnt, 1);
-        if (prev == 1 && pfv->cleanup_requested) {
-            CleanupPcapFileFileVars(pfv);
-        }
-    }
+    PcapFileReleaseRef(p->pcap_v.pfv);
     p->pcap_v.pfv = NULL;
     PacketFreeOrRelease(p);
 }
@@ -75,10 +92,18 @@ void CleanupPcapFileFileVars(PcapFileFileVars *pfv)
 
     /* If there are still packets in flight, defer ALL cleanup actions, including
      * the deletion decision, until the last packet completes. */
+    SCMutexLock(&pfv_lock);
     if (SC_ATOMIC_GET(pfv->ref_cnt) != 0) {
         pfv->cleanup_requested = true;
+        SCMutexUnlock(&pfv_lock);
         return;
     }
+    /* From here no alerts are counted against it and no reference is taken
+     * through the current file pointer. */
+    if (pcap_current_pfv == pfv) {
+        pcap_current_pfv = NULL;
+    }
+    SCMutexUnlock(&pfv_lock);
 
     /* No packets in flight anymore: it's now safe to close, decide, and delete. */
     if (pfv->pcap_handle != NULL) {
@@ -98,9 +123,6 @@ void CleanupPcapFileFileVars(PcapFileFileVars *pfv)
     }
 
     pfv->shared = NULL;
-    if (pcap_current_pfv == pfv) {
-        pcap_current_pfv = NULL;
-    }
     SCFree(pfv);
 }
 
@@ -120,7 +142,9 @@ void PcapFileCallbackLoop(char *user, struct pcap_pkthdr *h, u_char *pkt)
     if (unlikely(p == NULL)) {
         SCReturn;
     }
+    SCMutexLock(&pfv_lock);
     SC_ATOMIC_ADD(ptv->ref_cnt, 1);
+    SCMutexUnlock(&pfv_lock);
     SCLogDebug("pcap-file: got packet, pfv=%p filename=%s ref_cnt now=%u p=%p", (void *)ptv,
             ptv->filename, SC_ATOMIC_GET(ptv->ref_cnt), (void *)p);
 
@@ -175,12 +199,17 @@ const char *PcapFileGetFilename(void)
 
 void PcapFileSetCurrentPfv(PcapFileFileVars *pfv)
 {
+    SCMutexLock(&pfv_lock);
     pcap_current_pfv = pfv;
+    SCMutexUnlock(&pfv_lock);
 }
 
 PcapFileFileVars *PcapFileGetCurrentPfv(void)
 {
-    return pcap_current_pfv;
+    SCMutexLock(&pfv_lock);
+    PcapFileFileVars *pfv = pcap_current_pfv;
+    SCMutexUnlock(&pfv_lock);
+    return pfv;
 }
 
 /**
@@ -392,21 +421,6 @@ bool PcapFileShouldDeletePcapFile(PcapFileFileVars *pfv)
     return true;
 }
 
-void PcapFileFinalizePacket(PcapFileFileVars *pfv)
-{
-    if (pfv != NULL) {
-        /* decrease ref count as packet is done */
-        uint32_t prev = SC_ATOMIC_SUB(pfv->ref_cnt, 1);
-        SCLogDebug("pcap-file: packet done pfv=%p filename=%s ref_cnt was=%u now=%u", (void *)pfv,
-                pfv->filename, prev, prev - 1);
-        if (prev == 1) {
-            if (pfv->cleanup_requested) {
-                CleanupPcapFileFileVars(pfv);
-            }
-        }
-    }
-}
-
 void PcapFileAddAlertCount(PcapFileFileVars *pfv, uint16_t alert_count)
 {
     if (pfv != NULL && alert_count > 0) {
@@ -422,26 +436,32 @@ static void PcapCaptureOnPacketWithAlerts(const Packet *p)
          * until this packet is released */
         pfv = p->root->pcap_v.pfv;
     }
-    if (pfv == NULL) {
-        pfv = PcapFileGetCurrentPfv();
-    }
     if (pfv != NULL) {
         /* alerts.cnt is uint16_t; count alerts for delete-on-non-alerts logic */
         PcapFileAddAlertCount(pfv, p->alerts.cnt);
+    } else {
+        /* no reference is held on the current file, so keep it from being
+         * freed while the alert count is added to it */
+        SCMutexLock(&pfv_lock);
+        PcapFileAddAlertCount(pcap_current_pfv, p->alerts.cnt);
+        SCMutexUnlock(&pfv_lock);
     }
 }
 
 static void PcapCaptureOnPseudoPacketCreated(Packet *p)
 {
-    /* For pseudo packets created by generic layers, associate with current pfv
-     * and ensure refcount held so deletion defers. */
+    /* For pseudo packets created by generic layers, associate with the
+     * current file and hold a reference on it, so that its cleanup is
+     * deferred until the packet is released. */
     if (p->pcap_v.pfv == NULL) {
-        PcapFileFileVars *pfv = PcapFileGetCurrentPfv();
+        SCMutexLock(&pfv_lock);
+        PcapFileFileVars *pfv = pcap_current_pfv;
         if (pfv != NULL) {
+            SC_ATOMIC_ADD(pfv->ref_cnt, 1);
             p->pcap_v.pfv = pfv;
             p->ReleasePacket = PcapFileReleasePseudoPacket;
-            SC_ATOMIC_ADD(pfv->ref_cnt, 1);
         }
+        SCMutexUnlock(&pfv_lock);
     }
 }
 
@@ -520,7 +540,7 @@ static int SourcePcapFileHelperTest01(void)
 }
 
 /**
- * \test Test PcapFileFinalizePacket function with reference counting
+ * \test Test PcapFileReleaseRef function with reference counting
  */
 static int SourcePcapFileHelperTest02(void)
 {
@@ -535,7 +555,7 @@ static int SourcePcapFileHelperTest02(void)
     /* Test adding alerts with reference counting */
     SC_ATOMIC_ADD(pfv.ref_cnt, 1); /* simulate packet in flight */
     PcapFileAddAlertCount(&pfv, 5);
-    PcapFileFinalizePacket(&pfv);
+    PcapFileReleaseRef(&pfv);
     uint64_t count = SC_ATOMIC_GET(pfv.alerts_count);
     FAIL_IF_NOT(count == 5);
     FAIL_IF_NOT(SC_ATOMIC_GET(pfv.ref_cnt) == 0); /* should be decremented */
@@ -543,18 +563,18 @@ static int SourcePcapFileHelperTest02(void)
     /* Test adding more alerts */
     SC_ATOMIC_ADD(pfv.ref_cnt, 1);
     PcapFileAddAlertCount(&pfv, 3);
-    PcapFileFinalizePacket(&pfv);
+    PcapFileReleaseRef(&pfv);
     count = SC_ATOMIC_GET(pfv.alerts_count);
     FAIL_IF_NOT(count == 8);
 
     /* Test with zero alerts (should not increment count) */
     SC_ATOMIC_ADD(pfv.ref_cnt, 1);
-    PcapFileFinalizePacket(&pfv);
+    PcapFileReleaseRef(&pfv);
     count = SC_ATOMIC_GET(pfv.alerts_count);
     FAIL_IF_NOT(count == 8);
 
     /* Test with NULL pfv (should not crash) */
-    PcapFileFinalizePacket(NULL);
+    PcapFileReleaseRef(NULL);
 
     PASS;
 }
@@ -664,26 +684,25 @@ static int SourcePcapFileHelperTest05(void)
  */
 static int SourcePcapFileHelperTest06(void)
 {
-    PcapFileFileVars pfv;
-    memset(&pfv, 0, sizeof(pfv));
-    SC_ATOMIC_INIT(pfv.alerts_count);
-    SC_ATOMIC_SET(pfv.alerts_count, 0);
-    SC_ATOMIC_INIT(pfv.ref_cnt);
-    SC_ATOMIC_SET(pfv.ref_cnt, 2); /* simulate 2 packets in flight */
-    pfv.cleanup_requested = false;
+    PcapFileFileVars *pfv = SCCalloc(1, sizeof(*pfv));
+    FAIL_IF_NULL(pfv);
+    SC_ATOMIC_INIT(pfv->alerts_count);
+    SC_ATOMIC_SET(pfv->alerts_count, 0);
+    SC_ATOMIC_INIT(pfv->ref_cnt);
+    SC_ATOMIC_SET(pfv->ref_cnt, 2); /* simulate 2 packets in flight */
 
-    /* Simulate first packet completion - should not cleanup yet */
-    SC_ATOMIC_SUB(pfv.ref_cnt, 1);
-    FAIL_IF_NOT(SC_ATOMIC_GET(pfv.ref_cnt) == 1);
+    /* First packet completion: not the last reference, no cleanup yet. */
+    FAIL_IF(PcapFileReleaseRef(pfv));
+    FAIL_IF_NOT(SC_ATOMIC_GET(pfv->ref_cnt) == 1);
+    FAIL_IF(pfv->cleanup_requested);
 
-    /* Request cleanup while packets are still in flight */
-    pfv.cleanup_requested = true;
+    /* Cleanup requested while a packet is still in flight: deferred. */
+    CleanupPcapFileFileVars(pfv);
+    FAIL_IF_NOT(pfv->cleanup_requested);
+    FAIL_IF_NOT(SC_ATOMIC_GET(pfv->ref_cnt) == 1);
 
-    /* Simulate second packet completion - should trigger cleanup */
-    if (SC_ATOMIC_SUB(pfv.ref_cnt, 1) == 1) {
-        FAIL_IF_NOT(pfv.cleanup_requested); /* cleanup should have been requested */
-        /* In real code, CleanupPcapFileFileVars would be called here */
-    }
+    /* Second packet completion: last reference, cleanup runs and frees. */
+    FAIL_IF_NOT(PcapFileReleaseRef(pfv));
 
     PASS;
 }
@@ -708,11 +727,11 @@ static int SourcePcapFileHelperTest07(void)
     int result = PcapFileShouldDeletePcapFile(&pfv);
     FAIL_IF(result); /* should not delete with max alerts */
 
-    /* Test 2: PcapFileFinalizePacket with max alert count */
+    /* Test 2: PcapFileReleaseRef with max alert count */
     SC_ATOMIC_INIT(pfv.ref_cnt);
     SC_ATOMIC_ADD(pfv.ref_cnt, 1);
     PcapFileAddAlertCount(&pfv, UINT16_MAX); /* max uint16_t */
-    PcapFileFinalizePacket(&pfv);
+    PcapFileReleaseRef(&pfv);
     /* Should not overflow or crash */
 
     SCFree(pfv.filename);
@@ -802,11 +821,11 @@ static int SourcePcapFileHelperTest09(void)
 
     /* First packet completes and generates an alert. */
     PcapFileAddAlertCount(pfv, 1);
-    PcapFileFinalizePacket(pfv);
+    PcapFileReleaseRef(pfv);
     FAIL_IF_NOT(SC_ATOMIC_GET(pfv->alerts_count) == 1);
 
     /* Second (last) packet completes: triggers final cleanup. */
-    PcapFileFinalizePacket(pfv);
+    PcapFileReleaseRef(pfv);
 
     /* pfv memory is freed at this point; only free shared. */
     SCFree(shared);
@@ -884,7 +903,7 @@ static int SourcePcapFileHelperTest10(void)
         fclose(f);
 
     /* Finalize the last packet which should trigger final cleanup & unlink. */
-    PcapFileFinalizePacket(pfv2);
+    PcapFileReleaseRef(pfv2);
 
     /* Now the file should be gone. */
     f = fopen(tmpname, "rb");
@@ -950,9 +969,7 @@ static int SourcePcapFileHelperTest12(void)
 
     /* Simulate last ref release triggering cleanup; file shouldn't be deleted
      * due to alerts > 0. We cannot check unlink here; rely on return value. */
-    if (SC_ATOMIC_SUB(pfv->ref_cnt, 1) == 1) {
-        CleanupPcapFileFileVars(pfv);
-    }
+    FAIL_IF_NOT(PcapFileReleaseRef(pfv));
     /* Success if no crash. */
     PASS;
 }
@@ -1089,6 +1106,44 @@ static int SourcePcapFileRootPacketAlertTest(void)
     PASS;
 }
 
+/** \test A pseudo packet takes a reference on the current file, deferring
+ *  its cleanup, and none once the file is no longer the current one. */
+static int SourcePcapFileCleanupRefTest(void)
+{
+    PcapFileInstallCaptureHooks();
+
+    PcapFileFileVars pfv = { 0 };
+    SC_ATOMIC_INIT(pfv.ref_cnt);
+    SC_ATOMIC_SET(pfv.ref_cnt, 1); /* a packet of the file is in flight */
+    pfv.cleanup_requested = true;  /* its cleanup was requested */
+    PcapFileSetCurrentPfv(&pfv);
+
+    /* The pseudo packet takes a reference, so the cleanup is deferred until
+     * it is released. */
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    CaptureHooksOnPseudoPacketCreated(p);
+    FAIL_IF_NOT(p->pcap_v.pfv == &pfv);
+    FAIL_IF_NOT(SC_ATOMIC_GET(pfv.ref_cnt) == 2);
+    FAIL_IF_NOT(p->ReleasePacket == PcapFileReleasePseudoPacket);
+
+    /* Releasing the pseudo packet: one reference is still in flight, so the
+     * cleanup is still deferred. */
+    PcapFileReleasePseudoPacket(p);
+    FAIL_IF_NOT(SC_ATOMIC_GET(pfv.ref_cnt) == 1);
+
+    /* Once the cleanup of a file has run it is no longer the current one,
+     * so no reference is taken on it. */
+    PcapFileSetCurrentPfv(NULL);
+    Packet *p2 = PacketGetFromAlloc();
+    FAIL_IF_NULL(p2);
+    CaptureHooksOnPseudoPacketCreated(p2);
+    FAIL_IF_NOT_NULL(p2->pcap_v.pfv);
+    PacketFree(p2);
+
+    PASS;
+}
+
 /**
  * \brief Register unit tests for pcap file helper
  */
@@ -1111,5 +1166,6 @@ void SourcePcapFileHelperRegisterTests(void)
     UtRegisterTest("SourcePcapFileHelperTest15", SourcePcapFileHelperTest15);
     UtRegisterTest("SourcePcapFilePacketPoolReuseTest", SourcePcapFilePacketPoolReuseTest);
     UtRegisterTest("SourcePcapFileRootPacketAlertTest", SourcePcapFileRootPacketAlertTest);
+    UtRegisterTest("SourcePcapFileCleanupRefTest", SourcePcapFileCleanupRefTest);
 }
 #endif /* UNITTESTS */
