@@ -59,6 +59,73 @@ Example::
   alert dtls any any -> any any (msg:"DTLS JA4"; \
     dtls.ja4; content:"dd2d0908de_01c3c29c993b_4047f81a2e58"; sid:4;)
 
+.. _dtls-ja3:
+
+dtls.ja3
+--------
+
+Sticky buffer for the JA3 string of a DTLS ClientHello, the same
+``version,ciphers,extensions,elliptic_curves,ec_point_formats`` form
+the TLS ``ja3.string`` keyword matches; GREASE values (RFC 8701) are
+skipped as in TLS. The version field holds the numeric value of the
+hello's legacy version, so a DTLS 1.2 ClientHello starts with
+``65277,``.
+
+The companion ``dtls.ja3.hash`` buffer matches the lowercase hex MD5
+of that string, the value logged in eve; it is the TLS ``ja3.hash``
+counterpart. Hash buffers can be used as ``fast_pattern``.
+
+JA3 support can be disabled at compile time; rules can use the
+``requires: feature ja3;`` keyword to skip where it is not built in.
+
+Example::
+
+  alert dtls any any -> any any (msg:"DTLS JA3 hash"; \
+    dtls.ja3.hash; content:"e7c2e7df0f301b60a1d6f4a4d2e48c8e"; sid:6;)
+
+.. _dtls-ja3s:
+
+dtls.ja3s
+---------
+
+Sticky buffer for the JA3S string of a DTLS ServerHello, the
+server-side counterpart of :ref:`dtls-ja3`; the TLS equivalent is the
+``ja3s.string`` keyword. It is only set on server hellos. As for
+``dtls.ja3``, ``dtls.ja3s.hash`` matches the MD5 of the string.
+
+A rule cannot pair the client and server buffers the way a TLS rule
+can pair ``ja3.hash`` with ``ja3s.hash``: every DTLS hello is its own
+transaction, so a buffer and its counterpart never see the same one;
+split them into two rules, one per hello. Each buffer is keyed on the
+handshake message type and inspects in both directions, so it yields
+exactly what eve labels: a peer putting the other side's hello on its
+own stream matches that hello's buffer on the stream it appeared on.
+
+Example::
+
+  alert dtls any any -> any any (msg:"DTLS JA3S"; \
+    dtls.ja3s; content:"65277,49195,"; sid:7;)
+
+.. _dtls-alpn:
+
+dtls.alpn
+---------
+
+Sticky buffer for the ALPN protocol list of a DTLS hello, matched one
+protocol at a time like the TLS ``tls.alpn`` keyword: a ClientHello
+carries the offered list, and a DTLS 1.2 ServerHello echoes the
+selected protocol (RFC 7301). In DTLS 1.3 the selection moves to the
+encrypted extensions, which the DTLS parser does not decrypt, so only
+the offered list is matchable there.
+
+Examples::
+
+  alert dtls any any -> any any (msg:"DTLS ALPN"; \
+    dtls.alpn; content:"h2"; sid:8;)
+
+  alert dtls any any -> any any (msg:"DTLS ALPN not http/1.1"; \
+    flow:to_client; dtls.alpn; content:!"http/1.1"; sid:9;)
+
 .. _dtls-events:
 
 App-Layer Events

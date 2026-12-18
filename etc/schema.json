@@ -1454,6 +1454,11 @@
                 "alpn": {
                     "type": "array",
                     "description": "Application Layer Protocol Negotiation",
+                    "suricata": {
+                        "keywords": [
+                            "dtls.alpn"
+                        ]
+                    },
                     "minItems": 1,
                     "items": {
                         "type": "string"
@@ -1492,11 +1497,21 @@
                     "properties": {
                         "hash": {
                             "type": "string",
-                            "description": "JA3 hex representation"
+                            "description": "JA3 hex representation",
+                            "suricata": {
+                                "keywords": [
+                                    "dtls.ja3.hash"
+                                ]
+                            }
                         },
                         "string": {
                             "type": "string",
-                            "description": "JA3 string representation"
+                            "description": "JA3 string representation",
+                            "suricata": {
+                                "keywords": [
+                                    "dtls.ja3"
+                                ]
+                            }
                         }
                     },
                     "description": "JA3 from client, as in TLS"
@@ -1507,11 +1522,21 @@
                     "properties": {
                         "hash": {
                             "type": "string",
-                            "description": "JA3s hex representation"
+                            "description": "JA3s hex representation",
+                            "suricata": {
+                                "keywords": [
+                                    "dtls.ja3s.hash"
+                                ]
+                            }
                         },
                         "string": {
                             "type": "string",
-                            "description": "JA3s string representation"
+                            "description": "JA3s string representation",
+                            "suricata": {
+                                "keywords": [
+                                    "dtls.ja3s"
+                                ]
+                            }
                         }
                     },
                     "description": "JA3 from server, as in TLS"
@@ -1527,7 +1552,12 @@
                 },
                 "sni": {
                     "type": "string",
-                    "description": "Server Name Indication"
+                    "description": "Server Name Indication",
+                    "suricata": {
+                        "keywords": [
+                            "dtls.sni"
+                        ]
+                    }
                 },
                 "type": {
                     "type": "string",
@@ -1535,7 +1565,12 @@
                 },
                 "version": {
                     "type": "string",
-                    "description": "DTLS protocol version"
+                    "description": "DTLS protocol version",
+                    "suricata": {
+                        "keywords": [
+                            "dtls.version"
+                        ]
+                    }
                 }
             }
         },

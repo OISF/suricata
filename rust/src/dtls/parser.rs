@@ -26,6 +26,9 @@ use crate::tls::{tls_client_hello_ja3, tls_server_hello_ja3, ParsedTlsExtension}
 use crate::tls_version::{
     DTLS_VERSION_10, DTLS_VERSION_10_DRAFT, DTLS_VERSION_12, DTLS_VERSION_13,
 };
+use digest::Digest;
+use digest::Update;
+use md5::Md5;
 use std::collections::VecDeque;
 use tls_parser::{
     parse_dtls_message_handshake, parse_tls_extensions, ClientHello, DTLSMessage,
@@ -713,6 +716,10 @@ pub struct DtlsHelloParsed {
     /// JA3 (client hello) or JA3s (server hello) string, built with
     /// the shared TLS helpers.
     pub ja3: Option<String>,
+    /// Lowercase hex MD5 of `ja3`, computed once here so that the eve
+    /// logger and the `dtls.ja3.hash` and `dtls.ja3s.hash` buffers
+    /// share one source. `Some` exactly when `ja3` is.
+    pub ja3_hash: Option<String>,
     /// JA4 fingerprint of a client hello, built with the shared TLS
     /// helper. `None` for other messages.
     pub ja4: Option<JA4>,
@@ -825,6 +832,11 @@ pub fn parse_dtls_handshake_message(
                     },
                 );
                 hs.tls_version = ja4_version(ja4_dtls_version(legacy_version, ch.ext()));
+                let ja3_hash = if cfg!(feature = "ja3") {
+                    Some(format!("{:x}", Md5::new().chain(ja3.as_bytes()).finalize()))
+                } else {
+                    None
+                };
                 Some(DtlsHelloParsed {
                     msg_type: header.msg_type,
                     is_retry: false,
@@ -838,6 +850,7 @@ pub fn parse_dtls_handshake_message(
                     } else {
                         None
                     },
+                    ja3_hash,
                     ja4: if cfg!(feature = "ja4") {
                         JA4::try_new(&hs)
                     } else {
@@ -847,6 +860,11 @@ pub fn parse_dtls_handshake_message(
             }
             DTLSMessageHandshakeBody::ServerHello(sh) => {
                 let (ja3, extv) = tls_server_hello_ja3(u16::from(sh.version), sh.cipher, sh.ext);
+                let ja3_hash = if cfg!(feature = "ja3") {
+                    Some(format!("{:x}", Md5::new().chain(ja3.as_bytes()).finalize()))
+                } else {
+                    None
+                };
                 Some(DtlsHelloParsed {
                     msg_type: header.msg_type,
                     // A ServerHello whose random is the HelloRetryRequest
@@ -863,6 +881,7 @@ pub fn parse_dtls_handshake_message(
                     } else {
                         None
                     },
+                    ja3_hash,
                     ja4: None,
                 })
             }
@@ -927,6 +946,64 @@ mod tests {
         body.push(1); // compression methods length
         body.push(0); // null
         body
+    }
+
+    #[test]
+    fn ja3_skips_grease_values_like_tls() {
+        // The C TLS decoder drops GREASE values from JA3 and JA4
+        // (RFC 8701: they vary per connection). The strings built
+        // for DTLS hellos with the shared helper must match that:
+        // filtered in the cipher list, the extension list and the
+        // supported groups, while the extensions stay visible in the
+        // parsed list for eve.
+        let mut entries = Vec::new();
+        entries.extend_from_slice(&10u16.to_be_bytes()); // groups
+        entries.extend_from_slice(&6u16.to_be_bytes());
+        entries.extend_from_slice(&4u16.to_be_bytes());
+        entries.extend_from_slice(&0x3a3au16.to_be_bytes()); // GREASE
+        entries.extend_from_slice(&0x0017u16.to_be_bytes());
+        entries.extend_from_slice(&11u16.to_be_bytes()); // point formats
+        entries.extend_from_slice(&2u16.to_be_bytes());
+        entries.extend_from_slice(&[1, 0]);
+        entries.extend_from_slice(&0x4a4au16.to_be_bytes()); // GREASE ext
+        entries.extend_from_slice(&0u16.to_be_bytes());
+        let mut body = Vec::new();
+        body.extend_from_slice(&DTLS_VERSION_12.to_be_bytes()); // legacy_version
+        body.extend_from_slice(&[0u8; 32]); // random
+        body.push(0); // session id length
+        body.push(0); // cookie length
+        body.extend_from_slice(&4u16.to_be_bytes()); // cipher_suites length
+        body.extend_from_slice(&0x1a1au16.to_be_bytes()); // GREASE
+        body.extend_from_slice(&0xc02fu16.to_be_bytes());
+        body.push(1); // compression methods length
+        body.push(0); // null
+        body.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        body.extend_from_slice(&entries);
+        let msg = dtls_handshake_message(DTLS_HS_CLIENT_HELLO, 0, &body);
+        let (_, hello) = parse_dtls_handshake_message(&msg).unwrap();
+        #[cfg(feature = "ja3")]
+        {
+            let hello = hello.expect("client hello parsed");
+            assert_eq!(hello.ja3.as_deref(), Some("65277,49199,10-11,23,0"));
+            assert_eq!(hello.extv.len(), 3); // the GREASE ext stays logged
+        }
+        // Same on the server side: the JA3S extension field must not
+        // carry GREASE types.
+        let mut sbody = Vec::new();
+        sbody.extend_from_slice(&DTLS_VERSION_12.to_be_bytes());
+        sbody.extend_from_slice(&[0u8; 32]); // random
+        sbody.push(0); // session id length
+        sbody.extend_from_slice(&0xc02fu16.to_be_bytes()); // cipher suite
+        sbody.push(0); // compression (single byte, not a vector)
+        sbody.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        sbody.extend_from_slice(&entries);
+        let msg = dtls_handshake_message(DTLS_HS_SERVER_HELLO, 1, &sbody);
+        let (_, hello) = parse_dtls_handshake_message(&msg).unwrap();
+        #[cfg(feature = "ja3")]
+        {
+            let hello = hello.expect("server hello parsed");
+            assert_eq!(hello.ja3.as_deref(), Some("65277,49199,10-11"));
+        }
     }
 
     #[test]

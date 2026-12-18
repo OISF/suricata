@@ -16,12 +16,10 @@
  */
 
 use super::dtls::DtlsTransaction;
+use super::parser::DTLS_HS_SERVER_HELLO;
 use crate::jsonbuilder::{JsonBuilder, JsonError};
 use crate::tls::tls_extension_name;
 use crate::tls_version::SCTlsVersion;
-use digest::Digest;
-use digest::Update;
-use md5::Md5;
 use tls_parser::TlsExtensionType;
 
 /// Log a DTLS transaction in the "dtls" eve-log object.
@@ -50,15 +48,21 @@ fn log_dtls(tx: &DtlsTransaction, js: &mut JsonBuilder) -> Result<(), JsonError>
         }
 
         if let Some(ref ja3) = hello.ja3 {
-            // A client hello on the to-server stream yields the JA3, a
-            // server hello on the to-client stream the JA3s.
-            if tx.client {
-                js.open_object("ja3")?;
-            } else {
+            // The JA3 is the client hello fingerprint and the JA3S the
+            // server hello one, keyed on the message type: a peer that
+            // puts the other side's hello on its own stream still
+            // lands in the right object, and the `dtls.ja3` and
+            // `dtls.ja3s` buffers apply the same rule.
+            if hello.msg_type == DTLS_HS_SERVER_HELLO {
                 js.open_object("ja3s")?;
+            } else {
+                js.open_object("ja3")?;
             }
-            let hash = format!("{:x}", Md5::new().chain(ja3).finalize());
-            js.set_string("hash", &hash)?;
+            // The parser stores the hash next to the string, so the
+            // value logged here is the one the `dtls.ja3.hash` and
+            // `dtls.ja3s.hash` buffers match against.
+            let hash = hello.ja3_hash.as_deref().unwrap_or_default();
+            js.set_string("hash", hash)?;
             js.set_string("string", ja3)?;
             js.close()?;
         }
