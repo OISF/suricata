@@ -100,6 +100,9 @@ pub fn tls_extension_name(e: u16) -> Option<String> {
 }
 
 /// Append the client hello specific part of the JA3 string:
+/// GREASE values (the exact sixteen of RFC 8701, via
+/// HandshakeParams::is_grease) are skipped as in the C TLS decoder;
+/// the logged extension values keep them.
 /// supported groups and EC point formats.
 pub(crate) fn tls_ja3_client_extends(ja3: &mut String, exts: Vec<TlsExtension>) {
     ja3.push(',');
@@ -107,6 +110,9 @@ pub(crate) fn tls_ja3_client_extends(ja3: &mut String, exts: Vec<TlsExtension>) 
     for e in &exts {
         if let TlsExtension::EllipticCurves(x) = e {
             for ec in x {
+                if HandshakeParams::is_grease(ec.0) {
+                    continue;
+                }
                 if dash {
                     ja3.push('-');
                 } else {
@@ -144,14 +150,31 @@ pub(crate) fn tls_extract_handshake_extensions(
             let mut dash = false;
             for e in &exts {
                 let etype = TlsExtensionType::from(e);
-                if dash {
-                    ja3.push('-');
-                } else {
-                    dash = true;
-                }
-                ja3.push_str(&u16::from(etype).to_string());
-                if let Some(ref mut hs) = hs {
-                    hs.add_extension(etype)
+                // tls-parser folds every 0xXaYa value into the
+                // Grease variant, which is wider than the sixteen
+                // real GREASE values of RFC 8701. Recover the wire
+                // code so only those sixteen drop out of the JA3
+                // string, as in the C TLS decoder; the parsed list
+                // keeps them all (they belong in eve).
+                let code = match e {
+                    TlsExtension::Grease(c, _) => *c,
+                    _ => u16::from(etype),
+                };
+                if !HandshakeParams::is_grease(code) {
+                    if dash {
+                        ja3.push('-');
+                    } else {
+                        dash = true;
+                    }
+                    ja3.push_str(&code.to_string());
+                    if let Some(ref mut hs) = hs {
+                        // The recovered code, not the folded etype:
+                        // add_extension filters the exact sixteen
+                        // GREASE values, and the fold would have it
+                        // drop 0xXaYa look-alikes from the JA4
+                        // extension set as if they were GREASE.
+                        hs.add_extension(TlsExtensionType(code))
+                    }
                 }
                 let mut values = Vec::new();
                 match e {
@@ -219,6 +242,9 @@ pub(crate) fn tls_client_hello_ja3(
     ja3.push(',');
     let mut dash = false;
     for c in ciphers {
+        if HandshakeParams::is_grease(u16::from(*c)) {
+            continue;
+        }
         if dash {
             ja3.push('-');
         } else {

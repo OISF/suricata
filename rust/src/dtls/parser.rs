@@ -955,7 +955,9 @@ mod tests {
         // for DTLS hellos with the shared helper must match that:
         // filtered in the cipher list, the extension list and the
         // supported groups, while the extensions stay visible in the
-        // parsed list for eve.
+        // parsed list for eve. Values that merely look like GREASE
+        // (0x1a0a, 0x0a1a: low nibbles a, bytes unequal) must survive:
+        // the filter is the sixteen exact values, not a nibble mask.
         let mut entries = Vec::new();
         entries.extend_from_slice(&10u16.to_be_bytes()); // groups
         entries.extend_from_slice(&6u16.to_be_bytes());
@@ -966,15 +968,18 @@ mod tests {
         entries.extend_from_slice(&2u16.to_be_bytes());
         entries.extend_from_slice(&[1, 0]);
         entries.extend_from_slice(&0x4a4au16.to_be_bytes()); // GREASE ext
-        entries.extend_from_slice(&0u16.to_be_bytes());
+        entries.extend_from_slice(&0u16.to_be_bytes()); // empty
+        entries.extend_from_slice(&0x0a1au16.to_be_bytes()); // NOT GREASE
+        entries.extend_from_slice(&0u16.to_be_bytes()); // empty
         let mut body = Vec::new();
         body.extend_from_slice(&DTLS_VERSION_12.to_be_bytes()); // legacy_version
         body.extend_from_slice(&[0u8; 32]); // random
         body.push(0); // session id length
         body.push(0); // cookie length
-        body.extend_from_slice(&4u16.to_be_bytes()); // cipher_suites length
+        body.extend_from_slice(&6u16.to_be_bytes()); // cipher_suites length
         body.extend_from_slice(&0x1a1au16.to_be_bytes()); // GREASE
         body.extend_from_slice(&0xc02fu16.to_be_bytes());
+        body.extend_from_slice(&0x1a0au16.to_be_bytes()); // NOT GREASE
         body.push(1); // compression methods length
         body.push(0); // null
         body.extend_from_slice(&(entries.len() as u16).to_be_bytes());
@@ -984,8 +989,20 @@ mod tests {
         #[cfg(feature = "ja3")]
         {
             let hello = hello.expect("client hello parsed");
-            assert_eq!(hello.ja3.as_deref(), Some("65277,49199,10-11,23,0"));
-            assert_eq!(hello.extv.len(), 3); // the GREASE ext stays logged
+            assert_eq!(
+                hello.ja3.as_deref(),
+                Some("65277,49199-6666,10-11-2586,23,0")
+            );
+            eprintln!(
+                "EXTV {} {:?}",
+                hello.extv.len(),
+                hello
+                    .extv
+                    .iter()
+                    .map(|x| u16::from(x.etype))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(hello.extv.len(), 4); // GREASE and 0x0a1a both stay logged
         }
         // Same on the server side: the JA3S extension field must not
         // carry GREASE types.
@@ -1002,7 +1019,7 @@ mod tests {
         #[cfg(feature = "ja3")]
         {
             let hello = hello.expect("server hello parsed");
-            assert_eq!(hello.ja3.as_deref(), Some("65277,49199,10-11"));
+            assert_eq!(hello.ja3.as_deref(), Some("65277,49199,10-11-2586"));
         }
     }
 
