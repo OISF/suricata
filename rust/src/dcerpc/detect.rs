@@ -22,7 +22,9 @@ use super::dcerpc::{
 use crate::core::{STREAM_TOCLIENT, STREAM_TOSERVER};
 use crate::detect::uint::{detect_match_uint, detect_parse_uint, DetectUintData};
 use crate::detect::{helper_keyword_register_sticky_buffer, SigTableElmtStickyBuffer};
-use crate::smb::detect::{smb_tx_get_stub_data, smb_tx_match_dce_iface, smb_tx_match_dce_opnum};
+use crate::smb::detect::{
+    smb_tx_get_dcerpc_hdr, smb_tx_get_stub_data, smb_tx_match_dce_iface, smb_tx_match_dce_opnum,
+};
 use crate::smb::smb::ALPROTO_SMB;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
@@ -241,7 +243,7 @@ unsafe fn dcerpc_tx_match_dce_iface(
         return 0;
     }
 
-    if !(tx.req_cmd == DCERPC_TYPE_REQUEST || tx.resp_cmd == DCERPC_TYPE_RESPONSE) {
+    if !(tx.req_cmd() == DCERPC_TYPE_REQUEST || tx.resp_cmd() == DCERPC_TYPE_RESPONSE) {
         return 0;
     }
 
@@ -415,21 +417,23 @@ unsafe extern "C" fn dcerpc_tx_get_stub_data(
     let tx = cast_pointer!(tx, DCERPCTransaction);
     let buffer = SCInspectionBufferGet(det_ctx, list_id);
     if !(*buffer).initialized {
-        let (data, data_len) = if (dir & STREAM_TOSERVER) != 0 {
+        let (data, data_len, hdr) = if (dir & STREAM_TOSERVER) != 0 {
             (
                 tx.stub_data_buffer_ts.as_ptr(),
                 tx.stub_data_buffer_ts.len() as u32,
+                tx.req_hdr.as_ref(),
             )
         } else {
             (
                 tx.stub_data_buffer_tc.as_ptr(),
                 tx.stub_data_buffer_tc.len() as u32,
+                tx.resp_hdr.as_ref(),
             )
         };
-        if tx.endianness > 0 {
-            (*buffer).flags |= DETECT_CI_FLAGS_DCE_LE;
+        if hdr.is_some_and(|h| h.little_endian()) {
+            (*buffer).flags = DETECT_CI_FLAGS_DCE_LE;
         } else {
-            (*buffer).flags |= DETECT_CI_FLAGS_DCE_BE;
+            (*buffer).flags = DETECT_CI_FLAGS_DCE_BE;
         }
 
         SCInspectionBufferSetupAndApplyTransforms(
@@ -439,10 +443,56 @@ unsafe extern "C" fn dcerpc_tx_get_stub_data(
     return buffer;
 }
 
+unsafe extern "C" fn dcerpc_hdr_setup(
+    de_ctx: *mut DetectEngineCtx, s: *mut Signature, _str: *const c_char,
+) -> c_int {
+    if SCDetectSignatureSetAppProto(s, ALPROTO_DCERPC) < 0 {
+        return -1;
+    }
+    if SCDetectBufferSetActiveList(de_ctx, s, G_DCERPC_HDR_BUFFER_ID) < 0 {
+        return -1;
+    }
+    return 0;
+}
+
+unsafe extern "C" fn dcerpc_tx_get_hdr(
+    det_ctx: *mut DetectEngineThreadCtx, transforms: *const DetectEngineTransforms,
+    _flow: *mut Flow, dir: u8, tx: *mut c_void, list_id: c_int,
+) -> *mut InspectionBuffer {
+    let tx = cast_pointer!(tx, DCERPCTransaction);
+    let buffer = SCInspectionBufferGet(det_ctx, list_id);
+    if !(*buffer).initialized {
+        let hdr = if (dir & STREAM_TOSERVER) != 0 {
+            tx.req_hdr.as_ref()
+        } else {
+            tx.resp_hdr.as_ref()
+        };
+        if let Some(hdr) = hdr {
+            if hdr.little_endian() {
+                (*buffer).flags = DETECT_CI_FLAGS_DCE_LE;
+            } else {
+                (*buffer).flags = DETECT_CI_FLAGS_DCE_BE;
+            }
+            SCInspectionBufferSetupAndApplyTransforms(
+                det_ctx,
+                list_id,
+                buffer,
+                hdr.as_bytes().as_ptr(),
+                hdr.as_bytes().len() as u32,
+                transforms,
+            );
+        } else {
+            return std::ptr::null_mut();
+        }
+    }
+    return buffer;
+}
+
 static mut G_DCERPC_OPNUM_KW_ID: u16 = 0;
 static mut G_DCERPC_GENERIC_BUFFER_ID: c_int = 0;
 static mut G_DCERPC_IFACE_KW_ID: u16 = 0;
 static mut G_DCERPC_STUB_BUFFER_ID: c_int = 0;
+static mut G_DCERPC_HDR_BUFFER_ID: c_int = 0;
 
 #[no_mangle]
 pub unsafe extern "C" fn SCDetectDcerpcRegister() {
@@ -516,6 +566,33 @@ pub unsafe extern "C" fn SCDetectDcerpcRegister() {
     SCDetectHelperKeywordAliasRegister(
         stub_kw_id,
         b"dce_stub_data\0".as_ptr() as *const libc::c_char,
+    );
+
+    let kw_hdr = SigTableElmtStickyBuffer {
+        name: String::from("dcerpc.hdr"),
+        desc: String::from("match on the DCERPC header per direction"),
+        url: String::from("/rules/dcerpc-keywords.html#dcerpc-hdr"),
+        setup: dcerpc_hdr_setup,
+    };
+    let hdr_kw_id = helper_keyword_register_sticky_buffer(&kw_hdr);
+    SCDetectHelperKeywordAliasRegister(
+        hdr_kw_id,
+        b"dcerpc.header\0".as_ptr() as *const libc::c_char,
+    );
+    G_DCERPC_HDR_BUFFER_ID = SCDetectRegisterMpmGeneric(
+        b"dcerpc.hdr\0".as_ptr() as *const libc::c_char,
+        b"dcerpc header\0".as_ptr() as *const libc::c_char,
+        ALPROTO_DCERPC,
+        STREAM_TOSERVER | STREAM_TOCLIENT,
+        Some(dcerpc_tx_get_hdr),
+        0,
+    );
+    G_DCERPC_HDR_BUFFER_ID = SCDetectHelperBufferMpmRegister(
+        b"dcerpc.hdr\0".as_ptr() as *const libc::c_char,
+        b"dcerpc header\0".as_ptr() as *const libc::c_char,
+        ALPROTO_SMB,
+        STREAM_TOSERVER | STREAM_TOCLIENT,
+        Some(smb_tx_get_dcerpc_hdr),
     );
 }
 

@@ -98,9 +98,19 @@ pub struct SMBTransactionDCERPC {
     pub frag_cnt_tc: u16,
     pub stub_data_ts: Vec<u8>,
     pub stub_data_tc: Vec<u8>,
+    /// raw header of the latest request record, empty if none seen
+    pub hdr_ts: Vec<u8>,
+    /// raw header of the latest response record, empty if none seen
+    pub hdr_tc: Vec<u8>,
 }
 
 impl SMBTransactionDCERPC {
+    /// Keep the raw header of the latest record in a direction, reusing the buffer
+    fn set_hdr(buf: &mut Vec<u8>, hdr: &[u8]) {
+        buf.clear();
+        buf.extend_from_slice(hdr);
+    }
+
     fn new_request(req: u8, call_id: u32) -> Self {
         return Self {
             opnum: 0,
@@ -213,6 +223,7 @@ pub fn smb_write_dcerpc_record(
                                 if let Some(SMBTransactionTypeData::DCERPC(ref mut tdn)) =
                                     tx.type_data
                                 {
+                                    SMBTransactionDCERPC::set_hdr(&mut tdn.hdr_ts, dcer.hdr);
                                     tdn.frag_cnt_ts = tdn.frag_cnt_ts.saturating_add(1);
                                     let max_size = cfg_max_stub_size() as usize;
                                     if recr.data.len() + tdn.stub_data_ts.len() < max_size {
@@ -252,6 +263,9 @@ pub fn smb_write_dcerpc_record(
             let Some(tx) = state.new_dcerpc_tx(hdr, vercmd, dcer.packet_type, dcer.call_id) else {
                 return false;
             };
+            if let Some(SMBTransactionTypeData::DCERPC(ref mut tdn)) = tx.type_data {
+                SMBTransactionDCERPC::set_hdr(&mut tdn.hdr_ts, dcer.hdr);
+            }
             match dcer.packet_type {
                 DCERPC_TYPE_REQUEST => {
                     match parse_dcerpc_request_record(dcer.data, dcer.frag_len, dcer.little_endian)
@@ -390,6 +404,7 @@ fn smb_dcerpc_response_bindack(
                 Some(tx) => {
                     if let Some(SMBTransactionTypeData::DCERPC(ref mut tdn)) = tx.type_data {
                         tdn.set_result(DCERPC_TYPE_BINDACK);
+                        SMBTransactionDCERPC::set_hdr(&mut tdn.hdr_tc, dcer.hdr);
                     }
                     tx.vercmd.set_ntstatus(ntstatus);
                     tx.response_done = true;
@@ -445,6 +460,9 @@ fn smb_read_dcerpc_record_error(
 
 fn dcerpc_response_handle(tx: &mut SMBTransaction, vercmd: SMBVerCmdStat, dcer: &DceRpcRecord) {
     let (_, ntstatus) = vercmd.get_ntstatus();
+    if let Some(SMBTransactionTypeData::DCERPC(ref mut tdn)) = tx.type_data {
+        SMBTransactionDCERPC::set_hdr(&mut tdn.hdr_tc, dcer.hdr);
+    }
     match dcer.packet_type {
         DCERPC_TYPE_RESPONSE => match parse_dcerpc_response_record(dcer.data, dcer.frag_len) {
             Ok((_, respr)) => {

@@ -214,6 +214,8 @@ pub struct DceRpcRecord<'a> {
     pub packet_type: u8,
 
     pub call_id: u32,
+    /// raw record header
+    pub hdr: &'a [u8],
     pub data: &'a [u8],
 }
 
@@ -238,6 +240,7 @@ fn parse_dcerpc_flags2(i: &[u8]) -> IResult<&[u8], (u32, u32, u32)> {
 }
 
 pub fn parse_dcerpc_record(i: &[u8]) -> IResult<&[u8], DceRpcRecord<'_>> {
+    let start = i;
     let (i, version_major) = le_u8.parse(i)?;
     let (i, version_minor) = le_u8.parse(i)?;
     let (i, packet_type) = le_u8.parse(i)?;
@@ -251,6 +254,7 @@ pub fn parse_dcerpc_record(i: &[u8]) -> IResult<&[u8], DceRpcRecord<'_>> {
     let (i, frag_len) = u16(endian).parse(i)?;
     let (i, _auth) = u16(endian).parse(i)?;
     let (i, call_id) = u32(endian).parse(i)?;
+    let hdr = &start[..start.len() - i.len()];
     let (i, data) = rest.parse(i)?;
     let record = DceRpcRecord {
         version_major,
@@ -261,6 +265,7 @@ pub fn parse_dcerpc_record(i: &[u8]) -> IResult<&[u8], DceRpcRecord<'_>> {
         frag_len,
         little_endian: data_rep.1 == 1,
         call_id,
+        hdr,
         data,
     };
     Ok((i, record))

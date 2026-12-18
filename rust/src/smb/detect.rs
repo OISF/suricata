@@ -92,6 +92,28 @@ pub(crate) unsafe extern "C" fn smb_tx_get_stub_data(
     return false;
 }
 
+pub(crate) unsafe extern "C" fn smb_tx_get_dcerpc_hdr(
+    tx: *const c_void, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+) -> bool {
+    let tx = cast_pointer!(tx, SMBTransaction);
+    if let Some(SMBTransactionTypeData::DCERPC(ref x)) = tx.type_data {
+        let vref = if direction == Direction::ToServer as u8 {
+            &x.hdr_ts
+        } else {
+            &x.hdr_tc
+        };
+        if !vref.is_empty() {
+            *buffer = vref.as_ptr();
+            *buffer_len = vref.len() as u32;
+            return true;
+        }
+    }
+
+    *buffer = ptr::null();
+    *buffer_len = 0;
+    return false;
+}
+
 pub(crate) unsafe extern "C" fn smb_tx_match_dce_opnum(
     tx: *mut c_void, ctx: *const SigMatchCtx,
 ) -> u8 {
