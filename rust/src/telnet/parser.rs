@@ -251,15 +251,40 @@ pub fn is_password_prompt_loose(line: &[u8]) -> bool {
     let Ok(s) = std::str::from_utf8(line) else {
         return false;
     };
-    let lower = s.to_ascii_lowercase();
-    // a prompt waits for a line: it ends in the colon. Without that
-    // anchor any output line naming a password would redact the
-    // client line that follows it
+    // the prompt stems per language, as sudo and PAM translate them;
+    // a word list always trails the translations, so extend it from
+    // the prompt strings themselves, not from guesswork
+    const STEMS: [&str; 21] = [
+        "password",
+        "passwd",
+        "passphrase",
+        "passcode",
+        "passwort",
+        "wachtwoord",
+        "kennwort",
+        "mot de passe",
+        "contraseña",
+        "senha",
+        "hasło",
+        "heslo",
+        "lösenord",
+        "salasana",
+        "adgangskode",
+        "jelszó",
+        "jelszava",
+        "пароль",
+        "密码",
+        "パスワード",
+        "암호",
+    ];
+    let lower = s.to_lowercase();
+    // a prompt waits for a line: it ends in the colon, in either
+    // width (zh_CN asks with U+FF1A). Without that anchor any output
+    // line naming a password would redact the client line that
+    // follows it
     let trimmed = lower.trim_end();
-    trimmed.ends_with(':')
-        && (trimmed.contains("password")
-            || trimmed.contains("passwd")
-            || trimmed.contains("passphrase"))
+    (trimmed.ends_with(':') || trimmed.ends_with('\u{ff1a}'))
+        && STEMS.iter().any(|stem| lower.contains(stem))
 }
 
 /// The first IAC that starts a control sequence, past doubled IAC
@@ -821,6 +846,43 @@ mod tests {
         assert!(is_password_prompt_loose(b"Password:"));
         assert!(!is_password_prompt_loose(b"login: "));
         assert!(!is_password_prompt_loose(b"the password file was updated"));
+        // the localized shapes: a missed match logs the password in
+        // clear, so the stems carry the common languages
+        assert!(is_password_prompt_loose(
+            "[sudo] Passwort für alice: ".as_bytes()
+        ));
+        assert!(is_password_prompt_loose(
+            "Mot de passe de alice :".as_bytes()
+        ));
+        assert!(is_password_prompt_loose("contraseña: ".as_bytes()));
+        assert!(is_password_prompt_loose("Пароль: ".as_bytes()));
+        assert!(is_password_prompt_loose("Password: ".as_bytes()));
+        assert!(is_password_prompt_loose("Passcode: ".as_bytes()));
+        // the shapes the list claims, one assertion each, from the
+        // strings sudo ships in plugins/sudoers/po
+        assert!(is_password_prompt_loose("[sudo] alice 的密码：".as_bytes()));
+        assert!(is_password_prompt_loose(
+            "[sudo] alice のパスワード:".as_bytes()
+        ));
+        assert!(is_password_prompt_loose("[sudo] alice 암호: ".as_bytes()));
+        assert!(is_password_prompt_loose(
+            "[sudo] hasło użytkownika alice: ".as_bytes()
+        ));
+        assert!(is_password_prompt_loose(
+            "[sudo] alice lösenord: ".as_bytes()
+        ));
+        assert!(is_password_prompt_loose(
+            "[sudo] heslo pro alice: ".as_bytes()
+        ));
+        assert!(is_password_prompt_loose(
+            "[sudo] salasana alice: ".as_bytes()
+        ));
+        assert!(is_password_prompt_loose(
+            "[sudo] adgangskode for alice: ".as_bytes()
+        ));
+        assert!(is_password_prompt_loose(
+            "[sudo] alice jelszava: ".as_bytes()
+        ));
     }
 
     #[test]
