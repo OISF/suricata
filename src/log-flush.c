@@ -85,7 +85,14 @@ static void *LogFlusherWakeupThread(void *arg)
             break;
         }
 
-        SleepMsec(log_flush_sleep_time);
+        /* Sleep in short slices so a kill is honoured within one slice
+         * instead of waiting out the full flush interval. */
+        const int sleep_slice_msec = 50;
+        for (int slept_ms = 0;
+                slept_ms < log_flush_sleep_time && !TmThreadsCheckFlag(tv_local, THV_KILL);
+                slept_ms += sleep_slice_msec) {
+            SleepMsec(MIN(sleep_slice_msec, log_flush_sleep_time - slept_ms));
+        }
 
         if (++wait_count == flush_wait_count) {
             worker_flush_count++;
