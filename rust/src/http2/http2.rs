@@ -33,6 +33,7 @@ use crate::frames::Frame;
 
 use crate::dns::dns::{dns_parse_request, dns_parse_response, DNSTransaction};
 
+use lru::LruCache;
 use nom7::Err;
 use std;
 use std::collections::HashSet;
@@ -40,6 +41,7 @@ use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fmt;
 use std::io;
+use std::num::NonZeroUsize;
 use std::rc::Rc;
 use suricata_sys::sys::AppProtoEnum::ALPROTO_HTTP1;
 use suricata_sys::sys::{
@@ -57,6 +59,8 @@ const HTTP2_MAX_HANDLED_FRAME_SIZE: usize = 65536;
 const HTTP2_MIN_HANDLED_FRAME_SIZE: usize = 256;
 const HTTP2_MAX_REPEATED_HEADERS_SIZE: usize = 4096;
 const HTTP2_MAX_REPEATED_HEADER_NAME_LEN: usize = 32;
+// arbitrary choice, we could reuse HTTP2_MAX_STREAMS
+const HTTP2_RECENTLY_FREED_STREAMS: usize = 32;
 
 pub static mut SURICATA_HTTP2_FILE_CONFIG: Option<&'static SuricataFileContext> = None;
 
@@ -893,6 +897,7 @@ pub struct HTTP2State {
     dynamic_headers_ts: HTTP2DynTable,
     dynamic_headers_tc: HTTP2DynTable,
     transactions: VecDeque<HTTP2Transaction>,
+    recently_freed_streams: LruCache<u32, ()>,
     progress: HTTP2ConnectionState,
 
     comp_len: u64,
@@ -931,6 +936,9 @@ impl HTTP2State {
             dynamic_headers_ts: HTTP2DynTable::new(),
             dynamic_headers_tc: HTTP2DynTable::new(),
             transactions: VecDeque::new(),
+            recently_freed_streams: LruCache::new(
+                NonZeroUsize::new(HTTP2_RECENTLY_FREED_STREAMS).unwrap(),
+            ),
             progress: HTTP2ConnectionState::Http2StateInit,
             comp_len: 0,
             decomp_len: 0,
@@ -961,6 +969,7 @@ impl HTTP2State {
             }
         }
         self.transactions.clear();
+        self.recently_freed_streams.clear();
     }
 
     pub fn set_event(&mut self, event: HTTP2Event) {
@@ -979,6 +988,7 @@ impl HTTP2State {
             .iter()
             .position(|tx| tx.tx_id == tx_id + 1)
         {
+            let stream_id = self.transactions[index].stream_id;
             let tx = &mut self.transactions[index];
             // this should be in HTTP2Transaction::free
             // but we need state's file container cf https://redmine.openinfosecfoundation.org/issues/4444
@@ -999,6 +1009,9 @@ impl HTTP2State {
                 }
             }
             self.transactions.remove(index);
+            if stream_id != 0 {
+                self.recently_freed_streams.put(stream_id, ());
+            }
         }
     }
 
@@ -1128,6 +1141,7 @@ impl HTTP2State {
                 return None;
             }
             let mut tx = HTTP2Transaction::new();
+            let recently_freed = self.recently_freed_streams.get(&sid).is_some();
             self.tx_id += 1;
             tx.tx_id = self.tx_id;
             tx.stream_id = sid;
@@ -1139,6 +1153,13 @@ impl HTTP2State {
             // helper asserts on 0
             tx.tx_data.0.tx_type_eop_ts = HTTP2TxProgress::HTTP2ProgComplete as u8;
             tx.tx_data.0.tx_type_eop_tc = HTTP2TxProgress::HTTP2ProgComplete as u8;
+            if recently_freed {
+                // may happen after a RSR_STREAM
+                // or for WindowUpdate frames or such
+                // we do not want to leave a dangling tx that will not be completed further
+                tx.progress = HTTP2Progress::STREAM(HTTP2StreamProgress::complete());
+                tx.reset = true;
+            }
             self.transactions.push_back(tx);
             return Some(self.transactions.back_mut().unwrap());
         }
