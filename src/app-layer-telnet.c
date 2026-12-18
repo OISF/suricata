@@ -733,7 +733,12 @@ static int TelnetParserTest14(void)
 
     /* a big open slice: the discard stops at its byte budget inside
      * the slice, the bytes past the cap are parsed where they are */
-    static uint8_t big[4 + 4300 + 7];
+    /* a big suboption delivered in one slice: it passes the option
+     * cap without a terminator in sight, the payload is discarded as
+     * it arrives, and the IAC SE closes it wherever it lies: the
+     * command behind the terminator is the next tx, in every
+     * delivery */
+    static uint8_t big[4 + 4300 + 2 + 5000 + 2];
     static int big_init = 0;
     if (!big_init) {
         big[0] = 0xff;
@@ -741,22 +746,27 @@ static int TelnetParserTest14(void)
         big[2] = 0x18;
         big[3] = 0x00;
         memset(&big[4], 'Z', 4300);
-        memcpy(&big[4 + 4300], "ping\r\n", 7);
+        memcpy(&big[4 + 4300], "\r\n", 2);
+        memset(&big[4 + 4300 + 2], 'Q', 5000);
+        big[sizeof(big) - 2] = 0xff;
+        big[sizeof(big) - 1] = 0xf0;
         big_init = 1;
     }
     FAIL_IF(AppLayerParserParse(
             NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER, big, sizeof(big)));
+    FAIL_IF(AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_TELNET, STREAM_TOSERVER,
+            (uint8_t *)"ping\r\n", strlen("ping\r\n")));
     tx = AppLayerParserGetTx(IPPROTO_TCP, ALPROTO_TELNET, f.alstate, 3);
     FAIL_IF_NULL(tx);
     FAIL_IF(!SCTelnetTxIsCommand(tx));
+    /* the suboption is payload to its terminator and nothing else:
+     * the release costs no line and the stream behind is clean */
+    FAIL_IF(AppLayerParserGetTxCnt(&f, f.alstate) != 4);
 
     TelnetParserTestUtilCleanup(&f, alp_tctx);
     PASS;
 }
 
-/** \test A login whose result line the server never prints stays
- *  undecided: a typing client does not invent a success, no command
- *  transaction opens, and the result stays absent to the policy. */
 static int TelnetParserTest15(void)
 {
     Flow f;

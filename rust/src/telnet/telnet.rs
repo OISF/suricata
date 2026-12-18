@@ -339,14 +339,10 @@ pub struct TelnetState {
     /// discarded as it arrives, up to the next line end
     request_tail_discard: bool,
     response_tail_discard: bool,
-    /// an IAC SB that went past TELNET_SB_MAX with no IAC SE: the rest
-    /// of it is discarded as it arrives, up to the terminator or the
-    /// discard cap
+    /// an IAC SB that went past TELNET_SB_MAX: the rest of it is
+    /// discarded as it arrives, up to its IAC SE
     request_sb_discard: bool,
     response_sb_discard: bool,
-    /// bytes swallowed by the open suboption discard
-    request_sb_len: u32,
-    response_sb_len: u32,
     /// the discarded bytes ended on an IAC whose SE has not arrived
     request_sb_prev_iac: bool,
     response_sb_prev_iac: bool,
@@ -436,8 +432,6 @@ impl TelnetState {
             response_tail_discard: false,
             request_sb_discard: false,
             response_sb_discard: false,
-            request_sb_len: 0,
-            response_sb_len: 0,
             request_sb_prev_iac: false,
             response_sb_prev_iac: false,
             request_tail_len: 0,
@@ -825,7 +819,7 @@ impl TelnetState {
                 // in the waiting context: a prompt the command
                 // printed (`echo login: `, an indented YAML key) ends
                 // at a line end and is output, not a prompt.
-                if from_held && parser::is_relogin_prompt(line) {
+                if from_held && !clipped && parser::is_relogin_prompt(line) {
                     tx.complete(TelnetAuth::Pending);
                     self.last_auth = None;
                     // the held partial line belongs to the command
@@ -934,7 +928,7 @@ impl TelnetState {
                 // a re-login prompt closes it and starts a new
                 // exchange
                 TelnetProtocolState::AuthOk => {
-                    if from_held && parser::is_relogin_prompt(line) {
+                    if from_held && !clipped && parser::is_relogin_prompt(line) {
                         tx.complete(TelnetAuth::Success);
                         self.last_auth = None;
                         // the held partial line belongs to the span
@@ -1071,26 +1065,16 @@ impl TelnetState {
                 }
             }
             // app-layer-frame-documentation tag start: update frame_len
-            // the suboption discard is given up at its cap: the
-            // budget stops the scan at a byte boundary, the bytes
-            // past it are parsed as lines
-            let mut sb_budget = None;
-            if self.request_sb_discard {
-                let b = parser::TELNET_SB_DISCARD_MAX.saturating_sub(self.request_sb_len);
-                if b == 0 {
-                    self.request_sb_discard = false;
-                    self.request_sb_len = 0;
-                    self.request_sb_prev_iac = false;
-                } else {
-                    sb_budget = Some(b as usize);
-                }
-            }
+            // the suboption discard ends at its IAC SE, a position
+            // in the stream: line ends inside the payload do not
+            // close it, what sits behind the terminator parses
+            let sb_discard = self.request_sb_discard;
             match parser::parse_message(
                 start,
                 max_line,
                 self.request_tail_discard,
                 self.request_tail_prev_cr,
-                sb_budget,
+                sb_discard,
                 self.request_sb_prev_iac,
             ) {
                 Ok((rem, request)) => {
@@ -1104,12 +1088,6 @@ impl TelnetState {
                     if let parser::TelnetMessageType::SubDiscard(open, pending) = request {
                         self.request_sb_discard = open;
                         self.request_sb_prev_iac = open && pending;
-                        if !open {
-                            self.request_sb_len = 0;
-                        }
-                    }
-                    if self.request_sb_discard {
-                        self.request_sb_len += consumed as u32;
                     }
 
                     let open_tail = matches!(
@@ -1170,7 +1148,7 @@ impl TelnetState {
                                 None
                             }
                             parser::TelnetMessageType::SubDiscard(_, _) => {
-                                // the flag and the discard length are
+                                // the flags and the discard length are
                                 // kept at the message head: no line,
                                 // no command, no tx change
                                 None
@@ -1379,23 +1357,13 @@ impl TelnetState {
             }
 
             let r = {
-                let mut sb_budget = None;
-                if self.response_sb_discard {
-                    let b = parser::TELNET_SB_DISCARD_MAX.saturating_sub(self.response_sb_len);
-                    if b == 0 {
-                        self.response_sb_discard = false;
-                        self.response_sb_len = 0;
-                        self.response_sb_prev_iac = false;
-                    } else {
-                        sb_budget = Some(b as usize);
-                    }
-                }
+                let sb_discard = self.response_sb_discard;
                 parser::parse_message(
                     start,
                     max_line,
                     self.response_tail_discard,
                     self.response_tail_prev_cr,
-                    sb_budget,
+                    sb_discard,
                     self.response_sb_prev_iac,
                 )
             };
@@ -1411,12 +1379,6 @@ impl TelnetState {
                     if let parser::TelnetMessageType::SubDiscard(open, pending) = response {
                         self.response_sb_discard = open;
                         self.response_sb_prev_iac = open && pending;
-                        if !open {
-                            self.response_sb_len = 0;
-                        }
-                    }
-                    if self.response_sb_discard {
-                        self.response_sb_len += consumed as u32;
                     }
 
                     // span lengths count each byte once: the held
@@ -1585,7 +1547,6 @@ impl TelnetState {
         // and it breaks any IAC sequence: a pending terminator lead
         // is gone with the bytes before it
         self.request_sb_discard = false;
-        self.request_sb_len = 0;
         self.request_sb_prev_iac = false;
     }
 
@@ -1594,7 +1555,6 @@ impl TelnetState {
         // a gap is a line end: the held partial line is over
         self.response_held.clear();
         self.response_sb_discard = false;
-        self.response_sb_len = 0;
         self.response_sb_prev_iac = false;
     }
 }
@@ -2682,5 +2642,20 @@ mod tests {
         s.process_response_line(b"login: ", false, true);
         assert!(!last_tx(&s).command);
         assert_eq!(last_tx(&s).state, TelnetProtocolState::LoginPrompt);
+    }
+
+    #[test]
+    fn test_clipped_prefix_is_not_a_relogin() {
+        // a forced clip is an incomplete line, not a prompt observed
+        // waiting at a boundary: a prompt-shaped tail on a clipped
+        // held line is output, the session stays a shell
+        let mut s = TelnetState::new();
+        realistic_login(&mut s);
+        s.process_request_line(b"cat notes", false);
+        let mut line = vec![b'x'; 4090];
+        line.extend_from_slice(b"login: ");
+        s.process_response_line(&line, true, true);
+        assert!(last_tx(&s).command);
+        assert_eq!(s.last_auth, Some(TelnetAuth::Success));
     }
 }
