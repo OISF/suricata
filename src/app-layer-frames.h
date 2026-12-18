@@ -37,6 +37,19 @@ typedef struct StreamSlice StreamSlice;
 
 typedef int64_t FrameId;
 
+/**
+ * \brief completeness state of a frame, from the detector's point of view.
+ *
+ * Answers "is the frame's data fully available yet?". This is the data-
+ * availability axis; it is orthogonal to the inspection axis (how far a rule
+ * has scanned, tracked by Frame::inspect_progress).
+ */
+typedef enum FrameState_ {
+    FRAME_STATE_NEW = 0,     /**< just created / not yet inspected */
+    FRAME_STATE_IN_PROGRESS, /**< may still grow: end unknown or data incomplete */
+    FRAME_STATE_CLOSED,      /**< complete: end known and all data present */
+} FrameState;
+
 enum {
     FRAME_FLAGE_TX_ID_SET,
 #define FRAME_FLAG_TX_ID_SET BIT_U8(FRAME_FLAGE_TX_ID_SET)
@@ -57,6 +70,9 @@ typedef struct Frame {
     int64_t id;
     uint64_t tx_id; /**< tx_id to match this frame. UINT64T_MAX if not used. */
     uint64_t inspect_progress; /**< inspection tracker relative to the start of the frame */
+    /** tx progress state (in the frame's direction) at which the frame is
+     *  logically complete; set by the parser. 0 = not tied to a state. */
+    uint8_t close_progress;
 } Frame;
 
 #define FRAMES_STATIC_CNT 3
@@ -89,13 +105,83 @@ Frame *AppLayerFrameNewByPointer(Flow *f, const StreamSlice *stream_slice,
         const uint8_t *frame_start, const int64_t len, int dir, uint8_t frame_type);
 Frame *SCAppLayerFrameNewByRelativeOffset(Flow *f, const void *stream_slice,
         const uint32_t frame_start_rel, const int64_t len, int dir, uint8_t frame_type);
+
+/** tx-child frame model (FFI): create a frame owned by the given tx, at a
+ *  relative offset from the start of the stream slice. The frame is stored
+ *  in the frames container owned by the tx and is freed with the tx.
+ *  \param close_progress tx progress state (in the frame's direction) at
+ *  which the frame is logically complete; 0 = not tied to a state. */
+Frame *SCAppLayerFrameNewInTxByRelativeOffset(Flow *f, const uint64_t tx_id,
+        const void *stream_slice, const uint32_t frame_start_rel, const int64_t len, int dir,
+        const uint8_t frame_type, const uint8_t close_progress);
 Frame *AppLayerFrameNewByAbsoluteOffset(Flow *f, const StreamSlice *stream_slice,
         const uint64_t frame_start, const int64_t len, int dir, uint8_t frame_type);
+
+/** tx-child frame model: frames owned by a transaction. The frame is stored
+ *  in the frames container owned by the tx and is freed with the tx. */
+Frame *AppLayerFrameNewInTxByAbsoluteOffset(Flow *f, void *alstate, const uint64_t tx_id,
+        const StreamSlice *stream_slice, const uint64_t frame_start, const int64_t len, int dir,
+        uint8_t frame_type);
+Frame *AppLayerFrameGetByIdInTx(
+        const Flow *f, void *alstate, const uint64_t tx_id, const int dir, const FrameId frame_id);
+/** tx-child frame model (deferred-attach, relaxed contract): move a frame
+ *  created in the flow container into the given tx's frames container
+ *  (the reverse of AppLayerTxFramesDetachToFlow). tx_id is 0-based.
+ *  \retval 0 on success, -1 on failure. */
+int AppLayerFrameAttachToTx(
+        Flow *f, void *alstate, const uint64_t tx_id, const int dir, const FrameId id);
+/** FFI wrapper for AppLayerFrameAttachToTx (uses the flow's app-layer state). */
+int SCAppLayerFrameAttachToTx(Flow *f, const uint64_t tx_id, const int dir, const FrameId id);
 void AppLayerFrameDump(Flow *f);
+
+/**
+ * \brief tx-child frame model: move the frames of a freed transaction
+ *  into the flow-level frame container.
+ *
+ *  Called from the framework right before the tx is freed, so frames of a
+ *  tx freed in the same packet as their completion stay visible to frame
+ *  JSON logging and to the frame pass.
+ */
+void AppLayerTxFramesDetachToFlow(Flow *f, const AppLayerTxData *txd);
 
 Frame *FrameGetByIndex(Frames *frames, const uint32_t idx);
 Frame *FrameGetById(Frames *frames, const int64_t id);
 Frame *FrameGetLastOpenByType(Frames *frames, const uint8_t frame_type);
+
+/**
+ * \brief compute a frame's completeness state given the transaction's current
+ *  progress state (in the frame's direction).
+ *
+ * A frame is CLOSED once the tx progress has reached the progress state the
+ * parser tied it to (Frame::close_progress). This is the parser's authoritative
+ * logical boundary, so it also covers frames whose byte length is unknown
+ * (len == -1): they close when the parser reaches their completion state,
+ * not when a byte count is reached. A frame with close_progress == 0 is not
+ * tied to a state; it is reported as not closed here (the caller decides its
+ * completion, e.g. at the tx end state). This is the data-availability axis,
+ * orthogonal to the inspection axis (Frame::inspect_progress).
+ *
+ * Assumes per-direction progress is monotonic (parsers advance progress
+ * only forward), which all migrated parsers satisfy. Note an HTTP request
+ * parse error drives the request progress to the ERROR state, numerically
+ * past COMPLETE, so an incomplete request frame is reported closed - the
+ * same final verdict the tx flush gives.
+ */
+FrameState FrameGetState(const Frame *frame, const uint8_t progress_state);
+
+/**
+ * \brief has the frame's data logically become complete yet, given the
+ *  owning tx's current progress state (in the frame's direction)?
+ *
+ * The two-valued closed check generalising FrameGetState(): a frame tied to
+ * a progress state (close_progress != 0) is closed once the progress has
+ * reached that state; a frame not tied to a state is conservatively closed
+ * only when the whole direction is complete (tx_progress >= tx_end_state).
+ * This is the logical completeness (data-availability) axis; it is distinct
+ * from the byte-level "done" the pruner uses to free pinned stream data and
+ * from the inspection axis (Frame::inspect_progress).
+ */
+bool FrameIsClosed(const Frame *frame, const uint8_t tx_progress, const uint8_t tx_end_state);
 
 Frame *AppLayerFrameGetById(const Flow *f, const int direction, const FrameId frame_id);
 Frame *AppLayerFrameGetLastOpenByType(Flow *f, const int direction, const uint8_t frame_type);
@@ -108,6 +194,24 @@ void AppLayerFrameSetTxId(Frame *r, uint64_t tx_id);
 void SCAppLayerFrameSetTxIdById(const Flow *f, const int dir, const FrameId id, uint64_t tx_id);
 
 void AppLayerFramesSlide(Flow *f, const uint32_t slide, const uint8_t direction);
+
+/** tx-child frame model: slide frames owned by txs (called alongside
+ *  AppLayerFramesSlide when the stream buffer slides). */
+void AppLayerFramesSlideTx(Flow *f, const uint32_t slide, const uint8_t direction);
+
+/** \brief compute the minimum left edge (absolute stream offset) needed by
+ *  all frames of the flow (legacy container + tx-owned containers).
+ *  \param direction STREAM_TOSERVER/STREAM_TOCLIENT
+ *  TCP only. */
+uint64_t AppLayerFramesGetLeftEdge(const Flow *f, const uint8_t direction);
+
+/** \brief true if any live tx of the flow owns frames in the given
+ *  direction (tx-child frame model). TCP only.
+ *  \param direction STREAM_TOSERVER/STREAM_TOCLIENT
+ *  \retval true at least one tx container has frames in that direction
+ *  \retval false no tx-owned frames in that direction
+ */
+bool AppLayerFlowHasTxFrames(const Flow *f, const uint8_t direction);
 
 FramesContainer *AppLayerFramesGetContainer(const Flow *f);
 FramesContainer *AppLayerFramesSetupContainer(Flow *f);

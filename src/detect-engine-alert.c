@@ -412,6 +412,7 @@ static inline PacketAlert PacketAlertSet(DetectEngineThreadCtx *det_ctx, const S
     pa.tx_id = tx_id;
     pa.sub_state = sub_state;
     pa.frame_id = (alert_flags & PACKET_ALERT_FLAG_FRAME) ? det_ctx->frame_id : 0;
+    pa.frame_dir = (alert_flags & PACKET_ALERT_FLAG_FRAME) ? det_ctx->frame_dir : 0;
     PacketAlertSetContext(det_ctx, &pa, s);
     return pa;
 }

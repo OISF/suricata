@@ -272,6 +272,7 @@ typedef struct PacketAlert_ {
     const struct Signature_ *s;
     uint64_t tx_id; /* Used for sorting */
     int64_t frame_id;
+    uint8_t frame_dir; /**< direction of the matched frame (0=toserver,1=toclient) */
     struct PacketContextData *json_info;
 } PacketAlert;
 

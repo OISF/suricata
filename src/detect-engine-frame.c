@@ -72,18 +72,22 @@ static void BufferSetupUdp(DetectEngineThreadCtx *det_ctx, InspectionBuffer *buf
         const Frame *frame, const Packet *p, const DetectEngineTransforms *transforms);
 
 void DetectRunPrefilterFrame(DetectEngineThreadCtx *det_ctx, const SigGroupHead *sgh, Packet *p,
-        const Frames *frames, const Frame *frame, const AppProto alproto)
+        const Frames *frames, const Frame *frame, const AppProto alproto, const uint8_t dir)
 {
     SCLogDebug("pcap_cnt %" PRIu64, PcapPacketCntGet(p));
     PrefilterEngine *engine = sgh->frame_engines;
     do {
         if ((engine->alproto == alproto || engine->alproto == ALPROTO_UNKNOWN) &&
                 (engine->ctx.frame_type == frame->type ||
-                        engine->ctx.frame_type == FRAME_ANY_TYPE)) {
+                        engine->ctx.frame_type == FRAME_ANY_TYPE) &&
+                (engine->frame_dir == FRAME_DIR_ANY || engine->frame_dir == dir)) {
             SCLogDebug("frame %p engine %p", frame, engine);
             PREFILTER_PROFILING_START(det_ctx);
-            engine->cb.PrefilterFrame(det_ctx, engine->pectx, p, frames, frame);
+            engine->cb.PrefilterFrame(det_ctx, engine->pectx, p, frames, frame, dir);
             PREFILTER_PROFILING_END(det_ctx, engine->gid);
+        } else {
+            SCLogDebug("frame %p engine %p not for frame dir %u (engine dir %u)", frame, engine,
+                    dir, engine->frame_dir);
         }
         if (engine->is_last)
             break;
@@ -143,7 +147,7 @@ static int FrameStreamDataPrefilterFunc(
  *  \param pectx inspection context
  */
 static void PrefilterMpmFrame(DetectEngineThreadCtx *det_ctx, const void *pectx, Packet *p,
-        const Frames *frames, const Frame *frame)
+        const Frames *frames, const Frame *frame, const uint8_t dir)
 {
     SCEnter();
 
@@ -177,7 +181,14 @@ static void PrefilterMpmFrame(DetectEngineThreadCtx *det_ctx, const void *pectx,
         DEBUG_VALIDATE_BUG_ON(p->flow->protoctx == NULL);
         TcpSession *ssn = p->flow->protoctx;
         TcpStream *stream;
-        if (PKT_IS_TOSERVER(p)) {
+        /* POC tx-child frame model: the frame's stream is the one of the
+         * frame's container direction, not the packet's direction: a frame of
+         * the other container is scanned during visits of the opposite
+         * direction (DetectRunTxFrames inspects both containers). Must stay in
+         * sync with the inspect path, which selects the stream from the frame
+         * engine's direction (DetectEngineInspectFrameBufferGeneric). */
+        DEBUG_VALIDATE_BUG_ON(dir > 1);
+        if (dir == 0) {
             stream = &ssn->client;
         } else {
             stream = &ssn->server;
@@ -218,8 +229,13 @@ int PrefilterGenericMpmFrameRegister(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
     pectx->mpm_ctx = mpm_ctx;
     pectx->transforms = &mpm_reg->transforms;
 
+    /* the engine's MPM patterns come from direction-constrained rules of the
+     * direction this engine was built for, so it only targets frames of that
+     * direction (DetectRunPrefilterFrame filters on it). */
+    const uint8_t frame_dir =
+            (mpm_reg->direction & SIG_FLAG_TOSERVER) ? FRAME_DIR_TOSERVER : FRAME_DIR_TOCLIENT;
     int r = PrefilterAppendFrameEngine(de_ctx, sgh, PrefilterMpmFrame, mpm_reg->frame_v1.alproto,
-            mpm_reg->frame_v1.type, pectx, PrefilterMpmFrameFree, mpm_reg->pname);
+            mpm_reg->frame_v1.type, frame_dir, pectx, PrefilterMpmFrameFree, mpm_reg->pname);
     if (r != 0) {
         SCFree(pectx);
     }
@@ -227,7 +243,7 @@ int PrefilterGenericMpmFrameRegister(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
 }
 
 bool DetectRunFrameInspectRule(ThreadVars *tv, DetectEngineThreadCtx *det_ctx, const Signature *s,
-        Flow *f, Packet *p, const Frames *frames, const Frame *frame)
+        Flow *f, Packet *p, const Frames *frames, const Frame *frame, const uint8_t dir)
 {
     DEBUG_VALIDATE_BUG_ON(s->frame_inspect == NULL);
 
@@ -235,12 +251,17 @@ bool DetectRunFrameInspectRule(ThreadVars *tv, DetectEngineThreadCtx *det_ctx, c
             AppLayerParserGetFrameNameById(f->proto, f->alproto, frame->type));
 
     for (DetectEngineFrameInspectionEngine *e = s->frame_inspect; e != NULL; e = e->next) {
-        if (frame->type == e->type) {
-            // TODO check alproto, direction?
-
+        /* the rule's frame engines are direction filtered at load time
+         * (AppendFrameInspectEngine): check the frame against the engines
+         * of the frame's own direction. A direction-less frame rule (no
+         * direction keyword and no direction-implying buffer) has e->dir
+         * of 0 but targets frames in either container, so the direction
+         * is only enforced when the rule is direction-constrained. */
+        const bool dir_constrained = (s->flags & (SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT)) != 0;
+        if (frame->type == e->type && (!dir_constrained || dir == e->dir)) {
             // TODO there should be only one inspect engine for this frame, ever?
 
-            if (e->v1.Callback(det_ctx, e, s, p, frames, frame)) {
+            if (e->v1.Callback(det_ctx, e, s, p, frames, frame, dir)) {
                 SCLogDebug("sid %u: e %p Callback returned true", s->id, e);
                 return true;
             }
@@ -562,7 +583,7 @@ static bool SetupStreamCallbackData(struct FrameStreamData *dst, const TcpSessio
  */
 int DetectEngineInspectFrameBufferGeneric(DetectEngineThreadCtx *det_ctx,
         const DetectEngineFrameInspectionEngine *engine, const Signature *s, Packet *p,
-        const Frames *frames, const Frame *frame)
+        const Frames *frames, const Frame *frame, const uint8_t dir)
 {
     /* if prefilter didn't already run, we need to consider transformations */
     const DetectEngineTransforms *transforms = NULL;
@@ -585,7 +606,16 @@ int DetectEngineInspectFrameBufferGeneric(DetectEngineThreadCtx *det_ctx,
     DEBUG_VALIDATE_BUG_ON(p->flow->protoctx == NULL);
     TcpSession *ssn = p->flow->protoctx;
     TcpStream *stream;
-    if (PKT_IS_TOSERVER(p)) {
+    /* POC tx-child frame model: the frame's stream is the one of the frame's
+     * container direction, not the packet's direction: the frame is scanned
+     * during visits of either direction (DetectRunTxFrames inspects both
+     * containers, the mixed-rule frame part loops over both). For
+     * direction-constrained rules dir equals the engine's direction; for
+     * direction-less rules (engine->dir 0) the frame's own direction selects
+     * the stream. Must stay in sync with the prefilter, which selects the
+     * stream from the same dir (PrefilterMpmFrame). */
+    DEBUG_VALIDATE_BUG_ON(dir > 1);
+    if (dir == 0) {
         stream = &ssn->client;
     } else {
         stream = &ssn->server;
@@ -608,3 +638,7 @@ int DetectEngineInspectFrameBufferGeneric(DetectEngineThreadCtx *det_ctx,
 
     return fsd.inspect_result;
 }
+
+#ifdef UNITTESTS
+#include "tests/detect-engine-frame.c"
+#endif

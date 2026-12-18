@@ -54,8 +54,19 @@ pub enum RFBEvent {
 
 #[derive(AppLayerFrameType)]
 pub enum RFBFrameType {
+    // One frame per handshake message. Length is that message only: a segment
+    // can carry more than one, so the running `consumed` is not a frame length.
     Pdu,
 }
+
+/// tx-child frame model: RFB makes one transaction for the whole connection
+/// (new_tx is called once), so every frame belongs to it. 0-based, as the
+/// framework resolves the owner by core tx id.
+const RFB_TX_ID: u64 = 0;
+/// RFB reports progress as a done flag, so a frame closes when the transaction
+/// reaches its end state: the end of the handshake, or the point where the
+/// parser gave up.
+const RFB_TX_PROGRESS_DONE: u8 = 1;
 pub struct RFBTransaction {
     tx_id: u64,
     pub complete: bool,
@@ -203,14 +214,16 @@ impl RFBState {
                 parser::RFBGlobalState::TSClientProtocolVersion => {
                     match parser::parse_protocol_version(current) {
                         Ok((rem, request)) => {
-                            consumed += current.len() - rem.len();
-                            let _pdu = Frame::new(
+                            let pdu_len = current.len() - rem.len();
+                            consumed += pdu_len;
+                            let _pdu = Frame::new_in_tx(
                                 flow,
                                 &stream_slice,
                                 current,
-                                consumed as i64,
+                                pdu_len as i64,
                                 RFBFrameType::Pdu as u8,
-                                None,
+                                RFB_TX_ID,
+                                RFB_TX_PROGRESS_DONE,
                             );
 
                             current = rem;
@@ -249,14 +262,16 @@ impl RFBState {
                 parser::RFBGlobalState::TSSecurityTypeSelection => {
                     match parser::parse_security_type_selection(current) {
                         Ok((rem, request)) => {
-                            consumed += current.len() - rem.len();
-                            let _pdu = Frame::new(
+                            let pdu_len = current.len() - rem.len();
+                            consumed += pdu_len;
+                            let _pdu = Frame::new_in_tx(
                                 flow,
                                 &stream_slice,
                                 current,
-                                consumed as i64,
+                                pdu_len as i64,
                                 RFBFrameType::Pdu as u8,
-                                None,
+                                RFB_TX_ID,
+                                RFB_TX_PROGRESS_DONE,
                             );
 
                             current = rem;
@@ -282,6 +297,7 @@ impl RFBState {
                                     if let Some(current_transaction) = self.get_current_tx() {
                                         current_transaction
                                             .set_event(RFBEvent::UnimplementedSecurityType);
+                                        current_transaction.complete = true;
                                     }
                                     // We have just have seen a security type we don't know about.
                                     // This is not bad per se, it might just mean this is a
@@ -312,14 +328,16 @@ impl RFBState {
                 }
                 parser::RFBGlobalState::TSVncResponse => match parser::parse_vnc_auth(current) {
                     Ok((rem, request)) => {
-                        consumed += current.len() - rem.len();
-                        let _pdu = Frame::new(
+                        let pdu_len = current.len() - rem.len();
+                        consumed += pdu_len;
+                        let _pdu = Frame::new_in_tx(
                             flow,
                             &stream_slice,
                             current,
-                            consumed as i64,
+                            pdu_len as i64,
                             RFBFrameType::Pdu as u8,
-                            None,
+                            RFB_TX_ID,
+                            RFB_TX_PROGRESS_DONE,
                         );
 
                         current = rem;
@@ -354,14 +372,16 @@ impl RFBState {
                 },
                 parser::RFBGlobalState::TSClientInit => match parser::parse_client_init(current) {
                     Ok((rem, request)) => {
-                        consumed += current.len() - rem.len();
-                        let _pdu = Frame::new(
+                        let pdu_len = current.len() - rem.len();
+                        consumed += pdu_len;
+                        let _pdu = Frame::new_in_tx(
                             flow,
                             &stream_slice,
                             current,
-                            consumed as i64,
+                            pdu_len as i64,
                             RFBFrameType::Pdu as u8,
-                            None,
+                            RFB_TX_ID,
+                            RFB_TX_PROGRESS_DONE,
                         );
 
                         current = rem;
@@ -449,21 +469,28 @@ impl RFBState {
                 parser::RFBGlobalState::TCServerProtocolVersion => {
                     match parser::parse_protocol_version(current) {
                         Ok((rem, request)) => {
-                            consumed += current.len() - rem.len();
-                            let _pdu = Frame::new(
-                                flow,
-                                &stream_slice,
-                                current,
-                                consumed as i64,
-                                RFBFrameType::Pdu as u8,
-                                None,
-                            );
+                            let pdu_start = current;
+                            let pdu_len = current.len() - rem.len();
+                            consumed += pdu_len;
 
                             current = rem;
 
                             self.state = parser::RFBGlobalState::TSClientProtocolVersion;
                             let tx = self.new_tx();
                             self.transactions.push(tx);
+
+                            // the transaction this connection's frames belong to
+                            // is made below the message that starts it, so the
+                            // frame is cut once its owner exists
+                            let _pdu = Frame::new_in_tx(
+                                flow,
+                                &stream_slice,
+                                pdu_start,
+                                pdu_len as i64,
+                                RFBFrameType::Pdu as u8,
+                                RFB_TX_ID,
+                                RFB_TX_PROGRESS_DONE,
+                            );
 
                             if let Some(current_transaction) = self.get_current_tx() {
                                 current_transaction.tc_server_protocol_version = Some(request);
@@ -490,14 +517,16 @@ impl RFBState {
                 parser::RFBGlobalState::TCSupportedSecurityTypes => {
                     match parser::parse_supported_security_types(current) {
                         Ok((rem, request)) => {
-                            consumed += current.len() - rem.len();
-                            let _pdu = Frame::new(
+                            let pdu_len = current.len() - rem.len();
+                            consumed += pdu_len;
+                            let _pdu = Frame::new_in_tx(
                                 flow,
                                 &stream_slice,
                                 current,
-                                consumed as i64,
+                                pdu_len as i64,
                                 RFBFrameType::Pdu as u8,
-                                None,
+                                RFB_TX_ID,
+                                RFB_TX_PROGRESS_DONE,
                             );
 
                             current = rem;
@@ -549,14 +578,16 @@ impl RFBState {
                     // In RFB 3.3, the server decides the authentication type
                     match parser::parse_server_security_type(current) {
                         Ok((rem, request)) => {
-                            consumed += current.len() - rem.len();
-                            let _pdu = Frame::new(
+                            let pdu_len = current.len() - rem.len();
+                            consumed += pdu_len;
+                            let _pdu = Frame::new_in_tx(
                                 flow,
                                 &stream_slice,
                                 current,
-                                consumed as i64,
+                                pdu_len as i64,
                                 RFBFrameType::Pdu as u8,
-                                None,
+                                RFB_TX_ID,
+                                RFB_TX_PROGRESS_DONE,
                             );
 
                             current = rem;
@@ -617,14 +648,16 @@ impl RFBState {
                 }
                 parser::RFBGlobalState::TCVncChallenge => match parser::parse_vnc_auth(current) {
                     Ok((rem, request)) => {
-                        consumed += current.len() - rem.len();
-                        let _pdu = Frame::new(
+                        let pdu_len = current.len() - rem.len();
+                        consumed += pdu_len;
+                        let _pdu = Frame::new_in_tx(
                             flow,
                             &stream_slice,
                             current,
-                            consumed as i64,
+                            pdu_len as i64,
                             RFBFrameType::Pdu as u8,
-                            None,
+                            RFB_TX_ID,
+                            RFB_TX_PROGRESS_DONE,
                         );
 
                         current = rem;
@@ -660,14 +693,16 @@ impl RFBState {
                 parser::RFBGlobalState::TCSecurityResult => {
                     match parser::parse_security_result(current) {
                         Ok((rem, request)) => {
-                            consumed += current.len() - rem.len();
-                            let _pdu = Frame::new(
+                            let pdu_len = current.len() - rem.len();
+                            consumed += pdu_len;
+                            let _pdu = Frame::new_in_tx(
                                 flow,
                                 &stream_slice,
                                 current,
-                                consumed as i64,
+                                pdu_len as i64,
                                 RFBFrameType::Pdu as u8,
-                                None,
+                                RFB_TX_ID,
+                                RFB_TX_PROGRESS_DONE,
                             );
 
                             current = rem;
@@ -718,6 +753,18 @@ impl RFBState {
                 parser::RFBGlobalState::TCFailureReason => {
                     match parser::parse_failure_reason(current, unsafe { MAX_STR_LEN }) {
                         Ok((rem, request)) => {
+                            let pdu_len = current.len() - rem.len();
+                            // to_skip holds the tail the parser truncated: it is
+                            // part of the message, so it is part of the frame
+                            let _pdu = Frame::new_in_tx(
+                                flow,
+                                &stream_slice,
+                                current,
+                                pdu_len as i64 + request.to_skip as i64,
+                                RFBFrameType::Pdu as u8,
+                                RFB_TX_ID,
+                                RFB_TX_PROGRESS_DONE,
+                            );
                             if request.to_skip >= rem.len() as u32 {
                                 self.to_skip_tc = request.to_skip - rem.len() as u32;
                             }
@@ -730,9 +777,13 @@ impl RFBState {
                                     flow,
                                     Direction::ToClient as i32,
                                 );
+                                // handshake ended in the failure message: tx done
+                                current_transaction.complete = true;
                             } else {
                                 debug_validate_fail!("no transaction set at failure reason stage");
                             }
+                            // nothing after the reason is rfb handshake
+                            self.state = parser::RFBGlobalState::Skip;
                             return AppLayerResult::ok();
                         }
                         Err(Err::Incomplete(_)) => {
@@ -755,14 +806,16 @@ impl RFBState {
                 parser::RFBGlobalState::TCServerInit => {
                     match parser::parse_server_init(current, unsafe { MAX_STR_LEN }) {
                         Ok((rem, request)) => {
-                            consumed += current.len() - rem.len();
-                            let _pdu = Frame::new(
+                            let pdu_len = current.len() - rem.len();
+                            consumed += pdu_len;
+                            let _pdu = Frame::new_in_tx(
                                 flow,
                                 &stream_slice,
                                 current,
-                                consumed as i64 + request.to_skip as i64,
+                                pdu_len as i64 + request.to_skip as i64,
                                 RFBFrameType::Pdu as u8,
-                                None,
+                                RFB_TX_ID,
+                                RFB_TX_PROGRESS_DONE,
                             );
 
                             if request.to_skip >= rem.len() as u32 {

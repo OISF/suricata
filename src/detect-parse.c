@@ -68,6 +68,7 @@
 #include "string.h"
 #include "detect-parse.h"
 #include "detect-engine-iponly.h"
+#include "detect-frame.h"
 #include "detect-engine-file.h"
 #include "app-layer-detect-proto.h"
 
@@ -148,7 +149,10 @@ typedef struct FirewallPolicyChain {
 
 const char *DetectListToHumanString(int list)
 {
-#define CASE_CODE_STRING(E, S)  case E: return S; break
+#define CASE_CODE_STRING(E, S)                                                                     \
+    case E:                                                                                        \
+        return S;                                                                                  \
+        break
     switch (list) {
         CASE_CODE_STRING(DETECT_SM_LIST_MATCH, "packet");
         CASE_CODE_STRING(DETECT_SM_LIST_PMATCH, "payload");
@@ -163,7 +167,9 @@ const char *DetectListToHumanString(int list)
     return "unknown";
 }
 
-#define CASE_CODE(E)  case E: return #E
+#define CASE_CODE(E)                                                                               \
+    case E:                                                                                        \
+        return #E
 const char *DetectListToString(int list)
 {
     switch (list) {
@@ -3061,12 +3067,45 @@ static int SigValidateFirewall(const DetectEngineCtx *de_ctx, const Signature *s
     SCReturnInt(1);
 }
 
+/**
+ * \brief POC tx-child frame model: warn on frame buffers that the parsers
+ *        still create in the flow-level container.
+ *
+ * The frame part of a rule mixing frame and app-layer keywords is
+ * evaluated against the frames owned by the tx (tx-child frame model).
+ * Frames of a type that the parser still creates in the flow-level
+ * container are never owned by a tx, so the frame part of such a rule can
+ * never match. The rule is still accepted (its non-frame part works, and
+ * frame-only rules on the same type are unaffected), but warn so the rule
+ * author knows.
+ *
+ * \param de_ctx detection engine ctx
+ * \param s signature with frame and non-frame app-layer buffers
+ * \retval number of warned buffers
+ */
+int SigValidateMixedFrameLegacyWarn(DetectEngineCtx *de_ctx, const Signature *s)
+{
+    int warned = 0;
+    for (uint32_t x = 0; x < s->init_data->buffer_index; x++) {
+        const SignatureInitDataBuffer *b = &s->init_data->buffers[x];
+        const DetectBufferType *bt = DetectEngineBufferTypeGetById(de_ctx, b->id);
+        if (bt != NULL && bt->frame && !DetectFrameBufferIsTxFrames(bt->name)) {
+            warned++;
+            SCLogWarning("rule %u: frame buffer %s is not created in the "
+                         "transaction's frame container, the frame part of a rule "
+                         "mixing frame and app-layer keywords can never match it",
+                    s->id, bt->name);
+        }
+    }
+    return warned;
+}
+
 static int SigValidateCheckBuffers(
         DetectEngineCtx *de_ctx, const Signature *s, int *ts_excl, int *tc_excl, int *dir_amb)
 {
     bool has_frame = false;
-    bool has_app = false;
     bool has_pkt = false;
+    bool has_app = false; /**< non-frame, non-packet (app-layer) buffer present */
     bool has_pmatch = false;
 
     int nlists = 0;
@@ -3115,7 +3154,8 @@ static int SigValidateCheckBuffers(
         }
 
         has_frame |= bt->frame;
-        has_app |= (!bt->frame && !bt->packet);
+        if (!bt->frame && !bt->packet)
+            has_app = true;
         has_pkt |= bt->packet;
 
         if ((s->flags & SIG_FLAG_REQUIRE_PACKET) && !bt->packet) {
@@ -3220,13 +3260,16 @@ static int SigValidateCheckBuffers(
         SCLogError("can't mix pure content and frame inspection");
         SCReturnInt(0);
     }
-    if (has_app && has_frame) {
-        SCLogError("can't mix app-layer buffer and frame inspection");
-        SCReturnInt(0);
-    }
+    /* POC tx-child frame model: mixing app-layer keywords with frame
+     * keywords is supported: the frame part is evaluated in the tx pass,
+     * at the point the regular part fully matches. Frame rules must still
+     * not mix with packet keywords (pkt) or pmatch. */
     if (has_pkt && has_frame) {
         SCLogError("can't mix pkt buffer and frame inspection");
         SCReturnInt(0);
+    }
+    if (has_frame && has_app) {
+        (void)SigValidateMixedFrameLegacyWarn(de_ctx, s);
     }
 
     for (int x = 0; x < nlists; x++) {
@@ -3413,6 +3456,82 @@ static bool SigValidateFlowbitUse(DetectEngineCtx *de_ctx, const Signature *s)
 
 /**
  *  \internal
+ *  \brief POC tx-child frame model: reject a rule with a fast pattern in
+ *   a frame buffer that also has a non-frame part.
+ *
+ *  The MPM sid is registered for the fast pattern's buffer only. A rule
+ *  whose fast pattern is in a frame buffer becomes a candidate of the
+ *  frame pass only (the tx non-prefilter builder skips rules with a
+ *  non-negated MPM), and the frame pass does not inspect it in the two
+ *  cases where its frame part would then have no other owner: a rule with
+ *  an app-layer buffer (skipped by the frame pass, because such a rule is
+ *  inspected in the tx pass), or a rule whose only non-frame part is an
+ *  app-layer hook over frames the transaction owns (the frame pass walks
+ *  the flow container, which is empty for a tx-child parser). Such a rule
+ *  would never be inspected and silently dead, so reject it at load time.
+ *
+ *  A frame-only rule with a frame-buffer fast pattern is fine (the frame
+ *  pass inspects it), and a mixed rule without an MPM is fine as well (it
+ *  becomes a tx non-prefilter candidate through its non-frame part and is
+ *  inspected on every tx visit). So is a hook rule over a frame buffer
+ *  that still lives in the flow container: the frame pass inspects it
+ *  exactly as it did before the model.
+ */
+static bool SigValidateMixedFrameMpm(const DetectEngineCtx *de_ctx, const Signature *s)
+{
+    if (s->init_data->mpm_sm == NULL)
+        return true;
+    if (s->flags & SIG_FLAG_MPM_NEG)
+        return true;
+    const DetectBufferType *mpm_bt =
+            DetectEngineBufferTypeGetById(de_ctx, s->init_data->mpm_sm_list);
+    if (mpm_bt == NULL || !mpm_bt->frame)
+        return true;
+    /* The non-frame part is either an app-layer buffer, or an app-layer hook
+     * (app-layer-state or the protocol:hook syntax) with nothing else. Bare
+     * content (PMATCH) and packet (MATCH) lists can not coexist with frame
+     * buffers (rejected at parse time). The engine lists are not built yet at
+     * this point, so judge from the rule's buffers and hook. */
+    bool app_buffer = false;
+    for (uint32_t x = 0; x < s->init_data->buffer_index; x++) {
+        const DetectBufferType *bt =
+                DetectEngineBufferTypeGetById(de_ctx, s->init_data->buffers[x].id);
+        if (bt != NULL && !bt->frame && !bt->packet) {
+            app_buffer = true;
+            break;
+        }
+    }
+    const bool hook =
+            (s->init_data->hook.type == SIGNATURE_HOOK_TYPE_APP && !(s->flags & SIG_FLAG_FIREWALL));
+    if (!app_buffer && !hook)
+        return true;
+    /* A rule with an app-layer buffer is skipped by the frame pass, so its
+     * frame part can only run in the tx pass, whichever container the frames
+     * live in. A hook rule over a frame buffer the parser creates in the
+     * transaction is only inspected on tx visits of its app-layer state: it
+     * can still match when that state is reached after the frames exist
+     * (app-layer-state:<request_line and similar post-header states, or any
+     * firewall hook rule, which the firewall path revisits on every packet
+     * until the hook state), but it is dead when the state is passed before
+     * the frames of the other direction are created: judge such a rule dead
+     * in its generic form and reject. A hook-only rule over a legacy frame
+     * buffer (imap, nfs, telnet, smb.smb3.pdu, "<proto>.stream") keeps being
+     * inspected by the frame pass on every packet, as before the model, so it
+     * must load: main's tests/firewall/ruletype-firewall-imap-fetch-streaming
+     * is that rule. */
+    if (!app_buffer && !DetectFrameBufferIsTxFrames(mpm_bt->name))
+        return true;
+    SCLogError("rule %u: a rule with a fast pattern in frame buffer %s can not "
+               "have a non-frame part that leaves it no way to be inspected: the "
+               "rule would only become a candidate of the frame pass, which does "
+               "not inspect such rules, and would never match. Use a non-frame "
+               "buffer with content for the fast pattern instead.",
+            s->id, mpm_bt->name);
+    return false;
+}
+
+/**
+ *  \internal
  *  \brief validate and consolidate parsed signature
  *
  *  \param de_ctx detect engine
@@ -3442,6 +3561,10 @@ static int SigValidateConsolidate(
     int dir_amb = 0;
 
     if (SigValidateCheckBuffers(de_ctx, s, &ts_excl, &tc_excl, &dir_amb) == 0) {
+        SCReturnInt(0);
+    }
+
+    if (!SigValidateMixedFrameMpm(de_ctx, s)) {
         SCReturnInt(0);
     }
 

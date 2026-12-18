@@ -223,6 +223,11 @@ typedef struct AppLayerTxData {
     DetectEngineState *de_state;
     AppLayerDecoderEvents *events;
     GenericVar *txbits;
+
+    /** frames owned by this tx (tx-child frame model). NULL if the tx
+     *  has no frames. Owned by the tx: freed with the tx in
+     *  SCAppLayerTxDataCleanup. */
+    struct FramesContainer *frames;
 } AppLayerTxData;
 
 void SCAppLayerTxDataCleanup(AppLayerTxData *txd);
@@ -328,6 +333,7 @@ uint64_t AppLayerParserGetMinId(AppLayerParserState *pstate);
 void AppLayerParserSetTransactionLogId(AppLayerParserState *pstate, uint64_t tx_id);
 
 uint64_t AppLayerParserGetTransactionInspectId(AppLayerParserState *pstate, uint8_t direction);
+void AppLayerParserTxGainedFrames(const Flow *f, const uint64_t tx_id, const int dir);
 void AppLayerParserSetTransactionInspectId(const Flow *f, AppLayerParserState *pstate,
                                 void *alstate, const uint8_t flags, bool tag_txs_as_inspected);
 

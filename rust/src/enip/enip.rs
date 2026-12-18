@@ -80,69 +80,68 @@ impl State<EnipTransaction> for EnipState {
     }
 }
 
+/// tx-child frame model: ENIP is a tx-known parser (the tx id is settled
+/// before the frames are created), so the frames of a message go in that
+/// tx's frames container. `tx_id` is 0-based, or None when there is no tx
+/// to own them (the tx-flood path), which keeps them in the legacy flow
+/// container for the frame pass.
 fn process_frames(
     pdu: &parser::EnipPdu, stream_slice: &StreamSlice, flow: *mut Flow, input: &[u8],
     tx_id: Option<u64>,
 ) {
-    let _pdu = Frame::new(
-        flow,
-        stream_slice,
-        input,
-        ENIP_HEADER_LEN as i64,
-        EnipFrameType::Hdr as u8,
-        tx_id,
-    );
-    let _pdu = Frame::new(
-        flow,
-        stream_slice,
+    let add = |start: &[u8], len: i64, frame_type: u8| match tx_id {
+        Some(tx_id) => {
+            let _frame = Frame::new_in_tx(
+                flow,
+                stream_slice,
+                start,
+                len,
+                frame_type,
+                tx_id,
+                ENIP_TX_PROGRESS_DONE,
+            );
+        }
+        None => {
+            let _frame = Frame::new(flow, stream_slice, start, len, frame_type, None);
+        }
+    };
+    add(input, ENIP_HEADER_LEN as i64, EnipFrameType::Hdr as u8);
+    add(
         &input[ENIP_HEADER_LEN as usize..],
         pdu.header.pdulen as i64,
         EnipFrameType::Data as u8,
-        tx_id,
     );
-    let _pdu = Frame::new(
-        flow,
-        stream_slice,
+    add(
         input,
         ENIP_HEADER_LEN as i64 + pdu.header.pdulen as i64,
         EnipFrameType::Pdu as u8,
-        tx_id,
     );
     let items = parser::enip_pdu_get_items(pdu);
     for item in items.iter() {
-        let _pdu = Frame::new(
-            flow,
-            stream_slice,
+        add(
             &input[item.start..],
             4 + item.item_length as i64,
             EnipFrameType::EnipItem as u8,
-            tx_id,
         );
     }
     if let parser::EnipPayload::Cip(c) = &pdu.payload {
         for item in c.items.iter() {
             if let parser::EnipItemPayload::Data(d) = &item.payload {
-                let _pdu = Frame::new(
-                    flow,
-                    stream_slice,
+                add(
                     &input[item.cip_offset..],
                     item.item_length as i64,
                     EnipFrameType::Cip as u8,
-                    tx_id,
                 );
                 match &d.cip.cipdir {
                     parser::CipDir::Request(req) => {
                         if let parser::EnipCipRequestPayload::Multiple(m) = &req.payload {
                             for i in 0..m.packet_list.len() {
-                                let _pdu = Frame::new(
-                                    flow,
-                                    stream_slice,
+                                add(
                                     &input[item.cip_offset
                                         + m.offset_from_cip
                                         + (m.offset_list[i] as usize)..],
                                     m.size_list[i] as i64,
                                     EnipFrameType::Cip as u8,
-                                    tx_id,
                                 );
                             }
                         }
@@ -150,15 +149,12 @@ fn process_frames(
                     parser::CipDir::Response(resp) => {
                         if let parser::EnipCipResponsePayload::Multiple(m) = &resp.payload {
                             for i in 0..m.packet_list.len() {
-                                let _pdu = Frame::new(
-                                    flow,
-                                    stream_slice,
+                                add(
                                     &input[item.cip_offset
                                         + m.offset_from_cip
                                         + (m.offset_list[i] as usize)..],
                                     m.size_list[i] as i64,
                                     EnipFrameType::Cip as u8,
-                                    tx_id,
                                 );
                             }
                         }
@@ -226,6 +222,24 @@ impl EnipState {
         None
     }
 
+    /// tx-child frame model: a tx-known parser has to push the tx before it
+    /// creates the frames, because the frame API resolves the owning tx
+    /// through the parser state. The message is taken back out of the pushed tx
+    /// so the frames and the tx they belong to are built from the same pdu.
+    fn push_tx_and_add_frames(
+        &mut self, stream_slice: &StreamSlice, flow: *mut Flow, input: &[u8], tx: EnipTransaction,
+    ) {
+        let tx_id = tx.tx_id - 1;
+        self.transactions.push_back(tx);
+        let tx = match self.transactions.back() {
+            Some(tx) => tx,
+            None => return,
+        };
+        if let Some(pdu) = tx.request.as_ref().or(tx.response.as_ref()) {
+            process_frames(pdu, stream_slice, flow, input, Some(tx_id));
+        }
+    }
+
     fn parse_udp(
         &mut self, stream_slice: StreamSlice, request: bool, flow: *mut Flow,
     ) -> AppLayerResult {
@@ -250,13 +264,12 @@ impl EnipState {
                     if pdu.invalid {
                         tx.tx_data.set_event(EnipEvent::InvalidPdu as u8);
                     }
-                    process_frames(&pdu, &stream_slice, flow, input, Some(tx.tx_id - 1));
                     if request {
                         tx.request = Some(pdu);
                     } else {
                         tx.response = Some(pdu);
                     }
-                    self.transactions.push_back(tx);
+                    self.push_tx_and_add_frames(&stream_slice, flow, input, tx);
                 }
                 return AppLayerResult::ok();
             }
@@ -315,24 +328,23 @@ impl EnipState {
                         self.purge_tx_flood();
                     } else {
                         let mut tx = self.new_tx();
-                        process_frames(&pdu, &stream_slice, flow, start, Some(tx.tx_id - 1));
                         if pdu.invalid {
                             tx.tx_data.set_event(EnipEvent::InvalidPdu as u8);
                         }
                         if request {
                             tx.request = Some(pdu);
-                            sc_app_layer_parser_trigger_raw_stream_inspection(
-                                flow,
-                                Direction::ToServer as i32,
-                            );
                         } else {
                             tx.response = Some(pdu);
-                            sc_app_layer_parser_trigger_raw_stream_inspection(
-                                flow,
-                                Direction::ToClient as i32,
-                            );
                         }
-                        self.transactions.push_back(tx);
+                        self.push_tx_and_add_frames(&stream_slice, flow, start, tx);
+                        sc_app_layer_parser_trigger_raw_stream_inspection(
+                            flow,
+                            (if request {
+                                Direction::ToServer
+                            } else {
+                                Direction::ToClient
+                            }) as i32,
+                        );
                     }
                     start = rem;
                 }
@@ -463,6 +475,11 @@ unsafe extern "C" fn enip_probing_parser_udp(
     }
     return ALPROTO_FAILED;
 }
+
+/// A direction of an ENIP transaction is complete once its message has been
+/// parsed (enip_tx_get_alstate_progress returns 1), so that is the state the
+/// frames of that direction close at.
+const ENIP_TX_PROGRESS_DONE: u8 = 1;
 
 const ENIP_HEADER_LEN: u32 = 24;
 

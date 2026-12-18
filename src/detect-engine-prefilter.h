@@ -73,8 +73,8 @@ int PrefilterAppendTxEngine(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
         PrefilterTxFn PrefilterTxFunc, const AppProto alproto, const int8_t tx_min_progress,
         void *pectx, void (*FreeFunc)(void *pectx), const char *name);
 int PrefilterAppendFrameEngine(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
-        PrefilterFrameFn PrefilterFrameFunc, AppProto alproto, uint8_t frame_type, void *pectx,
-        void (*FreeFunc)(void *pectx), const char *name);
+        PrefilterFrameFn PrefilterFrameFunc, AppProto alproto, uint8_t frame_type,
+        const uint8_t frame_dir, void *pectx, void (*FreeFunc)(void *pectx), const char *name);
 int PrefilterAppendPostRuleEngine(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
         void (*PrefilterPostRuleFunc)(
                 DetectEngineThreadCtx *det_ctx, const void *pectx, Packet *p, Flow *f),

@@ -29,7 +29,10 @@ use crate::flow::Flow;
 use std::os::raw::c_void;
 use suricata_sys::sys::{SCAppLayerFrameAddEventById, SCAppLayerFrameSetLengthById};
 #[cfg(not(test))]
-use suricata_sys::sys::{SCAppLayerFrameNewByRelativeOffset, SCAppLayerFrameSetTxIdById};
+use suricata_sys::sys::{
+    SCAppLayerFrameAttachToTx, SCAppLayerFrameNewByRelativeOffset,
+    SCAppLayerFrameNewInTxByRelativeOffset, SCAppLayerFrameSetTxIdById,
+};
 
 pub struct Frame {
     pub id: i64,
@@ -83,6 +86,47 @@ impl Frame {
         }
     }
 
+    /// Create a frame owned by a transaction (tx-child frame model). The
+    /// frame is stored in the frames container owned by the tx and lives and
+    /// dies with it. `close_progress` is the tx progress state (in the
+    /// frame's direction) at which the frame is logically complete.
+    #[cfg(not(test))]
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn new_in_tx(
+        flow: *mut Flow, stream_slice: &StreamSlice, frame_start: &[u8], frame_len: i64,
+        frame_type: u8, tx_id: u64, close_progress: u8,
+    ) -> Option<Self> {
+        let offset = frame_start.as_ptr() as usize - stream_slice.as_slice().as_ptr() as usize;
+        SCLogDebug!(
+            "new_in_tx offset {} stream_slice.len() {} frame_start.len() {} tx_id {}",
+            offset,
+            stream_slice.len(),
+            frame_start.len(),
+            tx_id,
+        );
+        let frame = unsafe {
+            SCAppLayerFrameNewInTxByRelativeOffset(
+                flow,
+                tx_id,
+                stream_slice as *const _ as *const c_void,
+                offset as u32,
+                frame_len,
+                (stream_slice.flags() & STREAM_TOSERVER == 0).into(),
+                frame_type,
+                close_progress,
+            )
+        };
+        if !frame.is_null() {
+            let id = unsafe { (*frame).id };
+            Some(Self {
+                id,
+                direction: Direction::from(stream_slice.flags()),
+            })
+        } else {
+            None
+        }
+    }
+
     /// A variation of `new` for use when running Rust unit tests as
     /// the C functions for building a frame are not available for
     /// linkage.
@@ -90,6 +134,17 @@ impl Frame {
     pub fn new(
         _flow: *const Flow, _stream_slice: &StreamSlice, _frame_start: &[u8], _frame_len: i64,
         _frame_type: u8, _tx_id: Option<u64>,
+    ) -> Option<Self> {
+        None
+    }
+
+    /// A variation of `new_in_tx` for use when running Rust unit tests as
+    /// the C functions for building a frame are not available for
+    /// linkage.
+    #[cfg(test)]
+    pub fn new_in_tx(
+        _flow: *mut Flow, _stream_slice: &StreamSlice, _frame_start: &[u8], _frame_len: i64,
+        _frame_type: u8, _tx_id: u64, _close_progress: u8,
     ) -> Option<Self> {
         None
     }
@@ -124,6 +179,23 @@ impl Frame {
     /// linkage.
     #[cfg(test)]
     pub fn set_tx(&self, _flow: *const Flow, _tx_id: u64) {}
+
+    /// Attach this frame (created in the flow container) to a tx's frames
+    /// container (deferred-attach, relaxed tx-child contract). The frame
+    /// is moved from the flow container into the tx's container and its
+    /// tx_id is set to the owning tx (0-based).
+    #[cfg(not(test))]
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn attach_to_tx(&self, flow: *mut Flow, tx_id: u64) {
+        unsafe {
+            SCAppLayerFrameAttachToTx(flow, tx_id, self.direction(), self.id);
+        };
+    }
+
+    /// A variation of `attach_to_tx` for use when running Rust unit tests as
+    /// the C functions for building a frame are not available for linkage.
+    #[cfg(test)]
+    pub fn attach_to_tx(&self, _flow: *mut Flow, _tx_id: u64) {}
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn add_event(&self, flow: *const Flow, event: u8) {

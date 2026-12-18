@@ -79,6 +79,30 @@ void InspectionBufferClean(DetectEngineThreadCtx *det_ctx)
     det_ctx->multi_inspect.xdir_to_clear_idx = 0;
 }
 
+/** \brief reset the chunk buffers of one multi buffer list, keeping it
+ *  queued for the next InspectionBufferClean */
+static void InspectionBufferResetMultiList(InspectionBufferMultipleForList *mbuffer)
+{
+    if (!mbuffer->init)
+        return;
+    for (uint32_t x = 0; x <= mbuffer->max; x++) {
+        InspectionBuffer *buffer = &mbuffer->inspection_buffers[x];
+        buffer->inspect = NULL;
+        buffer->initialized = false;
+    }
+    mbuffer->max = 0;
+}
+
+/** \brief reset all buffers of one multi buffer list, in both direction
+ *  sets, so the next setup re-initializes them from the chunks */
+void InspectionBufferCleanupMulti(DetectEngineThreadCtx *det_ctx, const int list_id)
+{
+    InspectionBufferResetMultiList(&det_ctx->multi_inspect.buffers[list_id]);
+    if (det_ctx->multi_inspect.xdir_buffers != NULL) {
+        InspectionBufferResetMultiList(&det_ctx->multi_inspect.xdir_buffers[list_id]);
+    }
+}
+
 InspectionBuffer *SCInspectionBufferGet(DetectEngineThreadCtx *det_ctx, const int list_id)
 {
     if (unlikely(det_ctx->inspect.use_xdir)) {

@@ -75,6 +75,14 @@ fn ssh_arm_session_flags(ohdr_state: SSHConnectionState, pstate: *mut AppLayerPa
     }
 }
 
+/// SSH runs a single transaction for the whole connection, 0-based as the
+/// frame API expects.
+const SSH_TX_ID: u64 = 0;
+/// SSH record frames are not tied to a progress state: the connection state
+/// machine (SshStateNone..SshStateDone) has no per-record boundary, so 0 lets
+/// them close when the direction is complete.
+const SSH_FRAME_CLOSE_PROGRESS: u8 = 0;
+
 #[derive(AppLayerFrameType)]
 pub enum SshFrameType {
     RecordHdr,
@@ -228,29 +236,38 @@ impl SSHState {
         while !input.is_empty() {
             match parser::ssh_parse_record(input) {
                 Ok((rem, head)) => {
-                    let _pdu = Frame::new(
+                    // tx-child frame model: SSH has a single transaction for
+                    // the whole connection (SCSshStateGetTx ignores the id), so
+                    // these frames go in that tx's frames container (0-based tx
+                    // id). They are not tied to a progress state (0): the
+                    // connection state machine has no per-record boundary, so
+                    // they close when the direction is complete, like TLS.
+                    let _pdu = Frame::new_in_tx(
                         flow,
                         stream_slice,
                         input,
                         SSH_RECORD_HEADER_LEN as i64,
                         SshFrameType::RecordHdr as u8,
-                        Some(0),
+                        SSH_TX_ID,
+                        SSH_FRAME_CLOSE_PROGRESS,
                     );
-                    let _pdu = Frame::new(
+                    let _pdu = Frame::new_in_tx(
                         flow,
                         stream_slice,
                         &input[SSH_RECORD_HEADER_LEN..],
                         (head.pkt_len - 2) as i64,
                         SshFrameType::RecordData as u8,
-                        Some(0),
+                        SSH_TX_ID,
+                        SSH_FRAME_CLOSE_PROGRESS,
                     );
-                    let _pdu = Frame::new(
+                    let _pdu = Frame::new_in_tx(
                         flow,
                         stream_slice,
                         input,
                         (head.pkt_len + 4) as i64,
                         SshFrameType::RecordPdu as u8,
-                        Some(0),
+                        SSH_TX_ID,
+                        SSH_FRAME_CLOSE_PROGRESS,
                     );
                     SCLogDebug!("SSH valid record {}", head);
                     match head.msg_code {
@@ -282,30 +299,35 @@ impl SSHState {
                 Err(Err::Incomplete(_)) => {
                     match parser::ssh_parse_record_header(input) {
                         Ok((rem, head)) => {
-                            let _pdu = Frame::new(
+                            // same three frames as the complete-record path,
+                            // in the tx's frames container (see above)
+                            let _pdu = Frame::new_in_tx(
                                 flow,
                                 stream_slice,
                                 input,
                                 SSH_RECORD_HEADER_LEN as i64,
                                 SshFrameType::RecordHdr as u8,
-                                Some(0),
+                                SSH_TX_ID,
+                                SSH_FRAME_CLOSE_PROGRESS,
                             );
-                            let _pdu = Frame::new(
+                            let _pdu = Frame::new_in_tx(
                                 flow,
                                 stream_slice,
                                 &input[SSH_RECORD_HEADER_LEN..],
                                 (head.pkt_len - 2) as i64,
                                 SshFrameType::RecordData as u8,
-                                Some(0),
+                                SSH_TX_ID,
+                                SSH_FRAME_CLOSE_PROGRESS,
                             );
-                            let _pdu = Frame::new(
+                            let _pdu = Frame::new_in_tx(
                                 flow,
                                 stream_slice,
                                 input,
                                 // cast first to avoid unsigned integer overflow
                                 (head.pkt_len as u64 + 4) as i64,
                                 SshFrameType::RecordPdu as u8,
-                                Some(0),
+                                SSH_TX_ID,
+                                SSH_FRAME_CLOSE_PROGRESS,
                             );
                             SCLogDebug!("SSH valid record header {}", head);
                             let remlen = rem.len() as u32;

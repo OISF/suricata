@@ -153,6 +153,10 @@ pub struct MQTTState {
     skip_response: usize,
     max_msg_len: u32,
     tx_index_completed: usize,
+    /// tx-child frame model: the transaction `handle_msg` gave the message it
+    /// just processed, as a 0-based tx id for C. Set by `handle_msg`, read by
+    /// the parse loops to move the frames cut from that message.
+    frame_tx: Option<u64>,
 }
 
 impl State<MQTTTransaction> for MQTTState {
@@ -183,6 +187,7 @@ impl MQTTState {
             skip_response: 0,
             max_msg_len: unsafe { MAX_MSG_LEN },
             tx_index_completed: 0,
+            frame_tx: None,
         }
     }
 
@@ -202,18 +207,27 @@ impl MQTTState {
     }
 
     pub fn get_tx_by_pkt_id(&mut self, pkt_id: u32) -> Option<&mut MQTTTransaction> {
-        for tx in &mut self.transactions.range_mut(self.tx_index_completed..) {
-            if !tx.complete {
-                if let Some(mpktid) = tx.pkt_id {
-                    if mpktid == pkt_id {
-                        tx.tx_data.0.updated_tc = true;
-                        tx.tx_data.0.updated_ts = true;
-                        return Some(tx);
-                    }
-                }
+        let mut hit = None;
+        for (i, tx) in self
+            .transactions
+            .range_mut(self.tx_index_completed..)
+            .enumerate()
+        {
+            if !tx.complete && tx.pkt_id == Some(pkt_id) {
+                tx.tx_data.0.updated_tc = true;
+                tx.tx_data.0.updated_ts = true;
+                hit = Some(i);
+                break;
             }
         }
-        return None;
+        match hit {
+            Some(i) => {
+                let idx = self.tx_index_completed + i;
+                self.frame_tx = Some(self.transactions[idx].tx_id.saturating_sub(1));
+                Some(&mut self.transactions[idx])
+            }
+            None => None,
+        }
     }
 
     fn new_tx(&mut self, msg: MQTTMessage, toclient: bool) -> MQTTTransaction {
@@ -249,7 +263,8 @@ impl MQTTState {
     // without having to introduce lifetimes etc.
     // This is the reason for the code duplication below. Maybe there is a
     // more concise way to do it, but this works for now.
-    fn handle_msg(&mut self, flow: *mut Flow, msg: MQTTMessage, toclient: bool) {
+    fn handle_msg(&mut self, flow: *mut Flow, msg: MQTTMessage, toclient: bool) -> Option<u64> {
+        self.frame_tx = None;
         let tx_len = self.transactions.len();
         match msg.op {
             MQTTOperation::CONNECT(ref conn) => {
@@ -436,6 +451,11 @@ impl MQTTState {
         }
         // If a new transaction was pushed, only then reassemble the data
         if self.transactions.len() > tx_len {
+            // the message created a transaction: it is the one at the back
+            self.frame_tx = self
+                .transactions
+                .back()
+                .map(|tx| tx.tx_id.saturating_sub(1));
             let dir = if toclient {
                 Direction::ToClient
             } else {
@@ -443,6 +463,7 @@ impl MQTTState {
             };
             sc_app_layer_parser_trigger_raw_stream_inspection(flow, dir as i32);
         }
+        self.frame_tx
     }
 
     fn parse_request(&mut self, flow: *mut Flow, stream_slice: StreamSlice) -> AppLayerResult {
@@ -480,7 +501,7 @@ impl MQTTState {
             SCLogDebug!("request: handling {}", current.len());
             match parse_message(current, self.protocol_version, self.max_msg_len) {
                 Ok((rem, msg)) => {
-                    let _pdu = Frame::new(
+                    let pdu_frame = Frame::new(
                         flow,
                         &stream_slice,
                         current,
@@ -497,19 +518,25 @@ impl MQTTState {
                         );
                         if trunc.skipped_length >= current.len() {
                             self.skip_request = trunc.skipped_length - current.len();
-                            self.handle_msg(flow, msg, true);
+                            let tx_id = self.handle_msg(flow, msg, true);
+                            self.frames_to_tx(flow, &[pdu_frame], tx_id);
                             return AppLayerResult::ok();
                         } else {
                             consumed += trunc.skipped_length;
                             current = &current[trunc.skipped_length..];
-                            self.handle_msg(flow, msg, true);
+                            let tx_id = self.handle_msg(flow, msg, true);
+                            self.frames_to_tx(flow, &[pdu_frame], tx_id);
                             self.skip_request = 0;
                             continue;
                         }
                     }
 
-                    self.mqtt_hdr_and_data_frames(flow, &stream_slice, &msg);
+                    let msg_bytes = &current[..current.len() - rem.len()];
+                    let (hdr_frame, data_frame) =
+                        self.mqtt_hdr_and_data_frames(flow, &stream_slice, msg_bytes, &msg);
                     self.handle_msg(flow, msg, false);
+                    let tx_id = self.frame_tx;
+                    self.frames_to_tx(flow, &[pdu_frame, hdr_frame, data_frame], tx_id);
                     consumed += current.len() - rem.len();
                     current = rem;
                 }
@@ -566,7 +593,7 @@ impl MQTTState {
             SCLogDebug!("response: handling {}", current.len());
             match parse_message(current, self.protocol_version, self.max_msg_len) {
                 Ok((rem, msg)) => {
-                    let _pdu = Frame::new(
+                    let pdu_frame = Frame::new(
                         flow,
                         &stream_slice,
                         current,
@@ -584,20 +611,26 @@ impl MQTTState {
                         );
                         if trunc.skipped_length >= current.len() {
                             self.skip_response = trunc.skipped_length - current.len();
-                            self.handle_msg(flow, msg, true);
+                            let tx_id = self.handle_msg(flow, msg, true);
+                            self.frames_to_tx(flow, &[pdu_frame], tx_id);
                             SCLogDebug!("skip_response now {}", self.skip_response);
                             return AppLayerResult::ok();
                         } else {
                             consumed += trunc.skipped_length;
                             current = &current[trunc.skipped_length..];
-                            self.handle_msg(flow, msg, true);
+                            let tx_id = self.handle_msg(flow, msg, true);
+                            self.frames_to_tx(flow, &[pdu_frame], tx_id);
                             self.skip_response = 0;
                             continue;
                         }
                     }
 
-                    self.mqtt_hdr_and_data_frames(flow, &stream_slice, &msg);
+                    let msg_bytes = &current[..current.len() - rem.len()];
+                    let (hdr_frame, data_frame) =
+                        self.mqtt_hdr_and_data_frames(flow, &stream_slice, msg_bytes, &msg);
                     self.handle_msg(flow, msg, true);
+                    let tx_id = self.frame_tx;
+                    self.frames_to_tx(flow, &[pdu_frame, hdr_frame, data_frame], tx_id);
                     consumed += current.len() - rem.len();
                     current = rem;
                 }
@@ -643,30 +676,54 @@ impl MQTTState {
     }
 
     fn mqtt_hdr_and_data_frames(
-        &mut self, flow: *mut Flow, stream_slice: &StreamSlice, input: &MQTTMessage,
-    ) {
-        let hdr = stream_slice.as_slice();
-        //MQTT payload has a fixed header of 2 bytes
-        let _mqtt_hdr = Frame::new(
+        &mut self, flow: *mut Flow, stream_slice: &StreamSlice, msg: &[u8], input: &MQTTMessage,
+    ) -> (Option<Frame>, Option<Frame>) {
+        // The fixed header is the control packet byte plus the 1 to 4 bytes of
+        // the remaining length varint: the message length minus what that
+        // varint announced. It is 2 bytes only when the remaining length fits
+        // in one byte, so a message of 128 bytes or more has a longer one.
+        let rem_length = input.header.remaining_length as usize;
+        let hdr_len = match msg.len().checked_sub(rem_length) {
+            Some(n) if (2..=5).contains(&n) => n.min(msg.len()),
+            _ => 2.min(msg.len()),
+        };
+        let mqtt_hdr = Frame::new(
             flow,
             stream_slice,
-            hdr,
-            2,
+            msg,
+            hdr_len as i64,
             MQTTFrameType::Header as u8,
             None,
         );
-        SCLogDebug!("mqtt_hdr Frame {:?}", _mqtt_hdr);
-        let rem_length = input.header.remaining_length as usize;
-        let data = &hdr[2..rem_length + 2];
-        let _mqtt_data = Frame::new(
+        SCLogDebug!("mqtt_hdr Frame {:?}", mqtt_hdr);
+        let body = msg.len() - hdr_len;
+        let data = &msg[hdr_len..hdr_len + rem_length.min(body)];
+        let mqtt_data = Frame::new(
             flow,
             stream_slice,
             data,
-            rem_length as i64,
+            data.len() as i64,
             MQTTFrameType::Data as u8,
             None,
         );
-        SCLogDebug!("mqtt_data Frame {:?}", _mqtt_data);
+        SCLogDebug!("mqtt_data Frame {:?}", mqtt_data);
+        (mqtt_hdr, mqtt_data)
+    }
+
+    /// tx-child frame model: move the frames cut from one message into the
+    /// frames container of the transaction that owns the message. Frames of a
+    /// message that no transaction took stay in the flow container.
+    ///
+    /// The id is a tx *id*, not a position: `mqtt_state_get_tx` matches
+    /// `tx.tx_id == tx_id + 1` and `free_tx` drops transactions from the
+    /// middle of the list (same rule as DCERPC, see frame-tx-prototype.md).
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    fn frames_to_tx(&self, flow: *mut Flow, frames: &[Option<Frame>], tx_id: Option<u64>) {
+        if let Some(tx_id) = tx_id {
+            for frame in frames.iter().flatten() {
+                frame.attach_to_tx(flow, tx_id);
+            }
+        }
     }
 }
 

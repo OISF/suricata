@@ -176,6 +176,22 @@ Removals
 Keyword Changes
 ~~~~~~~~~~~~~~~
 
+- SMTP command lines are now cut as one frame instead of two. The frame covers
+  the command line including its terminator, as the other line frames do, so a
+  rule that tests the end of the line has to ask for the CRLF as well::
+
+    frame:smtp.command_line; content:"QUIT\r\n"; endswith;
+
+  A rule that matched only the trimmed second copy of a line stops alerting, and
+  one that matched both copies now alerts once instead of twice.
+
+- RFB ``pdu`` frames now cover their own handshake message. When the parser
+  was handed more than one handshake message at once, every frame after the
+  first was given a length that ran past the end of its message, so a frame
+  rule could match bytes of the next message and ``endswith`` did not match at
+  the end of the message. The FailureReason message now gets a ``pdu`` frame of
+  its own as well.
+
 - HTTP2 keywords have now better progress defined, with the http2 transaction progress
   being split per direction. This means that some rules should match sooner,
   some rules will have less false negatives, and some rules will trigger once per transaction
