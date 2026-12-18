@@ -33,6 +33,11 @@ Match on JA3 hash (md5).
 to use the previous name, but it's recommended that rules be converted to use
 the new name.
 
+.. note::
+
+    For DTLS, the JA3 hash can be matched with the ``dtls.ja3.hash``
+    sticky buffer.
+
 ja3.string
 ----------
 
@@ -52,6 +57,11 @@ Match on JA3 string.
 to use the previous name, but it's recommended that rules be converted to use
 the new name.
 
+.. note::
+
+    For DTLS, the JA3 string can be matched with the ``dtls.ja3`` sticky
+    buffer.
+
 ja3s.hash
 ---------
 
@@ -67,6 +77,11 @@ Match on JA3S hash (md5).
 
 ``ja3s.hash`` can be used as ``fast_pattern``.
 
+.. note::
+
+    For DTLS, the JA3S hash can be matched with the ``dtls.ja3s.hash``
+    sticky buffer.
+
 ja3s.string
 -----------
 
@@ -80,6 +95,11 @@ Match on JA3S string.
 ``ja3s.string`` is a 'sticky buffer'.
 
 ``ja3s.string`` can be used as ``fast_pattern``.
+
+.. note::
+
+    For DTLS, the JA3S string can be matched with the ``dtls.ja3s`` sticky
+    buffer.
 
 ja4.hash
 --------

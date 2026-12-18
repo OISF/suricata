@@ -713,6 +713,10 @@ pub struct DtlsHelloParsed {
     /// JA3 (client hello) or JA3s (server hello) string, built with
     /// the shared TLS helpers.
     pub ja3: Option<String>,
+    /// Lowercase hex MD5 of `ja3`, computed once here so that the eve
+    /// logger and the `dtls.ja3.hash` and `dtls.ja3s.hash` buffers
+    /// share one source. `Some` exactly when `ja3` is.
+    pub ja3_hash: Option<String>,
     /// JA4 fingerprint of a client hello, built with the shared TLS
     /// helper. `None` for other messages.
     pub ja4: Option<JA4>,
@@ -825,6 +829,17 @@ pub fn parse_dtls_handshake_message(
                     },
                 );
                 hs.tls_version = ja4_version(ja4_dtls_version(legacy_version, ch.ext()));
+                // --disable-hashing turns fingerprint hashing off for
+                // the whole run (it disables the MD5/SHA256 that
+                // JA3 and JA4 are made of); do not compute them here
+                // either, the same way the TLS decoder does not. The
+                // JA3 string itself is not a hash and stays.
+                let hashing = !unsafe { crate::ffi::hashing::G_DISABLE_HASHING };
+                let ja3_hash = if cfg!(feature = "ja3") && hashing {
+                    Some(md5_lower_hex(ja3.as_bytes()))
+                } else {
+                    None
+                };
                 Some(DtlsHelloParsed {
                     msg_type: header.msg_type,
                     is_retry: false,
@@ -838,6 +853,7 @@ pub fn parse_dtls_handshake_message(
                     } else {
                         None
                     },
+                    ja3_hash,
                     ja4: if cfg!(feature = "ja4") {
                         JA4::try_new(&hs)
                     } else {
@@ -847,6 +863,12 @@ pub fn parse_dtls_handshake_message(
             }
             DTLSMessageHandshakeBody::ServerHello(sh) => {
                 let (ja3, extv) = tls_server_hello_ja3(u16::from(sh.version), sh.cipher, sh.ext);
+                let hashing = !unsafe { crate::ffi::hashing::G_DISABLE_HASHING };
+                let ja3_hash = if cfg!(feature = "ja3") && hashing {
+                    Some(md5_lower_hex(ja3.as_bytes()))
+                } else {
+                    None
+                };
                 Some(DtlsHelloParsed {
                     msg_type: header.msg_type,
                     // A ServerHello whose random is the HelloRetryRequest
@@ -863,6 +885,7 @@ pub fn parse_dtls_handshake_message(
                     } else {
                         None
                     },
+                    ja3_hash,
                     ja4: None,
                 })
             }

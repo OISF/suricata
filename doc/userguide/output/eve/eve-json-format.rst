@@ -3439,7 +3439,8 @@ Fields
 * "ja4": The JA4 client fingerprint of the ClientHello
 * "extensions": List of the hello extensions, each with a "name", a numeric
   "type" and, when the extension carries data, a "values" array
-* "alpn": Array of ALPN protocol names advertised by the client
+* "alpn": Array of ALPN protocol names: offered by a ClientHello,
+  echoed by a ServerHello (RFC 7301)
 
 Example
 ~~~~~~~
@@ -3484,11 +3485,16 @@ The other handshake messages of the session are logged as their own
 event, carrying at least the "type" and "version" fields; records that
 hold no handshake message are logged with the record content type as
 "type". Protected records (an epoch already in progress) are not
-parsed, so they produce no event.
+parsed: they produce no event, except the first one seen in each
+direction while the two Hellos have not both been seen yet, which is
+logged by its record type so a mid-session capture still shows.
 
-The first field of the JA3/JA3s string is the version number of the
-DTLS record layer (65277 for DTLS 1.2, 65279 for DTLS 1.0), so a DTLS
-fingerprint does not match the TLS fingerprint of the same client.
+The first field of the JA3/JA3s string is the numeric version in the
+hello's ``legacy_version`` field (65277 for DTLS 1.2, including the
+DTLS 1.3 hellos that ride on the 1.2 record layer, 65279 for DTLS 1.0);
+it can differ from the record layer version, so a DTLS fingerprint
+does not match the TLS fingerprint of the same client. GREASE values
+(RFC 8701) are skipped in the strings, as in TLS.
 The JA4 fingerprint is only set on client hellos; the `dtls.ja4` rule
 keyword matches it.
 

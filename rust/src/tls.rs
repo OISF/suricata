@@ -231,6 +231,13 @@ pub(crate) fn tls_client_hello_ja3(
     }
     ja3.push(',');
     let extv = tls_extract_handshake_extensions(ext, &mut ja3, hs, true);
+    if ext.is_none() {
+        // A hello without the extensions block: the extension list,
+        // the elliptic curve point formats and the curves fields are
+        // still there, empty - the five fields the C TLS decoder
+        // produces, so the hash matches TLS convention.
+        ja3.push_str(",,");
+    }
     (ja3, extv)
 }
 
@@ -248,4 +255,20 @@ pub(crate) fn tls_server_hello_ja3(
     ja3.push(',');
     let extv = tls_extract_handshake_extensions(ext, &mut ja3, None, false);
     (ja3, extv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ja3_string_without_extensions_block() {
+        // A hello with no extensions block still yields the five
+        // JA3 fields, the empty ones included, as the C TLS decoder
+        // does: version, ciphers, "", "", "".
+        let (ja3, extv) = tls_client_hello_ja3(0xfefd, &[TlsCipherSuiteID(49195)], None, None);
+        assert_eq!(ja3, "65277,49195,,,");
+        assert_eq!(ja3.split(',').count(), 5);
+        assert!(extv.is_empty());
+    }
 }

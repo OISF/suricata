@@ -73,7 +73,9 @@ pub struct DtlsTransaction {
 }
 
 impl DtlsTransaction {
-    fn new(record: Option<DtlsRecordHeader>, hello: Option<DtlsHelloParsed>, client: bool) -> Self {
+    pub(super) fn new(
+        record: Option<DtlsRecordHeader>, hello: Option<DtlsHelloParsed>, client: bool,
+    ) -> Self {
         let direction = if client {
             Direction::ToServer
         } else {
@@ -519,6 +521,7 @@ fn header_to_hello(hdr: DtlsHandshakeHeader) -> DtlsHelloParsed {
         sni: None,
         extv: Vec::new(),
         ja3: None,
+        ja3_hash: None,
         ja4: None,
     }
 }
