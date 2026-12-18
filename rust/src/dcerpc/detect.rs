@@ -241,7 +241,7 @@ unsafe fn dcerpc_tx_match_dce_iface(
         return 0;
     }
 
-    if !(tx.req_cmd == DCERPC_TYPE_REQUEST || tx.resp_cmd == DCERPC_TYPE_RESPONSE) {
+    if !(tx.req_cmd() == DCERPC_TYPE_REQUEST || tx.resp_cmd() == DCERPC_TYPE_RESPONSE) {
         return 0;
     }
 
@@ -415,18 +415,20 @@ unsafe extern "C" fn dcerpc_tx_get_stub_data(
     let tx = cast_pointer!(tx, DCERPCTransaction);
     let buffer = SCInspectionBufferGet(det_ctx, list_id);
     if !(*buffer).initialized {
-        let (data, data_len) = if (dir & STREAM_TOSERVER) != 0 {
+        let (data, data_len, hdr) = if (dir & STREAM_TOSERVER) != 0 {
             (
                 tx.stub_data_buffer_ts.as_ptr(),
                 tx.stub_data_buffer_ts.len() as u32,
+                tx.req_hdr.as_ref(),
             )
         } else {
             (
                 tx.stub_data_buffer_tc.as_ptr(),
                 tx.stub_data_buffer_tc.len() as u32,
+                tx.resp_hdr.as_ref(),
             )
         };
-        if tx.endianness > 0 {
+        if hdr.is_some_and(|h| h.little_endian()) {
             (*buffer).flags = DETECT_CI_FLAGS_DCE_LE;
         } else {
             (*buffer).flags = DETECT_CI_FLAGS_DCE_BE;
