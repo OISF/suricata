@@ -1214,6 +1214,10 @@ impl ConnectionParser {
                                     );
                                 }
                                 HtpContentEncoding::Deflate
+                            } else if encoding.cmp_nocase(b"br") {
+                                HtpContentEncoding::Brotli
+                            } else if encoding.cmp_nocase(b"zstd") {
+                                HtpContentEncoding::Zstd
                             } else if encoding.cmp_slice(b"lzma") == Ordering::Equal {
                                 if let Some(limit) = compression_options.get_lzma_layers() {
                                     // LZMA decompression layer depth check
