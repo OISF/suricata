@@ -271,8 +271,8 @@ static __always_inline int get_dport(void *trans_data, void *data_end,
     }
 }
 
-static int __always_inline filter_ipv4_final(
-        struct xdp_md *ctx, void *data, __u64 nh_off, void *data_end, __u16 vlan0, __u16 vlan1)
+static int __always_inline filter_ipv4_final(struct xdp_md *ctx, void *data, __u64 nh_off,
+        __u64 nb_encap_bytes, void *data_end, __u16 vlan0, __u16 vlan1)
 {
     struct iphdr *iph = data + nh_off;
     int dport;
@@ -341,10 +341,10 @@ static int __always_inline filter_ipv4_final(
 #endif
 #if USE_PERCPU_HASH
         value->packets++;
-        value->bytes += data_end - data;
+        value->bytes += (data_end - data) - nb_encap_bytes;
 #else
         __sync_fetch_and_add(&value->packets, 1);
-        __sync_fetch_and_add(&value->bytes, data_end - data);
+        __sync_fetch_and_add(&value->bytes, (data_end - data) - nb_encap_bytes);
 #endif
 
 #if GOT_TX_PEER
@@ -417,7 +417,8 @@ static int __always_inline filter_ipv4_final(
 #endif
 }
 
-static int __always_inline filter_ipv6(struct xdp_md *ctx, void *data, __u64 nh_off, void *data_end, __u16 vlan0, __u16 vlan1)
+static int __always_inline filter_ipv6(struct xdp_md *ctx, void *data, __u64 nh_off,
+        __u64 nb_encap_bytes, void *data_end, __u16 vlan0, __u16 vlan1)
 {
     struct ipv6hdr *ip6h = data + nh_off;
     int dport;
@@ -473,10 +474,10 @@ static int __always_inline filter_ipv6(struct xdp_md *ctx, void *data, __u64 nh_
 #endif
 #if USE_PERCPU_HASH
         value->packets++;
-        value->bytes += data_end - data;
+        value->bytes += (data_end - data) - nb_encap_bytes;
 #else
         __sync_fetch_and_add(&value->packets, 1);
-        __sync_fetch_and_add(&value->bytes, data_end - data);
+        __sync_fetch_and_add(&value->bytes, (data_end - data) - nb_encap_bytes);
 #endif
 
 #if GOT_TX_PEER
@@ -547,6 +548,7 @@ static int __always_inline filter_erspan(struct xdp_md *ctx, void *data, __u64 n
     __u16 er3_flags = 0;
     __u64 erspan_hdr_len = sizeof(struct erspan_hdr);
     struct flowtunnel_id *value;
+    __u64 nb_encap_bytes;
 
     struct erspan_hdr *erhdr = (struct erspan_hdr *)(data + nh_off);
     if ((void *)(erhdr + 1) > data_end)
@@ -591,6 +593,7 @@ static int __always_inline filter_erspan(struct xdp_md *ctx, void *data, __u64 n
     }
     vlan1 = 0x8000 | value->tunnel_id;
 
+    nb_encap_bytes = nh_off;
     nh_off += erspan_hdr_len;
     if (data + nh_off + sizeof(struct ethhdr) > data_end)
         return XDP_TUNNEL_UNHANDLED;
@@ -620,9 +623,9 @@ static int __always_inline filter_erspan(struct xdp_md *ctx, void *data, __u64 n
 #endif
     }
     if (h_proto == __constant_htons(ETH_P_IP))
-        return filter_ipv4_final(ctx, data, nh_off, data_end, vlan0, vlan1);
+        return filter_ipv4_final(ctx, data, nh_off, nb_encap_bytes, data_end, vlan0, vlan1);
     else if (h_proto == __constant_htons(ETH_P_IPV6))
-        return filter_ipv6(ctx, data, nh_off, data_end, vlan0, vlan1);
+        return filter_ipv6(ctx, data, nh_off, nb_encap_bytes, data_end, vlan0, vlan1);
     return XDP_TUNNEL_UNHANDLED;
 }
 
@@ -679,6 +682,7 @@ static int __always_inline filter_vxlan(
     __u16 h_proto;
     struct flowtunnel_keys tuple;
     struct flowtunnel_id *value;
+    __u64 nb_encap_bytes = 0;
 
     struct vxlanhdr *vh = (struct vxlanhdr *)(data + nh_off);
 
@@ -694,6 +698,7 @@ static int __always_inline filter_vxlan(
     vlan1 = 0x8000 | value->tunnel_id;
     nh_off += sizeof(*vh);
 
+    nb_encap_bytes = nh_off;
     struct ethhdr *eth = data + nh_off;
     nh_off += sizeof(*eth);
     h_proto = eth->h_proto;
@@ -712,9 +717,9 @@ static int __always_inline filter_vxlan(
     }
 
     if (h_proto == __constant_htons(ETH_P_IP))
-        return filter_ipv4_final(ctx, data, nh_off, data_end, vlan0, vlan1);
+        return filter_ipv4_final(ctx, data, nh_off, nb_encap_bytes, data_end, vlan0, vlan1);
     else if (h_proto == __constant_htons(ETH_P_IPV6))
-        return filter_ipv6(ctx, data, nh_off, data_end, vlan0, vlan1);
+        return filter_ipv6(ctx, data, nh_off, nb_encap_bytes, data_end, vlan0, vlan1);
     return XDP_TUNNEL_UNHANDLED;
 }
 
@@ -772,7 +777,7 @@ static int __always_inline filter_ipv4(
         }
         nh_off = nh_off_first_ip;
     }
-    return filter_ipv4_final(ctx, data, nh_off, data_end, vlan0, vlan1);
+    return filter_ipv4_final(ctx, data, nh_off, 0, data_end, vlan0, vlan1);
 }
 
 int SEC("xdp") xdp_hashfilter(struct xdp_md *ctx)
@@ -839,7 +844,7 @@ int SEC("xdp") xdp_hashfilter(struct xdp_md *ctx)
     if (h_proto == __constant_htons(ETH_P_IP))
         return filter_ipv4(ctx, data, nh_off, data_end, vlan0, vlan1);
     else if (h_proto == __constant_htons(ETH_P_IPV6))
-        return filter_ipv6(ctx, data, nh_off, data_end, vlan0, vlan1);
+        return filter_ipv6(ctx, data, nh_off, 0, data_end, vlan0, vlan1);
 
     return XDP_PASS;
 }
