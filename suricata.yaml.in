@@ -65,7 +65,8 @@ default-log-dir: @e_logdir@
 stats:
   enabled: yes
   # The interval field (in seconds) controls the interval at
-  # which stats are updated in the log.
+  # which stats are updated in the log. The minimum is 1 second; the counters
+  # themselves are refreshed by the threads every 3 seconds.
   interval: 8
   # Add decode events to stats.
   #decoder-events: true

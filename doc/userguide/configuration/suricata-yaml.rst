@@ -327,8 +327,11 @@ the global config is documented.
 
 Statistics can be `enabled` or disabled here.
 
-Statistics are dumped on an `interval`. Setting this below 3 or 4 seconds is
-not useful due to how threads are synchronized internally.
+Statistics are dumped on an `interval`. The minimum is 1 second; `0` collects
+once per second, any other value below 1 second is rejected in favor of the 8
+second default. The counters themselves are only refreshed by the threads every
+3 seconds, so an interval below that repeats the same values from one record to
+the next.
 
 The decoder events that the decoding layer generates, can create a counter per
 event type. This behaviour is enabled by default. The `decoder-events` option

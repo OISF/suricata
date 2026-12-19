@@ -58,6 +58,13 @@ enum StatsType {
     STATS_TYPE_DERIVE_DIV = 5,
 };
 
+/** merge scratch: one entry per global counter id */
+struct CountersMergeTable {
+    enum StatsType type;
+    int64_t value;
+    uint64_t updates;
+};
+
 /**
  * \brief per thread store of counters
  */
@@ -67,6 +74,9 @@ typedef struct StatsThreadStore_ {
 
     StatsPublicThreadContext *ctx;
 
+    /** row in the per thread stats table, in registration order */
+    int idx;
+
     struct StatsThreadStore_ *next;
 } StatsThreadStore;
 
@@ -74,9 +84,12 @@ typedef struct StatsThreadStore_ {
  * \brief Holds the output interface context for the counter api
  */
 typedef struct StatsGlobalContext_ {
-    /** list of thread stores: one per thread plus one global */
+    /** list of thread stores: one per thread plus one global.
+     *  Walked by the collection under sts_lock. */
     StatsThreadStore *sts;
     SCMutex sts_lock;
+    /** high water mark of registered stores; an unlink does not lower it,
+     *  so sts_cnt doubles as the next store's row index */
     int sts_cnt;
 
     HashTable *counters_id_hash;
@@ -100,6 +113,7 @@ bool stats_stream_events = false;
 
 static int StatsOutput(ThreadVars *tv);
 static int StatsThreadRegister(const char *thread_name, StatsPublicThreadContext *);
+static int StatsThreadRegisterLocked(const char *thread_name, StatsPublicThreadContext *);
 static void StatsReleaseCounters(StatsCounter *head);
 static int StatsUpdateCounterArray(StatsPrivateThreadContext *pca, StatsPublicThreadContext *pctx);
 
@@ -116,29 +130,41 @@ bool StatsEnabled(void)
     return stats_enabled;
 }
 
+static void StatsThreadStoreUnlink(StatsPublicThreadContext *pctx);
+static StatsThreadStore *StatsThreadStoreFind(const StatsPublicThreadContext *pctx);
+
 static void StatsPublicThreadContextInit(StatsPublicThreadContext *t)
 {
+    SC_ATOMIC_INIT(t->sync_now);
     SCSpinInit(&t->lock, 0);
 }
 
 static void StatsPublicThreadContextCleanup(StatsPublicThreadContext *t)
 {
+    /* drop out of the collection list first: the walk holds sts_lock, so
+     * after this no collection can reach the buffers freed below */
+    StatsThreadStoreUnlink(t);
+
     SCSpinLock(&t->lock);
     SCFree(t->copy_of_private);
+    t->copy_of_private = NULL;
     SCFree(t->pc_array);
+    t->pc_array = NULL;
+    t->array_size = 0;
     StatsReleaseCounters(t->head);
     t->head = NULL;
     SC_ATOMIC_SET(t->sync_now, false);
     t->curr_id = 0;
+    t->derive_id = 0;
     SCSpinUnlock(&t->lock);
     SCSpinDestroy(&t->lock);
 }
 
 /**
- * \brief Adds a value of type uint64_t to the local counter.
+ * \brief Adds a value of type int64_t to the local counter.
  *
+ * \param stats per thread counter structure
  * \param id  ID of the counter as set by the API
- * \param pca Counter array that holds the local counter for this TM
  * \param x   Value to add to this local counter
  */
 void StatsCounterAddI64(StatsThreadContext *stats, StatsCounterId id, int64_t x)
@@ -157,8 +183,8 @@ void StatsCounterAddI64(StatsThreadContext *stats, StatsCounterId id, int64_t x)
 /**
  * \brief Increments the local counter
  *
+ * \param stats per thread counter structure
  * \param id  Index of the counter in the counter array
- * \param pca Counter array that holds the local counters for this TM
  */
 void StatsCounterIncr(StatsThreadContext *stats, StatsCounterId id)
 {
@@ -250,12 +276,12 @@ void StatsCounterAvgAddI64(StatsThreadContext *stats, StatsCounterAvgId id, int6
     pca->head[id.id + 1].v++;
 }
 
-static SCConfNode *GetConfig(void)
+/** \internal
+ *  \brief Stats used to be configured through the stats output under
+ *         `outputs`, which is still accepted.
+ */
+static SCConfNode *GetLegacyConfig(void)
 {
-    SCConfNode *stats = SCConfGetNode("stats");
-    if (stats != NULL)
-        return stats;
-
     SCConfNode *root = SCConfGetNode("outputs");
     SCConfNode *node = NULL;
     if (root != NULL) {
@@ -274,7 +300,16 @@ static SCConfNode *GetConfig(void)
 static void StatsInitCtxPreOutput(void)
 {
     SCEnter();
-    SCConfNode *stats = GetConfig();
+    SCConfNode *stats = SCConfGetNode("stats");
+    if (stats == NULL) {
+        stats = GetLegacyConfig();
+        if (stats != NULL) {
+            SCLogWarning("global stats config is missing. "
+                         "Stats enabled through legacy stats.log. "
+                         "See %s/configuration/suricata-yaml.html#stats",
+                    GetDocURL());
+        }
+    }
     if (stats != NULL) {
         const char *enabled = SCConfNodeLookupChildValue(stats, "enabled");
         if (enabled != NULL && SCConfValIsFalse(enabled)) {
@@ -282,23 +317,23 @@ static void StatsInitCtxPreOutput(void)
             SCLogDebug("Stats module has been disabled");
             SCReturn;
         }
-        /* warn if we are using legacy config to enable stats */
-        SCConfNode *gstats = SCConfGetNode("stats");
-        if (gstats == NULL) {
-            SCLogWarning("global stats config is missing. "
-                         "Stats enabled through legacy stats.log. "
-                         "See %s/configuration/suricata-yaml.html#stats",
-                    GetDocURL());
-        }
 
         const char *interval = SCConfNodeLookupChildValue(stats, "interval");
-        if (interval != NULL)
-            if (StringParseUint32(&stats_tts, 10, 0, interval) < 0) {
-                SCLogWarning("Invalid value for "
-                             "interval: \"%s\". Resetting to %d.",
+        if (interval != NULL) {
+            uint32_t tts;
+            if (StringParseUint32(&tts, 10, 0, interval) < 0) {
+                SCLogWarning("invalid value for stats.interval: \"%s\". "
+                             "Using %d.",
                         interval, STATS_MGMTT_TTS);
-                stats_tts = STATS_MGMTT_TTS;
+                tts = STATS_MGMTT_TTS;
             }
+            /* a zero interval would spin the collection thread */
+            if (tts < 1) {
+                SCLogWarning("stats.interval must be at least 1 second. Using 1.");
+                tts = 1;
+            }
+            stats_tts = tts;
+        }
 
         int b;
         int ret = SCConfGetChildValueBool(stats, "decoder-events", &b);
@@ -356,12 +391,14 @@ static void StatsReleaseCtx(void)
         return;
     }
 
-    StatsThreadStore *sts = NULL;
-    StatsThreadStore *temp = NULL;
-    sts = stats_ctx->sts;
+    /* detach the whole list under the lock, then free it outside of it */
+    SCMutexLock(&stats_ctx->sts_lock);
+    StatsThreadStore *sts = stats_ctx->sts;
+    stats_ctx->sts = NULL;
+    SCMutexUnlock(&stats_ctx->sts_lock);
 
     while (sts != NULL) {
-        temp = sts->next;
+        StatsThreadStore *temp = sts->next;
         SCFree(sts);
         sts = temp;
     }
@@ -486,10 +523,10 @@ void StatsSyncCountersIfSignalled(StatsThreadContext *stats)
 }
 
 /**
- * \brief Wake up thread.  This thread wakes up every TTS(time to sleep) seconds
- *        and sets the flag for every ThreadVars' StatsPublicThreadContext
+ * \brief Wake up thread.  This thread wakes up every STATS_WUT_TTS seconds
+ *        and sets the sync flag for every packet and management thread
  *
- * \param arg is NULL always
+ * \param arg thread vars of this thread
  *
  * \retval NULL This is the value that is always returned
  */
@@ -611,7 +648,7 @@ static uint16_t GetIdByName(const StatsPublicThreadContext *pctx, const char *na
  * \brief Registers a counter.
  *
  * \param name    Name of the counter, to be registered
- * \param pctx     StatsPublicThreadContext for this tm-tv instance
+ * \param pctx    StatsPublicThreadContext of the thread registering
  * \param type_q   Qualifier describing the type of counter to be registered
  *
  * \retval the counter id for the newly registered counter, or the already
@@ -692,19 +729,89 @@ static uint16_t StatsRegisterQualifiedCounter(const char *name, StatsPublicThrea
     return pc->id;
 }
 
+enum StatsTableWarn {
+    STATS_WARN_ID,    /* a global id the output tables cannot hold */
+    STATS_WARN_ROW,   /* a store the per thread table has no row for */
+    STATS_WARN_COPY,  /* local slots the copy scratch cannot hold */
+    STATS_WARN_ARRAY, /* local slots the published arrays cannot hold */
+};
+
+/** \internal
+ *  \brief The tables are sized at the first collection, from the counters and
+ *         thread stores registered so far. The engine registers during thread
+ *         setup, which is done before the threads are unpaused, so they fit;
+ *         a libsuricata host that creates a worker later can outgrow them.
+ *         Warn once per reason instead of losing the values in silence, as
+ *         each one drops different data.
+ */
+static void StatsTableTooSmallWarnOnce(enum StatsTableWarn w, uint32_t have, uint32_t need)
+{
+    static bool warned[4];
+    if (warned[w]) {
+        return;
+    }
+    warned[w] = true;
+
+    switch (w) {
+        case STATS_WARN_ID:
+            SCLogWarning("stats output tables hold %" PRIu32 " of %" PRIu32 " counter "
+                         "ids; the counters past them are missing from the output, and "
+                         "the tables would have to grow at runtime to show them",
+                    have, need);
+            break;
+        case STATS_WARN_ROW:
+            SCLogWarning("stats per thread table has %" PRIu32 " rows for %" PRIu32
+                         " threads; the per thread counters of the late threads are "
+                         "missing, their totals are still counted",
+                    have, need);
+            break;
+        case STATS_WARN_COPY:
+            SCLogWarning("stats copy buffer holds %" PRIu32 " of %" PRIu32 " counter "
+                         "slots; the counters at the end of that thread are missing "
+                         "from the output",
+                    have, need);
+            break;
+        case STATS_WARN_ARRAY:
+            SCLogWarning("stats thread registered up to slot %" PRIu32 " after it joined "
+                         "the collection, which sized its arrays to %" PRIu32 "; those "
+                         "counters are missing from the output",
+                    need, have);
+            break;
+    }
+}
+
+static void StatsFreeScratch(struct CountersMergeTable *merge_table,
+        struct CountersMergeTable *thread_table, StatsLocalCounter *from_private)
+{
+    SCFree(merge_table);
+    SCFree(thread_table);
+    SCFree(from_private);
+}
+
 /**
  * \brief The output interface for the Stats API
  */
 static int StatsOutput(ThreadVars *tv)
 {
-    const StatsThreadStore *sts = NULL;
+    StatsThreadStore *sts = NULL;
     void *td = stats_thread_data;
 
-    if (counters_global_id == 0)
+    /* the store list, the global id counter and sts_cnt are only consistent
+     * under sts_lock. Nothing on the packet path takes it, so a collection does
+     * not delay threads; registration and teardown do. */
+    SCMutexLock(&stats_ctx->sts_lock);
+
+    if (counters_global_id == 0) {
+        SCMutexUnlock(&stats_ctx->sts_lock);
         return -1;
+    }
 
     if (stats_table.nstats == 0) {
-        StatsThreadRegister("Global", &stats_ctx->global_counter_ctx);
+        /* the global counters get a store of their own; registering twice
+         * would rebuild the context arrays under it. */
+        if (StatsThreadStoreFind(&stats_ctx->global_counter_ctx) == NULL) {
+            StatsThreadRegisterLocked("Global", &stats_ctx->global_counter_ctx);
+        }
 
         uint32_t nstats = counters_global_id;
 
@@ -713,6 +820,7 @@ static int StatsOutput(ThreadVars *tv)
         if (stats_table.stats == NULL) {
             stats_table.nstats = 0;
             SCLogError("could not alloc memory for stats");
+            SCMutexUnlock(&stats_ctx->sts_lock);
             return -1;
         }
 
@@ -722,6 +830,7 @@ static int StatsOutput(ThreadVars *tv)
         if (stats_table.tstats == NULL) {
             stats_table.ntstats = 0;
             SCLogError("could not alloc memory for stats");
+            SCMutexUnlock(&stats_ctx->sts_lock);
             return -1;
         }
 
@@ -729,20 +838,35 @@ static int StatsOutput(ThreadVars *tv)
     }
 
     const uint16_t max_id = counters_global_id;
-    if (max_id == 0)
+    if (max_id == 0) {
+        SCMutexUnlock(&stats_ctx->sts_lock);
         return -1;
+    }
+
+    /* The output tables are sized once, at the first collection, so ids
+     * beyond that cannot be represented. Bound every gid based access by the
+     * smaller of the two to stay inside the allocations. */
+    const uint16_t id_bound = MIN(max_id, (uint16_t)stats_table.nstats);
+    if (max_id > stats_table.nstats) {
+        StatsTableTooSmallWarnOnce(STATS_WARN_ID, stats_table.nstats, max_id);
+    }
 
     /** temporary local table to merge the per thread counters,
-     *  especially needed for the average counters */
-    struct CountersMergeTable {
-        enum StatsType type;
-        int64_t value;
-        uint64_t updates;
-    } merge_table[max_id];
-    memset(&merge_table, 0x00,
-           max_id * sizeof(struct CountersMergeTable));
+     *  especially needed for the average counters. The id space can be in
+     *  the thousands, so keep this off the stack: a collection runs at most
+     *  once per interval. */
+    struct CountersMergeTable *merge_table = SCCalloc(id_bound, sizeof(*merge_table));
+    struct CountersMergeTable *thread_table = SCCalloc(id_bound, sizeof(*thread_table));
+    StatsLocalCounter *thread_table_from_private =
+            SCCalloc(MAX(max_id, 1), sizeof(*thread_table_from_private));
+    size_t scratch_size = MAX(max_id, 1);
+    if (merge_table == NULL || thread_table == NULL || thread_table_from_private == NULL) {
+        SCLogError("could not alloc memory for stats");
+        StatsFreeScratch(merge_table, thread_table, thread_table_from_private);
+        SCMutexUnlock(&stats_ctx->sts_lock);
+        return -1;
+    }
 
-    int thread = stats_ctx->sts_cnt - 1;
     StatsRecord *table = stats_table.stats;
 
     /* Loop through the thread counter stores. The global counters
@@ -750,29 +874,47 @@ static int StatsOutput(ThreadVars *tv)
     sts = stats_ctx->sts;
     SCLogDebug("sts %p", sts);
     while (sts != NULL) {
-        DEBUG_VALIDATE_BUG_ON(thread < 0);
+        SCLogDebug("Thread %d %s ctx %p", sts->idx, sts->name, sts->ctx);
 
-        SCLogDebug("Thread %d %s ctx %p", thread, sts->name, sts->ctx);
-
-        /* temporary table for quickly storing the counters for this
+        /* table for quickly storing the counters for this
          * thread store, so that we can post process them outside
          * of the thread store lock */
-        struct CountersMergeTable thread_table[max_id];
-        memset(&thread_table, 0x00,
-                max_id * sizeof(struct CountersMergeTable));
-
-        StatsLocalCounter thread_table_from_private[max_id];
-        memset(&thread_table_from_private, 0x00, max_id * sizeof(StatsLocalCounter));
+        memset(thread_table, 0x00, id_bound * sizeof(*thread_table));
 
         /* copy private table to a local variable to loop it w/o lock */
         bool skip = false;
+        uint16_t copy_size = 0;
         SCSpinLock(&sts->ctx->lock);
-        const uint16_t table_size = sts->ctx->curr_id + sts->ctx->derive_id + 1;
+        /* the arrays are sized when the thread registers; a counter registered
+         * after that is not in them, so never walk past what was allocated */
+        uint16_t table_size = sts->ctx->curr_id + sts->ctx->derive_id + 1;
+        if (table_size > sts->ctx->array_size) {
+            StatsTableTooSmallWarnOnce(STATS_WARN_ARRAY, sts->ctx->array_size, table_size);
+            table_size = sts->ctx->array_size;
+        }
         if (sts->ctx->copy_of_private == NULL) {
+            /* a context whose arrays were never built: the store is linked only
+             * after StatsThreadSetupPublic() succeeded */
             skip = true;
         } else {
-            memcpy(&thread_table_from_private, sts->ctx->copy_of_private,
-                    table_size * sizeof(StatsLocalCounter));
+            /* the local slot count and the global id count are not the same
+             * thing: slot 0 is reserved and an AVG counter takes a slot for
+             * its value and one for its updates. Grow the scratch rather than
+             * losing the counters at the tail. */
+            if (table_size > scratch_size) {
+                StatsLocalCounter *tmp = SCRealloc(thread_table_from_private,
+                        (size_t)table_size * sizeof(*thread_table_from_private));
+                if (tmp == NULL) {
+                    StatsTableTooSmallWarnOnce(STATS_WARN_COPY, (uint32_t)scratch_size, table_size);
+                } else {
+                    thread_table_from_private = tmp;
+                    scratch_size = table_size;
+                }
+            }
+            copy_size = MIN(table_size, (uint16_t)scratch_size);
+            memset(thread_table_from_private, 0x00, copy_size * sizeof(*thread_table_from_private));
+            memcpy(thread_table_from_private, sts->ctx->copy_of_private,
+                    copy_size * sizeof(StatsLocalCounter));
         }
         SCSpinUnlock(&sts->ctx->lock);
         if (skip)
@@ -780,9 +922,15 @@ static int StatsOutput(ThreadVars *tv)
 
         /* loop counters and handle them. This includes the global counters, which
          * access the StatsCounters but don't modify them. */
-        for (uint16_t i = 1; i < table_size; i++) {
-            DEBUG_VALIDATE_BUG_ON(i >= max_id); // help scan-build
+        for (uint16_t i = 1; i < copy_size; i++) {
             const StatsCounter *pc = sts->ctx->pc_array[i];
+            if (pc == NULL) {
+                /* the updates slot of an AVG counter has no counter of its own */
+                continue;
+            } else if (pc->gid >= id_bound) {
+                StatsTableTooSmallWarnOnce(STATS_WARN_ID, id_bound, (uint32_t)pc->gid + 1);
+                continue;
+            }
             thread_table[pc->gid].type = pc->type;
 
             table[pc->gid].name = pc->name;
@@ -794,13 +942,21 @@ static int StatsOutput(ThreadVars *tv)
                         thread_table[pc->gid].value = pc->Func();
                     break;
                 case STATS_TYPE_AVERAGE:
-                    DEBUG_VALIDATE_BUG_ON(i + 1 >= max_id); // help scan-build
+                    if (i + 1 >= copy_size) {
+                        StatsTableTooSmallWarnOnce(STATS_WARN_COPY, copy_size, (uint32_t)i + 2);
+                        break;
+                    }
                     thread_table[pc->gid].value = thread_table_from_private[i].v;
                     thread_table[pc->gid].updates = thread_table_from_private[i + 1].v;
                     /* skip updates row */
                     i++;
                     break;
                 case STATS_TYPE_DERIVE_DIV:
+                    if (pc->did1 >= copy_size || pc->did2 >= copy_size) {
+                        StatsTableTooSmallWarnOnce(
+                                STATS_WARN_COPY, copy_size, (uint32_t)MAX(pc->did1, pc->did2) + 1);
+                        break;
+                    }
                     SCLogDebug("counter %u/%u is derived from counters %u / %u", pc->id, pc->gid,
                             pc->did1, pc->did2);
                     thread_table[pc->gid].value = thread_table_from_private[pc->did1].v;
@@ -816,7 +972,7 @@ static int StatsOutput(ThreadVars *tv)
         }
 
         /* update merge table */
-        for (uint16_t c = 0; c < max_id; c++) {
+        for (uint16_t c = 0; c < id_bound; c++) {
             const struct CountersMergeTable *e = &thread_table[c];
             /* thread only sets type if it has a counter
              * of this type. */
@@ -841,42 +997,45 @@ static int StatsOutput(ThreadVars *tv)
         }
 
         /* update per thread stats table */
-        for (uint16_t c = 0; c < max_id; c++) {
-            const struct CountersMergeTable *e = &thread_table[c];
-            /* thread only sets type if it has a counter
-             * of this type. */
-            if (e->type == 0)
-                continue;
+        if (sts->idx >= (int)stats_table.ntstats) {
+            StatsTableTooSmallWarnOnce(STATS_WARN_ROW, stats_table.ntstats, (uint32_t)sts->idx + 1);
+        } else {
+            StatsRecord *trow = &stats_table.tstats[(size_t)sts->idx * stats_table.nstats];
+            for (uint16_t c = 0; c < id_bound; c++) {
+                const struct CountersMergeTable *e = &thread_table[c];
+                /* thread only sets type if it has a counter
+                 * of this type. */
+                if (e->type == 0)
+                    continue;
 
-            uint32_t offset = (thread * stats_table.nstats) + c;
-            StatsRecord *r = &stats_table.tstats[offset];
-            /* xfer previous value to pvalue and reset value */
-            r->pvalue = r->value;
-            r->value = 0;
-            r->name = table[c].name;
-            r->short_name = table[c].short_name;
-            r->tm_name = sts->name;
+                StatsRecord *r = &trow[c];
+                /* xfer previous value to pvalue and reset value */
+                r->pvalue = r->value;
+                r->value = 0;
+                r->name = table[c].name;
+                r->short_name = table[c].short_name;
+                r->tm_name = sts->name;
 
-            switch (e->type) {
-                case STATS_TYPE_AVERAGE:
-                case STATS_TYPE_DERIVE_DIV:
-                    if (e->value > 0 && e->updates > 0) {
-                        r->value = (uint64_t)(e->value / e->updates);
-                    }
-                    break;
-                default:
-                    r->value = e->value;
-                    break;
+                switch (e->type) {
+                    case STATS_TYPE_AVERAGE:
+                    case STATS_TYPE_DERIVE_DIV:
+                        if (e->value > 0 && e->updates > 0) {
+                            r->value = (uint64_t)(e->value / e->updates);
+                        }
+                        break;
+                    default:
+                        r->value = e->value;
+                        break;
+                }
             }
         }
 
     next:
         sts = sts->next;
-        thread--;
     }
 
     /* transfer 'merge table' to final stats table */
-    for (uint16_t x = 0; x < max_id; x++) {
+    for (uint16_t x = 0; x < id_bound; x++) {
         /* xfer previous value to pvalue and reset value */
         table[x].pvalue = table[x].value;
         table[x].value = 0;
@@ -900,7 +1059,12 @@ static int StatsOutput(ThreadVars *tv)
         }
     }
 
-    /* invoke logger(s) */
+    StatsFreeScratch(merge_table, thread_table, thread_table_from_private);
+
+    SCMutexUnlock(&stats_ctx->sts_lock);
+
+    /* invoke logger(s) outside the store list lock: logging can block for a
+     * long time and registration must not wait behind it */
     if (stats_loggers_active) {
         OutputStatsLog(tv, td, &stats_table);
     }
@@ -1029,7 +1193,7 @@ void StatsSpawnThreads(void)
  * \brief Registers a normal, unqualified counter
  *
  * \param name Name of the counter, to be registered
- * \param tv    Pointer to the ThreadVars instance for which the counter would
+ * \param stats per thread counter structure for which the counter would
  *              be registered
  *
  * \retval id Counter id for the newly registered counter, or the already
@@ -1048,7 +1212,7 @@ StatsCounterId StatsRegisterCounter(const char *name, StatsThreadContext *stats)
  *        assigned to it.
  *
  * \param name Name of the counter, to be registered
- * \param tv    Pointer to the ThreadVars instance for which the counter would
+ * \param stats per thread counter structure for which the counter would
  *              be registered
  *
  * \retval id Counter id for the newly registered counter, or the already
@@ -1067,7 +1231,7 @@ StatsCounterAvgId StatsRegisterAvgCounter(const char *name, StatsThreadContext *
  *        assigned to it.
  *
  * \param name Name of the counter, to be registered
- * \param tv    Pointer to the ThreadVars instance for which the counter would
+ * \param stats per thread counter structure for which the counter would
  *              be registered
  *
  * \retval the counter id for the newly registered counter, or the already
@@ -1175,6 +1339,12 @@ static void CountersIdHashFreeFunc(void *data)
 static int StatsThreadSetupPublic(StatsPublicThreadContext *pctx)
 {
     size_t array_size = pctx->curr_id + pctx->derive_id + 1;
+    if (array_size > UINT16_MAX) {
+        /* the local ids that index these arrays are 16 bit */
+        SCLogError("thread has too many counters: %" PRIu32, (uint32_t)array_size);
+        return -1;
+    }
+    pctx->array_size = (uint16_t)array_size;
     pctx->pc_array = SCCalloc(array_size, sizeof(StatsCounter *));
     if (pctx->pc_array == NULL) {
         return -1;
@@ -1208,34 +1378,83 @@ static int StatsThreadSetupPublic(StatsPublicThreadContext *pctx)
     return 0;
 }
 
+/** \internal Find the store publishing pctx, NULL if it is not registered.
+ *  Callers must hold sts_lock. */
+static StatsThreadStore *StatsThreadStoreFind(const StatsPublicThreadContext *pctx)
+{
+    for (StatsThreadStore *sts = stats_ctx->sts; sts != NULL; sts = sts->next) {
+        if (sts->ctx == pctx) {
+            return sts;
+        }
+    }
+    return NULL;
+}
+
 /** \internal
- *  \brief Adds a TM to the clubbed TM table.  Multiple instances of the same TM
- *         are stacked together in a PCTMI container.
+ *  \brief Remove the store publishing pctx from the collection list.
  *
- *  \param tm_name Name of the tm to be added to the table
- *  \param pctx    StatsPublicThreadContext associated with the TM tm_name
+ *  The collection walks the list under sts_lock, so unlinking under it
+ *  means no collection can still reference the store or its context.
+ *  Silently does nothing if pctx is not registered, which is the case for
+ *  the unit test contexts.
+ */
+static void StatsThreadStoreUnlink(StatsPublicThreadContext *pctx)
+{
+    if (stats_ctx == NULL) {
+        return;
+    }
+
+    /* StatsMgmtThread holds stats_table_mutex across StatsOutput(), which
+     * takes sts_lock inside it: take the table lock first, or a teardown
+     * during a collection waits for a lock the collection waits to get. */
+    SCMutexLock(&stats_table_mutex);
+    SCMutexLock(&stats_ctx->sts_lock);
+    StatsThreadStore **p = &stats_ctx->sts;
+    while (*p != NULL) {
+        if ((*p)->ctx == pctx) {
+            StatsThreadStore *next = (*p)->next;
+            const int idx = (*p)->idx;
+            /* Retire the row as well: it keeps a pointer to the thread name,
+             * which belongs to the thread that is going away. Both locks are
+             * held here, in the order a collection takes them. */
+            if (idx < (int)stats_table.ntstats) {
+                memset(&stats_table.tstats[(size_t)idx * stats_table.nstats], 0x00,
+                        (size_t)stats_table.nstats * sizeof(StatsRecord));
+            }
+            SCFree(*p);
+            *p = next;
+            break;
+        }
+        p = &(*p)->next;
+    }
+    SCMutexUnlock(&stats_ctx->sts_lock);
+    SCMutexUnlock(&stats_table_mutex);
+}
+
+/** \internal
+ *  \brief Add a thread store for pctx to the collection list, assigning the
+ *         per thread stats table row for it.
+ *
+ *  Caller must hold stats_ctx->sts_lock.
+ *
+ *  \param thread_name Name of the thread, used in the output
+ *  \param pctx    StatsPublicThreadContext of the thread to register
  *
  *  \retval 1 on success, 0 on failure
  */
-static int StatsThreadRegister(const char *thread_name, StatsPublicThreadContext *pctx)
+static int StatsThreadRegisterLocked(const char *thread_name, StatsPublicThreadContext *pctx)
 {
-    if (stats_ctx == NULL) {
-        return 1;
-    }
-
     if (thread_name == NULL || pctx == NULL) {
         SCLogDebug("supplied argument(s) to StatsThreadRegister NULL");
         return 0;
     }
 
-    SCMutexLock(&stats_ctx->sts_lock);
     SCLogDebug("thread %s", thread_name);
     if (stats_ctx->counters_id_hash == NULL) {
         stats_ctx->counters_id_hash = HashTableInit(256, CountersIdHashFunc,
                                                               CountersIdHashCompareFunc,
                                                               CountersIdHashFreeFunc);
         if (stats_ctx->counters_id_hash == NULL) {
-            SCMutexUnlock(&stats_ctx->sts_lock);
             return 0;
         }
     }
@@ -1251,7 +1470,6 @@ static int StatsThreadRegister(const char *thread_name, StatsPublicThreadContext
             int r = HashTableAdd(stats_ctx->counters_id_hash, id, sizeof(*id));
             DEBUG_VALIDATE_BUG_ON(r < 0);
             if (r < 0) {
-                SCMutexUnlock(&stats_ctx->sts_lock);
                 return 0;
             }
         }
@@ -1261,36 +1479,51 @@ static int StatsThreadRegister(const char *thread_name, StatsPublicThreadContext
 
     if (StatsThreadSetupPublic(pctx) != 0) {
         SCLogDebug("failed to setup StatsThreadSetupPublic");
-        SCMutexUnlock(&stats_ctx->sts_lock);
         return 0;
     }
 
     StatsThreadStore *temp = NULL;
     if ((temp = SCCalloc(1, sizeof(StatsThreadStore))) == NULL) {
-        SCMutexUnlock(&stats_ctx->sts_lock);
         return 0;
     }
 
     temp->ctx = pctx;
     temp->name = thread_name;
+    temp->idx = stats_ctx->sts_cnt;
 
     temp->next = stats_ctx->sts;
     stats_ctx->sts = temp;
     stats_ctx->sts_cnt++;
     SCLogDebug("stats_ctx->sts %p", stats_ctx->sts);
 
-    SCMutexUnlock(&stats_ctx->sts_lock);
     return 1;
 }
 
 /** \internal
- *  \brief Returns a counter array for all counters registered for this tm
- *         instance
+ *  \brief Adds a TM to the clubbed TM table. Takes sts_lock; not for use
+ *         from the collection path which already holds it.
+ */
+static int StatsThreadRegister(const char *thread_name, StatsPublicThreadContext *pctx)
+{
+    if (stats_ctx == NULL) {
+        return 1;
+    }
+
+    SCMutexLock(&stats_ctx->sts_lock);
+    int r = StatsThreadRegisterLocked(thread_name, pctx);
+    SCMutexUnlock(&stats_ctx->sts_lock);
+    return r;
+}
+
+/** \internal
+ *  \brief Allocate the local counter array for the counters registered on
+ *         this thread
  *
- *  \param pctx Pointer to the tv's StatsPublicThreadContext
+ *  \param pctx Pointer to the thread's StatsPublicThreadContext
+ *  \param private Pointer to the private store to fill in
  *
- *  \retval pca Pointer to a counter-array for all counter of this tm instance
- *              on success; NULL on failure
+ *  \retval  0 on success
+ *  \retval -1 on error
  */
 static int StatsGetAllCountersArray(
         StatsPublicThreadContext *pctx, StatsPrivateThreadContext *private)
@@ -1326,7 +1559,7 @@ int StatsSetupPrivate(StatsThreadContext *stats, const char *thread_name)
 static void StatsThreadInitPublic(StatsPublicThreadContext *pctx)
 {
     memset(pctx, 0x00, sizeof(*pctx));
-    SCSpinInit(&pctx->lock, 0);
+    StatsPublicThreadContextInit(pctx);
 }
 
 void StatsThreadInit(StatsThreadContext *stats)
@@ -1335,10 +1568,10 @@ void StatsThreadInit(StatsThreadContext *stats)
 }
 
 /**
- * \brief the private stats store with the public stats store
+ * \brief publish this thread's local counters in the public stats store
  *
  * \param pca      Pointer to the StatsPrivateThreadContext
- * \param pctx     Pointer the tv's StatsPublicThreadContext
+ * \param pctx     Pointer the thread's StatsPublicThreadContext
  *
  * \retval  1 on success
  * \retval -1 on error
@@ -1366,11 +1599,10 @@ static int StatsUpdateCounterArray(StatsPrivateThreadContext *pca, StatsPublicTh
 /**
  * \brief Get the value of the local copy of the counter that hold this id.
  *
- * \param tv threadvars
+ * \param stats per thread counter structure
  * \param id The counter id.
  *
- * \retval  0 on success.
- * \retval -1 on error.
+ * \retval the current value of this thread's counter
  */
 int64_t StatsCounterGetLocalValue(StatsThreadContext *stats, StatsCounterId id)
 {
@@ -1647,6 +1879,392 @@ static int StatsTestCounterValues11(void)
     PASS;
 }
 
+/* The tests below drive the collection directly: the stats threads are only
+ * spawned by the post config setup, which the unittest runmode skips. They
+ * swap the module state out so the id space and the tables are theirs, and
+ * put it back so the rest of the suite sees what it expects. */
+typedef struct StatsTestSaved_ {
+    StatsGlobalContext *ctx;
+    uint16_t gid;
+    StatsTable table;
+    int loggers;
+} StatsTestSaved;
+
+static uint64_t StatsTestGlobalFunc(void)
+{
+    return 42;
+}
+
+static void StatsTestBegin(StatsTestSaved *s)
+{
+    s->ctx = stats_ctx;
+    s->gid = counters_global_id;
+    s->table = stats_table;
+    s->loggers = stats_loggers_active;
+    stats_ctx = NULL;
+    counters_global_id = 0;
+    memset(&stats_table, 0, sizeof(stats_table));
+    stats_loggers_active = 0;
+    StatsInit();
+    SCMutexInit(&stats_ctx->sts_lock, NULL);
+    /* as in the engine, global counters keep the global id space larger than
+     * any single thread's local one */
+    (void)StatsRegisterGlobalCounter("t.global", StatsTestGlobalFunc);
+}
+
+static void StatsTestEnd(StatsTestSaved *s)
+{
+    StatsReleaseCtx();
+    stats_ctx = s->ctx;
+    counters_global_id = s->gid;
+    stats_table = s->table;
+    stats_loggers_active = s->loggers;
+}
+
+static uint64_t StatsTestTotal(const char *name)
+{
+    for (uint32_t u = 0; u < stats_table.nstats; u++) {
+        if (stats_table.stats[u].name != NULL && strcmp(stats_table.stats[u].name, name) == 0)
+            return stats_table.stats[u].value;
+    }
+    return UINT64_MAX;
+}
+
+/** a thread registers after the first collection, same counter names
+ *  (per thread table has one row too few) */
+static int StatsTestLateThreadSameNames12(void)
+{
+    StatsTestSaved s;
+    StatsTestBegin(&s);
+    ThreadVars tv1, tv2;
+    memset(&tv1, 0, sizeof(tv1));
+    memset(&tv2, 0, sizeof(tv2));
+
+    StatsThreadInit(&tv1.stats);
+    StatsCounterId a1 = StatsRegisterCounter("t.a", &tv1.stats);
+    FAIL_IF(StatsSetupPrivate(&tv1.stats, "T1") != 0);
+    StatsCounterIncr(&tv1.stats, a1);
+    StatsSyncCounters(&tv1.stats);
+    FAIL_IF(StatsOutput(&tv1) != 1); /* sizes the tables: T1 + Global */
+
+    StatsThreadInit(&tv2.stats);
+    StatsCounterId a2 = StatsRegisterCounter("t.a", &tv2.stats);
+    FAIL_IF(StatsSetupPrivate(&tv2.stats, "T2") != 0);
+    StatsCounterIncr(&tv2.stats, a2);
+    StatsSyncCounters(&tv2.stats);
+    FAIL_IF(StatsOutput(&tv1) != 1);
+    FAIL_IF(StatsTestTotal("t.a") != 2);
+
+    StatsThreadCleanup(&tv1.stats);
+    StatsThreadCleanup(&tv2.stats);
+    StatsTestEnd(&s);
+    PASS;
+}
+
+static int StatsTestStoreRow(const StatsPublicThreadContext *pctx, int *row)
+{
+    SCMutexLock(&stats_ctx->sts_lock);
+    StatsThreadStore *sts = StatsThreadStoreFind(pctx);
+    const int idx = sts != NULL ? sts->idx : -1;
+    SCMutexUnlock(&stats_ctx->sts_lock);
+    if (idx < 0) {
+        return -1;
+    }
+    *row = idx;
+    return 0;
+}
+
+/** a thread is torn down while the collection keeps running */
+static int StatsTestTeardownCollect15(void)
+{
+    StatsTestSaved s;
+    StatsTestBegin(&s);
+    ThreadVars tv1, tv2;
+    memset(&tv1, 0, sizeof(tv1));
+    memset(&tv2, 0, sizeof(tv2));
+
+    StatsThreadInit(&tv1.stats);
+    StatsCounterId a1 = StatsRegisterCounter("t.a", &tv1.stats);
+    FAIL_IF(StatsSetupPrivate(&tv1.stats, "T1") != 0);
+    StatsThreadInit(&tv2.stats);
+    StatsCounterId a2 = StatsRegisterCounter("t.a", &tv2.stats);
+    FAIL_IF(StatsSetupPrivate(&tv2.stats, "T2") != 0);
+    StatsCounterIncr(&tv1.stats, a1);
+    StatsCounterIncr(&tv2.stats, a2);
+    StatsSyncCounters(&tv1.stats);
+    StatsSyncCounters(&tv2.stats);
+    FAIL_IF(StatsOutput(&tv2) != 1);
+
+    StatsThreadCleanup(&tv1.stats);  /* as TmThreadFree does */
+    FAIL_IF(StatsOutput(&tv2) != 1); /* unlinked first: nothing reads the freed arrays */
+    FAIL_IF(StatsTestTotal("t.a") != 1);
+
+    StatsThreadCleanup(&tv2.stats);
+    StatsTestEnd(&s);
+    PASS;
+}
+
+/** the per thread row of a torn down thread stays in the table, naming the
+ *  thread through a pointer TmThreadFree frees right after the cleanup */
+static int StatsTestTeardownRow16(void)
+{
+    StatsTestSaved s;
+    StatsTestBegin(&s);
+    ThreadVars tv1;
+    memset(&tv1, 0, sizeof(tv1));
+    char *name = SCStrdup("T1"); /* tv->printable_name */
+    FAIL_IF_NULL(name);
+
+    StatsThreadInit(&tv1.stats);
+    StatsCounterId a1 = StatsRegisterCounter("t.a", &tv1.stats);
+    FAIL_IF(StatsSetupPrivate(&tv1.stats, name) != 0);
+    StatsCounterIncr(&tv1.stats, a1);
+    StatsSyncCounters(&tv1.stats);
+    FAIL_IF(StatsOutput(&tv1) != 1);
+
+    StatsThreadCleanup(&tv1.stats); /* TmThreadFree: cleanup ... */
+    SCFree(name);                   /* ... then SCFree(tv->printable_name) */
+
+    /* what the next stats.log / eve stats / dump-counters reads */
+    SCMutexLock(&stats_table_mutex);
+    json_t *js = StatsToJSON(&stats_table, JSON_STATS_THREADS);
+    SCMutexUnlock(&stats_table_mutex);
+    FAIL_IF_NULL(js);
+    json_decref(js);
+
+    StatsTestEnd(&s);
+    PASS;
+}
+
+/** a torn down thread must also stop reporting counters through its row, not
+ *  only stop naming a thread that is gone */
+static int StatsTestUnlinkRetiresRow19(void)
+{
+    StatsTestSaved s;
+    StatsTestBegin(&s);
+    ThreadVars tva, tvb;
+    memset(&tva, 0, sizeof(tva));
+    memset(&tvb, 0, sizeof(tvb));
+    StatsThreadInit(&tva.stats);
+    StatsThreadInit(&tvb.stats);
+
+    StatsCounterId a = StatsRegisterCounter("row.retire.a", &tva.stats);
+    StatsRegisterCounter("row.retire.b", &tva.stats);
+    StatsCounterId c = StatsRegisterCounter("row.retire.c", &tvb.stats);
+
+    FAIL_IF(StatsSetupPrivate(&tva.stats, "RowA") != 0);
+    FAIL_IF(StatsSetupPrivate(&tvb.stats, "RowB") != 0);
+    StatsCounterIncr(&tva.stats, a);
+    StatsCounterIncr(&tvb.stats, c);
+    StatsSyncCounters(&tva.stats);
+    StatsSyncCounters(&tvb.stats);
+
+    int row_a = 0, row_b = 0;
+    FAIL_IF(StatsTestStoreRow(&tva.stats.pub, &row_a) != 0);
+    FAIL_IF(StatsTestStoreRow(&tvb.stats.pub, &row_b) != 0);
+    const uint16_t gid_a = tva.stats.pub.pc_array[a.id]->gid;
+    const uint16_t gid_c = tvb.stats.pub.pc_array[c.id]->gid;
+
+    FAIL_IF(StatsOutput(&tva) != 1);
+    StatsRecord *row = &stats_table.tstats[(size_t)row_b * stats_table.nstats];
+    FAIL_IF(row[gid_c].value != 1 || row[gid_c].tm_name == NULL);
+
+    StatsThreadCleanup(&tvb.stats);
+
+    FAIL_IF(StatsOutput(&tva) != 1);
+    row = &stats_table.tstats[(size_t)row_b * stats_table.nstats];
+    FAIL_IF(row[gid_c].value != 0 || row[gid_c].pvalue != 0);
+    FAIL_IF(row[gid_c].tm_name != NULL);
+    row = &stats_table.tstats[(size_t)row_a * stats_table.nstats];
+    FAIL_IF(row[gid_a].value != 1);
+
+    StatsThreadCleanup(&tva.stats);
+    StatsTestEnd(&s);
+    PASS;
+}
+
+static volatile int stats_test_collector_ready = 0;
+
+static void *StatsTestCollector(void *arg)
+{
+    ThreadVars *tv = arg;
+    /* what StatsMgmtThread does around every pass */
+    SCMutexLock(&stats_table_mutex);
+    stats_test_collector_ready = 1;
+    SleepUsec(300 * 1000);
+    StatsOutput(tv);
+    SCMutexUnlock(&stats_table_mutex);
+    return NULL;
+}
+
+/** a thread is torn down while the stats thread is collecting. StatsMgmtThread
+ *  holds stats_table_mutex across StatsOutput(), which takes sts_lock inside
+ *  it, so the unlink has to take the two in that order too or both wait for
+ *  a lock the other holds. The pass it races with parks for 300 ms. */
+static int StatsTestUnlinkDuringCollection20(void)
+{
+    StatsTestSaved s;
+    StatsTestBegin(&s);
+    ThreadVars tv1, tv2;
+    memset(&tv1, 0, sizeof(tv1));
+    memset(&tv2, 0, sizeof(tv2));
+    StatsThreadInit(&tv1.stats);
+    (void)StatsRegisterCounter("t.a", &tv1.stats);
+    FAIL_IF(StatsSetupPrivate(&tv1.stats, "T1") != 0);
+    StatsThreadInit(&tv2.stats);
+    (void)StatsRegisterCounter("t.a", &tv2.stats);
+    FAIL_IF(StatsSetupPrivate(&tv2.stats, "T2") != 0);
+    FAIL_IF(StatsOutput(&tv2) != 1);
+
+    stats_test_collector_ready = 0;
+    pthread_t t;
+    FAIL_IF(pthread_create(&t, NULL, StatsTestCollector, &tv2) != 0);
+    while (!stats_test_collector_ready)
+        SleepUsec(1000);
+    /* TmThreadFree of T1 while that pass is under way */
+    StatsThreadCleanup(&tv1.stats);
+    pthread_join(t, NULL);
+
+    StatsThreadCleanup(&tv2.stats);
+    StatsTestEnd(&s);
+    PASS;
+}
+
+/** a thread registers after the first collection and brings a counter
+ *  name nobody had registered before (stats table has one column too few) */
+static int StatsTestLateThreadNewName13(void)
+{
+    StatsTestSaved s;
+    StatsTestBegin(&s);
+    ThreadVars tv1, tv2;
+    memset(&tv1, 0, sizeof(tv1));
+    memset(&tv2, 0, sizeof(tv2));
+
+    StatsThreadInit(&tv1.stats);
+    StatsCounterId a1 = StatsRegisterCounter("t.a", &tv1.stats);
+    FAIL_IF(StatsSetupPrivate(&tv1.stats, "T1") != 0);
+    StatsCounterIncr(&tv1.stats, a1);
+    StatsSyncCounters(&tv1.stats);
+    FAIL_IF(StatsOutput(&tv1) != 1); /* nstats = 1 */
+
+    StatsThreadInit(&tv2.stats);
+    StatsCounterId b2 = StatsRegisterCounter("t.b", &tv2.stats);
+    FAIL_IF(StatsSetupPrivate(&tv2.stats, "T2") != 0); /* gid 1 >= nstats */
+    StatsCounterIncr(&tv2.stats, b2);
+    StatsSyncCounters(&tv2.stats);
+    FAIL_IF(StatsOutput(&tv1) != 1);
+    /* the counter that fits has to survive the one that does not */
+    FAIL_IF(StatsTestTotal("t.a") != 1);
+
+    StatsThreadCleanup(&tv1.stats);
+    StatsThreadCleanup(&tv2.stats);
+    StatsTestEnd(&s);
+    PASS;
+}
+
+/** a counter is registered on a thread after the thread registered with the
+ *  collection: its published copy and pc_array keep their old size */
+static int StatsTestLateCounterOnThread14(void)
+{
+    static const char *names[] = { "t.0", "t.1", "t.2", "t.3", "t.4", "t.5", "t.6", "t.7" };
+    StatsTestSaved s;
+    StatsTestBegin(&s);
+    ThreadVars tv0, tv1;
+    memset(&tv0, 0, sizeof(tv0));
+    memset(&tv1, 0, sizeof(tv1));
+
+    StatsThreadInit(&tv0.stats);
+    for (int i = 0; i < 8; i++)
+        (void)StatsRegisterCounter(names[i], &tv0.stats);
+    FAIL_IF(StatsSetupPrivate(&tv0.stats, "T0") != 0);
+    StatsThreadInit(&tv1.stats);
+    StatsCounterId a = StatsRegisterCounter("t.a", &tv1.stats);
+    FAIL_IF(StatsSetupPrivate(&tv1.stats, "T1") != 0);
+    StatsCounterIncr(&tv1.stats, a);
+    StatsSyncCounters(&tv0.stats);
+    StatsSyncCounters(&tv1.stats);
+    FAIL_IF(StatsOutput(&tv1) != 1); /* max_id 9 */
+
+    (void)StatsRegisterCounter("t.late", &tv1.stats); /* curr_id 1 -> 2 */
+    FAIL_IF(StatsOutput(&tv1) != 1);                  /* would be 3 slots, the arrays have 2 */
+    /* what the thread registered before it joined must still be collected */
+    FAIL_IF(StatsTestTotal("t.a") != 1);
+
+    StatsThreadCleanup(&tv0.stats);
+    StatsThreadCleanup(&tv1.stats);
+    StatsTestEnd(&s);
+    PASS;
+}
+
+/** one thread holding every counter name, and so no global counters: its
+ *  local slot count, 1 based, is one more than the global id count. This one
+ *  sets the state up itself, as StatsTestBegin would add a global id. */
+static int StatsTestOneThreadAllNames17(void)
+{
+    StatsGlobalContext *saved_ctx = stats_ctx;
+    uint16_t saved_gid = counters_global_id;
+    StatsTable saved_table = stats_table;
+    int saved_loggers = stats_loggers_active;
+    stats_ctx = NULL;
+    counters_global_id = 0;
+    memset(&stats_table, 0, sizeof(stats_table));
+    stats_loggers_active = 0;
+    StatsInit();
+    SCMutexInit(&stats_ctx->sts_lock, NULL);
+
+    ThreadVars tv1;
+    memset(&tv1, 0, sizeof(tv1));
+    StatsThreadInit(&tv1.stats);
+    StatsCounterId a1 = StatsRegisterCounter("t.a", &tv1.stats);
+    FAIL_IF(StatsSetupPrivate(&tv1.stats, "T1") != 0);
+    StatsCounterIncr(&tv1.stats, a1);
+    StatsSyncCounters(&tv1.stats);
+    FAIL_IF(StatsOutput(&tv1) != 1);
+    uint64_t total = StatsTestTotal("t.a");
+
+    StatsThreadCleanup(&tv1.stats);
+    StatsReleaseCtx();
+    stats_ctx = saved_ctx;
+    counters_global_id = saved_gid;
+    stats_table = saved_table;
+    stats_loggers_active = saved_loggers;
+    FAIL_IF(total != 1);
+    PASS;
+}
+
+/** a thread of mostly averages has far more local slots than the id space has
+ *  ids: what it registered last must still come out */
+static int StatsTestAvgCounterTail18(void)
+{
+    StatsTestSaved s;
+    StatsTestBegin(&s);
+    ThreadVars tv;
+    memset(&tv, 0, sizeof(tv));
+    StatsThreadInit(&tv.stats);
+
+    StatsCounterId n = StatsRegisterCounter("avg.tail.normal", &tv.stats);
+    StatsCounterAvgId last = { .id = 0 };
+    /* the API keeps the name pointer, so these have to outlive registration */
+    static char aname[24][64];
+    for (int i = 0; i < 24; i++) {
+        snprintf(aname[i], sizeof(aname[i]), "avg.tail.avg%02d", i);
+        last = StatsRegisterAvgCounter(aname[i], &tv.stats);
+    }
+    FAIL_IF(StatsSetupPrivate(&tv.stats, "AvgTail") != 0);
+
+    StatsCounterAddI64(&tv.stats, n, 11);
+    /* an AVG counter keeps value and updates in two slots, both at the tail */
+    StatsCounterAvgAddI64(&tv.stats, last, 5);
+    StatsSyncCounters(&tv.stats);
+
+    FAIL_IF(StatsOutput(&tv) != 1);
+    FAIL_IF(StatsTestTotal("avg.tail.normal") != 11);
+    FAIL_IF(StatsTestTotal("avg.tail.avg23") != 5);
+
+    StatsThreadCleanup(&tv.stats);
+    StatsTestEnd(&s);
+    PASS;
+}
 #endif
 
 void StatsRegisterTests(void)
@@ -1663,5 +2281,14 @@ void StatsRegisterTests(void)
     UtRegisterTest("StatsTestUpdateGlobalCounter10",
                    StatsTestUpdateGlobalCounter10);
     UtRegisterTest("StatsTestCounterValues11", StatsTestCounterValues11);
+    UtRegisterTest("StatsTestOneThreadAllNames17", StatsTestOneThreadAllNames17);
+    UtRegisterTest("StatsTestAvgCounterTail18", StatsTestAvgCounterTail18);
+    UtRegisterTest("StatsTestLateThreadNewName13", StatsTestLateThreadNewName13);
+    UtRegisterTest("StatsTestLateCounterOnThread14", StatsTestLateCounterOnThread14);
+    UtRegisterTest("StatsTestTeardownCollect15", StatsTestTeardownCollect15);
+    UtRegisterTest("StatsTestTeardownRow16", StatsTestTeardownRow16);
+    UtRegisterTest("StatsTestUnlinkRetiresRow19", StatsTestUnlinkRetiresRow19);
+    UtRegisterTest("StatsTestUnlinkDuringCollection20", StatsTestUnlinkDuringCollection20);
+    UtRegisterTest("StatsTestLateThreadSameNames12", StatsTestLateThreadSameNames12);
 #endif
 }
