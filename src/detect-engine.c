@@ -4285,6 +4285,23 @@ DetectEngineCtx *DetectEngineGetCurrent(void)
     return NULL;
 }
 
+/**
+ * \brief lock the list of detection engines, as a rule reload does while it
+ *        builds the new thread contexts
+ *
+ * Take it before tv_root_lock, and don't call DetectEngineGetCurrent() while
+ * holding it.
+ */
+void DetectEngineMasterLock(void)
+{
+    SCMutexLock(&g_master_de_ctx.lock);
+}
+
+void DetectEngineMasterUnlock(void)
+{
+    SCMutexUnlock(&g_master_de_ctx.lock);
+}
+
 DetectEngineCtx *DetectEngineReference(DetectEngineCtx *de_ctx)
 {
     if (de_ctx == NULL)

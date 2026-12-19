@@ -117,6 +117,7 @@
 #include "decode-vntag.h"
 #include "decode-vxlan.h"
 #include "decode-pppoe.h"
+#include "source-af-packet.h"
 #include "source-pcap-file-helper.h"
 
 #include "output-json-stats.h"
@@ -224,6 +225,9 @@ static void RegisterUnittests(void)
     MacSetRegisterTests();
     FlowRateRegisterTests();
     SourcePcapFileHelperRegisterTests();
+#ifdef HAVE_AF_PACKET
+    SourceAFPRegisterTests();
+#endif
 #ifdef OS_WIN32
     Win32SyscallRegisterTests();
 #endif
