@@ -183,6 +183,7 @@ static void RegisterUnittests(void)
     SCConfRegisterTests();
     SCConfYamlRegisterTests();
     TmqhFlowRegisterTests();
+    PacketPoolRegisterTests();
     FlowRegisterTests();
     HostRegisterUnittests();
     IPPairRegisterUnittests();
@@ -293,13 +294,10 @@ void RunUnittests(int list_unittests, const char *regex_arg)
     if (list_unittests) {
         UtListTests(regex_arg);
     } else {
-        /* global packet pool */
         extern uint32_t max_pending_packets;
         max_pending_packets = 128;
-        PacketPoolInit();
 
         uint32_t failed = UtRunTests(regex_arg);
-        PacketPoolDestroy();
         UtCleanup();
 #ifdef BUILD_HYPERSCAN
         MpmHSGlobalCleanup();

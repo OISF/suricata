@@ -543,12 +543,12 @@ sock_err:
  * \param pointer to Packet
  * \retval: None
  */
-static void AFXDPReleasePacket(Packet *p)
+static void AFXDPReleasePacket(ThreadVars *tv, Packet *p)
 {
     *xsk_ring_prod__fill_addr((struct xsk_ring_prod *)p->afxdp_v.fq, p->afxdp_v.fq_idx) =
             p->afxdp_v.orig;
 
-    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(tv, p);
 }
 
 static inline int DumpStatsEverySecond(AFXDPThreadVars *ptv, time_t *last_dump)
@@ -712,7 +712,7 @@ static TmEcode ReceiveAFXDPLoop(ThreadVars *tv, void *data, void *slot)
     // packets)
     TmThreadsSetFlag(tv, THV_RUNNING);
 
-    PacketPoolWait();
+    PacketPoolWait(tv);
     while (1) {
         /* Start by checking the state of our interface */
         if (unlikely(ptv->afxdp_state == AFXDP_STATE_DOWN)) {
@@ -781,7 +781,7 @@ static TmEcode ReceiveAFXDPLoop(ThreadVars *tv, void *data, void *slot)
         gettimeofday(&ts, NULL);
         ptv->pkts += rcvd;
         for (uint32_t i = 0; i < rcvd; i++) {
-            p = PacketGetFromQueueOrAlloc();
+            p = PacketGetFromQueueOrAlloc(ptv->tv);
             if (unlikely(p == NULL)) {
                 StatsCounterIncr(&ptv->tv->stats, ptv->capture_afxdp_acquire_pkt_failed);
                 continue;

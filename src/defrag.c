@@ -249,7 +249,7 @@ Defrag4Reassemble(ThreadVars *tv, DefragTracker *tracker, Packet *p)
 
     /* Allocate a Packet for the reassembled packet.  On failure we
      * SCFree all the resources held by this tracker. */
-    rp = PacketDefragPktSetup(p, NULL, 0, IPV4_GET_RAW_IPPROTO(oip4h));
+    rp = PacketDefragPktSetup(tv, p, NULL, 0, IPV4_GET_RAW_IPPROTO(oip4h));
     if (rp == NULL) {
         goto error_remove_tracker;
     }
@@ -353,7 +353,7 @@ error_remove_tracker:
     tracker->remove = 1;
     DefragTrackerFreeFrags(tracker);
     if (rp != NULL)
-        PacketFreeOrRelease(rp);
+        PacketFreeOrRelease(tv, rp);
     return NULL;
 }
 
@@ -415,7 +415,7 @@ Defrag6Reassemble(ThreadVars *tv, DefragTracker *tracker, Packet *p)
     /* Allocate a Packet for the reassembled packet.  On failure we
      * SCFree all the resources held by this tracker. */
     rp = PacketDefragPktSetup(
-            p, (const uint8_t *)oip6h, IPV6_GET_RAW_PLEN(oip6h) + sizeof(IPV6Hdr), 0);
+            tv, p, (const uint8_t *)oip6h, IPV6_GET_RAW_PLEN(oip6h) + sizeof(IPV6Hdr), 0);
     if (rp == NULL) {
         goto error_remove_tracker;
     }
@@ -518,7 +518,7 @@ error_remove_tracker:
     tracker->remove = 1;
     DefragTrackerFreeFrags(tracker);
     if (rp != NULL)
-        PacketFreeOrRelease(rp);
+        PacketFreeOrRelease(tv, rp);
     return NULL;
 }
 

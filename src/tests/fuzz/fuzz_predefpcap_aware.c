@@ -102,7 +102,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
         extern uint32_t max_pending_packets;
         max_pending_packets = 128;
-        PacketPoolInit();
+        PacketPoolInit(tv);
         if (DetectEngineReload(&surifuzz) < 0) {
             return 0;
         }
@@ -138,13 +138,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             }
             Packet *extra_p = PacketDequeueNoLock(&tv->decode_pq);
             while (extra_p != NULL) {
-                PacketFreeOrRelease(extra_p);
+                PacketFreeOrRelease(tv, extra_p);
                 extra_p = PacketDequeueNoLock(&tv->decode_pq);
             }
             tmm_modules[TMM_FLOWWORKER].Func(tv, p, fwd);
             extra_p = PacketDequeueNoLock(&tv->decode_pq);
             while (extra_p != NULL) {
-                PacketFreeOrRelease(extra_p);
+                PacketFreeOrRelease(tv, extra_p);
                 extra_p = PacketDequeueNoLock(&tv->decode_pq);
             }
         }

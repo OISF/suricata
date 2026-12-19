@@ -395,7 +395,7 @@ static inline void DPDKMbufWriteBack(Packet *p)
     }
 }
 
-static void DPDKReleasePacket(Packet *p)
+static void DPDKReleasePacket(ThreadVars *tv, Packet *p)
 {
     int retval;
     /* Need to be in copy mode and need to detect early release
@@ -415,7 +415,7 @@ static void DPDKReleasePacket(Packet *p)
         if (unlikely((p->flags & PKT_STREAM_MODIFIED) && !(p->flags & PKT_ZERO_COPY))) {
             if (unlikely(!DPDKMbufIsPrivate(p->dpdk_v.mbuf))) {
                 DPDKMbufSharedDrop(p);
-                PacketFreeOrRelease(p);
+                PacketFreeOrRelease(tv, p);
                 return;
             }
             DPDKMbufWriteBack(p);
@@ -442,7 +442,7 @@ static void DPDKReleasePacket(Packet *p)
         p->dpdk_v.mbuf = NULL;
     }
 
-    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(tv, p);
 }
 
 /**
@@ -481,7 +481,7 @@ static TmEcode ReceiveDPDKLoopInit(ThreadVars *tv, DPDKThreadVars *ptv)
     // Indicate that the thread is actually running its application level
     // code (i.e., it can poll packets)
     TmThreadsSetFlag(tv, THV_RUNNING);
-    PacketPoolWait();
+    PacketPoolWait(tv);
 
     rte_eth_stats_reset(ptv->port_id);
     rte_eth_xstats_reset(ptv->port_id);
@@ -549,7 +549,7 @@ static inline bool RXPacketCountHeuristic(ThreadVars *tv, DPDKThreadVars *ptv, u
  */
 static inline Packet *PacketInitFromMbuf(DPDKThreadVars *ptv, struct rte_mbuf *mbuf)
 {
-    Packet *p = PacketGetFromQueueOrAlloc();
+    Packet *p = PacketGetFromQueueOrAlloc(ptv->tv);
     if (unlikely(p == NULL)) {
         return NULL;
     }

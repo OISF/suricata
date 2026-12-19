@@ -284,7 +284,7 @@ Packet *PacketGetFromAlloc(void)
         SCFree(p);
         return NULL;
     }
-    p->ReleasePacket = PacketFree;
+    p->ReleasePacket = PacketFreeOrRelease;
 
     SCLogDebug("allocated a new packet only using alloc...");
 
@@ -295,11 +295,11 @@ Packet *PacketGetFromAlloc(void)
 /**
  * \brief Return a packet to where it was allocated.
  */
-void PacketFreeOrRelease(Packet *p)
+void PacketFreeOrRelease(ThreadVars *tv, Packet *p)
 {
     if (likely(p->pool != NULL)) {
         p->ReleasePacket = PacketPoolReturnPacket;
-        PacketPoolReturnPacket(p);
+        PacketPoolReturnPacket(tv, p);
     } else {
         PacketFree(p);
     }
@@ -312,10 +312,10 @@ void PacketFreeOrRelease(Packet *p)
  *
  *  \retval p packet, NULL on error
  */
-Packet *PacketGetFromQueueOrAlloc(void)
+Packet *PacketGetFromQueueOrAlloc(ThreadVars *tv)
 {
-    /* try the pool first */
-    Packet *p = PacketPoolGetPacket();
+    /* Decode helpers may run without a worker pool. */
+    Packet *p = (tv && tv->pkt_pool) ? PacketPoolGetPacket(tv) : NULL;
 
     if (p == NULL) {
         /* non fatal, we're just not processing a packet then */
@@ -438,7 +438,7 @@ Packet *PacketTunnelPktSetupWithSession(ThreadVars *tv, DecodeThreadVars *dtv, P
     }
 
     /* get us a packet */
-    Packet *p = PacketGetFromQueueOrAlloc();
+    Packet *p = PacketGetFromQueueOrAlloc(tv);
     if (unlikely(p == NULL)) {
         SCReturnPtr(NULL, "Packet");
     }
@@ -525,12 +525,13 @@ Packet *PacketTunnelPktSetup(ThreadVars *tv, DecodeThreadVars *dtv, Packet *pare
  *
  *  \retval p the pseudo packet or NULL if out of memory
  */
-Packet *PacketDefragPktSetup(Packet *parent, const uint8_t *pkt, uint32_t len, uint8_t proto)
+Packet *PacketDefragPktSetup(
+        ThreadVars *tv, Packet *parent, const uint8_t *pkt, uint32_t len, uint8_t proto)
 {
     SCEnter();
 
     /* get us a packet */
-    Packet *p = PacketGetFromQueueOrAlloc();
+    Packet *p = PacketGetFromQueueOrAlloc(tv);
     if (unlikely(p == NULL)) {
         SCReturnPtr(NULL, "Packet");
     }
@@ -550,7 +551,7 @@ Packet *PacketDefragPktSetup(Packet *parent, const uint8_t *pkt, uint32_t len, u
     if (!p->ext_pkt) {
         p->ext_pkt = SCMalloc(MAX_PAYLOAD_SIZE);
         if (unlikely(p->ext_pkt == NULL)) {
-            PacketFreeOrRelease(p);
+            PacketFreeOrRelease(tv, p);
             return NULL;
         }
     }

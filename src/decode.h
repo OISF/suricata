@@ -625,7 +625,7 @@ typedef struct Packet_
     };
 
     /** The release function for packet structure and data */
-    void (*ReleasePacket)(struct Packet_ *);
+    void (*ReleasePacket)(ThreadVars *, struct Packet_ *);
     /** The function triggering bypass the flow in the capture method.
      * Return 1 for success and 0 on error */
     int (*BypassPacketsFlow)(struct Packet_ *);
@@ -1167,16 +1167,17 @@ Packet *PacketTunnelPktSetup(ThreadVars *tv, DecodeThreadVars *dtv, Packet *pare
 Packet *PacketTunnelPktSetupWithSession(ThreadVars *tv, DecodeThreadVars *dtv, Packet *parent,
         const uint8_t *pkt, uint32_t len, enum SCPacketTunnelProto proto, uint32_t *session);
 void PacketSetTunnelId(Packet *p, uint32_t session);
-Packet *PacketDefragPktSetup(Packet *parent, const uint8_t *pkt, uint32_t len, uint8_t proto);
+Packet *PacketDefragPktSetup(
+        ThreadVars *tv, Packet *parent, const uint8_t *pkt, uint32_t len, uint8_t proto);
 void PacketDefragPktSetupParent(Packet *parent);
 void DecodeRegisterPerfCounters(DecodeThreadVars *, ThreadVars *);
-Packet *PacketGetFromQueueOrAlloc(void);
+Packet *PacketGetFromQueueOrAlloc(ThreadVars *tv);
 Packet *PacketGetFromAlloc(void);
 void PacketDecodeFinalize(ThreadVars *tv, DecodeThreadVars *dtv, Packet *p);
 void PacketUpdateEngineEventCounters(ThreadVars *tv,
         DecodeThreadVars *dtv, Packet *p);
 void PacketFree(Packet *p);
-void PacketFreeOrRelease(Packet *p);
+void PacketFreeOrRelease(ThreadVars *tv, Packet *p);
 int PacketCallocExtPkt(Packet *p, int datalen);
 int PacketCopyData(Packet *p, const uint8_t *pktdata, uint32_t pktlen);
 int PacketSetData(Packet *p, const uint8_t *pktdata, uint32_t pktlen);

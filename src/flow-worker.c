@@ -120,26 +120,26 @@ static int FlowFinish(ThreadVars *tv, Flow *f, FlowWorkerThreadData *fw, void *d
 
     /* insert a pseudo packet in the toserver direction */
     if (client == STREAM_HAS_UNPROCESSED_SEGMENTS_NEED_ONLY_DETECTION) {
-        Packet *p = FlowPseudoPacketGet(0, f, ssn);
+        Packet *p = FlowPseudoPacketGet(tv, 0, f, ssn);
         if (p != NULL) {
             PKT_SET_SRC(p, PKT_SRC_FFR);
             if (server == STREAM_HAS_UNPROCESSED_SEGMENTS_NONE) {
                 p->flowflags |= FLOW_PKT_LAST_PSEUDO;
             }
             FlowWorkerFlowTimeout(tv, p, fw, detect_thread);
-            PacketPoolReturnPacket(p);
+            PacketPoolReturnPacket(tv, p);
             cnt++;
         }
     }
 
     /* handle toclient */
     if (server == STREAM_HAS_UNPROCESSED_SEGMENTS_NEED_ONLY_DETECTION) {
-        Packet *p = FlowPseudoPacketGet(1, f, ssn);
+        Packet *p = FlowPseudoPacketGet(tv, 1, f, ssn);
         if (p != NULL) {
             PKT_SET_SRC(p, PKT_SRC_FFR);
             p->flowflags |= FLOW_PKT_LAST_PSEUDO;
             FlowWorkerFlowTimeout(tv, p, fw, detect_thread);
-            PacketPoolReturnPacket(p);
+            PacketPoolReturnPacket(tv, p);
             f->flags |= FLOW_TIMEOUT_REASSEMBLY_DONE;
             cnt++;
         }
@@ -422,7 +422,7 @@ static inline void FlowWorkerStreamTCPUpdate(ThreadVars *tv, FlowWorkerThreadDat
         /* no further work to do for this pseudo packet, so we can return
          * it to the pool immediately. */
         if (timeout) {
-            PacketPoolReturnPacket(x);
+            PacketPoolReturnPacket(tv, x);
         } else {
             /* to support IPS verdict logic, in the non-timeout case we need to do a bit more */
             TmqhOutputPacketpool(tv, x);

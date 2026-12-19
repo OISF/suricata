@@ -665,7 +665,7 @@ try_write:
  * \brief Packet release routine.
  * \param p Packet.
  */
-static void NetmapReleasePacket(Packet *p)
+static void NetmapReleasePacket(ThreadVars *tv, Packet *p)
 {
     NetmapThreadVars *ntv = (NetmapThreadVars *)p->netmap_v.ntv;
 
@@ -673,7 +673,7 @@ static void NetmapReleasePacket(Packet *p)
         NetmapWritePacket(ntv, p);
     }
 
-    PacketFreeOrRelease(p);
+    PacketFreeOrRelease(tv, p);
 }
 
 /* force_copy is set for packets joined in ntv->coalesce_buf. that buffer is
@@ -687,7 +687,7 @@ static void NetmapProcessPacket(NetmapThreadVars *ntv, const struct nm_pkthdr *p
         }
     }
 
-    Packet *p = PacketPoolGetPacket();
+    Packet *p = PacketPoolGetPacket(ntv->tv);
     if (unlikely(p == NULL)) {
         return;
     }
@@ -854,7 +854,7 @@ static TmEcode ReceiveNetmapLoop(ThreadVars *tv, void *data, void *slot)
 
         /* make sure we have at least one packet in the packet pool,
          * to prevent us from alloc'ing packets at line rate */
-        PacketPoolWait();
+        PacketPoolWait(tv);
 
         int r = poll(&fds, 1, POLL_TIMEOUT);
         if (r < 0) {
