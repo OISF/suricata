@@ -2253,7 +2253,7 @@ payloads in alert events.
 Maximum transactions
 ~~~~~~~~~~~~~~~~~~~~
 
-SMTP, IMAP, MQTT, FTP, PGSQL, SMB, DCERPC, HTTP1, ENIP and NFS have each a `max-tx`
+SMTP, IMAP, MQTT, FTP, PGSQL, SMB, DCERPC, HTTP1, ENIP, NFS and Telnet have each a `max-tx`
 parameter that can be customized.
 `max-tx` refers to the maximum number of live transactions for each flow.
 An app-layer event `protocol.too_many_transactions` is triggered when this value is reached.

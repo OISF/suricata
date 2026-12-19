@@ -48,6 +48,7 @@
 #include "app-layer-htp.h"
 #include "app-layer-ssl.h"
 #include "app-layer-ssh.h"
+#include "app-layer-telnet.h"
 #include "app-layer-modbus.h"
 #include "app-layer-dnp3.h"
 #include "app-layer-nfs-tcp.h"
@@ -74,6 +75,11 @@ struct AppLayerParserThreadCtx_ {
 
 struct AppLayerParserSubStateMapping {
     uint8_t sub_state;
+    /* name of the sub state (the tx type for parsers with several) */
+    char *name;
+    /* last progress value per direction */
+    uint8_t complete_ts;
+    uint8_t complete_tc;
     AppLayerParserGetStateIdByNameFn GetStateIdByName;
     AppLayerParserGetStateNameByIdFn GetStateNameById;
     struct AppLayerParserSubStateMapping *next;
@@ -319,6 +325,7 @@ int AppLayerParserDeSetup(void)
             while (alp_ctx.ctxs[a][flow_proto].sub_state_mappings) {
                 struct AppLayerParserSubStateMapping *next =
                         alp_ctx.ctxs[a][flow_proto].sub_state_mappings->next;
+                SCFree(alp_ctx.ctxs[a][flow_proto].sub_state_mappings->name);
                 SCFree(alp_ctx.ctxs[a][flow_proto].sub_state_mappings);
                 alp_ctx.ctxs[a][flow_proto].sub_state_mappings = next;
             }
@@ -616,12 +623,17 @@ void AppLayerParserRegisterGetEventInfoById(uint8_t ipproto, AppProto alproto,
 }
 
 void SCAppLayerParserRegisterGetTxSubStateFuncs(AppProto alproto, const uint8_t sub_state,
+        const char *name, const uint8_t complete_ts, const uint8_t complete_tc,
         AppLayerParserGetStateIdByNameFn GetIdByNameFunc,
         AppLayerParserGetStateNameByIdFn GetNameByIdFunc)
 {
     SCEnter();
-    /* validate input */
+    /* validate input: a sub state without a name or a completion would
+     * silently lose its hooks and policy defaults */
     BUG_ON(sub_state == 0);
+    BUG_ON(name == NULL);
+    BUG_ON(complete_ts == 0);
+    BUG_ON(complete_tc == 0);
     BUG_ON(GetIdByNameFunc == NULL);
     BUG_ON(GetNameByIdFunc == NULL);
 
@@ -635,6 +647,10 @@ void SCAppLayerParserRegisterGetTxSubStateFuncs(AppProto alproto, const uint8_t 
         FatalError("failed to register substate");
 
     m->sub_state = sub_state;
+    m->name = SCStrdup(name);
+    BUG_ON(m->name == NULL);
+    m->complete_ts = complete_ts;
+    m->complete_tc = complete_tc;
     m->GetStateIdByName = GetIdByNameFunc;
     m->GetStateNameById = GetNameByIdFunc;
     m->next = p->sub_state_mappings;
@@ -1180,6 +1196,13 @@ uint8_t AppLayerParserGetTxEndState(uint8_t ipproto, AppProto alproto, void *tx,
         return (uint8_t)AppLayerParserGetStateProgressCompletionStatus(alproto, flags);
     }
     const uint8_t eop = (flags & STREAM_TOSERVER) ? txd->tx_type_eop_ts : txd->tx_type_eop_tc;
+#ifdef DEBUG_VALIDATION
+    /* the registration and the tx must agree, or a '<proto>_complete'
+     * hook would name a different value than the tx actually ends at.
+     * Debug only: this runs on the per-tx free and detection paths. */
+    const uint8_t registered = AppLayerParserGetSubStateCompletionDir(alproto, txd->tx_type, flags);
+    DEBUG_VALIDATE_BUG_ON(registered != 0 && registered != eop);
+#endif
     if (unlikely(eop == 0)) {
         /* a parser with tx types must fill both end-of-phase fields; without
          * the fallback 0 would make the first state look final in release
@@ -1309,16 +1332,37 @@ uint8_t AppLayerParserGetSubStateCompletion(const AppProto alproto, const uint8_
 
     BUG_ON(alp_ctx.ctxs[alproto][FLOW_PROTO_DEFAULT].max_sub_state == 0);
 
-    /* TODO hard coded for now */
-    BUG_ON(alproto != ALPROTO_HTTP2);
-
-    if (sub_state == 1) {
-        return 4;
-    } else if (sub_state == 2) {
-        return 1;
-    } else {
-        BUG_ON(1);
+    for (struct AppLayerParserSubStateMapping *m =
+                    alp_ctx.ctxs[alproto][FLOW_PROTO_DEFAULT].sub_state_mappings;
+            m != NULL; m = m->next) {
+        if (m->sub_state == sub_state) {
+            return MAX(m->complete_ts, m->complete_tc);
+        }
     }
+
+    return 0;
+}
+
+/** \brief last progress value of a sub state for one direction */
+uint8_t AppLayerParserGetSubStateCompletionDir(
+        const AppProto alproto, const uint8_t sub_state, const uint8_t direction)
+{
+    if (!AppLayerParserIsEnabled(alproto))
+        return 0;
+
+    if (alproto == ALPROTO_DOH2)
+        return AppLayerParserGetSubStateCompletionDir(ALPROTO_HTTP2, sub_state, direction);
+
+    BUG_ON(alp_ctx.ctxs[alproto][FLOW_PROTO_DEFAULT].max_sub_state == 0);
+
+    for (struct AppLayerParserSubStateMapping *m =
+                    alp_ctx.ctxs[alproto][FLOW_PROTO_DEFAULT].sub_state_mappings;
+            m != NULL; m = m->next) {
+        if (m->sub_state == sub_state) {
+            return (direction & STREAM_TOSERVER) ? m->complete_ts : m->complete_tc;
+        }
+    }
+
     return 0;
 }
 
@@ -1332,16 +1376,14 @@ const char *AppLayerParserGetSubStateName(const AppProto alproto, const uint8_t 
 
     BUG_ON(alp_ctx.ctxs[alproto][FLOW_PROTO_DEFAULT].max_sub_state == 0);
 
-    /* TODO hard coded for now */
-    BUG_ON(alproto != ALPROTO_HTTP2);
-
-    if (sub_state == 1) {
-        return "stream";
-    } else if (sub_state == 2) {
-        return "global";
-    } else {
-        BUG_ON(1);
+    for (struct AppLayerParserSubStateMapping *m =
+                    alp_ctx.ctxs[alproto][FLOW_PROTO_DEFAULT].sub_state_mappings;
+            m != NULL; m = m->next) {
+        if (m->sub_state == sub_state) {
+            return m->name;
+        }
     }
+
     return NULL;
 }
 
@@ -2057,7 +2099,7 @@ void AppLayerParserRegisterProtocolParsers(void)
     SCRegisterPop3Parser();
     SCRegisterRdpParser();
     RegisterHTTP2Parsers();
-    SCRegisterTelnetParser();
+    TelnetParserRegister();
     SCRegisterLLMNRUdpParser();
     SCRegisterLLMNRTcpParser();
     SCRegisterImapParser();

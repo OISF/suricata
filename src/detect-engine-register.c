@@ -76,6 +76,7 @@
 #include "detect-config.h"
 
 #include "detect-smtp.h"
+#include "detect-telnet.h"
 
 #include "detect-base64-decode.h"
 #include "detect-base64-data.h"
@@ -860,6 +861,7 @@ void SigTableSetup(void)
     DetectEmailRegister();
 
     SCDetectSMTPRegister();
+    SCDetectTelnetRegister();
     SCDetectDHCPRegister();
     SCDetectWebsocketRegister();
     SCDetectEnipRegister();

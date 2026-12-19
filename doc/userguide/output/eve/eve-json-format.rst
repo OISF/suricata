@@ -3362,6 +3362,120 @@ Example of POP3 logging:
       }
    }
 
+Event type: TELNET
+------------------
+
+A record is logged per login exchange, when it completes (the first
+client line after a successful login, a result line for a failed
+one, or the end of the flow while the exchange is open).
+
+Fields
+~~~~~~
+
+One record is written per login exchange, and - after a successful
+login - one per client line (command). The post-login session is a
+raw shell: there is no protocol to delimit a command's response, so
+a command transaction stays open until the next client line, a
+re-login prompt, or the end of the flow; the response is not
+buffered in the transaction, the record keeps a capped excerpt of
+the lines seen and the full length of the span.
+
+- "login" (optional, login exchanges only): the login name. A
+  client line becomes the login only when a login prompt preceded
+  it. A line that is answered by a result line is not recorded, and
+  neither is a line sent before any prompt the capture saw: it has
+  no proven identity (it can be a password re-prompted after a wrong
+  password), so it stays out of "login" and is redacted in
+  "request". A password-only exchange (the server asked only for a
+  password) has no login field.
+- "auth_result" (string, login exchanges only): the login result,
+  one of "success", "failure" or "pending". "pending" when the flow
+  ended before a result line was seen.
+- "request" (optional, array of strings): the client-side lines of
+  the exchange, line ends stripped. Present when the exchange saw
+  client lines. For a command transaction the client line is the
+  command. Password lines are redacted by default (the
+  mqtt/pgsql passwords convention): each is replaced by a marker and
+  the record carries "password_redacted"; set
+  app-layer.protocols.telnet.passwords to log them in clear text. A
+  line sent before any prompt the parser recognised is treated as a
+  possible password and redacted as well. In a command session a
+  client line is also redacted when it answers a server password
+  prompt, or while the server holds WILL ECHO after the login
+  succeeded (the tty echo is off: su, sudo, …); a server holding
+  ECHO since before the login is a character mode shell that echoes
+  the commands and does not redact them.
+- "response" (optional, array of strings): the server-side lines of
+  the exchange (prompts, banner and result lines), line ends
+  stripped. Present when the exchange saw server lines. A login
+  exchange also carries the server lines up to the first client line
+  after the result line (the post-login banner). For a command
+  transaction a capped excerpt of the response lines.
+  The line buffers are capped (8 KiB, per direction); when a
+  buffer is cut the record carries "truncated".
+- "response_len" (optional, integer, command transactions only):
+  the number of response bytes seen so far, control bytes included.
+  The span runs from the command line to the next client line, a
+  re-login prompt, or the end of the flow; while the transaction is
+  still open the count is what has been seen so far.
+- "password_redacted" (optional, boolean): a password line was seen
+  and redacted from the request lines.
+- "truncated" (optional, boolean): a line buffer reached the size
+  cap, or a line was clipped at
+  app-layer.protocols.telnet.max-line-length (default 4096): the
+  line is cut, and the rest of it is dropped up to the next line end.
+
+Example of TELNET logging (the post-login banner lines are logged
+with the exchange):
+
+::
+
+  "telnet": {
+      "login": "root",
+      "auth_result": "success",
+      "password_redacted": true,
+      "request": [
+          "root",
+          "******"
+      ],
+      "response": [
+          "login: ",
+          "Password: ",
+          "Last login: Mon Nov 17 10:00:00 2026",
+          "Welcome to the network"
+      ]
+  }
+
+Example of a post-login command transaction and the redacted line
+that answers its password prompt. The prompt is part of the record
+of the command that drew it; the shell prompt closing a command's
+span has no line end yet, so it counts in "response_len" but not
+in "response":
+
+::
+
+  "telnet": {
+      "request": [
+          "su - bob"
+      ],
+      "response": [
+          "Password: "
+      ],
+      "response_len": 12
+  }
+
+  "telnet": {
+      "request": [
+          "******"
+      ],
+      "response_len": 18,
+      "password_redacted": true
+  }
+
+The ``login:`` entry in ``response`` is the server's prompt for the
+login name, not the login name itself; the client's answer to it
+(here "root") is the ``login`` field.
+
 Event type: Netflow
 -------------------
 
