@@ -278,7 +278,6 @@ static int SCHSAddPattern(MpmCtx *mpm_ctx, const uint8_t *pat, uint16_t patlen, 
     if (depth != 0) {
         flags |= MPM_PATTERN_FLAG_DEPTH;
     }
-
     if (patlen == 0) {
         SCLogWarning("pattern length 0");
         return 0;
@@ -514,7 +513,7 @@ static char PatternDatabaseCompare(void *data1, uint16_t len1, void *data2,
 
 static void PatternDatabaseFree(PatternDatabase *pd)
 {
-    BUG_ON(pd->ref_cnt != 0);
+    BUG_ON(SC_ATOMIC_GET(pd->ref_cnt) != 0);
 
     if (pd->parray != NULL) {
         for (uint32_t i = 0; i < pd->pattern_cnt; i++) {
@@ -528,6 +527,8 @@ static void PatternDatabaseFree(PatternDatabase *pd)
         SCFree(pd->parray);
     }
 
+    if (pd->hs_stream_db != NULL)
+        hs_free_database(pd->hs_stream_db);
     hs_free_database(pd->hs_db);
 
     SCFree(pd);
@@ -546,7 +547,7 @@ static PatternDatabase *PatternDatabaseAlloc(uint32_t pattern_cnt)
         return NULL;
     }
     pd->pattern_cnt = pattern_cnt;
-    pd->ref_cnt = 0;
+    SC_ATOMIC_SET(pd->ref_cnt, 0);
     pd->hs_db = NULL;
     pd->cached = false;
 
@@ -671,11 +672,9 @@ static int PatternDatabaseGetCached(
      * before, and reuse the Hyperscan database if so. */
     PatternDatabase *pd_cached = HashTableLookup(g_db_table, *pd, 1);
     if (pd_cached != NULL) {
-        SCLogDebug("Reusing cached database %p with %" PRIu32
-                   " patterns (ref_cnt=%" PRIu32 ")",
-                   pd_cached->hs_db, pd_cached->pattern_cnt,
-                   pd_cached->ref_cnt);
-        pd_cached->ref_cnt++;
+        SCLogDebug("Reusing cached database %p with %" PRIu32 " patterns (ref_cnt=%" PRIu32 ")",
+                pd_cached->hs_db, pd_cached->pattern_cnt, SC_ATOMIC_GET(pd_cached->ref_cnt));
+        (void)SC_ATOMIC_ADD(pd_cached->ref_cnt, 1);
         PatternDatabaseFree(*pd);
         CompileDataFree(cd);
         *pd = pd_cached;
@@ -687,7 +686,7 @@ static int PatternDatabaseGetCached(
             return -1;
         }
         if (HSLoadCache(&pd_cached->hs_db, hs_db_hash, cache_dir_path) == 0) {
-            pd_cached->ref_cnt = 1;
+            SC_ATOMIC_SET(pd_cached->ref_cnt, 1);
             pd_cached->cached = true;
             if (HSScratchAlloc(pd_cached->hs_db) != 0) {
                 goto recover;
@@ -699,7 +698,7 @@ static int PatternDatabaseGetCached(
             return 0;
 
         recover:
-            pd_cached->ref_cnt = 0;
+            SC_ATOMIC_SET(pd_cached->ref_cnt, 0);
             pd_cached->cached = false;
             return -1;
         }
@@ -739,8 +738,256 @@ static int PatternDatabaseCompile(PatternDatabase *pd, SCHSCompileData *cd)
     if (HashTableAdd(g_db_table, pd, 1) < 0) {
         return -1;
     }
-    pd->ref_cnt = 1;
+    SC_ATOMIC_SET(pd->ref_cnt, 1);
     return 0;
+}
+
+/**
+ * \brief Compile a stream-mode database from the block pattern database.
+ *
+ * The stream DB is only used by the frame prefilter. It intentionally has no
+ * ext offsets and no SINGLEMATCH: matches are filtered by the caller using the
+ * window that the legacy block prefilter would have scanned.
+ */
+/**
+ * \brief Drop a pattern database reference. The table mutex is only taken
+ * for the 1 -> 0 transition, so a lookup cannot acquire a reference while the
+ * database is being freed.
+ */
+static void PatternDatabaseRelease(PatternDatabase *pd)
+{
+    uint32_t ref = SC_ATOMIC_GET(pd->ref_cnt);
+    while (ref > 1) {
+        if (SC_ATOMIC_CAS(&pd->ref_cnt, ref, ref - 1))
+            return;
+        /* Re-read: the non-C11 CAS fallback does not update ref. */
+        ref = SC_ATOMIC_GET(pd->ref_cnt);
+    }
+
+    SCMutexLock(&g_db_table_mutex);
+    ref = SC_ATOMIC_GET(pd->ref_cnt);
+    if (ref > 1) {
+        (void)SC_ATOMIC_SUB(pd->ref_cnt, 1);
+        SCMutexUnlock(&g_db_table_mutex);
+        return;
+    }
+    (void)SC_ATOMIC_SUB(pd->ref_cnt, 1);
+    HashTableRemove(g_db_table, pd, 1);
+    PatternDatabaseFree(pd);
+    SCMutexUnlock(&g_db_table_mutex);
+}
+
+/** Compile the frame-relative offset/depth limits for the stream DB.
+ *
+ * The stream is opened at the frame start, so the ext limits are relative to
+ * that position. The block path applies its minimum offset per window; the
+ * stream version is therefore looser for that case, which only adds candidates
+ * that inspection would reject anyway.
+ */
+static int CompileDataStreamExtensionsInit(hs_expr_ext_t **ext, const SCHSPattern *p)
+{
+    if (p->flags & (MPM_PATTERN_FLAG_OFFSET | MPM_PATTERN_FLAG_DEPTH)) {
+        *ext = SCCalloc(1, sizeof(hs_expr_ext_t));
+        if (*ext == NULL)
+            return -1;
+        if (p->flags & MPM_PATTERN_FLAG_OFFSET) {
+            (*ext)->flags |= HS_EXT_FLAG_MIN_OFFSET;
+            (*ext)->min_offset = p->offset + p->len;
+        }
+        if (p->flags & MPM_PATTERN_FLAG_DEPTH && p->depth >= p->offset + p->len) {
+            (*ext)->flags |= HS_EXT_FLAG_MAX_OFFSET;
+            (*ext)->max_offset = p->depth;
+        }
+    }
+    return 0;
+}
+
+/**
+ * \brief Compile a stream-mode database from the block pattern database.
+ *
+ * The stream DB is only used by the frame prefilter. It has no SINGLEMATCH:
+ * matches are filtered by the caller using the window that the legacy block
+ * prefilter would have scanned. Offset and depth are compiled frame-relative.
+ */
+static int SCHSPrepareStreamDb(MpmCtx *mpm_ctx, PatternDatabase *pd)
+{
+    if (!(mpm_ctx->flags & MPMCTX_FLAGS_MPM_STREAM))
+        return 0;
+    if (pd == NULL || pd->pattern_cnt == 0)
+        return 0;
+
+    SCMutexLock(&g_db_table_mutex);
+    if (pd->hs_stream_db != NULL) {
+        SCMutexUnlock(&g_db_table_mutex);
+        return 0;
+    }
+
+    SCHSCompileData *cd = CompileDataAlloc(pd->pattern_cnt);
+    if (cd == NULL) {
+        SCMutexUnlock(&g_db_table_mutex);
+        return -1;
+    }
+    for (uint32_t i = 0; i < pd->pattern_cnt; i++) {
+        const SCHSPattern *p = pd->parray[i];
+        cd->ids[i] = i;
+        cd->flags[i] = (p->flags & MPM_PATTERN_FLAG_NOCASE) ? HS_FLAG_CASELESS : 0;
+        cd->expressions[i] = HSRenderPattern(p->original_pat, p->len);
+        if (cd->expressions[i] == NULL) {
+            CompileDataFree(cd);
+            SCMutexUnlock(&g_db_table_mutex);
+            return -1;
+        }
+        if (CompileDataStreamExtensionsInit(&cd->ext[i], p) != 0) {
+            CompileDataFree(cd);
+            SCMutexUnlock(&g_db_table_mutex);
+            return -1;
+        }
+    }
+
+    hs_compile_error_t *compile_err = NULL;
+    hs_database_t *db = NULL;
+    hs_error_t err = hs_compile_ext_multi((const char *const *)cd->expressions, cd->flags, cd->ids,
+            (const hs_expr_ext_t *const *)cd->ext, pd->pattern_cnt, HS_MODE_STREAM, NULL, &db,
+            &compile_err);
+    CompileDataFree(cd);
+    if (err != HS_SUCCESS) {
+        HSLogCompileError("frame stream", compile_err, err);
+        SCMutexUnlock(&g_db_table_mutex);
+        return -1;
+    }
+    size_t db_size = 0;
+    size_t stream_size = 0;
+    if (hs_database_size(db, &db_size) != HS_SUCCESS ||
+            hs_stream_size(db, &stream_size) != HS_SUCCESS) {
+        SCMutexUnlock(&g_db_table_mutex);
+        hs_free_database(db);
+        return -1;
+    }
+    /* Allocate scratch before publishing the database: detect threads read
+     * pd->hs_stream_db without the table lock. */
+    if (HSScratchAlloc(db) != 0) {
+        SCMutexUnlock(&g_db_table_mutex);
+        hs_free_database(db);
+        return -1;
+    }
+    pd->hs_stream_db = db;
+    pd->hs_stream_db_size = db_size;
+    pd->hs_stream_state_size = stream_size;
+    SCMutexUnlock(&g_db_table_mutex);
+
+    mpm_ctx->memory_cnt++;
+    mpm_ctx->memory_size += pd->hs_stream_db_size;
+    SCLogDebug("compiled frame stream DB: %u patterns, %" PRIuMAX " bytes", pd->pattern_cnt,
+            (uintmax_t)pd->hs_stream_db_size);
+    return 0;
+}
+
+bool SCHSHasStreamDb(const MpmCtx *mpm_ctx)
+{
+    /* Callers use this to decide if the streaming path is safe to take, so a
+     * context of another matcher has to answer no before mpm_ctx->ctx is read:
+     * with mpm-algo set to ac or ac-ks it is an Aho-Corasick context, not a
+     * SCHSCtx, and reading it as one crashes the worker. */
+    if (mpm_ctx == NULL || mpm_ctx->mpm_type != MPM_HS) {
+        return false;
+    }
+    const SCHSCtx *ctx = mpm_ctx->ctx;
+    const PatternDatabase *pd = ctx ? ctx->pattern_db : NULL;
+    return pd != NULL && pd->hs_stream_db != NULL;
+}
+
+const PatternDatabase *SCHSStreamGetPd(const MpmCtx *mpm_ctx)
+{
+    const SCHSCtx *ctx = mpm_ctx->ctx;
+    return ctx ? ctx->pattern_db : NULL;
+}
+
+int SCHSStreamOpen(const MpmCtx *mpm_ctx, hs_stream_t **out, PatternDatabase **pd_out)
+{
+    const SCHSCtx *ctx = mpm_ctx->ctx;
+    PatternDatabase *pd = ctx ? ctx->pattern_db : NULL;
+    if (pd == NULL || pd->hs_stream_db == NULL)
+        return -1;
+    (void)SC_ATOMIC_ADD(pd->ref_cnt, 1);
+
+    hs_error_t err = hs_open_stream(pd->hs_stream_db, 0, out);
+    if (err != HS_SUCCESS) {
+        SCLogWarning("hs_open_stream failed: %s", HSErrorToStr(err));
+        PatternDatabaseRelease(pd);
+        return -1;
+    }
+    *pd_out = pd;
+    return 0;
+}
+
+typedef struct SCHSStreamCallbackCtx_ {
+    SCHSStreamMatchCb cb;
+    void *cb_data;
+} SCHSStreamCallbackCtx;
+
+static int SCHSStreamMatchEvent(unsigned int id, unsigned long long from, unsigned long long to,
+        unsigned int flags, void *ctx)
+{
+    const SCHSStreamCallbackCtx *cctx = ctx;
+    return cctx->cb(id, to, cctx->cb_data);
+}
+
+int SCHSStreamScan(hs_stream_t *hs, MpmThreadCtx *mtc, const uint8_t *buf, uint32_t len,
+        SCHSStreamMatchCb cb, void *cb_data)
+{
+    SCHSThreadCtx *hs_thread_ctx = (SCHSThreadCtx *)(mtc->ctx);
+    if (hs == NULL || hs_thread_ctx->scratch == NULL)
+        return -1;
+    SCHSStreamCallbackCtx cctx = { cb, cb_data };
+    hs_error_t err = hs_scan_stream(
+            hs, (const char *)buf, len, 0, hs_thread_ctx->scratch, SCHSStreamMatchEvent, &cctx);
+    if (err == HS_SUCCESS)
+        return 0;
+    if (err == HS_SCAN_TERMINATED)
+        return 1;
+    SCLogWarning("hs_scan_stream failed: %s", HSErrorToStr(err));
+    return -1;
+}
+
+void SCHSStreamClose(hs_stream_t *hs, MpmThreadCtx *mtc, SCHSStreamMatchCb cb, void *cb_data)
+{
+    if (hs == NULL)
+        return;
+    if (cb == NULL) {
+        (void)hs_close_stream(hs, NULL, NULL, NULL);
+        return;
+    }
+    SCHSThreadCtx *hs_thread_ctx = (SCHSThreadCtx *)(mtc ? mtc->ctx : NULL);
+    if (hs_thread_ctx == NULL || hs_thread_ctx->scratch == NULL) {
+        (void)hs_close_stream(hs, NULL, NULL, NULL);
+        return;
+    }
+    SCHSStreamCallbackCtx cctx = { cb, cb_data };
+    (void)hs_close_stream(hs, hs_thread_ctx->scratch, SCHSStreamMatchEvent, &cctx);
+}
+
+void SCHSStreamRelease(PatternDatabase *pd)
+{
+    if (pd != NULL)
+        PatternDatabaseRelease(pd);
+}
+
+size_t SCHSStreamSize(const PatternDatabase *pd)
+{
+    return pd ? pd->hs_stream_state_size : 0;
+}
+
+bool SCHSStreamPatternSids(
+        const PatternDatabase *pd, unsigned int pat_id, const SigIntId **sids, uint32_t *sids_size)
+{
+    if (pd == NULL || pat_id >= pd->pattern_cnt)
+        return false;
+    const SCHSPattern *pat = pd->parray[pat_id];
+    if (pat == NULL)
+        return false;
+    *sids = pat->sids;
+    *sids_size = pat->sids_size;
+    return true;
 }
 
 /**
@@ -783,12 +1030,17 @@ int SCHSPreparePatterns(MpmConfig *mpm_conf, MpmCtx *mpm_ctx)
             goto error;
         }
 
-        if (pd->ref_cnt == 1) {
+        if (SC_ATOMIC_GET(pd->ref_cnt) == 1) {
             // freshly allocated
             mpm_ctx->memory_cnt++;
             mpm_ctx->memory_size += ctx->hs_db_size;
         }
         SCMutexUnlock(&g_db_table_mutex);
+        /* Optional optimization: if the stream DB cannot be prepared, the
+         * block path remains in use. */
+        if (SCHSPrepareStreamDb(mpm_ctx, pd) != 0) {
+            SCLogWarning("failed to prepare frame stream DB");
+        }
         return 0;
     }
 
@@ -811,6 +1063,11 @@ int SCHSPreparePatterns(MpmConfig *mpm_conf, MpmCtx *mpm_ctx)
 
     SCMutexUnlock(&g_db_table_mutex);
     CompileDataFree(cd);
+    /* Optional optimization: if the stream DB cannot be prepared, the block
+     * path remains in use. */
+    if (SCHSPrepareStreamDb(mpm_ctx, pd) != 0) {
+        SCLogWarning("failed to prepare frame stream DB");
+    }
     return 0;
 
 error:
@@ -1004,17 +1261,9 @@ void SCHSDestroyCtx(MpmCtx *mpm_ctx)
 
     /* Decrement pattern database ref count, and delete it entirely if the
      * count has dropped to zero. */
-    SCMutexLock(&g_db_table_mutex);
     PatternDatabase *pd = ctx->pattern_db;
-    if (pd) {
-        BUG_ON(pd->ref_cnt == 0);
-        pd->ref_cnt--;
-        if (pd->ref_cnt == 0) {
-            HashTableRemove(g_db_table, pd, 1);
-            PatternDatabaseFree(pd);
-        }
-    }
-    SCMutexUnlock(&g_db_table_mutex);
+    if (pd != NULL)
+        PatternDatabaseRelease(pd);
 
     SCFree(mpm_ctx->ctx);
     mpm_ctx->ctx = NULL;

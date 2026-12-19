@@ -33,6 +33,8 @@
 #include "detect-engine-proto.h"
 #include "detect-engine-port.h"
 #include "detect-engine-mpm.h"
+#include "detect-engine-frame.h"
+#include "detect-file-data.h"
 #include "detect-engine-sigorder.h"
 #include "detect-engine-payload.h"
 #include "detect-engine-state.h"
@@ -271,6 +273,8 @@ void RunUnittests(int list_unittests, const char *regex_arg)
     TmqhSetup();
 
     TagInitCtx();
+    FrameStreamInitCtx();
+    FiledataStreamInitCtx();
 
     /* test and initialize the unit testing subsystem */
     if (regex_arg == NULL) {

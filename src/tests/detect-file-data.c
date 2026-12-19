@@ -631,6 +631,283 @@ static int DetectFiledataParseTest04(void)
     PASS;
 }
 
+#if defined(BUILD_HYPERSCAN)
+/* The streaming MPM internals under test are static in detect-file-data.c,
+ * which includes this file at the end. */
+
+static int FiledataMpmStreamTestReplay(void)
+{
+    FileMpmStreamState state = { 0 };
+
+    PatternDatabase pd = { 0 };
+    SCHSPattern pat = { 0 };
+    SigIntId sids[2] = { 100, 101 };
+    SCHSPattern *parray[1] = { &pat };
+    pd.parray = parray;
+    pd.pattern_cnt = 1;
+    pat.sids = sids;
+    pat.sids_size = 2;
+    state.pd = &pd;
+
+    PrefilterRuleStore pmq;
+    FAIL_IF(PmqSetup(&pmq) != 0);
+
+    FiledataMpmStreamAddMatch(&state, 0, 100);
+    FiledataMpmStreamAddMatch(&state, 0, 200);
+    FileMpmStreamReplay(&state, 150, &pmq);
+    FAIL_IF(pmq.rule_id_array_cnt != 2);
+    FAIL_IF(pmq.rule_id_array[0] != 100 || pmq.rule_id_array[1] != 101);
+
+    PMQ_RESET(&pmq);
+    FileMpmStreamReplay(&state, 200, &pmq);
+    FAIL_IF(pmq.rule_id_array_cnt != 0);
+    FAIL_IF(state.match_cnt != 0);
+
+    FiledataMpmStreamMatchesFree(&state);
+    PmqFree(&pmq);
+    return 1;
+}
+
+static int FiledataMpmStreamTestExpirePattern(void)
+{
+    FileMpmStreamState state = { 0 };
+
+    PatternDatabase pd = { 0 };
+    SCHSPattern pat[2] = { { 0 }, { 0 } };
+    SigIntId sids0[1] = { 10 };
+    SigIntId sids1[1] = { 20 };
+    SCHSPattern *parray[2] = { &pat[0], &pat[1] };
+    pd.parray = parray;
+    pd.pattern_cnt = 2;
+    pat[0].sids = sids0;
+    pat[0].sids_size = 1;
+    pat[1].sids = sids1;
+    pat[1].sids_size = 1;
+    state.pd = &pd;
+
+    PrefilterRuleStore pmq;
+    FAIL_IF(PmqSetup(&pmq) != 0);
+
+    FiledataMpmStreamAddMatch(&state, 0, 50);
+    FiledataMpmStreamAddMatch(&state, 1, 300);
+    FileMpmStreamReplay(&state, 100, &pmq);
+    FAIL_IF(pmq.rule_id_array_cnt != 1);
+    FAIL_IF(pmq.rule_id_array[0] != 20);
+    FAIL_IF(state.match_cnt != 1);
+
+    FiledataMpmStreamMatchesFree(&state);
+    PmqFree(&pmq);
+    return 1;
+}
+
+/* A match must survive until the window has fully moved past it: a match
+ * ending exactly at win_start is outside the window and must be dropped. */
+static int FiledataMpmStreamTestReplayBoundary(void)
+{
+    FileMpmStreamState state = { 0 };
+
+    PatternDatabase pd = { 0 };
+    SCHSPattern pat = { 0 };
+    SigIntId sids[1] = { 42 };
+    SCHSPattern *parray[1] = { &pat };
+    pd.parray = parray;
+    pd.pattern_cnt = 1;
+    pat.sids = sids;
+    pat.sids_size = 1;
+    state.pd = &pd;
+
+    PrefilterRuleStore pmq;
+    FAIL_IF(PmqSetup(&pmq) != 0);
+
+    FiledataMpmStreamAddMatch(&state, 0, 100);
+    FileMpmStreamReplay(&state, 99, &pmq);
+    FAIL_IF(pmq.rule_id_array_cnt != 1);
+
+    PMQ_RESET(&pmq);
+    FileMpmStreamReplay(&state, 100, &pmq);
+    FAIL_IF(pmq.rule_id_array_cnt != 0);
+    FAIL_IF(state.match_cnt != 0);
+
+    FiledataMpmStreamMatchesFree(&state);
+    PmqFree(&pmq);
+    return 1;
+}
+
+static int FiledataMpmStreamTestFeedBudget(void)
+{
+    FileMpmStreamState state = { 0 };
+    FileMpmFeedCtx fc = { &state, 0 };
+
+    for (uint32_t i = 0; i < FILEDATA_MPM_STREAM_MAX_FEED_MATCHES; i++)
+        FAIL_IF(FileMpmStreamMatchEvent(0, 0, &fc) != 0);
+    FAIL_IF(FileMpmStreamMatchEvent(0, 0, &fc) != 1);
+    FAIL_IF(!state.broken);
+    FiledataMpmStreamMatchesFree(&state);
+    return 1;
+}
+
+static int FiledataMpmStreamTestSaturatedAdd(void)
+{
+    FileMpmStreamState state = { 0 };
+
+    for (uint32_t i = 0; i < FILEDATA_MPM_STREAM_MAX_MATCHES + 8; i++) {
+        FiledataMpmStreamAddMatch(&state, i, i + 1);
+        if (state.broken)
+            break;
+    }
+    FAIL_IF(!state.broken);
+    FAIL_IF(state.match_cnt >= state.match_size);
+    FAIL_IF(state.match_cnt != state.match_size - 1);
+
+    while (state.match_cnt > 0) {
+        uint32_t idx = 0;
+        while (idx < state.match_size && !state.matches[idx].used)
+            idx++;
+        FAIL_IF(idx == state.match_size);
+        FiledataMpmStreamMatchRemove(&state, idx);
+    }
+    FiledataMpmStreamMatchesFree(&state);
+    FAIL_IF(state.match_size != 0);
+    return 1;
+}
+
+static int FiledataMpmStreamTestFullTableRemove(void)
+{
+    FileMpmStreamState state = { 0 };
+    state.match_size = 8;
+    state.match_cnt = 8;
+    state.matches = SCCalloc(state.match_size, sizeof(*state.matches));
+    FAIL_IF(state.matches == NULL);
+    for (uint32_t i = 0; i < state.match_size; i++) {
+        state.matches[i].used = 1;
+        state.matches[i].pat_id = i;
+        state.matches[i].match_end = i;
+    }
+
+    /* A full table has no hole for the backward-shift walk. */
+    FiledataMpmStreamMatchRemove(&state, 0);
+    FAIL_IF(state.match_cnt != 7);
+    FiledataMpmStreamMatchesFree(&state);
+    return 1;
+}
+
+/* After a removal, a later entry that probed past the hole must still be
+ * found: re-adding its pattern must update in place, not duplicate. */
+static int FiledataMpmStreamTestRemoveThenAddSame(void)
+{
+    FileMpmStreamState state = { 0 };
+
+    PatternDatabase pd = { 0 };
+    SCHSPattern pat[2] = { { 0 }, { 0 } };
+    SigIntId sids0[1] = { 1 };
+    SigIntId sids1[1] = { 2 };
+    SCHSPattern *parray[2] = { &pat[0], &pat[1] };
+    pd.parray = parray;
+    pd.pattern_cnt = 2;
+    pat[0].sids = sids0;
+    pat[0].sids_size = 1;
+    pat[1].sids = sids1;
+    pat[1].sids_size = 1;
+    state.pd = &pd;
+
+    PrefilterRuleStore pmq;
+    FAIL_IF(PmqSetup(&pmq) != 0);
+
+    /* small table to force probing; grow is disabled by matching MAX size */
+    FiledataMpmStreamAddMatch(&state, 0, 10);
+    FiledataMpmStreamAddMatch(&state, 1, 200);
+    FAIL_IF(state.match_cnt != 2);
+
+    /* expire pattern 0, keep pattern 1 */
+    FileMpmStreamReplay(&state, 100, &pmq);
+    FAIL_IF(state.match_cnt != 1);
+
+    /* re-add pattern 0: must not leave a stale duplicate for pattern 1 */
+    FiledataMpmStreamAddMatch(&state, 1, 300);
+    FAIL_IF(state.match_cnt != 1);
+    PMQ_RESET(&pmq);
+    FileMpmStreamReplay(&state, 0, &pmq);
+    FAIL_IF(pmq.rule_id_array_cnt != 1);
+    FAIL_IF(pmq.rule_id_array[0] != 2);
+
+    FiledataMpmStreamMatchesFree(&state);
+    PmqFree(&pmq);
+    return 1;
+}
+
+/* The memory charge must be fully released when the state is freed. */
+static int FiledataMpmStreamTestMemAccounting(void)
+{
+    const uint64_t before = SC_ATOMIC_GET(g_filedata_stream.memuse);
+    File file = { 0 };
+    MpmCtx mpm_ctx = { 0 };
+
+    FileMpmStreamState *state = FileMpmStreamStateGet(&file, &mpm_ctx, 1, false);
+    FAIL_IF(state == NULL);
+    FAIL_IF(file.stream_ctx != state);
+    FAIL_IF(state->broken);
+
+    FiledataMpmStreamAddMatch(state, 0, 10);
+    FiledataMpmStreamAddMatch(state, 1, 20);
+    FAIL_IF(SC_ATOMIC_GET(g_filedata_stream.memuse) <= before);
+
+    FileMpmStreamCtxFree(file.stream_ctx);
+    file.stream_ctx = NULL;
+    FAIL_IF(SC_ATOMIC_GET(g_filedata_stream.memuse) != before);
+    return 1;
+}
+
+/* Ruleset or list changes must drop the stream and mark the file broken so
+ * the block path takes over without double counting. */
+static int FiledataMpmStreamTestStateReset(void)
+{
+    File file = { 0 };
+    MpmCtx mpm_ctx = { 0 };
+
+    FileMpmStreamState *state = FileMpmStreamStateGet(&file, &mpm_ctx, 1, false);
+    FAIL_IF(state == NULL);
+    FAIL_IF(state->sm_list != 1);
+    FAIL_IF(state->broken);
+
+    /* same list, no change: state is kept */
+    FileMpmStreamState *again = FileMpmStreamStateGet(&file, &mpm_ctx, 1, false);
+    FAIL_IF(again != state);
+
+    /* different MPM list: old state is dropped and a fresh one takes its
+     * place, marked broken so the block path covers the rest of the file.
+     * Do not compare against the freed pointer: the allocator commonly
+     * hands back the same address. */
+    state->fed = 1234;
+    FileMpmStreamState *other = FileMpmStreamStateGet(&file, &mpm_ctx, 2, false);
+    FAIL_IF(other == NULL);
+    FAIL_IF(file.stream_ctx != other);
+    FAIL_IF(!other->broken);
+    FAIL_IF(other->sm_list != 2);
+    FAIL_IF(other->fed != 0);
+    FAIL_IF(other->closed);
+
+    FileMpmStreamCtxFree(file.stream_ctx);
+    file.stream_ctx = NULL;
+    return 1;
+}
+
+/* Streaming needs the Hyperscan matcher. With mpm-algo set to ac or ac-ks the
+ * context behind an MpmCtx is an Aho-Corasick one, and reading it as a SCHSCtx
+ * crashed the worker on the first file that reached the prefilter. The predicate
+ * that gates the streaming path has to answer no for such a context. */
+static int FiledataMpmStreamTestNonHsMatcher(void)
+{
+    MpmCtx mpm_ctx = { 0 };
+    MpmInitCtx(&mpm_ctx, MPM_AC);
+
+    FAIL_IF_NOT(SCHSHasStreamDb(&mpm_ctx) == false);
+
+    mpm_table[MPM_AC].DestroyCtx(&mpm_ctx);
+    return 1;
+}
+
+#endif /* BUILD_HYPERSCAN */
+
 void DetectFiledataRegisterTests(void)
 {
     UtRegisterTest(
@@ -656,5 +933,18 @@ void DetectFiledataRegisterTests(void)
     UtRegisterTest("DetectEngineSMTPFiledataTest02", DetectEngineSMTPFiledataTest02);
     UtRegisterTest("DetectFiledataParseTest04", DetectFiledataParseTest04);
     UtRegisterTest("DetectFiledataHttpClosedFileTest01", DetectFiledataHttpClosedFileTest01);
+#ifdef BUILD_HYPERSCAN
+    UtRegisterTest("FiledataMpmStreamTestReplay", FiledataMpmStreamTestReplay);
+    UtRegisterTest("FiledataMpmStreamTestExpirePattern", FiledataMpmStreamTestExpirePattern);
+    UtRegisterTest("FiledataMpmStreamTestReplayBoundary", FiledataMpmStreamTestReplayBoundary);
+    UtRegisterTest("FiledataMpmStreamTestFeedBudget", FiledataMpmStreamTestFeedBudget);
+    UtRegisterTest("FiledataMpmStreamTestSaturatedAdd", FiledataMpmStreamTestSaturatedAdd);
+    UtRegisterTest("FiledataMpmStreamTestFullTableRemove", FiledataMpmStreamTestFullTableRemove);
+    UtRegisterTest(
+            "FiledataMpmStreamTestRemoveThenAddSame", FiledataMpmStreamTestRemoveThenAddSame);
+    UtRegisterTest("FiledataMpmStreamTestMemAccounting", FiledataMpmStreamTestMemAccounting);
+    UtRegisterTest("FiledataMpmStreamTestStateReset", FiledataMpmStreamTestStateReset);
+    UtRegisterTest("FiledataMpmStreamTestNonHsMatcher", FiledataMpmStreamTestNonHsMatcher);
+#endif
 }
 #endif

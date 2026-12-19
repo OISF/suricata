@@ -700,8 +700,8 @@ static void PrefilterPktNonPFHookFlowStart(
  *  \brief engine to select the non-prefilter rules for frames
  *  Checks the alproto and type as well.
  *  Direction needs no checking as the rule groups are per direction. */
-static void PrefilterFrameNonPF(DetectEngineThreadCtx *det_ctx, const void *pectx, Packet *p,
-        const Frames *frames, const Frame *frame)
+static void PrefilterFrameNonPF(
+        DetectEngineThreadCtx *det_ctx, const void *pectx, Packet *p, Frames *frames, Frame *frame)
 {
     DEBUG_VALIDATE_BUG_ON(p->flow == NULL);
     const uint16_t alproto = p->flow->alproto;

@@ -56,6 +56,9 @@
 #include "detect-engine-address.h"
 #include "detect-engine-alert.h"
 #include "detect-engine-port.h"
+#include "detect-engine-frame.h"
+#include "detect-engine-mpm.h"
+#include "detect-file-data.h"
 #include "detect-engine-tag.h"
 #include "detect-engine-threshold.h"
 #include "detect-fast-pattern.h"
@@ -2384,6 +2387,8 @@ void PreRunInit(const int runmode)
     AppLayerRegisterGlobalCounters();
     OutputFilestoreRegisterGlobalCounters();
     ThresholdRegisterGlobalCounters();
+    FrameStreamRegisterGlobalCounters();
+    FiledataStreamRegisterGlobalCounters();
     HttpRangeContainersInit();
 }
 
@@ -2957,6 +2962,8 @@ int PostConfLoadedSetup(SCInstance *suri)
     TmqhSetup();
 
     TagInitCtx();
+    FrameStreamInitCtx();
+    FiledataStreamInitCtx();
     PacketAlertTagInit();
     ThresholdInit();
     HostBitInitCtx();

@@ -29,6 +29,7 @@
 
 #include "app-layer-protos.h"
 #include "app-layer-parser.h"
+#include "app-layer-frames.h"
 
 #include "decode.h"
 #include "detect.h"
@@ -1677,6 +1678,19 @@ void MpmStoreFree(DetectEngineCtx *de_ctx)
     de_ctx->mpm_hash_table = NULL;
 }
 
+/* The frame streaming option and the matcher are configured independently, so a run can
+ * reach here with any number of stores; SC_ATOMIC_ADD returns the previous value, so the
+ * first caller is the one that warns. */
+static SC_ATOMIC_DECL_AND_INIT(unsigned, frame_stream_nomatch_warned);
+
+static void MpmStoreStreamMatcherWarn(const char *knob, uint8_t mpm_type)
+{
+    const char *name = mpm_table[mpm_type].name;
+    SCLogWarning("%s needs the Hyperscan matcher, which is set to '%s' here: using the block "
+                 "prefilter instead",
+            knob, name ? name : "unset");
+}
+
 static void MpmStoreSetup(const DetectEngineCtx *de_ctx, MpmStore *ms)
 {
     const Signature *s = NULL;
@@ -1718,6 +1732,9 @@ static void MpmStoreSetup(const DetectEngineCtx *de_ctx, MpmStore *ms)
     }
 
     MpmInitCtx(ms->mpm_ctx, de_ctx->mpm_matcher);
+    if (ms->mpm_stream) {
+        ms->mpm_ctx->flags |= MPMCTX_FLAGS_MPM_STREAM;
+    }
 
     if (de_ctx->mpm_cfg && de_ctx->mpm_cfg->cache_dir_path)
         ms->mpm_ctx->flags |= MPMCTX_FLAGS_CACHE_TO_DISK;
@@ -1883,7 +1900,7 @@ MpmStore *MpmStorePrepareBuffer(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
         return NULL;
     }
 
-    MpmStore lookup = { sids_array, max_sid, direction, buf, sm_list, 0, 0, NULL };
+    MpmStore lookup = { sids_array, max_sid, direction, buf, sm_list, 0, 0, NULL, false };
 
     MpmStore *result = MpmStoreLookup(de_ctx, &lookup);
     if (result == NULL) {
@@ -1935,7 +1952,7 @@ static MpmStore *MpmStorePrepareBufferAppLayer(DetectEngineCtx *de_ctx, SigGroup
             am->sm_list);
 
     MpmStore lookup = { sa->sids_array, sa->sids_array_size, am->direction, MPMB_MAX, am->sm_list,
-        0, am->app_v2.alproto, NULL };
+        0, am->app_v2.alproto, NULL, false };
     SCLogDebug("am->direction %d am->sm_list %d sgh_mpm_context %d", am->direction, am->sm_list,
             am->sgh_mpm_context);
 
@@ -1961,6 +1978,8 @@ static MpmStore *MpmStorePrepareBufferAppLayer(DetectEngineCtx *de_ctx, SigGroup
         copy->sm_list = am->sm_list;
         copy->sgh_mpm_context = am->sgh_mpm_context;
         copy->alproto = am->app_v2.alproto;
+        copy->mpm_stream = am->transforms.cnt == 0 && strcmp(am->name, "file_data") == 0 &&
+                           de_ctx->mpm_matcher == MPM_HS;
 
         MpmStoreSetup(de_ctx, copy);
         MpmStoreAdd(de_ctx, copy);
@@ -1982,7 +2001,7 @@ static MpmStore *MpmStorePrepareBufferPkt(DetectEngineCtx *de_ctx, SigGroupHead 
         return NULL;
 
     MpmStore lookup = { sa->sids_array, sa->sids_array_size, SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT,
-        MPMB_MAX, am->sm_list, 0, 0, NULL };
+        MPMB_MAX, am->sm_list, 0, 0, NULL, false };
     SCLogDebug("am->sm_list %d", am->sm_list);
 
     MpmStore *result = MpmStoreLookup(de_ctx, &lookup);
@@ -2025,7 +2044,7 @@ static MpmStore *MpmStorePrepareBufferFrame(DetectEngineCtx *de_ctx, SigGroupHea
         return NULL;
 
     MpmStore lookup = { sa->sids_array, sa->sids_array_size, am->direction, MPMB_MAX, am->sm_list,
-        0, am->frame_v1.alproto, NULL };
+        0, am->frame_v1.alproto, NULL, false };
     SCLogDebug("am->sm_list %d", am->sm_list);
 
     MpmStore *result = MpmStoreLookup(de_ctx, &lookup);
@@ -2049,6 +2068,17 @@ static MpmStore *MpmStorePrepareBufferFrame(DetectEngineCtx *de_ctx, SigGroupHea
         copy->sm_list = am->sm_list;
         copy->sgh_mpm_context = am->sgh_mpm_context;
         copy->alproto = am->frame_v1.alproto;
+        int streaming = 0;
+        (void)SCConfGetBool("detect.mpm.frame.streaming", &streaming);
+        copy->mpm_stream =
+                streaming != 0 && am->transforms.cnt == 0 && am->frame_v1.type == FRAME_STREAM_TYPE;
+        if (copy->mpm_stream && de_ctx->mpm_matcher != MPM_HS) {
+            /* the option asks for it, so say why it cannot be had */
+            copy->mpm_stream = false;
+            if (SC_ATOMIC_ADD(frame_stream_nomatch_warned, 1) == 0) {
+                MpmStoreStreamMatcherWarn("detect.mpm.frame.streaming", de_ctx->mpm_matcher);
+            }
+        }
 
         MpmStoreSetup(de_ctx, copy);
         MpmStoreAdd(de_ctx, copy);

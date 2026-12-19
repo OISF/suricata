@@ -101,6 +101,9 @@ typedef struct MpmPattern_ {
 #define MPMCTX_FLAGS_GLOBAL     BIT_U8(0)
 #define MPMCTX_FLAGS_NODEPTH    BIT_U8(1)
 #define MPMCTX_FLAGS_CACHE_TO_DISK BIT_U8(2)
+/** MPM context that should get a stream-mode database: the prefilter for this
+ * buffer inspects a continuous stream rather than a block window. */
+#define MPMCTX_FLAGS_MPM_STREAM BIT_U8(3)
 
 typedef struct MpmConfig_ {
     const char *cache_dir_path;

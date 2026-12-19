@@ -169,6 +169,7 @@ typedef struct File_ {
     uint64_t size;
     uint32_t inspect_window;
     uint32_t inspect_min_size;
+    void *stream_ctx; /**< detection stream-MPM state; owned by the detection layer */
     uint64_t start;
     uint64_t end;
 

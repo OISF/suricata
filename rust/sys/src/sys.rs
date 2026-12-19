@@ -1868,7 +1868,7 @@ extern "C" {
 }
 pub type FrameId = i64;
 #[repr(C)]
-#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Frame {
     #[doc = "< protocol specific field type. E.g. NBSS.HDR or SMB.DATA"]
     pub type_: u8,
@@ -1885,6 +1885,17 @@ pub struct Frame {
     pub tx_id: u64,
     #[doc = "< inspection tracker relative to the start of the frame"]
     pub inspect_progress: u64,
+    #[doc = "< detection stream-MPM state; owned by the detection layer"]
+    pub stream_ctx: *mut ::std::os::raw::c_void,
+}
+impl Default for Frame {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
 }
 extern "C" {
     pub fn SCAppLayerFrameNewByRelativeOffset(

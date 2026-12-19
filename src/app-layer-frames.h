@@ -57,6 +57,7 @@ typedef struct Frame {
     int64_t id;
     uint64_t tx_id; /**< tx_id to match this frame. UINT64T_MAX if not used. */
     uint64_t inspect_progress; /**< inspection tracker relative to the start of the frame */
+    void *stream_ctx;          /**< detection stream-MPM state; owned by the detection layer */
 } Frame;
 
 #define FRAMES_STATIC_CNT 3
@@ -66,6 +67,7 @@ typedef struct Frames {
     uint16_t dyn_size;     /**< size in elements of `dframes` */
     uint32_t left_edge_rel;
     uint64_t base_id;
+    uint64_t stream_mem; /**< memory used by frame stream-MPM state in this direction */
     Frame sframes[FRAMES_STATIC_CNT]; /**< static frames */
     Frame *dframes;                   /**< dynamically allocated space for more frames */
 #ifdef DEBUG

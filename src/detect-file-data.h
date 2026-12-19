@@ -46,4 +46,8 @@ uint8_t DetectEngineInspectFiledata(DetectEngineCtx *de_ctx, DetectEngineThreadC
 int PrefilterMpmFiledataRegister(DetectEngineCtx *de_ctx, SigGroupHead *sgh, MpmCtx *mpm_ctx,
         const DetectBufferMpmRegistry *mpm_reg, int list_id);
 
+void FiledataStreamInitCtx(void);
+void FiledataStreamRegisterGlobalCounters(void);
+void FileMpmStreamCtxFree(void *ptr);
+
 #endif /* SURICATA_DETECT_FILEDATA_H */

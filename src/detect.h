@@ -1336,6 +1336,7 @@ typedef struct DetectEngineThreadCtx_ {
     uint8_t json_content_len;
     /* true if tx_id is set */
     bool tx_id_set;
+    bool de_ctx_changed; /**< set when this packet detected a ruleset version change */
 
     /* counter for the filestore array below -- up here for cache reasons. */
     uint16_t filestore_cnt;
@@ -1616,13 +1617,14 @@ typedef struct MpmStore_ {
     int sm_list;
     int32_t sgh_mpm_context;
     AppProto alproto;
+    bool mpm_stream; /**< stream-mode DB for a streaming prefilter (frame:stream, file.data) */
     MpmCtx *mpm_ctx;
 
 } MpmStore;
 
 typedef void (*PrefilterPktFn)(DetectEngineThreadCtx *det_ctx, Packet *p, const void *pectx);
 typedef void (*PrefilterFrameFn)(DetectEngineThreadCtx *det_ctx, const void *pectx, Packet *p,
-        const struct Frames *frames, const struct Frame *frame);
+        struct Frames *frames, struct Frame *frame);
 
 typedef struct AppLayerTxData AppLayerTxData;
 typedef void (*PrefilterTxFn)(DetectEngineThreadCtx *det_ctx, const void *pectx, Packet *p, Flow *f,
