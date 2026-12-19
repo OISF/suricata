@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2022 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -342,6 +342,7 @@ static InspectionBuffer *FiledataGetDataCallback(DetectEngineThreadCtx *det_ctx,
     SCLogDebug("inspect_min_size %" PRIu32, cur_file->inspect_min_size);
 
     bool ips = false;
+    bool file_done = (flow_flags & STREAM_EOF) || cur_file->state > FILE_STATE_OPENED;
     uint64_t offset = 0;
     if (f->alproto == ALPROTO_HTTP1) {
 
@@ -359,6 +360,8 @@ static InspectionBuffer *FiledataGetDataCallback(DetectEngineThreadCtx *det_ctx,
 
         const bool body_done = AppLayerParserGetStateProgress(
                                        IPPROTO_TCP, ALPROTO_HTTP1, tx, flow_flags) > body_progress;
+
+        file_done |= body_done;
 
         SCLogDebug("%s.body_limit %u file_size %" PRIu64 ", cur_file->inspect_min_size %" PRIu32
                    ", EOF %s, progress > body? %s",
@@ -460,8 +463,11 @@ static InspectionBuffer *FiledataGetDataCallback(DetectEngineThreadCtx *det_ctx,
         /* built-in 'transformation' */
         if (htp_state->cfg->swf_decompression_enabled) {
             int swf_file_type = FileIsSwfFile(data, data_len);
-            if (swf_file_type == FILE_SWF_ZLIB_COMPRESSION ||
-                    swf_file_type == FILE_SWF_LZMA_COMPRESSION) {
+            /* in IPS mode the first bytes of a file can be inspected on their
+             * own: only report a file as too short once it is complete */
+            if ((swf_file_type == FILE_SWF_ZLIB_COMPRESSION ||
+                        swf_file_type == FILE_SWF_LZMA_COMPRESSION) &&
+                    (file_done || FileSwfCanDecompress(data, data_len))) {
                 SCLogDebug("decompressing ...");
                 (void)FileSwfDecompression(data, data_len, det_ctx, buffer,
                         htp_state->cfg->swf_compression_type, htp_state->cfg->swf_decompress_depth,
