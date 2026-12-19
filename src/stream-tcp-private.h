@@ -270,6 +270,13 @@ enum TcpState {
 #define STREAMTCP_FLAG_RST_INJECT_ALERTED BIT_U32(21)
 /** a distinct SYN/ACK was evicted from or refused by the 3WHS queue */
 #define STREAMTCP_FLAG_SYNACK_NOT_QUEUED BIT_U32(22)
+/** the server direction has an accepted FIN/RST sequence number in next_seq,
+ *  so it must not count as carried data */
+#define STREAMTCP_FLAG_CTRL_TC_IN_SEQ BIT_U32(24)
+/** the client direction accepted a FIN */
+#define STREAMTCP_FLAG_CTRL_TS_FIN BIT_U32(25)
+/** an ACK moved the client next_seq past that FIN */
+#define STREAMTCP_FLAG_CTRL_TS_PAST BIT_U32(26)
 
 /*
  * Per STREAM flags
