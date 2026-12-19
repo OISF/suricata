@@ -7117,6 +7117,81 @@
                                 }
                             }
                         },
+                        "afxdp": {
+                            "type": "object",
+                            "description": "Statistics for the AF_XDP capture module",
+                            "additionalProperties": false,
+                            "properties": {
+                                "acquire_pkt_failed": {
+                                    "type": "integer",
+                                    "description": "Frames dropped because no Suricata packet could be allocated"
+                                },
+                                "empty_reads": {
+                                    "type": "integer",
+                                    "description": "Receive polls that returned no frame"
+                                },
+                                "failed_reads": {
+                                    "type": "integer",
+                                    "description": "Fill-ring reservations that failed while receiving"
+                                },
+                                "fill_ring_empty": {
+                                    "type": "integer",
+                                    "description": "Times the kernel found the fill ring empty"
+                                },
+                                "fill_short": {
+                                    "type": "integer",
+                                    "description": "Fill-ring refills that posted fewer frames than received"
+                                },
+                                "poll": {
+                                    "type": "integer",
+                                    "description": "Poll calls on the socket"
+                                },
+                                "poll_failed": {
+                                    "type": "integer",
+                                    "description": "Poll calls that failed"
+                                },
+                                "poll_timeout": {
+                                    "type": "integer",
+                                    "description": "Poll calls that timed out"
+                                },
+                                "rx_dropped": {
+                                    "type": "integer",
+                                    "description": "Frames dropped by the kernel, e.g. no umem frame available or the frame did not fit"
+                                },
+                                "rx_invalid_descs": {
+                                    "type": "integer",
+                                    "description": "Received descriptors the kernel rejected as invalid"
+                                },
+                                "rx_ring_full": {
+                                    "type": "integer",
+                                    "description": "Frames dropped because the rx ring was full"
+                                },
+                                "tx_completions": {
+                                    "type": "integer",
+                                    "description": "Verdict tx completions reclaimed"
+                                },
+                                "tx_dropped": {
+                                    "type": "integer",
+                                    "description": "Verdict frames dropped because the tx ring or tx frame pool was exhausted, or the verdict was too large"
+                                },
+                                "tx_peer_dropped": {
+                                    "type": "integer",
+                                    "description": "Cross-port verdicts dropped because the peer was down, full, or absent, or the verdict was too large"
+                                },
+                                "tx_peer_published": {
+                                    "type": "integer",
+                                    "description": "Cross-port verdicts published on the copy-iface socket"
+                                },
+                                "tx_published": {
+                                    "type": "integer",
+                                    "description": "Verdict tx descriptors published"
+                                }
+                            }
+                        },
+                        "afxdp_packets": {
+                            "type": "integer",
+                            "description": "Frames received from the AF_XDP socket"
+                        },
                         "dpdk": {
                             "type": "object",
                             "description": "Statistics for the DPDK capture module",

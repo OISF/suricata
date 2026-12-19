@@ -780,12 +780,41 @@ af-xdp:
     #  - copy: enable copy mode
     #  - none: disable (kernel in charge of applying mode)
     #force-bind-mode: none
+    # Verdict copy mode. 'ips' enables inline IPS on this interface: the
+    # verdict for every inspected frame is transmitted on this interface
+    # (drops are not transmitted). With copy-iface the verdict leaves on
+    # the peer interface instead (A->B / B->A two-port bridge). The peer
+    # has to be an af-xdp interface with copy-mode: ips too, with the same
+    # threads value. Interfaces may not mix 'ips' and capture-only mode in
+    # one Suricata process. 'threads' has to match the interface's RSS
+    # queue count (see ethtool -L); interfaces that do not report one
+    # (lo, veth, some virtual NICs) are rejected. Every ips interface
+    # needs enable-busy-poll: yes (kernel 5.11+) and 'ethtool -K <if>
+    # rxvlan off' (AF_XDP carries no VLAN tag, so a verdict would leave
+    # untagged).
+    # Possible values are:
+    #  - none: capture only (default)
+    #  - ips: inline IPS, verdict transmitted through AF_XDP
+    #copy-mode: none
+    # Verdict egress interface for copy-mode: ips (af-packet parity).
+    # Must be another af-xdp interface with copy-mode: ips, not the
+    # same interface, and has to be reciprocal: the peer's copy-iface
+    # must name this interface again or startup fails, so for a two-port
+    # bridge configure both directions.
+    #copy-iface: eth1
     # Memory alignment mode can vary between two modes, aligned and
     # unaligned chunk modes. By default, aligned chunk mode is selected.
     # select 'yes' to enable unaligned chunk mode.
     # Note: unaligned chunk mode uses hugepages, so the required number
     # of pages must be available.
     #mem-unaligned: no
+    # UMEM size, expressed in frames of frame-size bytes (power of two)
+    #umem-frames: 4096
+    # Size of one UMEM frame in bytes: a power of two from 2048 to the page
+    # size (4096 on 4K-page kernels). A frame holds a single packet, so it
+    # must be large enough for the biggest one: MTU + headers + the kernel's
+    # 256 byte XDP headroom.
+    #frame-size: 4096
     # The following options configure the prefer-busy-polling socket
     # options. The polling time and budget can be edited here.
     # Possible values are:
