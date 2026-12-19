@@ -5,3 +5,5 @@
 alert dtls any any -> any any (msg:"SURICATA DTLS invalid record"; app-layer-event:dtls.invalid_record; classtype:protocol-command-decode; sid:2245000; rev:1;)
 alert dtls any any -> any any (msg:"SURICATA DTLS invalid handshake"; app-layer-event:dtls.invalid_handshake; classtype:protocol-command-decode; sid:2245001; rev:1;)
 alert dtls any any -> any any (msg:"SURICATA DTLS handshake fragment too long"; app-layer-event:dtls.frag_too_long; classtype:protocol-command-decode; sid:2245002; rev:1;)
+alert dtls any any -> any any (msg:"SURICATA DTLS conflicting retransmission"; app-layer-event:dtls.conflicting_retransmission; classtype:protocol-command-decode; sid:2245003; rev:1;)
+alert dtls any any -> any any (msg:"SURICATA DTLS reassembly overflow"; app-layer-event:dtls.reassembly_overflow; classtype:protocol-command-decode; sid:2245004; rev:1;)

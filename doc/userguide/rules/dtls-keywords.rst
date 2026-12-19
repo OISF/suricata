@@ -2,10 +2,26 @@ DTLS Keywords
 =============
 
 Suricata parses DTLS (the Datagram variant of TLS) handshakes, including the
-fragmented handshake messages used over lossy links. DTLS is tracked over UDP
-and the parser is enabled with 'app-layer.protocols.dtls.enabled' in the
-Suricata config file. The ports on which DTLS is looked for are configured
-with 'app-layer.protocols.dtls.detection-ports'; the default is 5060 and 5061.
+fragmented handshake messages used over lossy links: messages are reassembled
+from fragments before parsing, retransmissions are recognised by their bytes
+and delivered once, and a message that only looks like a retransmission is
+delivered and flagged (``dtls.conflicting_retransmission``). DTLS versions:
+1.0, 1.2 and 1.3; DTLS 1.3 is detected via the ``supported_versions``
+extension while its record layer carries the DTLS 1.2 value (RFC 9147), and
+early DTLS 1.0 drafts (OpenSSL before 0.9.8f) used the pre-standard record
+version 0x0100, reported as "DTLS 1.0 draft". Records of an epoch already in
+progress carry protected payloads and are not parsed; connection-id records
+cannot be framed without the negotiated length and are skipped. DTLS is
+tracked over UDP and the parser is enabled with
+'app-layer.protocols.dtls.enabled' in the Suricata config file. The ports on
+which DTLS is looked for are configured with
+'app-layer.protocols.dtls.detection-ports'; the default is 5060 and 5061.
+
+The reassembly limits below matter to anyone writing DTLS rules, because a
+hello that never completes logs no ``client_hello`` event: the contract this
+parser keeps is that a message lost to those limits never leaves the queue
+in silence, and a message that disagrees with what the same handshake number
+has already delivered is delivered and flagged rather than suppressed.
 
 dtls.version
 ------------
@@ -143,9 +159,43 @@ shipped ``dtls-events.rules``:
   a fragment announces more data than the message holds.
 
 ``dtls.frag_too_long``
-  A handshake message, or the fragments of one, exceeds the reassembly limits.
-  The oldest incomplete messages are dropped before this is reported, so it
-  means a single message is oversized or has too many fragments.
+  A handshake message, or the fragments of one, exceeds the reassembly limits
+  (a single message of more than 64 KiB, or more than 512 fragments of one).
+  It means a single message is oversized or over-fragmented.
+
+``dtls.conflicting_retransmission``
+  A handshake message disagreed with what its number had delivered before.
+  RFC 6347 4.2.5 makes a retransmission the same bytes, so a message
+  repeating a delivered number, length and type with a different body is
+  not a retransmission but somebody rewriting the handshake: it is
+  delivered like any message and flagged here, rather than suppressed as a
+  duplicate. The same disagreement at fragment level - a fragment carrying
+  bytes different from what the message in progress already holds at that
+  range - is flagged the same way, and the later bytes win, as they do in
+  OpenSSL. A message is logged under the type its first fragment
+  carried, as the endpoints assembling it do; a whole message is judged
+  by its own bytes. Fragments of one number and length that disagree on
+  the type are another form of rewriting and are flagged the same way.
+  Up to two lengths coexist at one message number, so a lone
+  decoy of a message in progress decides nothing; at the cap the sender who
+  arrived first keeps the number, and the refusal is what makes the attack
+  visible: every one of these conflicts raises the event. A message sent
+  whole in one fragment is the exception: it completes on arrival, needs
+  no slot, and is delivered even at the cap, so two decoy fragments
+  cannot blind an unfragmented handshake message.
+
+``dtls.reassembly_overflow``
+  A handshake message was dropped before it completed. The reassembly
+  queue caps the number of messages in progress and the total bytes kept
+  for all of them, the same in both directions.
+  Under that pressure the queue evicts by message number: the highest
+  number goes first, the newest arrival among equals. The lowest
+  outstanding message - the one the handshake is waiting on, a client
+  hello in the opening flight - is therefore what survives, whether the
+  pressure came from a flood of fragments, from whole messages filling the
+  byte budget, or from growth of a message already in the queue. Every
+  eviction of an incomplete message raises this event; a message lost to
+  the limits never leaves the queue in silence.
 
 Examples::
 

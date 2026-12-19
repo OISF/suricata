@@ -2140,26 +2140,24 @@ with 3 values
 DTLS
 ~~~~
 
-The DTLS parser tracks DTLS 1.0, DTLS 1.2 and DTLS 1.3 sessions. DTLS is the
-Datagram (UDP) variant of TLS; its handshake messages can be fragmented across
-multiple datagrams and are reassembled before being parsed. Early DTLS 1.0
-drafts (OpenSSL before 0.9.8f) used the pre-standard record version 0x0100;
-such handshakes are parsed as well and reported as "DTLS 1.0 draft". DTLS 1.3
-is detected via the ``supported_versions`` extension, its record layer always
-carrying the DTLS 1.2 version (RFC 9147).
+DTLS is the Datagram (UDP) variant of TLS. Detection runs with a probing
+parser over the ports configured with ``detection-ports``; the default is
+``5060, 5061`` (SIP over DTLS). DTLS is not bound to a single well-known
+port, so add the ports your sites use.
 
-Records of an epoch already in progress carry protected payloads, so they are
-not parsed.
+The ``encryption-handling`` action applies once the handshake has been
+seen from start: a decoded ClientHello to server, a decoded final
+ServerHello to client, and protected traffic in both directions. In
+DTLS 1.0 and 1.2, handshake messages such as the certificates keep
+flowing in clear text after the Hellos (RFC 6347 4.2.4), so protected
+records in both directions, not the Hellos alone, are required as well.
+A flow started mid-handshake shows none of this evidence, so it is never
+bypassed and detection keeps running on it.
 
-Protocol detection is done using a probing parser. Because DTLS is not bound
-to a single well-known port, the ports on which the probing parser runs are
-configured with ``detection-ports``. The default is ``5060, 5061`` (SIP over
-DTLS).
-
-The ``encryption-handling`` action applies once both directions have shown
-protected traffic. In DTLS 1.0 and 1.2 handshake messages such as the
-certificates keep flowing in clear text after the Hellos
-(RFC 6347 4.2.4), so the Hellos alone do not start the encrypted phase.
+Protocol behaviour (versions, fragment reassembly, protected records,
+connection ids) and rule keywords are documented with the
+:doc:`DTLS keywords </rules/dtls-keywords>`, the events with the ``dtls``
+event in the :doc:`EVE JSON format reference </output/eve/eve-json-format>`.
 
 ::
 

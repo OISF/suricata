@@ -19,7 +19,7 @@ use super::error::DtlsError;
 use super::parser::{
     build_full_handshake_message, dtls_probe, handshake_type_name, is_dtls_record_version,
     parse_dtls_handshake_message, record_type_name, DtlsHandshakeHeader, DtlsHelloParsed,
-    DtlsProbe, DtlsReassemblyQueue, DtlsRecordHeader, DTLS_CONTENT_TYPE_ACK,
+    DtlsProbe, DtlsReassemblyEvent, DtlsReassemblyQueue, DtlsRecordHeader, DTLS_CONTENT_TYPE_ACK,
     DTLS_CONTENT_TYPE_TLS12_CID, DTLS_HANDSHAKE_HDR_LEN, DTLS_HS_CLIENT_HELLO,
     DTLS_HS_SERVER_HELLO, DTLS_RECORD_HDR_LEN,
 };
@@ -50,6 +50,8 @@ pub enum DtlsEvent {
     InvalidRecord,
     InvalidHandshake,
     FragTooLong,
+    ConflictingRetransmission,
+    ReassemblyOverflow,
 }
 
 #[derive(Debug)]
@@ -279,17 +281,6 @@ impl DtlsState {
             let frag = &buf[DTLS_HANDSHAKE_HDR_LEN..DTLS_HANDSHAKE_HDR_LEN + frag_len];
             buf = next_buf;
 
-            // A message is logged under the type of its first
-            // fragment, the type the reassembly entry carries, not
-            // the type of the fragment that completes it.
-            let msg_type = if to_server {
-                self.reasm_ts
-                    .in_progress_msg_type(hs_hdr.message_seq, hs_hdr.length)
-            } else {
-                self.reasm_tc
-                    .in_progress_msg_type(hs_hdr.message_seq, hs_hdr.length)
-            }
-            .unwrap_or(hs_hdr.msg_type);
             let feed_result = if to_server {
                 self.reasm_ts.feed(
                     hs_hdr.msg_type,
@@ -309,6 +300,17 @@ impl DtlsState {
             };
             match feed_result {
                 Ok(Some(body)) => {
+                    // The queue reports the type the message is
+                    // logged under: the one its first fragment
+                    // carried, or the whole message's own; type
+                    // disagreements between fragments are flagged by
+                    // the queue as a conflicting retransmission.
+                    let msg_type = if to_server {
+                        self.reasm_ts.completed_type.take()
+                    } else {
+                        self.reasm_tc.completed_type.take()
+                    }
+                    .unwrap_or(hs_hdr.msg_type);
                     let msg = build_full_handshake_message(
                         msg_type,
                         hs_hdr.length,
@@ -393,6 +395,39 @@ impl DtlsState {
                         _ => DtlsEvent::InvalidHandshake,
                     };
                     self.new_tx_event(Some(*record), event, to_server);
+                }
+            }
+            // Reassembly outcomes that are not a broken fragment: a
+            // message that repeated a delivered identity with other
+            // bytes (delivered, but no real stack does this), or a
+            // message dropped by the reassembly limits. The record
+            // carrying the fragment is the one to report on.
+            let pending = if to_server {
+                self.reasm_ts.take_event()
+            } else {
+                self.reasm_tc.take_event()
+            };
+            if let Some(pending) = pending {
+                match pending {
+                    DtlsReassemblyEvent::ConflictingRetransmission => {
+                        // The decoy was delivered: the event belongs
+                        // on the transaction that logged it, not on a
+                        // second, empty one.
+                        let event = DtlsEvent::ConflictingRetransmission as u8;
+                        match self.transactions.back_mut() {
+                            Some(tx) => tx.tx_data.set_event(event),
+                            None => self.new_tx_event(
+                                Some(*record),
+                                DtlsEvent::ConflictingRetransmission,
+                                to_server,
+                            ),
+                        }
+                    }
+                    DtlsReassemblyEvent::ReassemblyOverflow => {
+                        // Nothing was delivered: this record carries
+                        // the event transaction.
+                        self.new_tx_event(Some(*record), DtlsEvent::ReassemblyOverflow, to_server);
+                    }
                 }
             }
         }
@@ -1442,9 +1477,11 @@ mod tests {
     }
 
     #[test]
-    fn test_fragment_mixed_types_logged_under_first_type() {
-        // A ClientHello whose later fragments are typed certificate is
-        // logged as the ClientHello it started with, SNI included.
+    fn test_first_fragment_type_wins() {
+        // Fragments of one message must agree on the type
+        // (RFC 6347 4.2.2). The message is logged under the type of
+        // its first fragment, as it is for the endpoints; a type
+        // disagreement raises dtls.conflicting_retransmission.
         let body = client_hello_body(false, b"");
         let frag = |msg_type: u8, offset: u32, data: &[u8]| {
             let mut m = Vec::new();
@@ -1457,6 +1494,10 @@ mod tests {
             record(u8::from(TlsRecordType::Handshake), DTLS_VERSION_12, 0, &m)
         };
         let half = body.len() / 2;
+        // Honest start, certificate-typed tail: the message stays a
+        // ClientHello - the type it is known by comes from its first
+        // fragment, as it is for the endpoints - and the
+        // disagreement is flagged. Detection keeps the hello.
         let mut state = DtlsState::new();
         state.parse(&frag(DTLS_HS_CLIENT_HELLO, 0, &body[..half]), true);
         state.parse(&frag(DTLS_HS_CERTIFICATE, half as u32, &body[half..]), true);
@@ -1466,18 +1507,53 @@ mod tests {
             tx.hello.as_ref().unwrap().sni.as_deref(),
             Some("dtls.example.com".as_bytes())
         );
-        // Types swapped: the message is a certificate from the first
-        // fragment on, so it is logged as one and its body is not read
-        // as a hello.
+        // A decoy certificate fragment first, the real hello's bytes
+        // completing under a hello type: no endpoint would assemble
+        // that as a hello (OpenSSL alerts "unexpected message"), so
+        // it is logged as a certificate, flagged, and its body is
+        // kept intact for the raw-buffer keywords.
         let mut state = DtlsState::new();
-        state.parse(&frag(DTLS_HS_CERTIFICATE, 0, &body[..half]), true);
+        state.parse(&frag(DTLS_HS_CERTIFICATE, 0, &body[..1]), true);
+        state.parse(&frag(DTLS_HS_CLIENT_HELLO, 1, &body[1..]), true);
+        let tx = state.transactions.iter().next().unwrap();
+        assert_eq!(tx.log_type(), Some("certificate"));
+        // The event bits ride AppLayerTxData via the C decoder
+        // events, compiled out in unit tests; conflicting
+        // retransmissions are pinned in SV (dtls-type-decoy,
+        // dtls-frag-*), and the queue flags them at unit level in
+        // test_reassembly_fragment_type_kept.
+    }
+
+    #[test]
+    fn test_whole_message_keeps_its_own_type() {
+        // A whole handshake message arriving on a number someone
+        // else had started under another type is delivered under
+        // its own type (RFC 6347 4.2.2: the bytes are the message),
+        // and the disagreement is flagged. OpenSSL accepts this
+        // shape; so must detection.
+        let body = client_hello_body(false, b"");
+        let frag = |msg_type: u8, offset: u32, flen: u32, data: &[u8]| {
+            let mut m = Vec::new();
+            m.push(msg_type);
+            m.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+            m.extend_from_slice(&3u16.to_be_bytes()); // message sequence
+            m.extend_from_slice(&offset.to_be_bytes()[1..]);
+            m.extend_from_slice(&flen.to_be_bytes()[1..]);
+            m.extend_from_slice(data);
+            record(u8::from(TlsRecordType::Handshake), DTLS_VERSION_12, 0, &m)
+        };
+        let mut state = DtlsState::new();
+        state.parse(&frag(DTLS_HS_CERTIFICATE, 0, 1, &body[..1]), true);
         state.parse(
-            &frag(DTLS_HS_CLIENT_HELLO, half as u32, &body[half..]),
+            &frag(DTLS_HS_CLIENT_HELLO, 0, body.len() as u32, &body),
             true,
         );
         let tx = state.transactions.iter().next().unwrap();
-        assert_eq!(tx.log_type(), Some("certificate"));
-        assert!(tx.hello.as_ref().unwrap().sni.is_none());
+        assert_eq!(tx.log_type(), Some("client_hello"));
+        assert_eq!(
+            tx.hello.as_ref().unwrap().sni.as_deref(),
+            Some("dtls.example.com".as_bytes())
+        );
     }
 
     #[test]

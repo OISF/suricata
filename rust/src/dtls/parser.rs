@@ -428,6 +428,10 @@ struct DtlsReassemblyEntry {
     fragments: Vec<(u32, Vec<u8>)>,
     /// End of the contiguous coverage from offset 0.
     next_offset: u32,
+    /// Set by `feed` when a fragment rewrote bytes another fragment
+    /// already carried at the same range: the last bytes win, as they
+    /// do in OpenSSL, and the disagreement is the caller's to flag.
+    conflict: bool,
 }
 
 impl DtlsReassemblyEntry {
@@ -438,6 +442,7 @@ impl DtlsReassemblyEntry {
             total_len,
             fragments: Vec::new(),
             next_offset: 0,
+            conflict: false,
         }
     }
 
@@ -450,17 +455,44 @@ impl DtlsReassemblyEntry {
             .sum()
     }
 
+    /// True when the fragment's bytes disagree with what is already
+    /// held for any range the two share.
+    fn overlap_differs(&self, offset: u32, data: &[u8]) -> bool {
+        let end = offset + data.len() as u32;
+        for (o, d) in &self.fragments {
+            let f_end = o.saturating_add(d.len() as u32);
+            if f_end <= offset || *o >= end {
+                continue;
+            }
+            let s = offset.max(*o);
+            let e = end.min(f_end);
+            if data[(s - offset) as usize..(e - offset) as usize]
+                != d[(s - o) as usize..(e - o) as usize]
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Feed a fragment, returning the full body once the message is
-    /// complete. Bytes in an already covered range are ignored, so a
-    /// retransmission does not disturb the reassembly.
+    /// complete. Bytes already covered by the same bytes are ignored,
+    /// so a retransmission does not disturb the reassembly; bytes that
+    /// disagree are rewritten, the later ones winning, and `conflict`
+    /// says so.
     fn feed(&mut self, offset: u32, data: Vec<u8>) -> Result<Option<Vec<u8>>, DtlsError> {
         let frag_len = data.len() as u32;
         if offset + frag_len > self.total_len {
             return Err(DtlsError::InvalidHandshake);
         }
-        // A fragment fully inside data we already have, e.g. a
-        // retransmission.
-        if offset + frag_len <= self.next_offset {
+        self.conflict = self.overlap_differs(offset, &data);
+        // A fragment fully inside data we already have, and carrying
+        // the same bytes: a retransmission, ignored. Carrying other
+        // bytes, it is not one: it falls through and rewrites the
+        // range, last bytes winning as they do everywhere else in
+        // this entry (and in OpenSSL), with `conflict` left set for
+        // the queue to flag.
+        if offset + frag_len <= self.next_offset && !self.conflict {
             return Ok(None);
         }
         if self.fragments.len() >= DTLS_MAX_FRAGMENTS {
@@ -549,18 +581,59 @@ impl DtlsReassemblyEntry {
     }
 }
 
-/// Per-direction reassembly of fragmented DTLS handshake messages
-/// (RFC 6347 4.2.3): delivered identities are kept so a retransmission
-/// is not logged twice, another length for a seq starts a new message.
+// Per-direction reassembly of fragmented DTLS handshake messages
+// (RFC 6347 4.2.3): delivered messages are remembered by a keyed
+// digest alongside their identity, so an exact retransmission is
+// recognised by its bytes rather than guessed from (seq, length,
+// type), fragment decoys and eviction floods are visible, and the
+// message detection is waiting for survives all of it.
+
+static DIGEST_KEYS: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
+
+fn dtls_body_digest(body: &[u8]) -> u64 {
+    // Keyed by a per-process random state: the peer observes only the
+    // yes/no of the dedup decision, never the key, so it cannot aim a
+    // body at a colliding digest. Same bytes hash the same for the life of
+    // the process, so exact retransmissions stay exactly that.
+    use std::hash::BuildHasher;
+    DIGEST_KEYS
+        .get_or_init(std::hash::RandomState::new)
+        .hash_one(body)
+}
+
+/// Reassembly outcomes the queue reports to the parser as anomalies.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DtlsReassemblyEvent {
+    /// A message repeated the identity of a delivered one with
+    /// different bytes: delivered, but the flow is doing something a
+    /// real stack does not.
+    ConflictingRetransmission,
+    /// An incomplete message left the queue without completing
+    /// because the reassembly limits evicted it.
+    ReassemblyOverflow,
+}
+
 pub struct DtlsReassemblyQueue {
     /// Messages currently being reassembled, oldest first.
     entries: Vec<DtlsReassemblyEntry>,
-    /// (message_seq, length, msg_type) of the messages already
-    /// delivered. The type is part of the identity: a disagreeing
-    /// fragment is not a retransmission of a delivered message.
-    completed: VecDeque<(u16, u32, u8)>,
+    /// (message_seq, length, msg_type, body digest) of the messages
+    /// already delivered. The type is part of the identity, and the
+    /// digest makes a retransmission recognisable as one: a message
+    /// that repeats the (message_seq, length, msg_type) of a
+    /// delivered one with different bytes is not a retransmission
+    /// but a decoy hiding behind the dedup, and it is delivered
+    /// with an event instead of dropped (RFC 6347 4.2.5: a
+    /// retransmission carries the same bytes).
+    completed: VecDeque<(u16, u32, u8, u64)>,
     /// Bytes held in the fragments of the incomplete messages.
     buffered: usize,
+    /// Set when a message was dropped or delivered because of a
+    /// reassembly conflict or overflow; read once by the parser.
+    pending_event: Option<DtlsReassemblyEvent>,
+    /// The message type of the last message completed by feed():
+    /// the type of its first fragment, or of a whole message. Read
+    /// and cleared by the parser when a message is delivered.
+    pub completed_type: Option<u8>,
 }
 
 impl DtlsReassemblyQueue {
@@ -569,17 +642,51 @@ impl DtlsReassemblyQueue {
             entries: Vec::new(),
             completed: VecDeque::new(),
             buffered: 0,
+            pending_event: None,
+            completed_type: None,
         }
     }
 
     /// Remember a delivered message, dropping the oldest identity when
     /// the memory is full. Forgetting an identity only loses the
     /// duplicate suppression of that message.
-    fn push_completed(&mut self, message_seq: u16, length: u32, msg_type: u8) {
+    fn push_completed(&mut self, message_seq: u16, length: u32, msg_type: u8, digest: u64) {
         if self.completed.len() >= DTLS_MAX_COMPLETED {
             self.completed.pop_front();
         }
-        self.completed.push_back((message_seq, length, msg_type));
+        self.completed
+            .push_back((message_seq, length, msg_type, digest));
+    }
+
+    /// A message completed: deliver it, unless an identical one (same
+    /// identity and bytes) was already delivered. An identity that
+    /// repeats with different bytes is a decoy: deliver it and raise
+    /// the conflict for the event.
+    fn complete(
+        &mut self, msg_type: u8, message_seq: u16, length: u32, body: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        let digest = dtls_body_digest(&body);
+        let mut conflict = false;
+        for (s, l, t, d) in self.completed.iter() {
+            if *s == message_seq && *l == length && *t == msg_type {
+                if *d == digest {
+                    return None;
+                }
+                conflict = true;
+            }
+        }
+        if conflict {
+            self.pending_event = Some(DtlsReassemblyEvent::ConflictingRetransmission);
+        }
+        self.push_completed(message_seq, length, msg_type, digest);
+        self.completed_type = Some(msg_type);
+        Some(body)
+    }
+
+    /// Take the reassembly event, if one is pending: the parser turns
+    /// it into an app-layer anomaly on the current transaction.
+    pub fn take_event(&mut self) -> Option<DtlsReassemblyEvent> {
+        self.pending_event.take()
     }
 
     /// Free all held fragments and remembered identities: the flow
@@ -602,18 +709,35 @@ impl DtlsReassemblyQueue {
         }
     }
 
-    /// Drop the oldest incomplete messages until the entry count and
-    /// the buffered bytes are back within the limits.
+    /// Drop incomplete messages until the entry count and the buffered
+    /// bytes are back within the limits. The highest message number
+    /// goes first, the newest arrival among equal numbers before its
+    /// peers: the handshake waits on the lowest outstanding number,
+    /// so under any pressure - a flood at other numbers, in either
+    /// order, or one message growing past the byte budget - what
+    /// dies is the newest thing the queue holds, never what detection
+    /// is waiting for. Every eviction of an incomplete message is
+    /// flagged; a message that leaves this queue without completing
+    /// always raises reassembly_overflow.
     fn trim(&mut self) {
+        let mut evicted = false;
         while self.buffered > DTLS_MAX_REASSEMBLY_BYTES || self.entries.len() > DTLS_MAX_REASSEMBLY
         {
-            match self.entries.first() {
-                Some(entry) => {
-                    self.buffered -= entry.buffered();
-                    self.entries.remove(0);
-                }
+            let idx = match self
+                .entries
+                .iter()
+                .enumerate()
+                .max_by_key(|(i, e)| (e.message_seq, *i))
+            {
+                Some((i, _)) => i,
                 None => break,
-            }
+            };
+            let entry = self.entries.remove(idx);
+            self.buffered -= entry.buffered();
+            evicted = true;
+        }
+        if evicted && self.pending_event.is_none() {
+            self.pending_event = Some(DtlsReassemblyEvent::ReassemblyOverflow);
         }
     }
 
@@ -626,66 +750,90 @@ impl DtlsReassemblyQueue {
         if length as usize > DTLS_MAX_REASSEMBLY_MSG_LEN {
             return Err(DtlsError::FragTooLong);
         }
-        // A retransmission of a message that was already delivered.
-        if self.completed.contains(&(message_seq, length, msg_type)) {
-            return Ok(None);
-        }
-
         if length == 0 {
             // Zero-length message (e.g. ServerHelloDone): complete
             // immediately.
-            self.push_completed(message_seq, length, msg_type);
-            return Ok(Some(Vec::new()));
+            return Ok(self.complete(msg_type, message_seq, length, Vec::new()));
         }
 
-        if let Some(idx) = self
+        // Fragments route by number and length together: what shares
+        // both continues the message in progress, under the type its
+        // first fragment carried. A fragment of the same number and
+        // another length is a second message at a number honest
+        // traffic holds only once (a restart takes a new number,
+        // RFC 6347 4.2.2): two may coexist, so neither wins by
+        // arriving first and no ordering picks the outcome for the
+        // attacker; whichever completes is delivered, and a third
+        // length at one number is noise. Both decoy shapes are
+        // flagged, once per episode.
+        let by_id = self
             .entries
             .iter()
-            .position(|e| e.message_seq == message_seq)
-        {
-            if self.entries[idx].total_len == length {
-                // A further fragment of the message in progress:
-                // continue it under the type it started with, whatever
-                // this fragment carries.
-                let before = self.entries[idx].buffered();
-                let r = self.entries[idx].feed(offset, data)?;
-                self.account(before, self.entries[idx].buffered());
-                if let Some(body) = r {
-                    let entry = self.entries.remove(idx);
-                    self.buffered -= entry.buffered();
-                    self.push_completed(entry.message_seq, entry.total_len, entry.msg_type);
-                    return Ok(Some(body));
-                }
-                self.trim();
-                return Ok(None);
+            .position(|e| e.message_seq == message_seq && e.total_len == length);
+        if let Some(idx) = by_id {
+            // Fragments of one number and length must carry one
+            // type (RFC 6347 4.2.2). A message is identified by the
+            // type its first fragment carried, as the endpoints
+            // assembling it do; a fragment carrying another type is
+            // flagged, it does not rename the message. The exception
+            // is a whole message arriving here: its bytes are the
+            // message, so it lands under its own type whatever the
+            // fragments before it said.
+            let whole = offset == 0 && data.len() as u32 == length;
+            if self.entries[idx].msg_type != msg_type && self.pending_event.is_none() {
+                self.pending_event = Some(DtlsReassemblyEvent::ConflictingRetransmission);
             }
-            // A new message reusing the sequence number of a message
-            // whose remaining fragments never arrived: abandon the old
-            // fragments and reassemble against the new length.
-            let entry = self.entries.remove(idx);
-            self.buffered -= entry.buffered();
+            let before = self.entries[idx].buffered();
+            let r = self.entries[idx].feed(offset, data)?;
+            if self.entries[idx].conflict && self.pending_event.is_none() {
+                self.pending_event = Some(DtlsReassemblyEvent::ConflictingRetransmission);
+            }
+            self.account(before, self.entries[idx].buffered());
+            if let Some(body) = r {
+                let entry = self.entries.remove(idx);
+                self.buffered -= entry.buffered();
+                let msg_type = if whole { msg_type } else { entry.msg_type };
+                let seq = entry.message_seq;
+                let len = entry.total_len;
+                return Ok(self.complete(msg_type, seq, len, body));
+            }
+            self.trim();
+            return Ok(None);
+        }
+        let same_seq = self
+            .entries
+            .iter()
+            .filter(|e| e.message_seq == message_seq)
+            .count();
+        if same_seq > 0 && self.pending_event.is_none() {
+            self.pending_event = Some(DtlsReassemblyEvent::ConflictingRetransmission);
+        }
+
+        // A third length at a number that already has two in progress
+        // is the decoy trick played out: it joins no reassembly. The
+        // conflict flag above is its trace.
+        // A whole message needs no slot to be delivered: the one
+        // fragment completes it here and now, so refusal cannot be
+        // ordered for an attacker's benefit. Without this, two
+        // decoy fragments at the number would blind the whole
+        // messages honest clients send.
+        if same_seq >= 2 && !(offset == 0 && data.len() as u32 == length) {
+            self.trim();
+            return Ok(None);
         }
 
         let mut entry = DtlsReassemblyEntry::new(msg_type, message_seq, length);
-        if let Some(body) = entry.feed(offset, data)? {
-            self.push_completed(message_seq, length, msg_type);
-            self.trim();
-            return Ok(Some(body));
+        let complete_now = entry.feed(offset, data)?;
+        if entry.conflict && self.pending_event.is_none() {
+            self.pending_event = Some(DtlsReassemblyEvent::ConflictingRetransmission);
+        }
+        if let Some(body) = complete_now {
+            return Ok(self.complete(msg_type, message_seq, length, body));
         }
         self.buffered += entry.buffered();
         self.entries.push(entry);
         self.trim();
         Ok(None)
-    }
-
-    /// The handshake type of the message being reassembled for this
-    /// sequence number and length, if one is in progress: a completed
-    /// message is logged under the first fragment's type.
-    pub fn in_progress_msg_type(&self, message_seq: u16, length: u32) -> Option<u8> {
-        self.entries
-            .iter()
-            .find(|e| e.message_seq == message_seq && e.total_len == length)
-            .map(|e| e.msg_type)
     }
 }
 
@@ -854,7 +1002,7 @@ pub fn parse_dtls_handshake_message(
                         None
                     },
                     ja3_hash,
-                    ja4: if cfg!(feature = "ja4") {
+                    ja4: if cfg!(feature = "ja4") && hashing {
                         JA4::try_new(&hs)
                     } else {
                         None
@@ -969,6 +1117,211 @@ mod tests {
     }
 
     #[test]
+    fn decoy_retransmission_delivers_and_events() {
+        // A message repeating a delivered identity with other bytes is
+        // not a retransmission: it is delivered, with an event. The
+        // exact duplicate stays silent.
+        let mut q = DtlsReassemblyQueue::new();
+        let good = vec![0xAAu8; 40];
+        let evil = vec![0xBBu8; 40];
+        assert_eq!(
+            q.feed(1, 0, 40, 0, good.clone()).unwrap(),
+            Some(good.clone())
+        );
+        assert!(q.take_event().is_none());
+        // true retransmission: same bytes, no event:
+        assert_eq!(q.feed(1, 0, 40, 0, good.clone()).unwrap(), None);
+        assert!(q.take_event().is_none());
+        // decoy: same identity, other bytes: delivered with an event
+        assert_eq!(q.feed(1, 0, 40, 0, evil.clone()).unwrap(), Some(evil));
+        assert_eq!(
+            q.take_event(),
+            Some(DtlsReassemblyEvent::ConflictingRetransmission)
+        );
+    }
+
+    #[test]
+    fn decoy_ordering_cannot_pick_the_outcome() {
+        // The length decoy arriving before the hello is the other half
+        // of the same trick: the decoy starts its own (number, length)
+        // reassembly, the hello starts its, both are complete-able,
+        // and the hello is delivered whatever came first. The decoy
+        // is flagged on arrival either way.
+        let mut q = DtlsReassemblyQueue::new();
+        let evil = vec![0xBBu8; 1400];
+        assert_eq!(q.feed(1, 0, 10, 0, vec![0xAAu8]).unwrap(), None);
+        let half = evil.len() / 2;
+        assert!(q.take_event().is_none());
+        assert_eq!(
+            q.feed(1, 0, evil.len() as u32, 0, evil[..half].to_vec())
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            q.take_event(),
+            Some(DtlsReassemblyEvent::ConflictingRetransmission)
+        ));
+        assert_eq!(
+            q.feed(1, 0, evil.len() as u32, half as u32, evil[half..].to_vec())
+                .unwrap(),
+            Some(evil.clone())
+        );
+        // A third length at the same number is noise, not a message:
+        assert_eq!(q.feed(1, 0, 20, 0, vec![0u8; 5]).unwrap(), None);
+    }
+
+    #[test]
+    fn whole_message_is_delivered_at_the_length_cap() {
+        // Two decoy fragments claim the number with two other
+        // lengths; the honest shape is the unfragmented message:
+        // it arrives whole, completes without a slot and is
+        // delivered, not refused at the cap. Pre-fix this returned
+        // None and the handshake lost its hello.
+        let mut q = DtlsReassemblyQueue::new();
+        let hello = vec![0x0Cu8; 138];
+        assert_eq!(q.feed(1, 0, 10, 0, vec![0xAAu8]).unwrap(), None);
+        assert_eq!(q.feed(1, 0, 11, 0, vec![0xABu8]).unwrap(), None);
+        assert_eq!(
+            q.feed(1, 0, hello.len() as u32, 0, hello.clone()).unwrap(),
+            Some(hello)
+        );
+        // The fragmented hello at the same cap is still refused:
+        // the first fragment of a third length needs a slot and
+        // there is none.
+        let mut q = DtlsReassemblyQueue::new();
+        assert_eq!(q.feed(1, 0, 10, 0, vec![0xAAu8]).unwrap(), None);
+        assert_eq!(q.feed(1, 0, 11, 0, vec![0xABu8]).unwrap(), None);
+        assert_eq!(q.feed(1, 0, 200, 0, vec![0u8; 50]).unwrap(), None);
+    }
+
+    #[test]
+    fn stepping_deliveries_cannot_walk_a_baseline_out_from_under_a_hello() {
+        // 512 whole zero-length messages, each 64 numbers ahead of the
+        // last, then a split ClientHello at 0: with eviction by number
+        // there is no baseline to walk, the hello is the lowest
+        // outstanding message and it survives its own queue pressure.
+        let mut q = DtlsReassemblyQueue::new();
+        for i in 1..=513u32 {
+            assert_eq!(
+                q.feed(DTLS_HS_CERTIFICATE, (64 * i) as u16, 0, 0, Vec::new())
+                    .unwrap(),
+                Some(Vec::new())
+            );
+        }
+        let evil = vec![0xBBu8; 1400];
+        let half = evil.len() / 2;
+        assert_eq!(
+            q.feed(1, 0, evil.len() as u32, 0, evil[..half].to_vec())
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            q.feed(1, 0, evil.len() as u32, half as u32, evil[half..].to_vec())
+                .unwrap(),
+            Some(evil)
+        );
+    }
+
+    #[test]
+    fn flood_before_the_hello_cannot_evict_it_at_any_number() {
+        // Sixteen one-byte tail fragments of far-ahead messages, then
+        // a split hello at 0: the flood queues like any other, and
+        // when the hello's arrival tips the limits the highest number
+        // dies, not the hello. The same shape as head fragments, and
+        // at next-in-line or wrapped-behind numbers, behaves the same.
+        let mut q = DtlsReassemblyQueue::new();
+        for i in 0..16u16 {
+            assert_eq!(q.feed(1, 100 + i, 10, 9, vec![0u8]).unwrap(), None);
+        }
+        assert!(q.take_event().is_none());
+        let evil = vec![0xBBu8; 1400];
+        let half = evil.len() / 2;
+        assert_eq!(
+            q.feed(1, 0, evil.len() as u32, 0, evil[..half].to_vec())
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            q.take_event(),
+            Some(DtlsReassemblyEvent::ReassemblyOverflow)
+        );
+        assert_eq!(
+            q.feed(1, 0, evil.len() as u32, half as u32, evil[half..].to_vec())
+                .unwrap(),
+            Some(evil)
+        );
+    }
+
+    #[test]
+    fn length_conflicting_fragment_cannot_kill_the_hello_in_progress() {
+        // A fragment claiming the number of the hello in progress with
+        // another total length coexists with it rather than replacing
+        // it: the hello completes whatever the order, and the decoy is
+        // visible. Same for the decoy arriving first.
+
+        let mut q = DtlsReassemblyQueue::new();
+        let evil = vec![0xBBu8; 1400];
+        let half = evil.len() / 2;
+        assert_eq!(
+            q.feed(1, 0, evil.len() as u32, 0, evil[..half].to_vec())
+                .unwrap(),
+            None
+        );
+        assert_eq!(q.feed(1, 0, 10, 0, vec![0xAAu8; 5]).unwrap(), None);
+        assert!(matches!(
+            q.take_event(),
+            Some(DtlsReassemblyEvent::ConflictingRetransmission)
+        ));
+        assert_eq!(
+            q.feed(1, 0, evil.len() as u32, half as u32, evil[half..].to_vec())
+                .unwrap(),
+            Some(evil.clone())
+        );
+        // The exact fragment of the message in progress still routes:
+        // retransmitted halves are retransmissions.
+        let mut q = DtlsReassemblyQueue::new();
+        assert_eq!(q.feed(1, 3, 100, 0, vec![0x11u8; 50]).unwrap(), None);
+        assert_eq!(q.feed(1, 3, 100, 0, vec![0x11u8; 50]).unwrap(), None);
+        assert!(q.take_event().is_none());
+        assert_eq!(
+            q.feed(1, 3, 100, 50, vec![0x11u8; 50]).unwrap(),
+            Some(vec![0x11u8; 100])
+        );
+    }
+
+    #[test]
+    fn far_ahead_flood_cannot_evict_the_hello_in_progress() {
+        // 16 one-byte fragments of messages 100..115 between the two
+        // halves of a ClientHello: eviction runs by number, the flood
+        // eats itself at the limits, and the hello completes; the
+        // episode is flagged. Floods before the hello, at next-in-line
+        // or wrapped-behind numbers, or as tail fragments, all behave
+        // the same: the lowest outstanding number survives.
+        let mut q = DtlsReassemblyQueue::new();
+        let evil = vec![0xBBu8; 1400];
+        let half = evil.len() / 2;
+        assert_eq!(
+            q.feed(1, 0, evil.len() as u32, 0, evil[..half].to_vec())
+                .unwrap(),
+            None
+        );
+        for i in 0..16u16 {
+            assert_eq!(q.feed(1, 100 + i, 10, 0, vec![0xAAu8]).unwrap(), None);
+        }
+        assert_eq!(
+            q.take_event(),
+            Some(DtlsReassemblyEvent::ReassemblyOverflow)
+        );
+        assert_eq!(
+            q.feed(1, 0, evil.len() as u32, half as u32, evil[half..].to_vec())
+                .unwrap(),
+            Some(evil.clone())
+        );
+        assert!(q.take_event().is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "ja3")]
     fn ja3_skips_grease_values_like_tls() {
         // The C TLS decoder drops GREASE values from JA3 and JA4
         // (RFC 8701: they vary per connection). The strings built
@@ -1012,15 +1365,6 @@ mod tests {
             assert_eq!(
                 hello.ja3.as_deref(),
                 Some("65277,49199-6666,10-11-2586,23,0")
-            );
-            eprintln!(
-                "EXTV {} {:?}",
-                hello.extv.len(),
-                hello
-                    .extv
-                    .iter()
-                    .map(|x| u16::from(x.etype))
-                    .collect::<Vec<_>>()
             );
             assert_eq!(hello.extv.len(), 4); // GREASE and 0x0a1a both stay logged
         }
@@ -1441,33 +1785,38 @@ mod tests {
 
     #[test]
     fn test_reassembly_fragment_type_kept() {
-        // A later fragment with the same sequence and length but a
-        // different type is combined under the first fragment's type,
-        // as endpoints do, not rejected.
+        // A message is what its first fragment says it is: a wrong
+        // type on a later fragment raises the conflict event but
+        // does not rename the message. A whole message landing on
+        // the same number and length is its own type regardless.
         let mut queue = DtlsReassemblyQueue::new();
-        let body: Vec<u8> = (0..10u8).collect();
-        assert!(queue
-            .feed(DTLS_HS_CERTIFICATE, 1, 10, 0, body[..4].to_vec())
-            .unwrap()
-            .is_none());
-        // The message is in progress under the certificate type.
-        assert_eq!(queue.in_progress_msg_type(1, 10), Some(DTLS_HS_CERTIFICATE));
-        // A fragment with a different type continues the reassembly.
-        assert!(queue
-            .feed(DTLS_HS_CLIENT_HELLO, 1, 10, 4, body[4..7].to_vec())
-            .unwrap()
-            .is_none());
-        // The type is still the first fragment's.
-        assert_eq!(queue.in_progress_msg_type(1, 10), Some(DTLS_HS_CERTIFICATE));
-        // The last fragment completes the message.
-        assert_eq!(
-            queue
-                .feed(DTLS_HS_CERTIFICATE, 1, 10, 7, body[7..].to_vec())
-                .unwrap(),
-            Some(body)
-        );
-    }
+        queue
+            .feed(DTLS_HS_CERTIFICATE, 7, 8, 0, vec![1, 2, 3, 4])
+            .unwrap();
+        let body = queue
+            .feed(DTLS_HS_CLIENT_HELLO, 7, 8, 4, vec![5, 6, 7, 8])
+            .unwrap();
+        assert_eq!(body, Some(vec![1u8, 2, 3, 4, 5, 6, 7, 8]));
+        assert_eq!(queue.completed_type, Some(DTLS_HS_CERTIFICATE));
+        assert!(matches!(
+            queue.take_event(),
+            Some(DtlsReassemblyEvent::ConflictingRetransmission)
+        ));
 
+        // The whole message keeps its own type when it completes a
+        // fragment someone else had started.
+        let mut queue = DtlsReassemblyQueue::new();
+        queue.feed(DTLS_HS_CERTIFICATE, 9, 8, 0, vec![1]).unwrap();
+        let body = queue
+            .feed(DTLS_HS_CLIENT_HELLO, 9, 8, 0, vec![1, 2, 3, 4, 5, 6, 7, 8])
+            .unwrap();
+        assert_eq!(body, Some(vec![1u8, 2, 3, 4, 5, 6, 7, 8]));
+        assert_eq!(queue.completed_type, Some(DTLS_HS_CLIENT_HELLO));
+        assert!(matches!(
+            queue.take_event(),
+            Some(DtlsReassemblyEvent::ConflictingRetransmission)
+        ));
+    }
     #[test]
     fn test_reassembly_completed_identity_includes_type() {
         // The completed identity includes the handshake type: a
@@ -1531,24 +1880,45 @@ mod tests {
 
     #[test]
     fn test_reassembly_seq_reuse_incomplete() {
-        // A new message reuses the sequence number of a message that
-        // is still being reassembled (its remaining fragments never
-        // arrived): start a fresh reassembly against the new length.
+        // A *restart* takes a new sequence number (RFC 6347 4.2.2):
+        // the abandoned message's number is never claimed honestly a
+        // second time with a different length. So a fragment reusing
+        // the number of a message still in progress with another
+        // total length is the round-2 decoy: it is dropped, the
+        // message in progress completes under its own length, and the
+        // episode is flagged.
         let mut queue = DtlsReassemblyQueue::new();
         assert!(queue
             .feed(DTLS_HS_CERTIFICATE, 0, 10, 0, vec![0u8; 4])
             .unwrap()
             .is_none());
+        assert_eq!(
+            queue
+                .feed(DTLS_HS_CERTIFICATE, 0, 11, 0, vec![9u8; 6])
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            queue.take_event(),
+            Some(DtlsReassemblyEvent::ConflictingRetransmission)
+        ));
+        assert_eq!(
+            queue
+                .feed(DTLS_HS_CERTIFICATE, 0, 10, 4, vec![0u8; 6])
+                .unwrap(),
+            Some(vec![0u8; 10])
+        );
+        // The honest restart, at the next number, reassembles fresh:
         let m2: Vec<u8> = (100..111u8).collect();
         assert_eq!(
             queue
-                .feed(DTLS_HS_CERTIFICATE, 0, 11, 0, m2[..6].to_vec())
+                .feed(DTLS_HS_CERTIFICATE, 1, 11, 0, m2[..6].to_vec())
                 .unwrap(),
             None
         );
         assert_eq!(
             queue
-                .feed(DTLS_HS_CERTIFICATE, 0, 11, 6, m2[6..].to_vec())
+                .feed(DTLS_HS_CERTIFICATE, 1, 11, 6, m2[6..].to_vec())
                 .unwrap(),
             Some(m2)
         );
@@ -1605,6 +1975,94 @@ mod tests {
                 )
                 .unwrap(),
             Some(body)
+        );
+    }
+
+    #[test]
+    fn overlapping_fragments_with_other_bytes_are_rewritten_and_flagged() {
+        // p14: two different bodies for the same range of the same
+        // message. RFC 6347 has nothing for this; OpenSSL 3 keeps the
+        // last bytes and so does the queue, everywhere the overlap
+        // lands - inside the contiguous prefix or beyond it - and the
+        // disagreement raises the conflict flag rather than passing
+        // in silence.
+        let evil = vec![0xAAu8; 95];
+        let mut good = [0u8; 95];
+        good[..]
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, b)| *b = (i % 251) as u8);
+        let mut q = DtlsReassemblyQueue::new();
+        assert_eq!(q.feed(1, 7, 95, 0, good[..90].to_vec()).unwrap(), None);
+        assert_eq!(q.take_event(), None);
+        assert_eq!(q.feed(1, 7, 95, 0, evil[..90].to_vec()).unwrap(), None);
+        assert!(matches!(
+            q.take_event(),
+            Some(DtlsReassemblyEvent::ConflictingRetransmission)
+        ));
+        assert_eq!(
+            q.feed(1, 7, 95, 90, evil[90..].to_vec()).unwrap(),
+            Some(evil.clone())
+        );
+        // the other order is the same rewrite and the same event
+        let mut q = DtlsReassemblyQueue::new();
+        assert_eq!(q.feed(1, 7, 95, 0, evil[..90].to_vec()).unwrap(), None);
+        assert_eq!(q.feed(1, 7, 95, 0, good[..90].to_vec()).unwrap(), None);
+        assert!(matches!(
+            q.take_event(),
+            Some(DtlsReassemblyEvent::ConflictingRetransmission)
+        ));
+        let got = q.feed(1, 7, 95, 90, evil[90..].to_vec()).unwrap();
+        // last bytes win: [0..90) is good, [90..95) evil again
+        let mut expect = good[..90].to_vec();
+        expect.extend_from_slice(&evil[90..]);
+        assert_eq!(got, Some(expect));
+        // an honest retransmission of the same range stays silent
+        let mut q = DtlsReassemblyQueue::new();
+        assert_eq!(q.feed(1, 7, 95, 0, evil[..90].to_vec()).unwrap(), None);
+        assert_eq!(q.feed(1, 7, 95, 0, evil[..90].to_vec()).unwrap(), None);
+        assert!(q.take_event().is_none());
+        assert_eq!(
+            q.feed(1, 7, 95, 90, evil[90..].to_vec()).unwrap(),
+            Some(evil)
+        );
+    }
+
+    #[test]
+    fn byte_budget_pressure_flags_whichever_message_it_evicts() {
+        // The p13 shape: two big messages and a hello in progress,
+        // growth of an existing entry breaks the byte budget, and the
+        // eviction that follows - whoever it hits - is flagged. No
+        // incomplete message leaves this queue in silence.
+        let mut q = DtlsReassemblyQueue::new();
+        let filler = vec![0u8; 63000];
+        assert_eq!(q.feed(11, 1, 65536, 0, filler.clone()).unwrap(), None);
+        assert_eq!(q.feed(11, 2, 65536, 0, filler).unwrap(), None);
+        let evil = vec![0xBBu8; 1400];
+        assert_eq!(
+            q.feed(1, 0, evil.len() as u32, 0, evil[..700].to_vec())
+                .unwrap(),
+            None
+        );
+        // A up to one byte short of its end: still within budget.
+        assert_eq!(q.feed(11, 1, 65536, 63000, vec![0u8; 2535]).unwrap(), None);
+        assert!(q.take_event().is_none());
+        // This growth puts the queue over the byte budget: eviction
+        // runs by number and B, the highest, dies with the flag.
+        assert_eq!(q.feed(11, 2, 65536, 63000, vec![0u8; 2535]).unwrap(), None);
+        assert_eq!(
+            q.take_event(),
+            Some(DtlsReassemblyEvent::ReassemblyOverflow)
+        );
+        // A finishes honestly and the hello completes afterwards.
+        assert_eq!(
+            q.feed(11, 1, 65536, 65535, vec![0u8; 1]).unwrap(),
+            Some(vec![0u8; 65536])
+        );
+        assert_eq!(
+            q.feed(1, 0, evil.len() as u32, 700, evil[700..].to_vec())
+                .unwrap(),
+            Some(evil)
         );
     }
 
