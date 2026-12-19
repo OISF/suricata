@@ -36,5 +36,6 @@ alert tls any any -> any any (msg:"SURICATA TLS certificate invalid issuer"; flo
 alert tls any any -> any any (msg:"SURICATA TLS certificate invalid validity"; flow:established; app-layer-event:tls.certificate_invalid_validity; flowint:tls.anomaly.count,+,1; classtype:protocol-command-decode; sid:2230030; rev:1;)
 alert tls any any -> any any (msg:"SURICATA TLS invalid alert message"; flow:established; app-layer-event:tls.invalid_alert_message; flowint:tls.anomaly.count,+,1; classtype:protocol-command-decode; sid:2230031; rev:1;)
 alert tls any any -> any any (msg:"SURICATA TLS certificate x509 too many subject alternative names"; flow:established; app-layer-event:tls.too_many_subject_alternative_names; flowint:tls.anomaly.count,+,1; classtype:protocol-command-decode; sid:2230032; rev:1;)
+alert tls any any -> any any (msg:"SURICATA TLS first client message is not a ClientHello"; flow:established,to_server; app-layer-event:tls.first_message_not_client_hello; flowint:tls.anomaly.count,+,1; classtype:protocol-command-decode; sid:2230033; rev:1;)
 
-#next sid is 2230033
+#next sid is 2230034

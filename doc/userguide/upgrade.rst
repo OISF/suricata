@@ -300,6 +300,10 @@ Other Changes
   :ref:`landlock`.
 - Lua scripts used by the ``lua`` and ``luaxform`` rule keywords must now
   be Lua source. Precompiled Lua bytecode (``luac`` output) is now rejected.
+- New TLS app-layer event ``tls.first_message_not_client_hello``, raised when
+  the first record a client sends is not a handshake record starting with a
+  ClientHello. It does not change detection or logging unless a rule uses it.
+  Rules for it are in ``tls-events.rules``.
 
 Changes for Library Users and Plugin Developers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
