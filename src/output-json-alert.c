@@ -25,6 +25,7 @@
  */
 
 #include "suricata-common.h"
+#include "suricata.h"
 #include "packet.h"
 #include "detect.h"
 #include "flow.h"
@@ -1032,10 +1033,9 @@ static void SetFlag(const SCConfNode *conf, const char *name, uint16_t flag, uin
     }
 }
 
-static void JsonAlertLogSetupMetadata(AlertJsonOutputCtx *json_output_ctx, SCConfNode *conf)
+/** \brief Return the metadata flags for one EVE alert logger. */
+static uint16_t JsonAlertLogMetadataFlags(const SCConfNode *conf)
 {
-    static bool warn_no_meta = false;
-    uint32_t payload_buffer_size = JSON_STREAM_BUFFER_SIZE;
     uint16_t flags = METADATA_DEFAULTS;
 
     if (conf != NULL) {
@@ -1056,7 +1056,18 @@ static void JsonAlertLogSetupMetadata(AlertJsonOutputCtx *json_output_ctx, SCCon
                 SetFlag(metadata, "app-layer", LOG_JSON_APP_LAYER, &flags);
             }
         }
+    }
+    return flags;
+}
 
+/** \brief Apply metadata flags and payload settings to an EVE alert logger. */
+static void JsonAlertLogSetupMetadata(AlertJsonOutputCtx *json_output_ctx, SCConfNode *conf)
+{
+    static bool warn_no_meta = false;
+    uint32_t payload_buffer_size = JSON_STREAM_BUFFER_SIZE;
+    uint16_t flags = JsonAlertLogMetadataFlags(conf);
+
+    if (conf != NULL) {
         /* Non-metadata toggles. */
         SetFlag(conf, "payload", LOG_JSON_PAYLOAD_BASE64, &flags);
         SetFlag(conf, "packet", LOG_JSON_PACKET, &flags);
@@ -1108,7 +1119,7 @@ static void JsonAlertLogSetupMetadata(AlertJsonOutputCtx *json_output_ctx, SCCon
         }
     }
 
-    if (flags & LOG_JSON_RULE_METADATA) {
+    if ((flags & LOG_JSON_RULE_METADATA) && !DetectEngineMustParseMetadata()) {
         DetectEngineSetParseMetadata();
     }
 
@@ -1175,6 +1186,38 @@ error:
     return result;
 }
 
+/** \brief Check whether any enabled EVE alert logger needs rule metadata. */
+static bool JsonAlertLogNeedsRuleMetadata(void)
+{
+    const SCConfNode *outputs = SCConfGetNode("outputs");
+    if (outputs == NULL)
+        return false;
+
+    const SCConfNode *output;
+    TAILQ_FOREACH (output, &outputs->head, next) {
+        if (output->val == NULL || strcmp(output->val, "eve-log") != 0)
+            continue;
+        const SCConfNode *eve = SCConfNodeLookupChild(output, output->val);
+        const SCConfNode *types = SCConfNodeLookupChild(eve, "types");
+        if (types == NULL || !SCConfNodeChildValueIsTrue(eve, "enabled"))
+            continue;
+
+        const SCConfNode *type;
+        TAILQ_FOREACH (type, &types->head, next) {
+            if (type->val == NULL || strcmp(type->val, "alert") != 0)
+                continue;
+            /* A bare "alert" entry has no child and uses the defaults. */
+            const SCConfNode *alert = SCConfNodeLookupChild(type, "alert");
+            const char *enabled = SCConfNodeLookupChildValue(alert, "enabled");
+            if (enabled != NULL && !SCConfValIsTrue(enabled))
+                continue;
+            if (JsonAlertLogMetadataFlags(alert) & LOG_JSON_RULE_METADATA)
+                return true;
+        }
+    }
+    return false;
+}
+
 void JsonAlertLogRegister (void)
 {
     OutputPacketLoggerFunctions output_logger_functions = {
@@ -1187,4 +1230,8 @@ void JsonAlertLogRegister (void)
 
     OutputRegisterPacketSubModule(LOGGER_JSON_ALERT, "eve-log", MODULE_NAME, "eve-log.alert",
             JsonAlertLogInitCtxSub, &output_logger_functions);
+
+    /* Unix socket mode loads rules before the first pcap initializes outputs. */
+    if (SCRunmodeGet() == RUNMODE_UNIX_SOCKET && JsonAlertLogNeedsRuleMetadata())
+        DetectEngineSetParseMetadata();
 }
