@@ -32,6 +32,7 @@
 #include "util-lua-hashlib.h"
 #include "util-lua-tls.h"
 #include "util-lua-packetlib.h"
+#include "util-lua-quic.h"
 #include "util-lua-rule.h"
 #include "util-lua-ja3.h"
 #include "util-lua-filelib.h"
@@ -58,6 +59,7 @@ static const luaL_Reg builtins[] = {
     { "suricata.log", SCLuaLoadLogLib },
     { "suricata.ntp", SCLuaLoadNtpLib },
     { "suricata.packet", LuaLoadPacketLib },
+    { "suricata.quic", SCLuaLoadQuicLib },
     { "suricata.rule", SCLuaLoadRuleLib },
     { "suricata.smtp", SCLuaLoadSmtpLib },
     { "suricata.ssh", SCLuaLoadSshLib },

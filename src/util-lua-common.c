@@ -65,6 +65,7 @@ static int SCLuaUserDataIsTxType(uint32_t type_id)
         case SCLUA_TUD_SSH_TX:
         case SCLUA_TUD_NTP_TX:
         case SCLUA_TUD_JA3_TX:
+        case SCLUA_TUD_QUIC_TX:
         case SCLUA_TUD_TLS_STATE:
         case SCLUA_TUD_DNP3_POINTS:
             return 1;
