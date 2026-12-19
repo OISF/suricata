@@ -80,7 +80,7 @@ void DetectBytemathRegister(void)
 #endif
 }
 
-static inline bool DetectByteMathValidateNbytesOnly(const DetectByteMathData *data, int32_t nbytes)
+static inline bool DetectByteMathValidateNbytesOnly(const DetectByteMathData *data, uint8_t nbytes)
 {
     /* The Rust byte_math parser rejects literal nbytes outside [1, 10] for every
      * mode, so a per-base string maximum from ByteExtractStringMaxChars() is
@@ -133,8 +133,8 @@ int DetectByteMathDoMatch(DetectEngineThreadCtx *det_ctx, const DetectByteMathDa
 
     /* Validate that the to-be-extracted is within the packet */
     if (ptr < payload || nbytes > len) {
-        SCLogDebug("Data not within payload pkt=%p, ptr=%p, len=%" PRIu32 ", nbytes=%d", payload,
-                ptr, len, nbytes);
+        SCLogDebug("Data not within payload pkt=%p, ptr=%p, len=%" PRIu32 ", nbytes=%" PRIu8,
+                payload, ptr, len, nbytes);
         return 0;
     }
 
@@ -146,7 +146,8 @@ int DetectByteMathDoMatch(DetectEngineThreadCtx *det_ctx, const DetectByteMathDa
                 SCLogDebug("No Numeric value");
                 return 0;
             } else {
-                SCLogDebug("error extracting %d bytes of string data: %d", nbytes, extbytes);
+                SCLogDebug(
+                        "error extracting %" PRIu8 " bytes of string data: %d", nbytes, extbytes);
                 return -1;
             }
         }
@@ -155,7 +156,7 @@ int DetectByteMathDoMatch(DetectEngineThreadCtx *det_ctx, const DetectByteMathDa
         int endianness = (bme == BigEndian) ? BYTE_BIG_ENDIAN : BYTE_LITTLE_ENDIAN;
         extbytes = ByteExtractUint64(&val, endianness, nbytes, ptr);
         if (extbytes != nbytes) {
-            SCLogDebug("error extracting %d bytes of numeric data: %d", nbytes, extbytes);
+            SCLogDebug("error extracting %" PRIu8 " bytes of numeric data: %d", nbytes, extbytes);
             return 0;
         }
     }

@@ -112,9 +112,9 @@ int DetectByteExtractDoMatch(DetectEngineThreadCtx *det_ctx, const SigMatchData 
     }
 
     /* Validate that the to-be-extracted is within the packet */
-    if (ptr < payload || data->nbytes > len) {
-        SCLogDebug("Data not within payload pkt=%p, ptr=%p, len=%"PRIu32", nbytes=%d",
-                    payload, ptr, len, data->nbytes);
+    if (ptr < payload || (uint8_t)data->nbytes > len) {
+        SCLogDebug("Data not within payload pkt=%p, ptr=%p, len=%" PRIi32 ", nbytes=%" PRIu8,
+                payload, ptr, len, data->nbytes);
         return 0;
     }
 
@@ -130,8 +130,8 @@ int DetectByteExtractDoMatch(DetectEngineThreadCtx *det_ctx, const SigMatchData 
                 SCLogDebug("No Numeric value");
                 return 0;
             } else {
-                SCLogDebug("error extracting %d bytes of string data: %d",
-                        data->nbytes, extbytes);
+                SCLogDebug("error extracting %" PRIu8 " bytes of string data: %d", data->nbytes,
+                        extbytes);
                 return -1;
             }
         }
@@ -139,8 +139,8 @@ int DetectByteExtractDoMatch(DetectEngineThreadCtx *det_ctx, const SigMatchData 
         int endianness = (endian == BigEndian) ? BYTE_BIG_ENDIAN : BYTE_LITTLE_ENDIAN;
         extbytes = ByteExtractUint64(&val, endianness, data->nbytes, ptr);
         if (extbytes != data->nbytes) {
-            SCLogDebug("error extracting %d bytes of numeric data: %d",
-                    data->nbytes, extbytes);
+            SCLogDebug("error extracting %" PRIu8 " bytes of numeric data: %d", data->nbytes,
+                    extbytes);
             return 0;
         }
     }

@@ -107,15 +107,15 @@ static inline const char *DetectBytejumpBaseName(const DetectBytejumpData *data)
     }
 }
 
-static inline bool DetectBytejumpValidateNbytesOnly(const DetectBytejumpData *data, int32_t nbytes)
+static inline bool DetectBytejumpValidateNbytesOnly(const DetectBytejumpData *data, uint8_t nbytes)
 {
     if (data->flags & DETECT_BYTEJUMP_STRING) {
-        return nbytes >= 0 && nbytes <= DetectBytejumpStringMaxNbytes(data);
+        return nbytes <= DetectBytejumpStringMaxNbytes(data);
     }
-    return nbytes >= 0 && nbytes <= 8;
+    return nbytes <= 8;
 }
 
-static bool DetectBytejumpValidateNbytes(const DetectBytejumpData *data, int32_t nbytes)
+static bool DetectBytejumpValidateNbytes(const DetectBytejumpData *data, uint8_t nbytes)
 {
     if (!DetectBytejumpValidateNbytesOnly(data, nbytes)) {
         if (data->flags & DETECT_BYTEJUMP_STRING) {
@@ -147,7 +147,7 @@ static bool DetectBytejumpValidateNbytes(const DetectBytejumpData *data, int32_t
  */
 bool DetectBytejumpDoMatch(DetectEngineThreadCtx *det_ctx, const Signature *s,
         const SigMatchCtx *ctx, const uint8_t *payload, uint32_t payload_len, uint16_t flags,
-        int32_t nbytes, int32_t offset)
+        uint8_t nbytes, int32_t offset)
 {
     SCEnter();
 
@@ -169,7 +169,7 @@ bool DetectBytejumpDoMatch(DetectEngineThreadCtx *det_ctx, const Signature *s,
     if (data->flags & DETECT_BYTEJUMP_NBYTES_VAR) {
         if (!DetectBytejumpValidateNbytesOnly(data, nbytes)) {
             SCLogDebug("Invalid byte_jump nbytes "
-                       "seen in byte_jump - %d",
+                       "seen in byte_jump - %u",
                     nbytes);
             SCReturnBool(false);
         }
@@ -195,7 +195,7 @@ bool DetectBytejumpDoMatch(DetectEngineThreadCtx *det_ctx, const Signature *s,
     /* Verify the to-be-extracted data is within the packet */
     if (ptr < payload || nbytes > len) {
         SCLogDebug("Data not within payload "
-                   "pkt=%p, ptr=%p, len=%" PRIi32 ", nbytes=%" PRIi32,
+                   "pkt=%p, ptr=%p, len=%" PRIi32 ", nbytes=%" PRIu8,
                 payload, ptr, len, nbytes);
         SCReturnBool(false);
     }
@@ -205,7 +205,7 @@ bool DetectBytejumpDoMatch(DetectEngineThreadCtx *det_ctx, const Signature *s,
         extbytes = ByteExtractStringUint64Bounded(
                 &val, data->base, nbytes, (size_t)len, (const char *)ptr);
         if(extbytes <= 0) {
-            SCLogDebug("error extracting %d bytes of string data: %d", nbytes, extbytes);
+            SCLogDebug("error extracting %u bytes of string data: %d", nbytes, extbytes);
             SCReturnBool(false);
         }
     }
@@ -213,7 +213,7 @@ bool DetectBytejumpDoMatch(DetectEngineThreadCtx *det_ctx, const Signature *s,
         int endianness = (flags & DETECT_BYTEJUMP_LITTLE) ? BYTE_LITTLE_ENDIAN : BYTE_BIG_ENDIAN;
         extbytes = ByteExtractUint64(&val, endianness, (uint16_t)nbytes, ptr);
         if (extbytes != nbytes) {
-            SCLogDebug("error extracting %d bytes of numeric data: %d", nbytes, extbytes);
+            SCLogDebug("error extracting %u bytes of numeric data: %d", nbytes, extbytes);
             SCReturnBool(false);
         }
     }
@@ -255,7 +255,7 @@ bool DetectBytejumpDoMatch(DetectEngineThreadCtx *det_ctx, const Signature *s,
         SCLogDebug(
                 "NEWVAL: payload %p + %" PRIu32 " + %" PRIi64, payload, payload_len, (int64_t)val);
     } else {
-        jumpptr = ptr + (int64_t)val + extbytes;
+        jumpptr = ptr + (int64_t)val + (int64_t)extbytes;
         SCLogDebug("NEWVAL: ptr %p + %" PRIi64 " = %p", ptr, val, jumpptr);
     }
 
@@ -294,7 +294,7 @@ static DetectBytejumpData *DetectBytejumpParse(
     size_t pcre2len;
     int numargs = 0;
     int i = 0;
-    uint32_t nbytes = 0;
+    uint8_t nbytes = 0;
     char *str_ptr;
     char *end_ptr;
     pcre2_match_data *match = NULL;
@@ -379,7 +379,7 @@ static DetectBytejumpData *DetectBytejumpParse(
             goto error;
         data->flags |= DETECT_BYTEJUMP_NBYTES_VAR;
     } else {
-        if (StringParseUint32(&nbytes, 10, (uint16_t)strlen(args[0]), args[0]) <= 0) {
+        if (StringParseUint8(&nbytes, 10, (uint16_t)strlen(args[0]), args[0]) <= 0) {
             SCLogError("Malformed number of bytes: %s", optstr);
             goto error;
         }
