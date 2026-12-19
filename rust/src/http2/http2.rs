@@ -57,6 +57,8 @@ const HTTP2_MAX_HANDLED_FRAME_SIZE: usize = 65536;
 const HTTP2_MIN_HANDLED_FRAME_SIZE: usize = 256;
 const HTTP2_MAX_REPEATED_HEADERS_SIZE: usize = 4096;
 const HTTP2_MAX_REPEATED_HEADER_NAME_LEN: usize = 32;
+/// Fields the trailer buffers hold before they truncate.
+pub(super) const HTTP2_MAX_TRAILER_BUFFER_SIZE: usize = 65536;
 
 pub static mut SURICATA_HTTP2_FILE_CONFIG: Option<&'static SuricataFileContext> = None;
 
@@ -145,8 +147,9 @@ pub enum HTTP2TxProgress {
     HTTP2ProgStarted = 0,
     HTTP2ProgHeaders = 1,
     HTTP2ProgData = 2,
-    HTTP2ProgClosed = 3,
-    HTTP2ProgComplete = 4, // complete is a pseudo state set only when both sides are closed
+    HTTP2ProgTrailers = 3,
+    HTTP2ProgClosed = 4,
+    HTTP2ProgComplete = 5, // complete is a pseudo state set only when both sides are closed
 }
 
 #[repr(u8)]
@@ -161,6 +164,8 @@ pub enum HTTP2TxGlobalProgress {
 pub struct HTTP2Frame {
     pub header: parser::HTTP2FrameHeader,
     pub data: HTTP2FrameTypeData,
+    /// the blocks of this frame belong to a trailer section, not to the header section
+    pub is_trailer: bool,
 }
 
 #[derive(Debug, Default)]
@@ -305,6 +310,26 @@ pub struct HTTP2Transaction {
 
     pub frames_tc: Vec<HTTP2Frame>,
     pub frames_ts: Vec<HTTP2Frame>,
+    /// header section complete per direction: END_HEADERS seen, for a response only past a
+    /// non-1xx status; a later header block in that direction is a trailer section
+    headers_done_ts: bool,
+    headers_done_tc: bool,
+    final_status_tc: bool,
+    // whether the header block currently open in each direction is a trailer block
+    open_block_trailer_ts: Option<bool>,
+    open_block_trailer_tc: Option<bool>,
+    /// bytes of trailer-section fields seen per direction, the way the buffers
+    /// serialize them, so the truncation point can be flagged where it happens
+    trailer_size_ts: usize,
+    trailer_size_tc: usize,
+    /// one forbidden-field event per transaction and direction, however many
+    /// frames of the trailer section carry such a field
+    trailer_forbidden_logged_ts: bool,
+    trailer_forbidden_logged_tc: bool,
+    /// same once semantics for the size cap: several complete trailer HEADERS
+    /// blocks on one stream can cross 64 KiB each; the anomaly is not per block
+    trailer_truncated_logged_ts: bool,
+    trailer_truncated_logged_tc: bool,
 
     decoder: decompression::HTTP2Decoder,
     pub file_range: *mut HttpRangeContainerBlock,
@@ -342,6 +367,17 @@ impl HTTP2Transaction {
             last_host: Rc::new(Vec::new()),
             nb_headers_tc: 0,
             nb_headers_ts: 0,
+            headers_done_ts: false,
+            headers_done_tc: false,
+            final_status_tc: false,
+            open_block_trailer_ts: None,
+            open_block_trailer_tc: None,
+            trailer_size_ts: 0,
+            trailer_size_tc: 0,
+            trailer_forbidden_logged_ts: false,
+            trailer_forbidden_logged_tc: false,
+            trailer_truncated_logged_ts: false,
+            trailer_truncated_logged_tc: false,
             decoder: decompression::HTTP2Decoder::new(),
             file_range: std::ptr::null_mut(),
             tx_data: AppLayerTxData::new(),
@@ -601,11 +637,195 @@ impl HTTP2Transaction {
         return Ok(());
     }
 
+    /// A header block is trailers once the header section of the message has completed in
+    /// that direction, which is sequence, not body: RFC 9113 allows a trailer section after a
+    /// message with no DATA frames at all. A stream that opens with DATA still has no completed
+    /// header section, and an informational response does not complete one either, so neither
+    /// can turn a following block into trailers.
+    fn frame_is_trailer(&self, data: &HTTP2FrameTypeData, dir: Direction) -> bool {
+        match data {
+            HTTP2FrameTypeData::HEADERS(_) => {
+                if dir == Direction::ToServer {
+                    self.headers_done_ts
+                } else {
+                    self.headers_done_tc
+                }
+            }
+            // A CONTINUATION belongs to the block that opened it, so it inherits that
+            // block's classification instead of the state the direction reached since.
+            HTTP2FrameTypeData::CONTINUATION(_) => {
+                if dir == Direction::ToServer {
+                    self.open_block_trailer_ts.unwrap_or(false)
+                } else {
+                    self.open_block_trailer_tc.unwrap_or(false)
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// True once a response block carries a non-1xx :status, i.e. the header section of the
+    /// message proper has been seen.
+    fn blocks_have_final_status(blocks: &[parser::HTTP2FrameHeaderBlock]) -> bool {
+        blocks
+            .iter()
+            .any(|b| b.name() == b":status" && b.value().first() != Some(&b'1'))
+    }
+
+    /// Account the trailer fields the frame retains the way the buffers serialize
+    /// them, and raise the event once the section no longer fits in them. The cap
+    /// is reachable with distinct entries alone, so it needs its own signal. Run
+    /// this after the header-count limit has pruned the blocks: a field the count
+    /// limit dropped never reaches the buffers, so it must not count toward a
+    /// "buffer truncated" verdict. Classification stays independent of retention.
+    fn note_trailer_section_size(
+        &mut self, blocks: &[parser::HTTP2FrameHeaderBlock], dir: Direction,
+    ) {
+        let mut size = 0;
+        for block in blocks.iter() {
+            if !matches!(block, parser::HTTP2FrameHeaderBlock::Value(_)) {
+                continue;
+            }
+            size += block.name().len() + block.value().len() + 4; // ": " and CRLF
+        }
+        let total = if dir == Direction::ToServer {
+            &mut self.trailer_size_ts
+        } else {
+            &mut self.trailer_size_tc
+        };
+        *total += size;
+        let over = *total > HTTP2_MAX_TRAILER_BUFFER_SIZE;
+        if over && self.trailer_truncated_event_gate(dir) {
+            self.set_event(HTTP2Event::TrailerSectionTruncated);
+        }
+    }
+
+    /// True the first time per direction: guards the truncation event so a
+    /// stream with repeated trailer blocks over the cap reports once.
+    fn trailer_truncated_event_gate(&mut self, dir: Direction) -> bool {
+        let logged = if dir == Direction::ToServer {
+            &mut self.trailer_truncated_logged_ts
+        } else {
+            &mut self.trailer_truncated_logged_tc
+        };
+        if *logged {
+            return false;
+        }
+        *logged = true;
+        true
+    }
+
+    /// True the first time per direction: guards the forbidden-field event so
+    /// repeated trailer HEADERS blocks on one stream report once, like HTTP/1
+    /// does.
+    fn trailer_forbidden_event_gate(&mut self, dir: Direction) -> bool {
+        let logged = if dir == Direction::ToServer {
+            &mut self.trailer_forbidden_logged_ts
+        } else {
+            &mut self.trailer_forbidden_logged_tc
+        };
+        if *logged {
+            return false;
+        }
+        *logged = true;
+        true
+    }
+
+    /// Keep the frame while the transaction has room for it. Trailer fields are
+    /// accounted here, after header-count pruning and only for a kept frame: a
+    /// refused frame never reaches the trailer buffers.
+    fn store_frame(
+        &mut self, header: parser::HTTP2FrameHeader, data: HTTP2FrameTypeData, dir: Direction,
+        is_trailer: bool,
+    ) {
+        let kept = if dir == Direction::ToServer {
+            self.frames_ts.len()
+        } else {
+            self.frames_tc.len()
+        };
+        if kept >= unsafe { HTTP2_MAX_FRAMES } {
+            self.tx_data.set_event(HTTP2Event::TooManyFrames as u8);
+            return;
+        }
+        if is_trailer {
+            if let Some(blocks) = trailer_blocks_of(&data) {
+                self.note_trailer_section_size(blocks, dir);
+            }
+        }
+        let frame = HTTP2Frame {
+            header,
+            data,
+            is_trailer,
+        };
+        if dir == Direction::ToServer {
+            self.frames_ts.push(frame);
+        } else {
+            self.frames_tc.push(frame);
+        }
+    }
+
     fn handle_frame(
-        &mut self, header: &parser::HTTP2FrameHeader, data: &mut HTTP2FrameTypeData, dir: Direction,
+        &mut self, header: &parser::HTTP2FrameHeader, data: &mut HTTP2FrameTypeData,
+        dir: Direction, is_trailer: bool,
     ) -> Option<Vec<u8>> {
         //handle child_stream_id changes
         let mut r = None;
+        let end_headers = header.flags & parser::HTTP2_FLAG_HEADER_END_HEADERS != 0;
+        // Captured before this frame can close the block: the CONTINUATION ending a
+        // block this transaction opened is the one that must arm header-section state.
+        let block_was_open = if dir == Direction::ToServer {
+            self.open_block_trailer_ts.is_some()
+        } else {
+            self.open_block_trailer_tc.is_some()
+        };
+        match data {
+            HTTP2FrameTypeData::HEADERS(_) | HTTP2FrameTypeData::PUSHPROMISE(_) => {
+                let open = if dir == Direction::ToServer {
+                    &mut self.open_block_trailer_ts
+                } else {
+                    &mut self.open_block_trailer_tc
+                };
+                *open = if end_headers { None } else { Some(is_trailer) };
+            }
+            HTTP2FrameTypeData::CONTINUATION(_) if end_headers => {
+                let open = if dir == Direction::ToServer {
+                    &mut self.open_block_trailer_ts
+                } else {
+                    &mut self.open_block_trailer_tc
+                };
+                *open = None;
+            }
+            _ => {}
+        }
+        if !is_trailer
+            && matches!(
+                data,
+                HTTP2FrameTypeData::HEADERS(_) | HTTP2FrameTypeData::CONTINUATION(_)
+            )
+        {
+            let (blocks, is_continuation) = match data {
+                HTTP2FrameTypeData::HEADERS(hs) => (&hs.blocks, false),
+                HTTP2FrameTypeData::CONTINUATION(hs) => (&hs.blocks, true),
+                _ => unreachable!(),
+            };
+            // A CONTINUATION may belong to a block this transaction never opened: a stray one,
+            // or one routed here while it continues a PUSH_PROMISE on the child. Such a frame
+            // must not arm header-section state, or a later real response reads as trailers.
+            let arms = !is_continuation || block_was_open;
+            if arms {
+                if dir == Direction::ToClient && Self::blocks_have_final_status(blocks) {
+                    self.final_status_tc = true;
+                }
+                if header.flags & parser::HTTP2_FLAG_HEADER_END_HEADERS != 0 {
+                    if dir == Direction::ToServer {
+                        self.headers_done_ts = true;
+                    } else {
+                        // an informational response has not finished the header section yet
+                        self.headers_done_tc = self.final_status_tc;
+                    }
+                }
+            }
+        }
         match data {
             HTTP2FrameTypeData::PUSHPROMISE(hs) => {
                 if dir == Direction::ToClient {
@@ -641,6 +861,32 @@ impl HTTP2Transaction {
             _ => {}
         }
         if let HTTP2Progress::STREAM(ref mut stream_tx) = self.progress {
+            // A trailer section is complete once its last block frame is in and that block ends
+            // the stream. A trailer block without end-of-stream is malformed (RFC 9113 section
+            // 8.1) and may be followed by DATA, which the body engines must still see: leaving the
+            // direction at Data keeps their prefilters alive. END_STREAM rides on the HEADERS
+            // frame; a CONTINUATION carries it in end_stream instead, since its flags have no
+            // such bit. Use the caller's is_trailer: the arming above has set headers_done for
+            // this frame, so re-evaluating here would turn the block that opens a stream into
+            // trailers.
+            let block_ends_stream = match data {
+                HTTP2FrameTypeData::HEADERS(_) => header.flags & parser::HTTP2_FLAG_HEADER_EOS != 0,
+                HTTP2FrameTypeData::CONTINUATION(c) => c.end_stream,
+                _ => false,
+            };
+            if is_trailer
+                && block_ends_stream
+                && header.flags & parser::HTTP2_FLAG_HEADER_END_HEADERS != 0
+            {
+                let st = if dir == Direction::ToServer {
+                    &mut stream_tx.progress_ts
+                } else {
+                    &mut stream_tx.progress_tc
+                };
+                if *st < HTTP2TxProgress::HTTP2ProgTrailers {
+                    *st = HTTP2TxProgress::HTTP2ProgTrailers;
+                }
+            }
             //handle closing state changes
             let state = if dir == Direction::ToServer {
                 &mut stream_tx.progress_ts
@@ -769,6 +1015,25 @@ impl Drop for HTTP2Transaction {
     }
 }
 
+/// True when one of the frame's header-block fields is a field RFC 9110
+/// forbids in a trailer section.
+fn http2_trailer_has_forbidden_field(data: &HTTP2FrameTypeData) -> bool {
+    let blocks = match data {
+        HTTP2FrameTypeData::HEADERS(hd) => Some(&hd.blocks),
+        HTTP2FrameTypeData::CONTINUATION(hd) => Some(&hd.blocks),
+        _ => None,
+    };
+    match blocks {
+        Some(blocks) => blocks.iter().any(|b| {
+            matches!(b, parser::HTTP2FrameHeaderBlock::Value(_))
+                // RFC 9113 section 8.1: pseudo-header fields in trailers are malformed
+                && (b.name().starts_with(b":")
+                    || htp::trailer::is_forbidden_field(b.name()))
+        }),
+        None => false,
+    }
+}
+
 #[derive(AppLayerEvent)]
 pub enum HTTP2Event {
     InvalidFrameHeader,
@@ -798,6 +1063,8 @@ pub enum HTTP2Event {
     DifferentHosts,
     DifferentAuthorities,
     TooManyHeaders,
+    TrailerForbiddenField,
+    TrailerSectionTruncated,
 }
 
 pub struct HTTP2DynTable {
@@ -1665,7 +1932,18 @@ impl HTTP2State {
                         continue; // skip this frame, continue parsing the next
                     }
 
-                    if let Some(doh_req_buf) = tx.handle_frame(&head, &mut txdata, dir) {
+                    // classify before handling: handling moves the state this frame is
+                    // judged against
+                    let is_trailer = tx.frame_is_trailer(&txdata, dir);
+                    if is_trailer
+                        && http2_trailer_has_forbidden_field(&txdata)
+                        && tx.trailer_forbidden_event_gate(dir)
+                    {
+                        tx.tx_data
+                            .set_event(HTTP2Event::TrailerForbiddenField as u8);
+                    }
+                    if let Some(doh_req_buf) = tx.handle_frame(&head, &mut txdata, dir, is_trailer)
+                    {
                         if let Ok(mut dtx) = dns_parse_request(&doh_req_buf, &DnsVariant::Dns) {
                             dtx.id = 1;
                             unsafe {
@@ -1690,19 +1968,7 @@ impl HTTP2State {
                     let ftype = head.ftype;
                     let sid = head.stream_id;
                     let padded = head.flags & parser::HTTP2_FLAG_HEADER_PADDED != 0;
-                    let h2frames = if dir == Direction::ToServer {
-                        &mut tx.frames_ts
-                    } else {
-                        &mut tx.frames_tc
-                    };
-                    if h2frames.len() < unsafe { HTTP2_MAX_FRAMES } {
-                        h2frames.push(HTTP2Frame {
-                            header: head,
-                            data: txdata,
-                        });
-                    } else {
-                        tx.tx_data.set_event(HTTP2Event::TooManyFrames as u8);
-                    }
+                    tx.store_frame(head, txdata, dir, is_trailer);
                     if ftype == parser::HTTP2FrameType::Data as u8 && sid > 0 {
                         tx.handle_data_frame(rem, hlsafe, dir, flow, padded, over);
                         let (il, ol) = if dir == Direction::ToClient {
@@ -1930,6 +2196,30 @@ unsafe extern "C" fn http2_state_get_tx_count(state: *mut std::os::raw::c_void) 
     return state.tx_id;
 }
 
+// the trailer state was added after HTTP/2 support shipped: default to accept for the hook
+// so flows with trailers are not dropped on upgrade, until a policy is configured explicitly
+const HTTP2_TRAILERS_POLICY: &[u8] = b"accept:hook\0";
+
+/// The header blocks a frame contributes to the trailer buffers, if the frame
+/// is a header-section frame at all (a trailer section may close with either a
+/// HEADERS or a CONTINUATION frame).
+fn trailer_blocks_of(data: &HTTP2FrameTypeData) -> Option<&Vec<parser::HTTP2FrameHeaderBlock>> {
+    match data {
+        HTTP2FrameTypeData::HEADERS(hs) => Some(&hs.blocks),
+        HTTP2FrameTypeData::CONTINUATION(hs) => Some(&hs.blocks),
+        _ => None,
+    }
+}
+
+unsafe extern "C" fn http2_tx_state_get_policy(
+    state: std::os::raw::c_int, _direction: u8,
+) -> *const std::os::raw::c_char {
+    if HTTP2TxProgress::from_u8(state as u8) == Some(HTTP2TxProgress::HTTP2ProgTrailers) {
+        return HTTP2_TRAILERS_POLICY.as_ptr() as *const std::os::raw::c_char;
+    }
+    std::ptr::null()
+}
+
 unsafe extern "C" fn http2_tx_get_alstate_progress(
     tx: *mut std::os::raw::c_void, direction: u8,
 ) -> std::os::raw::c_int {
@@ -2071,12 +2361,16 @@ pub unsafe extern "C" fn SCRegisterHttp2Parser() {
             HTTP2TxType::HTTP2TxTypeStream as u8,
             Some(HTTP2TxProgress::ffi_id_from_name),
             Some(HTTP2TxProgress::ffi_name_from_id),
+            HTTP2TxProgress::HTTP2ProgComplete as u8,
+            Some(http2_tx_state_get_policy),
         );
         SCAppLayerParserRegisterGetTxSubStateFuncs(
             ALPROTO_HTTP2,
             HTTP2TxType::HTTP2TxTypeGlobal as u8,
             Some(HTTP2TxGlobalProgress::ffi_id_from_name),
             Some(HTTP2TxGlobalProgress::ffi_name_from_id),
+            HTTP2TxGlobalProgress::HTTP2ProgGlobalComplete as u8,
+            None,
         );
 
         SCLogDebug!("Rust http2 parser registered.");
@@ -2104,5 +2398,693 @@ pub unsafe extern "C" fn SCRegisterHttp2Parser() {
         SCLogDebug!("Rust doh2 parser registered.");
     } else {
         SCLogNotice!("Protocol detector and parser disabled for DOH2.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hdr(ftype: u8, flags: u8) -> parser::HTTP2FrameHeader {
+        parser::HTTP2FrameHeader {
+            length: 0,
+            ftype,
+            flags,
+            reserved: 0,
+            stream_id: 1,
+        }
+    }
+
+    fn blocks(pairs: &[(&[u8], &[u8])]) -> Vec<parser::HTTP2FrameHeaderBlock> {
+        pairs
+            .iter()
+            .map(|(n, v)| {
+                parser::HTTP2FrameHeaderBlock::Value(parser::HTTP2NameValue {
+                    name: parser::HTTP2HeaderValue::DynamicIndexed(std::rc::Rc::new(n.to_vec())),
+                    value: parser::HTTP2HeaderValue::DynamicIndexed(std::rc::Rc::new(v.to_vec())),
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_trailer_section_size_accounting() {
+        // set_event is a no-op under cfg(test), so this pins the accounting that
+        // decides the truncation event; SV http2-trailer-amp pins the event.
+        let block = |len: usize| {
+            parser::HTTP2FrameHeaderBlock::Value(parser::HTTP2NameValue {
+                name: parser::HTTP2HeaderValue::DynamicIndexed(std::rc::Rc::new(b"x-amp".to_vec())),
+                value: parser::HTTP2HeaderValue::DynamicIndexed(std::rc::Rc::new(vec![b'A'; len])),
+            })
+        };
+        let blocks = vec![block(4000), block(4000)];
+        let mut tx = HTTP2Transaction::new();
+        // two 4000 byte fields with ": " and CRLF each
+        tx.note_trailer_section_size(&blocks, Direction::ToServer);
+        assert_eq!(tx.trailer_size_ts, 2 * 4009);
+        assert_eq!(tx.trailer_size_tc, 0);
+        // eight more frames of that size cross the 64 KiB the buffers hold
+        for _ in 0..8 {
+            tx.note_trailer_section_size(&blocks, Direction::ToServer);
+        }
+        assert!(tx.trailer_size_ts > HTTP2_MAX_TRAILER_BUFFER_SIZE);
+        // non-field entries do not count
+        let size_update = vec![parser::HTTP2FrameHeaderBlock::SizeUpdate(0)];
+        let before = tx.trailer_size_tc;
+        tx.note_trailer_section_size(&size_update, Direction::ToClient);
+        assert_eq!(tx.trailer_size_tc, before);
+    }
+
+    #[test]
+    fn trailer_accounting_follows_frame_admission() {
+        // The byte cap input is what the frame list stores: both header-section
+        // frame kinds feed it, and a frame without blocks feeds nothing. Admission
+        // itself (the max-frames refuse branch) lives in the stream loop; these are
+        // the pieces it consults.
+        let mut tx = HTTP2Transaction::new();
+        let big = || {
+            parser::HTTP2FrameHeaderBlock::Value(parser::HTTP2NameValue {
+                name: parser::HTTP2HeaderValue::DynamicIndexed(std::rc::Rc::new(b"x-amp".to_vec())),
+                value: parser::HTTP2HeaderValue::DynamicIndexed(std::rc::Rc::new(vec![b'A'; 4000])),
+            })
+        };
+        let c = HTTP2FrameTypeData::CONTINUATION(parser::HTTP2FrameContinuation {
+            blocks: vec![big()],
+            end_stream: false,
+        });
+        let blocks = trailer_blocks_of(&c).expect("continuation carries blocks");
+        assert_eq!(blocks.len(), 1);
+        tx.note_trailer_section_size(blocks, Direction::ToClient);
+        assert_eq!(tx.trailer_size_tc, 4009);
+        let h = HTTP2FrameTypeData::HEADERS(parser::HTTP2FrameHeaders {
+            padlength: None,
+            priority: None,
+            blocks: vec![big()],
+        });
+        assert_eq!(trailer_blocks_of(&h).map(Vec::len), Some(1));
+        assert!(trailer_blocks_of(&HTTP2FrameTypeData::DATA).is_none());
+    }
+
+    fn amp_trailer() -> HTTP2FrameTypeData {
+        headers(&[(&b"x-amp"[..], &[b'A'; 4000][..])])
+    }
+
+    #[test]
+    fn trailer_frame_refused_by_frame_limit_is_not_accounted() {
+        // a frame the transaction does not keep never reaches the trailer buffers
+        let mut tx = HTTP2Transaction::new();
+        let limit = unsafe { HTTP2_MAX_FRAMES };
+        for _ in 0..limit {
+            tx.store_frame(
+                hdr(parser::HTTP2FrameType::Data as u8, 0),
+                HTTP2FrameTypeData::DATA,
+                Direction::ToClient,
+                false,
+            );
+        }
+        let head = hdr(
+            parser::HTTP2FrameType::Headers as u8,
+            parser::HTTP2_FLAG_HEADER_END_HEADERS,
+        );
+        let mut tr = amp_trailer();
+        tx.handle_frame(&head, &mut tr, Direction::ToClient, true);
+        tx.store_frame(head, tr, Direction::ToClient, true);
+        assert_eq!(tx.frames_tc.len(), limit);
+        assert_eq!(tx.trailer_size_tc, 0);
+    }
+
+    #[test]
+    fn trailer_fields_past_header_count_are_not_accounted() {
+        // the count limit prunes before the frame is kept and accounted
+        let mut tx = HTTP2Transaction::new();
+        tx.nb_headers_tc = unsafe { HTTP2_MAX_HEADER_COUNT };
+        let head = hdr(
+            parser::HTTP2FrameType::Headers as u8,
+            parser::HTTP2_FLAG_HEADER_END_HEADERS,
+        );
+        let mut tr = amp_trailer();
+        tx.handle_frame(&head, &mut tr, Direction::ToClient, true);
+        tx.store_frame(head, tr, Direction::ToClient, true);
+        assert_eq!(tx.frames_tc.len(), 1);
+        assert_eq!(tx.trailer_size_tc, 0);
+    }
+    #[test]
+    fn test_trailer_forbidden_field() {
+        // RFC 9110 section 6.5.1 names
+        assert!(http2_trailer_has_forbidden_field(&headers(&[(
+            b"content-length",
+            b"5"
+        )])));
+        assert!(http2_trailer_has_forbidden_field(&headers(&[(
+            b"cookie",
+            b"session=1"
+        )])));
+        // RFC 9113 section 8.1: pseudo-header fields in a trailer section
+        assert!(http2_trailer_has_forbidden_field(&headers(&[(
+            b":path",
+            b"/svc/Call"
+        )])));
+        // RFC 9110 section 8.8.3 allows ETag in a trailer section
+        assert!(!http2_trailer_has_forbidden_field(&headers(&[(
+            b"etag",
+            b"\"abc123\""
+        )])));
+        assert!(!http2_trailer_has_forbidden_field(&headers(&[
+            (b"grpc-message", b"OK"),
+            (b"server-timing", b"dur=1"),
+        ])));
+    }
+
+    /// Repeated trailer HEADERS blocks on one stream each carry the forbidden
+    /// field; the event gate lets only the first one through, per direction.
+    #[test]
+    fn trailer_forbidden_event_fires_once_per_direction() {
+        let mut tx = HTTP2Transaction::new();
+        assert!(tx.trailer_forbidden_event_gate(Direction::ToServer));
+        assert!(!tx.trailer_forbidden_event_gate(Direction::ToServer));
+        assert!(!tx.trailer_forbidden_event_gate(Direction::ToServer));
+        assert!(tx.trailer_forbidden_event_gate(Direction::ToClient));
+        assert!(tx.trailer_forbidden_logged_ts);
+        assert!(tx.trailer_forbidden_logged_tc);
+    }
+
+    /// The 64 KiB crossing may happen on any frame of a long section; the gate
+    /// fires only the first time, and the other direction keeps its own flag.
+    #[test]
+    fn trailer_truncation_event_fires_once_per_direction() {
+        let mut tx = HTTP2Transaction::new();
+        let block = |len: usize| {
+            parser::HTTP2FrameHeaderBlock::Value(parser::HTTP2NameValue {
+                name: parser::HTTP2HeaderValue::DynamicIndexed(std::rc::Rc::new(b"x-amp".to_vec())),
+                value: parser::HTTP2HeaderValue::DynamicIndexed(std::rc::Rc::new(vec![b'A'; len])),
+            })
+        };
+        let blocks = vec![block(8000), block(8000)];
+        // below the cap: no gate call
+        tx.note_trailer_section_size(&blocks, Direction::ToServer);
+        assert!(!tx.trailer_truncated_logged_ts);
+        // keep feeding frames of the same size; the first crossing opens the gate
+        let mut crossed = false;
+        for _ in 0..16 {
+            let was = tx.trailer_truncated_logged_ts;
+            tx.note_trailer_section_size(&blocks, Direction::ToServer);
+            if !was && tx.trailer_truncated_logged_ts {
+                assert!(!crossed, "gate opened twice");
+                crossed = true;
+            }
+        }
+        assert!(crossed);
+        assert!(!tx.trailer_truncated_logged_tc);
+    }
+
+    fn headers(pairs: &[(&[u8], &[u8])]) -> HTTP2FrameTypeData {
+        HTTP2FrameTypeData::HEADERS(parser::HTTP2FrameHeaders {
+            padlength: None,
+            priority: None,
+            blocks: blocks(pairs),
+        })
+    }
+
+    fn progress_tc(tx: &HTTP2Transaction) -> HTTP2TxProgress {
+        match &tx.progress {
+            HTTP2Progress::STREAM(s) => s.progress_tc,
+            _ => panic!("not a stream tx"),
+        }
+    }
+
+    fn progress_ts(tx: &HTTP2Transaction) -> HTTP2TxProgress {
+        match &tx.progress {
+            HTTP2Progress::STREAM(s) => s.progress_ts,
+            _ => panic!("not a stream tx"),
+        }
+    }
+
+    /// A header block after the body is a trailer section: it is marked as such and it
+    /// moves the transaction to the trailer state, where the trailer buffers complete.
+    #[test]
+    fn http2_trailers_get_their_own_state() {
+        let mut tx = HTTP2Transaction::new();
+        let end = parser::HTTP2_FLAG_HEADER_END_HEADERS;
+        let mut hs = headers(&[
+            (&b":method"[..], &b"POST"[..]),
+            (&b"host"[..], &b"a.example"[..]),
+        ]);
+        let is_trailer = tx.frame_is_trailer(&hs, Direction::ToServer);
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, end),
+            &mut hs,
+            Direction::ToServer,
+            is_trailer,
+        );
+        // a further block is trailers already, body or no body
+        assert!(tx.frame_is_trailer(&hs, Direction::ToServer));
+        assert_eq!(progress_ts(&tx), HTTP2TxProgress::HTTP2ProgHeaders);
+
+        let is_trailer = tx.frame_is_trailer(&HTTP2FrameTypeData::DATA, Direction::ToServer);
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Data as u8, 0),
+            &mut HTTP2FrameTypeData::DATA,
+            Direction::ToServer,
+            is_trailer,
+        );
+        assert_eq!(progress_ts(&tx), HTTP2TxProgress::HTTP2ProgData);
+
+        let mut tr = headers(&[(&b"x-checksum"[..], &b"deadbeef"[..])]);
+        let is_trailer = tx.frame_is_trailer(&tr, Direction::ToServer);
+        assert!(is_trailer);
+        tx.handle_frame(
+            &hdr(
+                parser::HTTP2FrameType::Headers as u8,
+                end | parser::HTTP2_FLAG_HEADER_EOS,
+            ),
+            &mut tr,
+            Direction::ToServer,
+            is_trailer,
+        );
+        // end of stream wins over the trailer bump, the section is complete either way
+        assert_eq!(progress_ts(&tx), HTTP2TxProgress::HTTP2ProgClosed);
+    }
+
+    /// RFC 9113 allows a trailer section behind a message that sent no DATA frames, so
+    /// classification must key on block sequence. Both directions are covered; an
+    /// informational response must not complete the header section, which the next case
+    /// in http2_intermediate_headers_are_not_trailers pins from the other side.
+    #[test]
+    fn http2_bodyless_trailers_are_trailers() {
+        let mut tx = HTTP2Transaction::new();
+        let end = parser::HTTP2_FLAG_HEADER_END_HEADERS;
+        let eos = parser::HTTP2_FLAG_HEADER_EOS;
+        let mut hs = headers(&[
+            (&b":method"[..], &b"POST"[..]),
+            (&b"host"[..], &b"a.example"[..]),
+        ]);
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, end),
+            &mut hs,
+            Direction::ToServer,
+            false,
+        );
+        let mut tr = headers(&[(&b"x-checksum"[..], &b"deadbeef"[..])]);
+        assert!(tx.frame_is_trailer(&tr, Direction::ToServer));
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, end | eos),
+            &mut tr,
+            Direction::ToServer,
+            true,
+        );
+
+        let mut tx = HTTP2Transaction::new();
+        let mut hs = headers(&[(&b":status"[..], &b"200"[..])]);
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, end),
+            &mut hs,
+            Direction::ToClient,
+            false,
+        );
+        let mut tr = headers(&[(&b"x-checksum"[..], &b"deadbeef"[..])]);
+        assert!(tx.frame_is_trailer(&tr, Direction::ToClient));
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, end | eos),
+            &mut tr,
+            Direction::ToClient,
+            true,
+        );
+        match &tx.progress {
+            HTTP2Progress::STREAM(s) => {
+                // end of stream takes precedence over the trailer bump, as elsewhere
+                assert!(matches!(
+                    s.progress_tc,
+                    HTTP2TxProgress::HTTP2ProgTrailers | HTTP2TxProgress::HTTP2ProgClosed
+                ));
+            }
+            _ => panic!("not a stream tx"),
+        }
+    }
+
+    /// A 1xx block must not arm the trailer classifier for the final block that follows it
+    /// when no body came in between, which is the case DATA used to stand in for.
+    #[test]
+    fn http2_interim_then_final_blocks_are_not_trailers() {
+        let mut tx = HTTP2Transaction::new();
+        let end = parser::HTTP2_FLAG_HEADER_END_HEADERS;
+        let mut i = headers(&[(&b":status"[..], &b"103"[..])]);
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, end),
+            &mut i,
+            Direction::ToClient,
+            false,
+        );
+        assert!(!tx.frame_is_trailer(&i, Direction::ToClient));
+        let f = headers(&[(&b":status"[..], &b"200"[..])]);
+        assert!(!tx.frame_is_trailer(&f, Direction::ToClient));
+    }
+
+    /// A stream that opens with a DATA frame keeps its header block in the header section.
+    #[test]
+    fn http2_data_before_headers_is_not_a_trailer() {
+        let mut tx = HTTP2Transaction::new();
+        let end = parser::HTTP2_FLAG_HEADER_END_HEADERS;
+        let is_trailer = tx.frame_is_trailer(&HTTP2FrameTypeData::DATA, Direction::ToServer);
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Data as u8, 0),
+            &mut HTTP2FrameTypeData::DATA,
+            Direction::ToServer,
+            is_trailer,
+        );
+        let mut hs = headers(&[
+            (&b":method"[..], &b"POST"[..]),
+            (&b"host"[..], &b"a.example"[..]),
+        ]);
+        assert!(!tx.frame_is_trailer(&hs, Direction::ToServer));
+        let is_trailer = tx.frame_is_trailer(&hs, Direction::ToServer);
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, end),
+            &mut hs,
+            Direction::ToServer,
+            is_trailer,
+        );
+        // the stray DATA frame ahead of it must not push this block into the trailer state
+        assert_ne!(progress_ts(&tx), HTTP2TxProgress::HTTP2ProgTrailers);
+        // body data behind the header section, then a block: that one is trailers
+        let is_trailer = tx.frame_is_trailer(&HTTP2FrameTypeData::DATA, Direction::ToServer);
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Data as u8, 0),
+            &mut HTTP2FrameTypeData::DATA,
+            Direction::ToServer,
+            is_trailer,
+        );
+        let mut tr = headers(&[(&b"x-checksum"[..], &b"deadbeef"[..])]);
+        let is_trailer = tx.frame_is_trailer(&tr, Direction::ToServer);
+        assert!(is_trailer);
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, end),
+            &mut tr,
+            Direction::ToServer,
+            is_trailer,
+        );
+        // no end-stream on the block, so the body must stay open for a lenient peer
+        assert_ne!(progress_ts(&tx), HTTP2TxProgress::HTTP2ProgTrailers);
+    }
+
+    /// A trailer block without end-stream must not finalize the body: DATA behind it is
+    /// still inspected, which the file and body engines rely on.
+    #[test]
+    fn http2_trailers_without_end_stream_keep_body_open() {
+        let mut tx = HTTP2Transaction::new();
+        let end = parser::HTTP2_FLAG_HEADER_END_HEADERS;
+        let mut hs = headers(&[(&b":method"[..], &b"POST"[..])]);
+        let is_trailer = tx.frame_is_trailer(&hs, Direction::ToServer);
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, end),
+            &mut hs,
+            Direction::ToServer,
+            is_trailer,
+        );
+        let is_trailer = tx.frame_is_trailer(&HTTP2FrameTypeData::DATA, Direction::ToServer);
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Data as u8, 0),
+            &mut HTTP2FrameTypeData::DATA,
+            Direction::ToServer,
+            is_trailer,
+        );
+        let mut tr = headers(&[(&b"x-checksum"[..], &b"1"[..])]);
+        let is_trailer = tx.frame_is_trailer(&tr, Direction::ToServer);
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, end),
+            &mut tr,
+            Direction::ToServer,
+            is_trailer,
+        );
+        // the block is classified as trailers, but without end-stream it does not move
+        // the direction: a DATA frame behind it must still reach the body engines
+        assert!(is_trailer);
+        assert_ne!(progress_ts(&tx), HTTP2TxProgress::HTTP2ProgTrailers);
+    }
+
+    /// A trailer block split over HEADERS + CONTINUATION does not carry END_STREAM on the
+    /// CONTINUATION, whose flags have no such bit: the block's end-of-stream travels in
+    /// end_stream. Neither frame may move the direction to trailers without it.
+    #[test]
+    fn http2_split_trailers_without_end_stream_keep_body_open() {
+        let mut tx = HTTP2Transaction::new();
+        let end = parser::HTTP2_FLAG_HEADER_END_HEADERS;
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, end),
+            &mut headers(&[(&b":method"[..], &b"POST"[..])]),
+            Direction::ToServer,
+            false,
+        );
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Data as u8, 0),
+            &mut HTTP2FrameTypeData::DATA,
+            Direction::ToServer,
+            false,
+        );
+        let mut tr = headers(&[(&b"x-checksum"[..], &b"1"[..])]);
+        let is_trailer = tx.frame_is_trailer(&tr, Direction::ToServer);
+        assert!(is_trailer);
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, 0),
+            &mut tr,
+            Direction::ToServer,
+            is_trailer,
+        );
+        let mut c = HTTP2FrameTypeData::CONTINUATION(parser::HTTP2FrameContinuation {
+            blocks: blocks(&[(&b"x-checksum2"[..], &b"2"[..])]),
+            end_stream: false,
+        });
+        // some peers set the END_STREAM bit on the CONTINUATION too, where it has no
+        // meaning: only end_stream says whether the block ends the stream
+        tx.handle_frame(
+            &hdr(
+                parser::HTTP2FrameType::Continuation as u8,
+                end | parser::HTTP2_FLAG_HEADER_EOS,
+            ),
+            &mut c,
+            Direction::ToServer,
+            is_trailer,
+        );
+        assert_ne!(progress_ts(&tx), HTTP2TxProgress::HTTP2ProgTrailers);
+    }
+
+    /// A CONTINUATION continues the block that opened it. A PUSH_PROMISE issued while the
+    /// response body is in flight must not have its fields read as the parent stream's
+    /// trailers, even though the parent has completed its header section.
+    #[test]
+    fn http2_push_promise_continuation_is_not_a_trailer() {
+        let mut tx = HTTP2Transaction::new();
+        let end = parser::HTTP2_FLAG_HEADER_END_HEADERS;
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, end),
+            &mut headers(&[(&b":status"[..], &b"200"[..])]),
+            Direction::ToClient,
+            false,
+        );
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Data as u8, 0),
+            &mut HTTP2FrameTypeData::DATA,
+            Direction::ToClient,
+            false,
+        );
+        let mut pp = HTTP2FrameTypeData::PUSHPROMISE(parser::HTTP2FramePushPromise {
+            padlength: None,
+            reserved: 0,
+            stream_id: 2,
+            blocks: vec![],
+        });
+        assert!(!tx.frame_is_trailer(&pp, Direction::ToClient));
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::PushPromise as u8, 0),
+            &mut pp,
+            Direction::ToClient,
+            false,
+        );
+        let mut c = HTTP2FrameTypeData::CONTINUATION(parser::HTTP2FrameContinuation {
+            blocks: vec![],
+            end_stream: false,
+        });
+        assert!(!tx.frame_is_trailer(&c, Direction::ToClient));
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Continuation as u8, end),
+            &mut c,
+            Direction::ToClient,
+            false,
+        );
+        assert_ne!(progress_tc(&tx), HTTP2TxProgress::HTTP2ProgTrailers);
+    }
+
+    /// A CONTINUATION that does not continue a block this transaction opened must not arm
+    /// header-section state. Otherwise the real response following it is classified as
+    /// trailers and vanishes from http.header, http.response_header and http.content_type.
+    /// The CONTINUATION that closes a block this transaction opened must still arm the
+    /// header-section state, so a trailer block that follows is recognised as trailers.
+    #[test]
+    fn http2_split_response_block_arms_the_trailer_state() {
+        let mut tx = HTTP2Transaction::new();
+        let end = parser::HTTP2_FLAG_HEADER_END_HEADERS;
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, 0),
+            &mut headers(&[(&b":status"[..], &b"200"[..])]),
+            Direction::ToClient,
+            false,
+        );
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Continuation as u8, end),
+            &mut HTTP2FrameTypeData::CONTINUATION(parser::HTTP2FrameContinuation {
+                blocks: blocks(&[(&b"content-type"[..], &b"text/plain"[..])]),
+                end_stream: false,
+            }),
+            Direction::ToClient,
+            false,
+        );
+        let tr = headers(&[(&b"grpc-status"[..], &b"0"[..])]);
+        assert!(tx.frame_is_trailer(&tr, Direction::ToClient));
+    }
+
+    #[test]
+    fn http2_stray_continuation_does_not_hide_the_response() {
+        let mut tx = HTTP2Transaction::new();
+        let end = parser::HTTP2_FLAG_HEADER_END_HEADERS;
+        let mut c = HTTP2FrameTypeData::CONTINUATION(parser::HTTP2FrameContinuation {
+            blocks: blocks(&[(&b":status"[..], &b"200"[..])]),
+            end_stream: false,
+        });
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Continuation as u8, end),
+            &mut c,
+            Direction::ToClient,
+            false,
+        );
+        let mut h = headers(&[
+            (&b":status"[..], &b"200"[..]),
+            (&b"content-type"[..], &b"text/plain"[..]),
+        ]);
+        // The question the bug decides is how the block is classified going in, not after:
+        // handling a final response is meant to leave headers_done_tc set for the next block.
+        assert!(!tx.frame_is_trailer(&h, Direction::ToClient));
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, end),
+            &mut h,
+            Direction::ToClient,
+            false,
+        );
+        assert_eq!(progress_tc(&tx), HTTP2TxProgress::HTTP2ProgHeaders);
+    }
+
+    /// A trailer block spread over HEADERS plus CONTINUATION keeps its classification for
+    /// the whole block, and completes in the trailer state.
+    #[test]
+    fn http2_trailer_block_spanning_continuation() {
+        let mut tx = HTTP2Transaction::new();
+        let end = parser::HTTP2_FLAG_HEADER_END_HEADERS;
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, end),
+            &mut headers(&[(&b":method"[..], &b"POST"[..])]),
+            Direction::ToServer,
+            false,
+        );
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Data as u8, 0),
+            &mut HTTP2FrameTypeData::DATA,
+            Direction::ToServer,
+            false,
+        );
+        let mut hs = headers(&[(&b"x-checksum"[..], &b"deadbeef"[..])]);
+        assert!(tx.frame_is_trailer(&hs, Direction::ToServer));
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, 0),
+            &mut hs,
+            Direction::ToServer,
+            true,
+        );
+        let mut c = HTTP2FrameTypeData::CONTINUATION(parser::HTTP2FrameContinuation {
+            blocks: vec![],
+            // END_STREAM rode the HEADERS that opened the block, the parser carries it over
+            end_stream: true,
+        });
+        assert!(tx.frame_is_trailer(&c, Direction::ToServer));
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Continuation as u8, end),
+            &mut c,
+            Direction::ToServer,
+            true,
+        );
+        assert!(progress_ts(&tx) >= HTTP2TxProgress::HTTP2ProgClosed);
+    }
+
+    /// END_STREAM without END_HEADERS must not be taken as the end of the header section:
+    /// the block is still open, so the transaction stays where the body left it and only the
+    /// CONTINUATION, which carries the fields, may close it.
+    #[test]
+    fn http2_trailer_end_stream_split_from_end_headers() {
+        let mut tx = HTTP2Transaction::new();
+        let end = parser::HTTP2_FLAG_HEADER_END_HEADERS;
+        let eos = parser::HTTP2_FLAG_HEADER_EOS;
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, end),
+            &mut headers(&[(&b":method"[..], &b"POST"[..])]),
+            Direction::ToServer,
+            false,
+        );
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Data as u8, 0),
+            &mut HTTP2FrameTypeData::DATA,
+            Direction::ToServer,
+            false,
+        );
+        let mut hs = headers(&[]);
+        assert!(tx.frame_is_trailer(&hs, Direction::ToServer));
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, eos),
+            &mut hs,
+            Direction::ToServer,
+            true,
+        );
+        assert_eq!(progress_ts(&tx), HTTP2TxProgress::HTTP2ProgData);
+        let mut c = HTTP2FrameTypeData::CONTINUATION(parser::HTTP2FrameContinuation {
+            blocks: blocks(&[(&b"x-checksum"[..], &b"deadbeef"[..])]),
+            end_stream: true,
+        });
+        assert!(tx.frame_is_trailer(&c, Direction::ToServer));
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Continuation as u8, end),
+            &mut c,
+            Direction::ToServer,
+            true,
+        );
+        assert!(progress_ts(&tx) >= HTTP2TxProgress::HTTP2ProgClosed);
+    }
+
+    /// Repeated header blocks are not trailers when no body came in between, which is how
+    /// an HTTP/2 response sends 1xx before its final block.
+    #[test]
+    fn http2_intermediate_headers_are_not_trailers() {
+        let mut tx = HTTP2Transaction::new();
+        let end = parser::HTTP2_FLAG_HEADER_END_HEADERS;
+        let mut h1 = headers(&[(&b":status"[..], &b"100"[..])]);
+        let is_trailer = tx.frame_is_trailer(&h1, Direction::ToClient);
+        tx.handle_frame(
+            &hdr(parser::HTTP2FrameType::Headers as u8, end),
+            &mut h1,
+            Direction::ToClient,
+            is_trailer,
+        );
+        let mut h2 = headers(&[(&b":status"[..], &b"200"[..])]);
+        assert!(!tx.frame_is_trailer(&h2, Direction::ToClient));
+        let is_trailer = tx.frame_is_trailer(&h2, Direction::ToClient);
+        tx.handle_frame(
+            &hdr(
+                parser::HTTP2FrameType::Headers as u8,
+                end | parser::HTTP2_FLAG_HEADER_EOS,
+            ),
+            &mut h2,
+            Direction::ToClient,
+            is_trailer,
+        );
+        assert_eq!(
+            progress_ts(&tx),
+            HTTP2TxProgress::HTTP2ProgStarted,
+            "wrong direction must not move"
+        );
     }
 }
