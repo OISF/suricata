@@ -808,6 +808,14 @@ static inline int TLSDecodeHSHelloRandom(SSLState *ssl_state,
     if (ssl_state->current_flags & SSL_AL_FLAG_STATE_SERVER_HELLO) {
         memcpy(ssl_state->server_connp.random, input, TLS_RANDOM_LEN);
         ssl_state->flags |= TLS_TS_RANDOM_SET;
+        /* a new ServerHello supersedes any pending retry */
+        ssl_state->flags &= ~SSL_AL_FLAG_HRR;
+        /* RFC 8446 4.1.3: HelloRetryRequest is a ServerHello with a fixed random */
+        static const uint8_t hrr_random[TLS_RANDOM_LEN] = { 0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a,
+            0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16,
+            0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c };
+        if (memcmp(input, hrr_random, TLS_RANDOM_LEN) == 0)
+            ssl_state->flags |= SSL_AL_FLAG_HRR;
     } else if (ssl_state->current_flags & SSL_AL_FLAG_STATE_CLIENT_HELLO) {
         memcpy(ssl_state->client_connp.random, input, TLS_RANDOM_LEN);
         ssl_state->flags |= TLS_TC_RANDOM_SET;
@@ -1030,12 +1038,25 @@ static inline int TLSDecodeHSHelloExtensionSni(SSLState *ssl_state,
         return -1;
     }
 
+    if (ssl_state->flags & SSL_AL_FLAG_HRR_SNI) {
+        /* RFC 8446 4.1.2: the retried ClientHello repeats the first hello's
+         * SNI. Keep the first value (already seen by detection) and flag the
+         * retry if it changes or adds one. */
+        ssl_state->flags &= ~SSL_AL_FLAG_HRR_SNI;
+        if (ssl_state->curr_connp->sni == NULL || sni_len != ssl_state->curr_connp->sni_len ||
+                memcmp(input, ssl_state->curr_connp->sni, sni_len) != 0) {
+            SCLogDebug("retried ClientHello changed SNI");
+            SSLSetEvent(ssl_state, TLS_DECODER_EVENT_MULTIPLE_SNI_EXTENSIONS);
+        }
+        input += sni_len;
+        return (int)(input - initial_input);
+    }
+
     /* There must not be more than one extension of the same
        type (RFC5246 section 7.4.1.4). */
     if (ssl_state->curr_connp->sni) {
         SCLogDebug("Multiple SNI extensions");
-        SSLSetEvent(ssl_state,
-                TLS_DECODER_EVENT_MULTIPLE_SNI_EXTENSIONS);
+        SSLSetEvent(ssl_state, TLS_DECODER_EVENT_MULTIPLE_SNI_EXTENSIONS);
         input += sni_len;
         return (int)(input - initial_input);
     }
@@ -1627,10 +1648,14 @@ static int TLSDecodeHandshakeHello(SSLState *ssl_state,
     /* the hello, supported_versions included, decoded cleanly: its version
      * is final for this connp */
     ssl_state->curr_connp->hello_decoded = true;
+    if (ssl_state->current_flags & SSL_AL_FLAG_STATE_CLIENT_HELLO)
+        ssl_state->flags &= ~(SSL_AL_FLAG_HRR | SSL_AL_FLAG_HRR_SNI);
     return 0;
 
 fail:
     ssl_state->curr_connp->phase_suppressed = true;
+    if (ssl_state->current_flags & SSL_AL_FLAG_STATE_CLIENT_HELLO)
+        ssl_state->flags &= ~(SSL_AL_FLAG_HRR | SSL_AL_FLAG_HRR_SNI);
     return 0;
 }
 
@@ -1705,6 +1730,26 @@ static int SSLv3ParseHandshakeType(SSLState *ssl_state, const uint8_t *input,
     switch (ssl_state->curr_connp->handshake_type) {
         case SSLV3_HS_CLIENT_HELLO:
             ssl_state->current_flags = SSL_AL_FLAG_STATE_CLIENT_HELLO;
+
+            if ((ssl_state->flags & SSL_AL_FLAG_HRR) &&
+                    ssl_state->server_connp.version > TLS_VERSION_12) {
+                /* Retried ClientHello (RFC 8446 4.1.2): rebuild the params
+                 * so JA4/ALPN do not mix both attempts. The SNI stays from
+                 * the first hello so the logged value is the one detection
+                 * inspected; the retry has to repeat it. */
+                SCLogDebug("retried ClientHello after HelloRetryRequest");
+                ssl_state->flags |= SSL_AL_FLAG_HRR_SNI;
+                if (ssl_state->curr_connp->hs != NULL)
+                    SCTLSHandshakeFree(ssl_state->curr_connp->hs);
+                ssl_state->curr_connp->hs = SCTLSHandshakeNew();
+                /* keep JA3 from the first hello unless that hello failed */
+                if (ssl_state->curr_connp->ja3_hash == NULL &&
+                        ssl_state->curr_connp->ja3_str != NULL) {
+                    Ja3BufferFree(&ssl_state->curr_connp->ja3_str);
+                }
+            } else {
+                ssl_state->flags &= ~SSL_AL_FLAG_HRR;
+            }
 
             if (ssl_state->curr_connp->hs == NULL)
                 ssl_state->curr_connp->hs = SCTLSHandshakeNew();
@@ -2707,8 +2752,12 @@ static struct SSLDecoderResult SSLv3Decode(uint8_t direction, SSLState *ssl_stat
             } else {
                 ssl_state->flags |= SSL_AL_FLAG_CLIENT_CHANGE_CIPHER_SPEC;
 
-                // TODO TLS 1.3
-                UpdateClientState(ssl_state, TLS_STATE_CLIENT_DATA);
+                /* TLS 1.3 CCS is middlebox compat only (RFC 8446 D.4) */
+                uint16_t version = ssl_state->server_connp.version != TLS_VERSION_UNKNOWN
+                                           ? ssl_state->server_connp.version
+                                           : ssl_state->client_connp.version;
+                if (version <= TLS_VERSION_12)
+                    UpdateClientState(ssl_state, TLS_STATE_CLIENT_DATA);
             }
             break;
 
@@ -2760,9 +2809,10 @@ static struct SSLDecoderResult SSLv3Decode(uint8_t direction, SSLState *ssl_stat
                 /* In TLSv1.3, ChangeCipherSpec is only used for middlebox
                    compatibility (rfc8446, appendix D.4). */
                 // Client hello flags is needed to have a valid version
-                if ((ssl_state->flags & SSL_AL_FLAG_STATE_CLIENT_HELLO) &&
-                        (ssl_state->client_connp.version > TLS_VERSION_12) &&
-                        ((ssl_state->flags & SSL_AL_FLAG_STATE_SERVER_HELLO) == 0)) {
+                if (((ssl_state->flags & SSL_AL_FLAG_STATE_CLIENT_HELLO) &&
+                            (ssl_state->client_connp.version > TLS_VERSION_12) &&
+                            ((ssl_state->flags & SSL_AL_FLAG_STATE_SERVER_HELLO) == 0)) ||
+                        (direction == 0 && (ssl_state->flags & SSL_AL_FLAG_HRR))) {
                     /* do nothing */
                 } else {
                     // if we started parsing this, we must stop

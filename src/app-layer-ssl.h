@@ -143,6 +143,10 @@ enum TlsStateServer {
  * flight was seen (or a client flight message): whether a client
  * certificate is required is decided from here */
 #define SSL_AL_FLAG_SERVER_FLIGHT_DECIDED BIT_U32(27)
+/* ServerHello was a TLS 1.3 HelloRetryRequest: next ClientHello is a retry */
+#define SSL_AL_FLAG_HRR BIT_U32(28)
+/* decoding the retried ClientHello: its SNI is expected to repeat the first */
+#define SSL_AL_FLAG_HRR_SNI BIT_U32(29)
 
 /* config flags */
 #define SSL_TLS_LOG_PEM                         (1 << 0)
