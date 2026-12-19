@@ -30,6 +30,7 @@ sip-events.rules \
 smb-events.rules \
 smtp-events.rules \
 snmp-events.rules \
+ssdp-events.rules \
 ssh-events.rules \
 stream-events.rules \
 tls-events.rules \

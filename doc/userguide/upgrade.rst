@@ -53,6 +53,11 @@ Major Changes
   (``max-rcpt-size``, ``max-rcpt``); recipients past either limit are not
   logged or matched. See :ref:`suricata-yaml-configure-smtp`.
 - LLMNR protocol parser, logger and sticky buffers are implemented.
+- SSDP protocol parser, logger and sticky buffers are implemented. Parsing is
+  enabled by default, also when suricata.yaml has no
+  ``app-layer.protocols.ssdp`` section. Set
+  ``app-layer.protocols.ssdp.enabled`` to ``no`` to disable it. See
+  :doc:`rules/ssdp-keywords`.
 - ERSPAN Type III (GRE protocol type ``0x22EB``) is now decoded. Only
   Ethernet frames are supported; other frame types set the
   ``erspan.unsupported_encapsulation`` decoder event.

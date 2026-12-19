@@ -123,6 +123,7 @@ you can pick from. These are:
 * snmp
 * tftp
 * sip
+* ssdp
 * telnet
 * websocket
 * pgsql
