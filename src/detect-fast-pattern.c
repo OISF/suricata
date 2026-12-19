@@ -1025,6 +1025,69 @@ static int DetectFastPatternTest01(void)
 }
 
 /**
+ * \test Redmine #1826: the fast_pattern:only check for relative keywords
+ * must run on the finalized per-buffer SM lists. Buffer modifiers
+ * transfer contents between lists while parsing, so the parse-time
+ * view of "previous content" can be wrong in both directions.
+ */
+static int DetectFastPatternRelativeFastPatternOnly(void)
+{
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
+    char string[1024];
+
+    /* fast_pattern:only content in the payload list, distance before the
+     * buffer modifier: not the predecessor in the http_uri buffer; loads */
+    snprintf(string, sizeof(string),
+            "alert http any any -> any any "
+            "(content:\"one\"; fast_pattern:only; content:\"two\"; http_uri; "
+            "content:\"three\"; distance:10; http_uri; sid:1;)");
+    Signature *s = DetectEngineAppendSig(de_ctx, string);
+    FAIL_IF_NULL(s);
+
+    /* same, with within */
+    snprintf(string, sizeof(string),
+            "alert http any any -> any any "
+            "(content:\"one\"; fast_pattern:only; content:\"two\"; http_uri; "
+            "content:\"three\"; within:10; http_uri; sid:2;)");
+    s = DetectEngineAppendSig(de_ctx, string);
+    FAIL_IF_NULL(s);
+
+    /* buffer modifier before the relative keyword: loads */
+    snprintf(string, sizeof(string),
+            "alert http any any -> any any "
+            "(content:\"one\"; fast_pattern:only; content:\"two\"; http_uri; "
+            "content:\"three\"; http_uri; distance:10; sid:3;)");
+    s = DetectEngineAppendSig(de_ctx, string);
+    FAIL_IF_NULL(s);
+
+    /* no buffers: fast_pattern:only content is the predecessor; rejected */
+    snprintf(string, sizeof(string),
+            "alert http any any -> any any "
+            "(content:\"one\"; fast_pattern:only; content:\"two\"; distance:10; sid:4;)");
+    s = DetectEngineAppendSig(de_ctx, string);
+    FAIL_IF_NOT_NULL(s);
+
+    snprintf(string, sizeof(string),
+            "alert http any any -> any any "
+            "(content:\"one\"; fast_pattern:only; content:\"two\"; within:10; sid:5;)");
+    s = DetectEngineAppendSig(de_ctx, string);
+    FAIL_IF_NOT_NULL(s);
+
+    /* fast_pattern:only content in the buffer, relative content transferred
+     * into the same buffer afterwards: predecessor at match time; rejected */
+    snprintf(string, sizeof(string),
+            "alert http any any -> any any "
+            "(content:\"one\"; http_uri; fast_pattern:only; content:\"two\"; "
+            "distance:10; http_uri; sid:6;)");
+    s = DetectEngineAppendSig(de_ctx, string);
+    FAIL_IF_NOT_NULL(s);
+
+    DetectEngineCtxFree(de_ctx);
+    PASS;
+}
+
+/**
  * \test Checks to make sure that other sigs work that should when fast_pattern is inspecting on the
  * same payload
  *
@@ -1161,6 +1224,8 @@ static void DetectFastPatternRegisterTests(void)
 {
     UtRegisterTest("DetectFastPatternTest01", DetectFastPatternTest01);
     UtRegisterTest("DetectFastPatternTest14", DetectFastPatternTest14);
+    UtRegisterTest(
+            "DetectFastPatternRelativeFastPatternOnly", DetectFastPatternRelativeFastPatternOnly);
     /* Unittest to check
      * - if we assign different content_ids to duplicate patterns, but one of the
      *   patterns has a fast_pattern chop set.

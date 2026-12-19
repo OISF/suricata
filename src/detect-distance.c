@@ -132,13 +132,10 @@ static int DetectDistanceSetup (DetectEngineCtx *de_ctx, Signature *s,
 
     if (prev_pm->type == DETECT_CONTENT) {
         DetectContentData *prev_cd = (DetectContentData *)prev_pm->ctx;
-        if (prev_cd->flags & DETECT_CONTENT_FAST_PATTERN_ONLY) {
-            SCLogError("previous keyword "
-                       "has a fast_pattern:only; set. Can't "
-                       "have relative keywords around a fast_pattern "
-                       "only content");
-            return -1;
-        }
+        /* the fast_pattern:only check on prev_pm runs in
+         * SigValidateRelativeAgainstFastPatternOnly, on the finalized
+         * per-buffer lists: buffer modifiers can still move pm and its
+         * predecessor between lists (Redmine #1826) */
         if ((cd->flags & DETECT_CONTENT_NEGATED) == 0) {
             prev_cd->flags |= DETECT_CONTENT_DISTANCE_NEXT;
         } else {
