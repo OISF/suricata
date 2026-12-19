@@ -212,6 +212,12 @@ Keyword Changes
 - HTTP keywords that are only to server (like http.accept) no longer accept
   an optional argument (they were never meant to).
 
+- TCP rules that combine ``stream_size`` with payload keywords like
+  ``content`` no longer fall back to the packet payload when the stream
+  does not match. They only match on the reassembled stream, so they no
+  longer alert twice for the same data (once on the packet and once on
+  the stream). See :ref:`stream_size <stream_size>`.
+
 Default Changes
 ~~~~~~~~~~~~~~~
 - ``dnp3`` has reduced the maximum number of open transactions from

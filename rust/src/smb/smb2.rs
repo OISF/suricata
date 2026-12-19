@@ -17,7 +17,9 @@
 
 use nom8::Err;
 
+use crate::core::sc_app_layer_parser_trigger_raw_stream_inspection;
 use crate::direction::Direction;
+use crate::flow::Flow;
 use crate::smb::dcerpc::*;
 use crate::smb::events::*;
 use crate::smb::files::*;
@@ -104,19 +106,22 @@ fn smb2_create_new_tx(cmd: u16) -> bool {
     }
 }
 
-fn smb2_read_response_record_generic(state: &mut SMBState, r: &Smb2Record) {
+fn smb2_read_response_record_generic(state: &mut SMBState, flow: *mut Flow, r: &Smb2Record) {
     if smb2_create_new_tx(r.command) {
         let tx_hdr = SMBCommonHdr::from2(r, SMBHDR_TYPE_GENERICTX);
         let tx = state.get_generic_tx(2, r.command, &tx_hdr);
         if let Some(tx) = tx {
             tx.set_status(r.nt_status, false);
             tx.response_done = true;
+            sc_app_layer_parser_trigger_raw_stream_inspection(flow, Direction::ToClient as i32);
         }
     }
 }
 
-pub fn smb2_read_response_record(state: &mut SMBState, r: &Smb2Record, nbss_remaining: u32) {
-    smb2_read_response_record_generic(state, r);
+pub fn smb2_read_response_record(
+    state: &mut SMBState, flow: *mut Flow, r: &Smb2Record, nbss_remaining: u32,
+) {
+    smb2_read_response_record_generic(state, flow, r);
 
     match parse_smb2_response_read(r.data) {
         Ok((_, rd)) => {
@@ -239,7 +244,7 @@ pub fn smb2_read_response_record(state: &mut SMBState, r: &Smb2Record, nbss_rema
                     SCLogDebug!("SMBv2 DCERPC read");
                     let hdr = SMBCommonHdr::from2(r, SMBHDR_TYPE_HEADER);
                     let vercmd = SMBVerCmdStat::new2_with_ntstatus(SMB2_COMMAND_READ, r.nt_status);
-                    smb_read_dcerpc_record(state, vercmd, hdr, &file_guid, rd.data);
+                    smb_read_dcerpc_record(state, flow, vercmd, hdr, &file_guid, rd.data);
                     rejected = true;
                 } else if is_pipe {
                     SCLogDebug!("non-DCERPC pipe");
@@ -274,6 +279,14 @@ pub fn smb2_read_response_record(state: &mut SMBState, r: &Smb2Record, nbss_rema
                             // tx and zero files_opened, else it dangles until teardown.
                             tx.request_done = true;
                             tx.response_done = true;
+                            sc_app_layer_parser_trigger_raw_stream_inspection(
+                                flow,
+                                Direction::ToServer as i32,
+                            );
+                            sc_app_layer_parser_trigger_raw_stream_inspection(
+                                flow,
+                                Direction::ToClient as i32,
+                            );
                             tx.tx_data.0.files_opened = 0;
                             state.set_skip(Direction::ToClient, nbss_remaining);
                             rejected = true;
@@ -311,7 +324,9 @@ pub fn smb2_read_response_record(state: &mut SMBState, r: &Smb2Record, nbss_rema
     }
 }
 
-pub fn smb2_write_request_record(state: &mut SMBState, r: &Smb2Record, nbss_remaining: u32) {
+pub fn smb2_write_request_record(
+    state: &mut SMBState, flow: *mut Flow, r: &Smb2Record, nbss_remaining: u32,
+) {
     SCLogDebug!("SMBv2/WRITE: request record");
     if smb2_create_new_tx(r.command) {
         let tx_key = SMBCommonHdr::from2(r, SMBHDR_TYPE_GENERICTX);
@@ -319,6 +334,7 @@ pub fn smb2_write_request_record(state: &mut SMBState, r: &Smb2Record, nbss_rema
             return;
         };
         tx.request_done = true;
+        sc_app_layer_parser_trigger_raw_stream_inspection(flow, Direction::ToServer as i32);
     }
     match parse_smb2_request_write(r.data) {
         Ok((_, wr)) => {
@@ -430,7 +446,7 @@ pub fn smb2_write_request_record(state: &mut SMBState, r: &Smb2Record, nbss_rema
                     SCLogDebug!("SMBv2 DCERPC write");
                     let hdr = SMBCommonHdr::from2(r, SMBHDR_TYPE_HEADER);
                     let vercmd = SMBVerCmdStat::new2(SMB2_COMMAND_WRITE);
-                    smb_write_dcerpc_record(state, vercmd, hdr, wr.data);
+                    smb_write_dcerpc_record(state, flow, vercmd, hdr, wr.data);
                     rejected = true;
                 } else if is_pipe {
                     SCLogDebug!("non-DCERPC pipe: skip rest of the record");
@@ -463,6 +479,14 @@ pub fn smb2_write_request_record(state: &mut SMBState, r: &Smb2Record, nbss_rema
                             // tx and zero files_opened, else it dangles until teardown.
                             tx.request_done = true;
                             tx.response_done = true;
+                            sc_app_layer_parser_trigger_raw_stream_inspection(
+                                flow,
+                                Direction::ToServer as i32,
+                            );
+                            sc_app_layer_parser_trigger_raw_stream_inspection(
+                                flow,
+                                Direction::ToClient as i32,
+                            );
                             tx.tx_data.0.files_opened = 0;
                             state.set_skip(Direction::ToServer, nbss_remaining);
                             rejected = true;
@@ -499,7 +523,7 @@ pub fn smb2_write_request_record(state: &mut SMBState, r: &Smb2Record, nbss_rema
     }
 }
 
-pub fn smb2_request_record(state: &mut SMBState, r: &Smb2Record) {
+pub fn smb2_request_record(state: &mut SMBState, flow: *mut Flow, r: &Smb2Record) {
     SCLogDebug!(
         "SMBv2 request record, command {} tree {} session {}",
         &smb2_command_string(r.command),
@@ -531,6 +555,10 @@ pub fn smb2_request_record(state: &mut SMBState, r: &Smb2Record) {
                             };
                             tx.hdr = tx_hdr;
                             tx.request_done = true;
+                            sc_app_layer_parser_trigger_raw_stream_inspection(
+                                flow,
+                                Direction::ToServer as i32,
+                            );
                             tx.vercmd.set_smb2_cmd(SMB2_COMMAND_SET_INFO);
                             true
                         }
@@ -564,6 +592,10 @@ pub fn smb2_request_record(state: &mut SMBState, r: &Smb2Record) {
                             };
                             tx.hdr = tx_hdr;
                             tx.request_done = true;
+                            sc_app_layer_parser_trigger_raw_stream_inspection(
+                                flow,
+                                Direction::ToServer as i32,
+                            );
                             tx.vercmd.set_smb2_cmd(SMB2_COMMAND_SET_INFO);
                             true
                         }
@@ -584,7 +616,7 @@ pub fn smb2_request_record(state: &mut SMBState, r: &Smb2Record) {
             have_si_tx
         }
         SMB2_COMMAND_IOCTL => {
-            smb2_ioctl_request_record(state, r);
+            smb2_ioctl_request_record(state, flow, r);
             true
         }
         SMB2_COMMAND_TREE_DISCONNECT => {
@@ -610,6 +642,10 @@ pub fn smb2_request_record(state: &mut SMBState, r: &Smb2Record) {
                         tdn.client_guid = Some(rd.client_guid.to_vec());
                     }
                     tx.request_done = true;
+                    sc_app_layer_parser_trigger_raw_stream_inspection(
+                        flow,
+                        Direction::ToServer as i32,
+                    );
                 }
                 true
             } else {
@@ -618,7 +654,7 @@ pub fn smb2_request_record(state: &mut SMBState, r: &Smb2Record) {
             }
         }
         SMB2_COMMAND_SESSION_SETUP => {
-            smb2_session_setup_request(state, r);
+            smb2_session_setup_request(state, flow, r);
             true
         }
         SMB2_COMMAND_TREE_CONNECT => {
@@ -634,6 +670,7 @@ pub fn smb2_request_record(state: &mut SMBState, r: &Smb2Record) {
                     return;
                 };
                 tx.request_done = true;
+                sc_app_layer_parser_trigger_raw_stream_inspection(flow, Direction::ToServer as i32);
                 tx.vercmd.set_smb2_cmd(SMB2_COMMAND_TREE_CONNECT);
                 true
             } else {
@@ -680,6 +717,7 @@ pub fn smb2_request_record(state: &mut SMBState, r: &Smb2Record) {
                     return;
                 };
                 tx.vercmd.set_smb2_cmd(r.command);
+                sc_app_layer_parser_trigger_raw_stream_inspection(flow, Direction::ToServer as i32);
                 SCLogDebug!("TS CREATE TX {} created", tx.id);
                 true
             } else {
@@ -688,7 +726,7 @@ pub fn smb2_request_record(state: &mut SMBState, r: &Smb2Record) {
             }
         }
         SMB2_COMMAND_WRITE => {
-            smb2_write_request_record(state, r, 0);
+            smb2_write_request_record(state, flow, r, 0);
             true // write handling creates both file tx and generic tx
         }
         SMB2_COMMAND_CLOSE => {
@@ -703,7 +741,15 @@ pub fn smb2_request_record(state: &mut SMBState, r: &Smb2Record) {
                             }
                         }
                         tx.request_done = true;
+                        sc_app_layer_parser_trigger_raw_stream_inspection(
+                            flow,
+                            Direction::ToServer as i32,
+                        );
                         tx.response_done = true;
+                        sc_app_layer_parser_trigger_raw_stream_inspection(
+                            flow,
+                            Direction::ToClient as i32,
+                        );
                         tx.set_status(SMB_NTSTATUS_SUCCESS, false);
                         true
                     } else {
@@ -717,7 +763,15 @@ pub fn smb2_request_record(state: &mut SMBState, r: &Smb2Record) {
                             }
                         }
                         tx.request_done = true;
+                        sc_app_layer_parser_trigger_raw_stream_inspection(
+                            flow,
+                            Direction::ToServer as i32,
+                        );
                         tx.response_done = true;
+                        sc_app_layer_parser_trigger_raw_stream_inspection(
+                            flow,
+                            Direction::ToClient as i32,
+                        );
                         tx.set_status(SMB_NTSTATUS_SUCCESS, false);
                         true
                     } else {
@@ -739,6 +793,7 @@ pub fn smb2_request_record(state: &mut SMBState, r: &Smb2Record) {
         let Some(tx) = state.new_generic_tx(2, r.command, tx_key) else {
             return;
         };
+        sc_app_layer_parser_trigger_raw_stream_inspection(flow, Direction::ToServer as i32);
         SCLogDebug!(
             "TS TX {} command {} created with session_id {} tree_id {} message_id {}",
             tx.id,
@@ -751,7 +806,7 @@ pub fn smb2_request_record(state: &mut SMBState, r: &Smb2Record) {
     }
 }
 
-pub fn smb2_response_record(state: &mut SMBState, r: &Smb2Record) {
+pub fn smb2_response_record(state: &mut SMBState, flow: *mut Flow, r: &Smb2Record) {
     SCLogDebug!(
         "SMBv2 response record, command {} status {} tree {} session {} message {}",
         &smb2_command_string(r.command),
@@ -765,11 +820,11 @@ pub fn smb2_response_record(state: &mut SMBState, r: &Smb2Record) {
 
     let have_tx = match r.command {
         SMB2_COMMAND_IOCTL => {
-            smb2_ioctl_response_record(state, r);
+            smb2_ioctl_response_record(state, flow, r);
             true
         }
         SMB2_COMMAND_SESSION_SETUP => {
-            smb2_session_setup_response(state, r);
+            smb2_session_setup_response(state, flow, r);
             true
         }
         SMB2_COMMAND_WRITE => {
@@ -790,7 +845,7 @@ pub fn smb2_response_record(state: &mut SMBState, r: &Smb2Record) {
         }
         SMB2_COMMAND_READ => {
             if r.nt_status == SMB_NTSTATUS_SUCCESS || r.nt_status == SMB_NTSTATUS_BUFFER_OVERFLOW {
-                smb2_read_response_record(state, r, 0);
+                smb2_read_response_record(state, flow, r, 0);
             } else if r.nt_status == SMB_NTSTATUS_END_OF_FILE {
                 SCLogDebug!("SMBv2: read response => EOF");
 
@@ -809,6 +864,10 @@ pub fn smb2_response_record(state: &mut SMBState, r: &Smb2Record) {
                     }
                     tx.set_status(r.nt_status, false);
                     tx.request_done = true;
+                    sc_app_layer_parser_trigger_raw_stream_inspection(
+                        flow,
+                        Direction::ToServer as i32,
+                    );
                 }
             } else {
                 SCLogDebug!("SMBv2 READ: status {}", r.nt_status);
@@ -838,6 +897,10 @@ pub fn smb2_response_record(state: &mut SMBState, r: &Smb2Record) {
                         );
                         tx.set_status(r.nt_status, false);
                         tx.response_done = true;
+                        sc_app_layer_parser_trigger_raw_stream_inspection(
+                            flow,
+                            Direction::ToClient as i32,
+                        );
 
                         if let Some(SMBTransactionTypeData::CREATE(ref mut tdn)) = tx.type_data {
                             tdn.create_ts = cr.create_ts.as_unix();
@@ -882,6 +945,10 @@ pub fn smb2_response_record(state: &mut SMBState, r: &Smb2Record) {
                             // update hdr now that we have a tree_id
                             tx.hdr = SMBCommonHdr::from2(r, SMBHDR_TYPE_HEADER);
                             tx.response_done = true;
+                            sc_app_layer_parser_trigger_raw_stream_inspection(
+                                flow,
+                                Direction::ToClient as i32,
+                            );
                             tx.set_status(r.nt_status, false);
                             true
                         }
@@ -901,6 +968,10 @@ pub fn smb2_response_record(state: &mut SMBState, r: &Smb2Record) {
                 let name_key = SMBCommonHdr::from2(r, SMBHDR_TYPE_TREE);
                 if let Some(tx) = state.get_treeconnect_tx(name_key) {
                     tx.response_done = true;
+                    sc_app_layer_parser_trigger_raw_stream_inspection(
+                        flow,
+                        Direction::ToClient as i32,
+                    );
                     tx.set_status(r.nt_status, false);
                     true
                 } else {
@@ -937,6 +1008,10 @@ pub fn smb2_response_record(state: &mut SMBState, r: &Smb2Record) {
                         }
                         tx.set_status(r.nt_status, false);
                         tx.response_done = true;
+                        sc_app_layer_parser_trigger_raw_stream_inspection(
+                            flow,
+                            Direction::ToClient as i32,
+                        );
                         true
                     }
                     None => false,
@@ -952,6 +1027,10 @@ pub fn smb2_response_record(state: &mut SMBState, r: &Smb2Record) {
                             }
                             tx.set_status(r.nt_status, false);
                             tx.response_done = true;
+                            sc_app_layer_parser_trigger_raw_stream_inspection(
+                                flow,
+                                Direction::ToClient as i32,
+                            );
                             true
                         }
                         None => false,
@@ -986,6 +1065,10 @@ pub fn smb2_response_record(state: &mut SMBState, r: &Smb2Record) {
                 );
                 if r.nt_status != SMB_NTSTATUS_PENDING {
                     tx.response_done = true;
+                    sc_app_layer_parser_trigger_raw_stream_inspection(
+                        flow,
+                        Direction::ToClient as i32,
+                    );
                 }
                 tx.set_status(r.nt_status, false);
                 tx.set_events(events);
@@ -1088,12 +1171,12 @@ mod tests {
         // (200 - 100 > 0) before the tracker is fed, so it queues nothing.
         let d1: Vec<u8> = vec![b'A'; 100];
         let b1 = write_body(0, &guid, &d1, 200);
-        smb2_write_request_record(&mut state, &write_rec(&b1, 1), 0);
+        smb2_write_request_record(&mut state, std::ptr::null_mut(), &write_rec(&b1, 1), 0);
         // w2 (100 declared, 100 carried at offset 300): creates the file tx
         // and queues one OOO chunk (inflight count 1).
         let d2: Vec<u8> = vec![b'B'; 100];
         let b2 = write_body(300, &guid, &d2, 100);
-        smb2_write_request_record(&mut state, &write_rec(&b2, 2), 0);
+        smb2_write_request_record(&mut state, std::ptr::null_mut(), &write_rec(&b2, 2), 0);
         // w3 (700 declared, 444 carried, 256 nbss, OOO at 600): a new OOO
         // entry would make the inflight count 1 + 1 > 1, so the queue count
         // limit rejects it on the partial path.
@@ -1107,7 +1190,7 @@ mod tests {
         let b3 = write_body(600, &guid, &d3, 700);
         // sentinel: a regressed guard would overwrite it with the armed 256
         state.file_ts_left = 0x1234;
-        smb2_write_request_record(&mut state, &write_rec(&b3, 3), 256);
+        smb2_write_request_record(&mut state, std::ptr::null_mut(), &write_rec(&b3, 3), 256);
         assert_eq!(
             state.file_ts_left, 0x1234,
             "rejected record must not arm the file-data promise"

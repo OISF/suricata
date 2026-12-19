@@ -365,6 +365,7 @@ Here are some other general examples:
         flowint: cntpackets, isset;                                             \
         flowint: maxvar,isset; flowint: cntpackets, ==, maxvar;)
 
+.. _stream_size:
 
 stream_size
 -----------
@@ -391,6 +392,12 @@ Format
 Example of the stream-size keyword in a rule::
 
     alert tcp any any -> any any (stream_size:both, >, 5000; sid:1;)
+
+When ``stream_size`` is used together with payload keywords like
+``content``, the payload keywords are only matched against the
+reassembled stream, not against the individual packet payloads.
+``stream_size`` itself is checked on the packet that triggers the stream
+inspection.
 
 flow.age
 --------

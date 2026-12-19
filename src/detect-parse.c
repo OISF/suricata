@@ -3315,12 +3315,15 @@ static void SigConsolidateTcpBuffer(Signature *s)
                         break;
                     }
                 }
-                /* if stream_size is in use, also inspect packets */
-                for (const SigMatch *sm = s->init_data->smlists[DETECT_SM_LIST_MATCH]; sm != NULL;
-                        sm = sm->next) {
-                    if (sm->type == DETECT_STREAM_SIZE) {
-                        s->flags |= SIG_FLAG_REQUIRE_PACKET;
-                        break;
+                /* if stream_size is in use, don't fall back to packet payload
+                 * unless packet inspection is needed for depth/offset */
+                if (!(s->flags & SIG_FLAG_REQUIRE_PACKET)) {
+                    for (const SigMatch *sm = s->init_data->smlists[DETECT_SM_LIST_MATCH];
+                            sm != NULL; sm = sm->next) {
+                        if (sm->type == DETECT_STREAM_SIZE) {
+                            s->flags |= SIG_FLAG_REQUIRE_STREAM_ONLY;
+                            break;
+                        }
                     }
                 }
             }
