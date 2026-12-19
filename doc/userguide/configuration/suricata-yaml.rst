@@ -1195,6 +1195,21 @@ completed).
 
   emergency-recovery: 30                  #Percentage of 10000 prealloc'd flows.
 
+When the memcap is reached and no spare flow is left, by default Suricata takes
+a flow from the flow hash and ends it, even if it has not reached its time-out,
+to use for the new one. This is counted in ``flow.get_used``. Packets that
+arrive later for the flow that was ended start a new flow, without the state of
+the old one.
+
+This can be disabled by setting ``flow.force-reuse`` to ``false``. A packet that
+needs a new flow is then handled according to ``memcap-policy`` and counted in
+``flow.memcap``, until flows time out and free up memory.
+
+::
+
+  flow:
+    force-reuse: false            #Do not end flows early when memcap is reached. Default: true.
+
 Flow Time-Outs
 ~~~~~~~~~~~~~~
 
