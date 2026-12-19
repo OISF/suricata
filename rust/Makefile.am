@@ -9,6 +9,7 @@ EXTRA_DIST =	.cargo/audit.toml \
 		.cargo/config.toml.in \
 		Cargo.lock \
 		Cargo.toml \
+		build.rs \
 		cbindgen.toml \
 		deny.toml \
 		derive \

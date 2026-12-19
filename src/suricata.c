@@ -41,6 +41,8 @@
 
 #include "suricata.h"
 
+#include "rust.h"
+
 #include "conf.h"
 #include "conf-yaml-loader.h"
 
@@ -783,6 +785,7 @@ static void PrintBuildInfo(void)
 {
     const char *bits;
     const char *endian;
+    const char *rust_crates;
     /* If all current features are enabled, features string would be 341 characters long */
     char features[2048] = "";
     const char *tls;
@@ -990,6 +993,11 @@ static void PrintBuildInfo(void)
     printf("compiled with %s\n", htp_get_version());
     printf("\n");
 #include "build-info.h"
+    printf("\nRust crates (resolved from Cargo.lock):\n");
+    rust_crates = SCRustCrateVersions();
+    if (rust_crates != NULL) {
+        printf("%s", rust_crates);
+    }
 }
 
 int coverage_unittests;

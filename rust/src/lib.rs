@@ -82,6 +82,7 @@ pub mod debug;
 
 pub mod decode;
 
+pub mod build_info;
 pub mod common;
 pub mod conf;
 pub mod jsonbuilder;
