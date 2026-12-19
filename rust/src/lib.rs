@@ -124,7 +124,6 @@ pub mod ffi;
 pub mod flow;
 pub mod http2;
 pub mod ldap;
-pub mod lzma;
 pub mod mime;
 pub mod mqtt;
 pub mod ntp;

@@ -488,8 +488,6 @@ noinst_HEADERS = \
 	util-error.h \
 	util-exception-policy-types.h \
 	util-exception-policy.h \
-	util-file-decompression.h \
-	util-file-swf-decompression.h \
 	util-file.h \
 	util-fix_checksum.h \
 	util-flow-rate.h \
@@ -1045,8 +1043,6 @@ libsuricata_c_a_SOURCES = \
 	util-enum.c \
 	util-error.c \
 	util-exception-policy.c \
-	util-file-decompression.c \
-	util-file-swf-decompression.c \
 	util-file.c \
 	util-fix_checksum.c \
 	util-flow-rate.c \

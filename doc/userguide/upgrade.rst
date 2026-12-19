@@ -175,6 +175,7 @@ Removals
 - The deprecated ``http-log`` output has been removed. Use ``eve-log``
   with the ``http`` event type for HTTP logging.
 - flowbits ``toggle`` command has been deprecated.
+- SWF flash decompression feature has been removed.
 
 Keyword Changes
 ~~~~~~~~~~~~~~~

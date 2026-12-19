@@ -52,7 +52,6 @@
 #include "app-layer-events.h"
 
 #include "util-debug.h"
-#include "util-file-decompression.h"
 #include "util-misc.h"
 
 
@@ -2300,54 +2299,6 @@ static void HTPConfigParseParameters(HTPCfgRec *cfg_prec, SCConfNode *s, struct 
                     cfg_prec->http_body_inline = 1;
                 } else {
                     cfg_prec->http_body_inline = 0;
-                }
-            }
-        } else if (strcasecmp("swf-decompression", p->name) == 0) {
-            SCConfNode *pval;
-
-            TAILQ_FOREACH(pval, &p->head, next) {
-                if (strcasecmp("enabled", pval->name) == 0) {
-                    if (SCConfValIsTrue(pval->val)) {
-                        cfg_prec->swf_decompression_enabled = 1;
-                    } else if (SCConfValIsFalse(pval->val)) {
-                        cfg_prec->swf_decompression_enabled = 0;
-                    } else {
-                        WarnInvalidConfEntry("swf-decompression.enabled", "%s", "no");
-                    }
-                } else if (strcasecmp("type", pval->name) == 0) {
-                    if (strcasecmp("no", pval->val) == 0) {
-                        cfg_prec->swf_compression_type = HTTP_SWF_COMPRESSION_NONE;
-                    } else if (strcasecmp("deflate", pval->val) == 0) {
-                        cfg_prec->swf_compression_type = HTTP_SWF_COMPRESSION_ZLIB;
-                    } else if (strcasecmp("lzma", pval->val) == 0) {
-                        cfg_prec->swf_compression_type = HTTP_SWF_COMPRESSION_LZMA;
-                    } else if (strcasecmp("both", pval->val) == 0) {
-                        cfg_prec->swf_compression_type = HTTP_SWF_COMPRESSION_BOTH;
-                    } else {
-                        SCLogError("Invalid entry for "
-                                   "swf-decompression.type: %s - "
-                                   "Killing engine",
-                                pval->val);
-                        exit(EXIT_FAILURE);
-                    }
-                } else if (strcasecmp("compress-depth", pval->name) == 0) {
-                    if (ParseSizeStringU32(pval->val, &cfg_prec->swf_compress_depth) < 0 ||
-                            cfg_prec->swf_compress_depth > MAX_SWF_COMPRESS_DEPTH) {
-                        SCLogError("Invalid swf-decompression.compress-depth value %s: the "
-                                   "maximum is %u bytes. Killing engine",
-                                pval->val, MAX_SWF_COMPRESS_DEPTH);
-                        exit(EXIT_FAILURE);
-                    }
-                } else if (strcasecmp("decompress-depth", pval->name) == 0) {
-                    if (ParseSizeStringU32(pval->val, &cfg_prec->swf_decompress_depth) < 0 ||
-                            cfg_prec->swf_decompress_depth > MAX_SWF_DECOMPRESS_DEPTH) {
-                        SCLogError("Invalid swf-decompression.decompress-depth value %s: the "
-                                   "maximum is %u bytes. Killing engine",
-                                pval->val, MAX_SWF_DECOMPRESS_DEPTH);
-                        exit(EXIT_FAILURE);
-                    }
-                } else {
-                    SCLogWarning("Ignoring unknown param %s", pval->name);
                 }
             }
         } else {
