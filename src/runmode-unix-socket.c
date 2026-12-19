@@ -20,6 +20,7 @@
 #include "conf.h"
 #include "runmodes.h"
 #include "runmode-pcap-file.h"
+#include "detect-engine-threshold.h"
 #include "output.h"
 #include "output-json.h"
 
@@ -451,6 +452,11 @@ static TmEcode UnixSocketPcapFilesCheck(void *data)
 
         SCLogInfo("Resetting engine state");
         PostRunDeinit(RUNMODE_PCAP_FILE, NULL /* no ts */);
+
+        /* Threshold tracking does not cross the job boundary: each
+         * submission starts with clean state; within a job (a directory
+         * or continuous run) state persists across its files. */
+        ThresholdReset();
 
         if (this->current_file) {
             PcapFilesFree(this->current_file);

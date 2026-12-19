@@ -31,6 +31,7 @@
 void ThresholdInit(void);
 void ThresholdRegisterGlobalCounters(void);
 void ThresholdDestroy(void);
+void ThresholdReset(void);
 
 uint32_t ThresholdsExpire(const SCTime_t ts);
 

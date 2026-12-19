@@ -157,6 +157,25 @@ void ThresholdDestroy(void)
     ThresholdsDestroy(&ctx);
 }
 
+/**
+ * \brief Drop all threshold tracking state (counters and window timestamps).
+ *
+ * Rule threshold definitions (the "threshold:" keyword and threshold.config)
+ * live on the signatures, so they are unaffected; tracking restarts fresh
+ * on the next match. This is called between pcap-file jobs in unix socket
+ * mode, where each submission is an independent job.
+ *
+ * Must be called with all detection threads stopped, as running threads
+ * may still hold per-thread decision cache entries referencing the table.
+ */
+void ThresholdReset(void)
+{
+    ThresholdsDestroy(&ctx);
+    if (ThresholdsInit(&ctx) < 0) {
+        FatalError("Failed to re-initialize threshold table");
+    }
+}
+
 #define SID    0
 #define GID    1
 #define REV    2
