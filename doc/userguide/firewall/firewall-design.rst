@@ -55,9 +55,9 @@ Rules categorized in the following tables apply to all packets.
     +-----------------------+--------------------------------------------------------------------+----------------+--------------------------------+
     |          Table        |                             Description                            | Default Policy |           Rule Order           |
     +=======================+====================================================================+================+================================+
-    | ``packet:pre_flow``   | Firewall rules to be evaluated before flow is created/updated      | ``accept:hook``| As appears in the rule file    |
+    | ``packet:pre_flow``   | Firewall rules evaluated before the packet is assigned to its flow | ``accept:hook``| As appears in the rule file    |
     +-----------------------+--------------------------------------------------------------------+----------------+--------------------------------+
-    | ``packet:pre_stream`` | Firewall rules to be evaluated before stream is updated            | ``accept:hook``| As appears in the rule file    |
+    | ``packet:pre_stream`` | Firewall rules evaluated on TCP packets before stream is updated   | ``accept:hook``| As appears in the rule file    |
     +-----------------------+--------------------------------------------------------------------+----------------+--------------------------------+
     | ``packet:filter``     | Firewall rules to be evaluated against every packet after decoding | ``drop:packet``| As appears in the rule file    |
     +-----------------------+--------------------------------------------------------------------+----------------+--------------------------------+
@@ -174,10 +174,17 @@ There are two types of hooks available based on the layer.
 Packet layer hooks
 ~~~~~~~~~~~~~~~~~~
 
-* ``flow_start``: evaluate the rule only on the first packet in both the directions
-* ``pre_flow``: evaluate the rule before the flow is created/updated
-* ``pre_stream``: evaluate the rule before the stream is updated
-* ``all``: evaluate the rule on every packet
+Each packet passes the hooks in this order:
+
+* ``pre_flow``: every packet, before it is assigned to its flow. No flow or stream
+  state is available.
+* ``pre_stream``: every TCP packet, after it is assigned to its flow and before the
+  stream is updated. Flow state is available.
+* ``all``: every packet, after flow and stream handling.
+* ``flow_start``: as ``all``, but only the first packet of a flow in each direction.
+
+``pre_flow`` and ``pre_stream`` are separate tables, evaluated before
+``packet:filter``. ``all`` and ``flow_start`` both select rules in ``packet:filter``.
 
 Application layer hooks
 ~~~~~~~~~~~~~~~~~~~~~~~
