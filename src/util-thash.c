@@ -1181,7 +1181,14 @@ static int ThashMemcapTest03(void)
 static int ThashMemcapTest04(void)
 {
     const uint64_t memcap = 1024 * 1024;
-    const uint32_t hash_size = 4096;
+    /* The bucket array is allocated up front and counts towards the memcap.
+     * Each row is aligned to the cache line size (CLS), so the array is
+     * hash_size * CLS bytes: 4096 rows are 256 KiB with a 64 byte CLS
+     * (x86, arm64), 512 KiB with 128 bytes (ppc64el) and 1 MiB with 256
+     * bytes (s390x). The latter equals the 1 MiB memcap below, leaving no
+     * room even for the preallocated entries, so THashInit() fails.
+     * 512 rows keep the array at 32 to 128 KiB on every architecture. */
+    const uint32_t hash_size = 512;
     THashTableContext *ctx = THashInit("thash", sizeof(TStringType), TStringSet, TStringFree,
             TStringHash, TStringCompare, NULL, TStringSize, false, memcap, hash_size);
     FAIL_IF_NULL(ctx);
