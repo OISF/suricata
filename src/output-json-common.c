@@ -1,4 +1,4 @@
-/* Copyright (C) 2018-2020 Open Information Security Foundation
+/* Copyright (C) 2018-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -25,6 +25,8 @@
 #include "output.h"
 #include "output-json.h"
 #include "util-buffer.h"
+#include "util-file.h"
+#include "detect-engine-helper.h"
 
 OutputJsonThreadCtx *CreateEveThreadCtx(ThreadVars *t, OutputJsonCtx *ctx)
 {
@@ -125,4 +127,34 @@ TmEcode JsonLogThreadDeinit(ThreadVars *t, void *data)
     OutputJsonThreadCtx *thread = (OutputJsonThreadCtx *)data;
     FreeEveThreadCtx(thread);
     return TM_ECODE_OK;
+}
+
+/**
+ * \brief Log PE metadata for a file.
+ *
+ * Extracts raw file data from the streaming buffer and delegates to
+ * the Rust SCPeLogJsonByFile function, which handles PE validation,
+ * parsing, and JSON output.
+ *
+ * \param file The File object
+ * \param jb The JSON builder to append PE metadata to
+ */
+void EveFilePeMetadataLog(const File *file, SCJsonBuilder *jb)
+{
+    if (file == NULL) {
+        return;
+    }
+
+    uint32_t data_len = 0;
+    uint64_t offset = 0;
+    const uint8_t *data = SCFileGetData(file, &data_len, &offset);
+
+    /* Log PE metadata: use the File cache if detection filled it, otherwise
+     * parse the buffer when it still starts at offset 0 */
+    SCJsonBuilderMark mark = { 0, 0, 0 };
+    SCJbGetMark(jb, &mark);
+    if (!SCPeLogJsonByFile(file, data, data_len, offset, jb)) {
+        /* drop anything a failed or empty attempt left in the record */
+        SCJbRestoreMark(jb, &mark);
+    }
 }

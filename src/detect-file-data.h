@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2011 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -36,6 +36,8 @@ typedef struct DetectFileHandlerTableElmt_ {
     InspectEngineFuncPtr Callback;
 } DetectFileHandlerTableElmt;
 void DetectFileRegisterFileProtocols(DetectFileHandlerTableElmt *entry);
+int DetectFileAppendPrefilter(DetectEngineCtx *de_ctx, SigGroupHead *sgh, const char *name,
+        bool (*MayMatch)(File *, uint32_t), const SigIntId *sids, uint32_t sids_cnt);
 
 /* File registration table */
 extern DetectFileHandlerTableElmt filehandler_table[DETECT_TBLSIZE_STATIC];

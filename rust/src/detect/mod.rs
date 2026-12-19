@@ -1,4 +1,4 @@
-/* Copyright (C) 2022 Open Information Security Foundation
+/* Copyright (C) 2022-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -35,6 +35,8 @@ pub mod transforms;
 pub mod uint;
 pub mod uri;
 pub mod vlan;
+pub mod windows_pe;
+pub mod windows_pe_logger;
 
 use std::ffi::{c_void, CString};
 

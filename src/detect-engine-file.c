@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2021 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -66,6 +66,7 @@ static uint8_t DetectFileInspect(DetectEngineThreadCtx *det_ctx, Flow *f, const 
     uint8_t r = 0;
     int match = 0;
     int store_r = 0;
+    bool need_more = false;
 
     SCLogDebug("file inspection... %p", ffc);
 
@@ -87,36 +88,42 @@ static uint8_t DetectFileInspect(DetectEngineThreadCtx *det_ctx, Flow *f, const 
         if ((s->file_flags & FILE_SIG_NEED_MAGIC) && file_size == 0) {
             SCLogDebug("sig needs file content, but we don't have any");
             r = DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
+            need_more |= file->state < FILE_STATE_CLOSED;
             continue;
         }
 
         if ((s->file_flags & FILE_SIG_NEED_FILECONTENT) && file_size == 0) {
             SCLogDebug("sig needs file content, but we don't have any");
             r = DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
+            need_more |= file->state < FILE_STATE_CLOSED;
             continue;
         }
 
         if ((s->file_flags & FILE_SIG_NEED_MD5) && (!(file->flags & FILE_MD5))) {
             SCLogDebug("sig needs file md5, but we don't have any");
             r = DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
+            need_more |= file->state < FILE_STATE_CLOSED;
             continue;
         }
 
         if ((s->file_flags & FILE_SIG_NEED_SHA1) && (!(file->flags & FILE_SHA1))) {
             SCLogDebug("sig needs file sha1, but we don't have any");
             r = DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
+            need_more |= file->state < FILE_STATE_CLOSED;
             continue;
         }
 
         if ((s->file_flags & FILE_SIG_NEED_SHA256) && (!(file->flags & FILE_SHA256))) {
             SCLogDebug("sig needs file sha256, but we don't have any");
             r = DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
+            need_more |= file->state < FILE_STATE_CLOSED;
             continue;
         }
 
         if ((s->file_flags & FILE_SIG_NEED_SIZE) && file->state < FILE_STATE_CLOSED) {
             SCLogDebug("sig needs filesize, but state < FILE_STATE_CLOSED");
             r = DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
+            need_more = true;
             continue;
         }
 
@@ -131,6 +138,11 @@ static uint8_t DetectFileInspect(DetectEngineThreadCtx *det_ctx, Flow *f, const 
                 KEYWORD_PROFILING_END(det_ctx, cur->type, (match > 0));
                 if (match == 0) {
                     r = DETECT_ENGINE_INSPECT_SIG_CANT_MATCH_FILES;
+                    break;
+                } else if (match < 0) {
+                    /* the keyword needs more file data to decide */
+                    r = DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
+                    need_more = true;
                     break;
                 } else if (cur->is_last) {
                     r = DETECT_ENGINE_INSPECT_SIG_MATCH;
@@ -152,6 +164,11 @@ static uint8_t DetectFileInspect(DetectEngineThreadCtx *det_ctx, Flow *f, const 
          * maybe we have more that can :) */
     }
 
+    /* a file that is still waiting for data keeps the signature alive, even
+     * if a later file in the container cannot match */
+    if (need_more && r == DETECT_ENGINE_INSPECT_SIG_CANT_MATCH_FILES) {
+        r = DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
+    }
     if (r == DETECT_ENGINE_INSPECT_SIG_NO_MATCH && store_r == DETECT_ENGINE_INSPECT_SIG_MATCH) {
         SCLogDebug("stored MATCH, current file NOMATCH");
         SCReturnInt(DETECT_ENGINE_INSPECT_SIG_MATCH_MORE_FILES);
@@ -159,6 +176,9 @@ static uint8_t DetectFileInspect(DetectEngineThreadCtx *det_ctx, Flow *f, const 
 
     if (store_r == DETECT_ENGINE_INSPECT_SIG_MATCH)
         r = DETECT_ENGINE_INSPECT_SIG_MATCH;
+    /* a file that is still waiting for data needs the sig inspected again */
+    if (r == DETECT_ENGINE_INSPECT_SIG_NO_MATCH && need_more)
+        r = DETECT_ENGINE_INSPECT_SIG_NO_MATCH_MORE_DATA;
     SCReturnInt(r);
 }
 
@@ -208,6 +228,9 @@ uint8_t DetectFileInspectGeneric(DetectEngineCtx *de_ctx, DetectEngineThreadCtx 
         r = DETECT_ENGINE_INSPECT_SIG_CANT_MATCH_FILES;
     } else if (match == DETECT_ENGINE_INSPECT_SIG_MATCH_MORE_FILES) {
         SCLogDebug("match with more files ahead");
+        r = match;
+    } else if (match == DETECT_ENGINE_INSPECT_SIG_NO_MATCH_MORE_DATA) {
+        SCLogDebug("sid %u: a file needs more data", s->id);
         r = match;
     }
 

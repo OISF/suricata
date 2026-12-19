@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2021 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -117,5 +117,10 @@ int OutputJSONMemBufferCallback(const char *str, size_t size, void *data);
 OutputJsonThreadCtx *CreateEveThreadCtx(ThreadVars *t, OutputJsonCtx *ctx);
 void FreeEveThreadCtx(OutputJsonThreadCtx *ctx);
 void JSONFormatAndAddMACAddr(SCJsonBuilder *js, const char *key, const uint8_t *val, bool is_array);
+
+/* PE metadata logging */
+bool SCPeLogJsonByFile(const File *file, const uint8_t *data, uint32_t data_len, uint64_t offset,
+        SCJsonBuilder *jb);
+void EveFilePeMetadataLog(const File *file, SCJsonBuilder *jb);
 
 #endif /* SURICATA_OUTPUT_JSON_H */

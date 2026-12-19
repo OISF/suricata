@@ -1896,6 +1896,300 @@
         "event_type": {
             "type": "string"
         },
+        "executable": {
+            "type": "object",
+            "description": "[optional] Metadata from Windows Portable Executable (PE) files",
+            "additionalProperties": false,
+            "properties": {
+                "arch": {
+                    "type": "string",
+                    "description": "Machine type/architecture as hex string (e.g., \"0x014c\" for x86, \"0x8664\" for x86_64, \"0x01c0\" for ARM, \"0xaa64\" for ARM64)",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "arch_name": {
+                    "type": "string",
+                    "description": "Human-readable architecture name derived from machine type (e.g., x86, x86-64, ARM, ARMNT, ARM64, or unknown)"
+                },
+                "cert_issuer": {
+                    "type": "string",
+                    "description": "Issuer of the signing certificate embedded in the Authenticode signature, in certificate order",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "cert_serial": {
+                    "type": "string",
+                    "description": "Serial number of the signing certificate, as colon-separated uppercase hex",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "cert_subject": {
+                    "type": "string",
+                    "description": "Subject of the signing certificate embedded in the Authenticode signature, in certificate order",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "cert_thumbprint": {
+                    "type": "string",
+                    "description": "SHA-1 thumbprint of the signing certificate (uppercase hex of the DER certificate)",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "characteristics": {
+                    "type": "integer",
+                    "description": "COFF characteristics flags (e.g., 0x0002 for EXECUTABLE_IMAGE, 0x2000 for DLL)",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "characteristics_names": {
+                    "type": "array",
+                    "description": "Human-readable COFF characteristics (EXECUTABLE_IMAGE, DLL, LARGE_ADDRESS_AWARE, 32BIT_MACHINE)",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "checksum": {
+                    "type": "integer",
+                    "description": "Checksum from the optional header",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "dll_characteristics": {
+                    "type": "integer",
+                    "description": "DLL characteristics flags / security features (e.g., 0x0040 for ASLR, 0x0100 for DEP)",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "entry_point": {
+                    "type": "integer",
+                    "description": "AddressOfEntryPoint RVA (Relative Virtual Address)",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "export_name": {
+                    "type": "string",
+                    "description": "Internal DLL name from the export directory table",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "file_version": {
+                    "type": "string",
+                    "description": "FileVersion from the VERSIONINFO resource, dotted major.minor.build.revision",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "has_wx_section": {
+                    "type": "boolean",
+                    "description": "True if any section has both WRITE and EXECUTE permissions",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "imports": {
+                    "type": "array",
+                    "description": "DLL names imported by the PE file (from the Import Directory Table), each listed once, at most the first 256",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "magic": {
+                    "type": "integer",
+                    "description": "Optional header magic value (0x10b=PE32, 0x20b=PE32+)",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "num_exports": {
+                    "type": "integer",
+                    "description": "Number of exported functions; left out when the export directory is past the data Suricata has for the file",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "num_imports": {
+                    "type": "integer",
+                    "description": "Number of imported DLLs; left out when the import table is past the data Suricata has for the file",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "pe_offset": {
+                    "type": "integer",
+                    "description": "Offset to the PE signature in the file"
+                },
+                "pe_type": {
+                    "type": "string",
+                    "description": "PE type: PE32 (32-bit) or PE32+ (64-bit)"
+                },
+                "sections": {
+                    "type": "integer",
+                    "description": "Number of sections in the PE file",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "sections_detail": {
+                    "type": "array",
+                    "description": "Detailed per-section information for at most the first 96 sections",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "characteristics": {
+                                "type": "integer",
+                                "description": "Section characteristics flags"
+                            },
+                            "name": {
+                                "type": "string",
+                                "description": "Section name (up to 8 characters)"
+                            },
+                            "raw_data_size": {
+                                "type": "integer",
+                                "description": "Size of raw data on disk"
+                            },
+                            "virtual_address": {
+                                "type": "integer",
+                                "description": "Virtual address (RVA) of the section"
+                            },
+                            "virtual_size": {
+                                "type": "integer",
+                                "description": "Virtual size of the section"
+                            },
+                            "wx": {
+                                "type": "boolean",
+                                "description": "True if section has both WRITE and EXECUTE permissions"
+                            }
+                        }
+                    }
+                },
+                "security_features": {
+                    "type": "array",
+                    "description": "Human-readable security features (HIGH_ENTROPY_VA, DYNAMIC_BASE, NX_COMPAT, NO_SEH, GUARD_CF)",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "signed": {
+                    "type": "boolean",
+                    "description": "True if the PE has a non-empty Certificate Table (is Authenticode-signed). Presence only; the signature is not cryptographically verified",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "size_of_headers": {
+                    "type": "integer",
+                    "description": "Combined size of DOS stub, PE header, and section headers rounded to FileAlignment",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "size_of_image": {
+                    "type": "integer",
+                    "description": "SizeOfImage field (total mapped size of the PE)",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "subsystem": {
+                    "type": "string",
+                    "description": "PE subsystem (e.g., WINDOWS_GUI, WINDOWS_CUI, NATIVE)"
+                },
+                "subsystem_id": {
+                    "type": "integer",
+                    "description": "Numeric subsystem ID (2=GUI, 3=Console, 1=Native, etc.)",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "timestamp": {
+                    "type": "integer",
+                    "description": "TimeDateStamp from COFF header (Unix epoch seconds)",
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                },
+                "type": {
+                    "type": "string",
+                    "description": "Executable format type identifier (e.g., \"windows_pe\")"
+                },
+                "version_info": {
+                    "type": "array",
+                    "description": "StringFileInfo strings from the VERSIONINFO resource (e.g. CompanyName, ProductName, OriginalFilename), one entry per string and language",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "description": "String name, e.g. CompanyName"
+                            },
+                            "value": {
+                                "type": "string",
+                                "description": "String value"
+                            }
+                        }
+                    },
+                    "suricata": {
+                        "keywords": [
+                            "exec.windows"
+                        ]
+                    }
+                }
+            }
+        },
         "fileinfo": {
             "type": "object",
             "additionalProperties": false,
@@ -1980,6 +2274,155 @@
                 "properties": {
                     "end": {
                         "type": "integer"
+                    },
+                    "executable": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "arch": {
+                                "type": "string"
+                            },
+                            "arch_name": {
+                                "type": "string"
+                            },
+                            "cert_issuer": {
+                                "type": "string"
+                            },
+                            "cert_serial": {
+                                "type": "string"
+                            },
+                            "cert_subject": {
+                                "type": "string"
+                            },
+                            "cert_thumbprint": {
+                                "type": "string"
+                            },
+                            "characteristics": {
+                                "type": "integer"
+                            },
+                            "characteristics_names": {
+                                "type": "array",
+                                "items": {
+                                    "type": "string"
+                                }
+                            },
+                            "checksum": {
+                                "type": "integer"
+                            },
+                            "dll_characteristics": {
+                                "type": "integer"
+                            },
+                            "entry_point": {
+                                "type": "integer"
+                            },
+                            "export_name": {
+                                "type": "string"
+                            },
+                            "file_version": {
+                                "type": "string"
+                            },
+                            "has_wx_section": {
+                                "type": "boolean"
+                            },
+                            "imports": {
+                                "type": "array",
+                                "items": {
+                                    "type": "string"
+                                }
+                            },
+                            "magic": {
+                                "type": "integer"
+                            },
+                            "num_exports": {
+                                "type": "integer",
+                                "description": "Number of exported functions; left out when the export directory is past the data Suricata has for the file"
+                            },
+                            "num_imports": {
+                                "type": "integer",
+                                "description": "Number of imported DLLs; left out when the import table is past the data Suricata has for the file"
+                            },
+                            "pe_offset": {
+                                "type": "integer"
+                            },
+                            "pe_type": {
+                                "type": "string"
+                            },
+                            "sections": {
+                                "type": "integer"
+                            },
+                            "sections_detail": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "characteristics": {
+                                            "type": "integer"
+                                        },
+                                        "name": {
+                                            "type": "string"
+                                        },
+                                        "raw_data_size": {
+                                            "type": "integer"
+                                        },
+                                        "virtual_address": {
+                                            "type": "integer"
+                                        },
+                                        "virtual_size": {
+                                            "type": "integer"
+                                        },
+                                        "wx": {
+                                            "type": "boolean"
+                                        }
+                                    }
+                                }
+                            },
+                            "security_features": {
+                                "type": "array",
+                                "items": {
+                                    "type": "string"
+                                }
+                            },
+                            "signed": {
+                                "type": "boolean"
+                            },
+                            "size_of_headers": {
+                                "type": "integer"
+                            },
+                            "size_of_image": {
+                                "type": "integer"
+                            },
+                            "subsystem": {
+                                "type": "string"
+                            },
+                            "subsystem_id": {
+                                "type": "integer"
+                            },
+                            "timestamp": {
+                                "type": "integer"
+                            },
+                            "type": {
+                                "type": "string"
+                            },
+                            "version_info": {
+                                "type": "array",
+                                "description": "StringFileInfo strings from the VERSIONINFO resource (e.g. CompanyName, ProductName, OriginalFilename), one entry per string and language",
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "name": {
+                                            "type": "string",
+                                            "description": "String name, e.g. CompanyName"
+                                        },
+                                        "value": {
+                                            "type": "string",
+                                            "description": "String value"
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     },
                     "file_id": {
                         "type": "integer"
