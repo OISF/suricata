@@ -1374,6 +1374,13 @@ impl NFSState {
             r.prog_data.len()
         );
 
+        // only program 100003 is NFS; other programs on the connection,
+        // like NFSACL whose v3 procedure numbers alias ours, are left
+        // unparsed and their replies go unmatched and silent
+        if r.program != 100003 {
+            return;
+        }
+
         // set the flow version from the request: a transaction logged before
         // the first reply (a WRITE completing on its request, a v2 WRITE)
         // would otherwise report version 0
@@ -2861,8 +2868,11 @@ impl NFSState {
             // large record, likely file xfer
             SCLogDebug!("large record {}, likely file xfer", rec_size);
 
-            // quick peek, are we in WRITE mode?
-            if phdr.procedure == NFSPROC3_WRITE {
+            // quick peek, are we in WRITE mode? The procedure number only
+            // means WRITE for NFS itself: another program sharing the
+            // connection (NFSACL answers with version 3 too) must not be
+            // confirmed as our WRITE on a number collision.
+            if phdr.procedure == NFSPROC3_WRITE && phdr.program == 100003 {
                 SCLogDebug!(
                     "CONFIRMED WRITE: large record {}, file chunk xfer",
                     rec_size
@@ -3620,7 +3630,7 @@ impl NFSState {
                         3 => {
                             self.process_request_record(flow, stream_slice, rpc_record);
                         }
-                        2 => {
+                        2 if rpc_record.program == 100003 => {
                             self.add_nfs_ts_frame(
                                 flow,
                                 stream_slice,
