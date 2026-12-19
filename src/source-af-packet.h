@@ -64,6 +64,7 @@ struct ebpf_timeout_config {
 #define AFP_MMAP_LOCKED (1<<6)
 #define AFP_BYPASS   (1<<7)
 #define AFP_XDPBYPASS   (1<<8)
+#define AFP_BYPASS_TUNNELS     (1 << 9)
 
 #define AFP_COPY_MODE_NONE  0
 #define AFP_COPY_MODE_TAP   1
@@ -165,6 +166,7 @@ typedef struct AFPPacketVars_
     int v4_map_fd;
     int v6_map_fd;
     unsigned int nr_cpus;
+    uint64_t flags;
 #endif
 } AFPPacketVars;
 
@@ -178,6 +180,7 @@ typedef struct AFPPacketVars_
         (afpv)->mpeer = NULL;                                                                      \
         (afpv)->v4_map_fd = -1;                                                                    \
         (afpv)->v6_map_fd = -1;                                                                    \
+        (afpv)->flags = 0;                                                                         \
     } while (0)
 #else
 #define AFPV_CLEANUP(afpv)                                                                         \
@@ -203,5 +206,10 @@ void AFPPeersListClean(void);
 int AFPGetLinkType(const char *ifname);
 
 int AFPIsFanoutSupported(uint16_t cluster_id);
+
+#ifdef HAVE_PACKET_EBPF
+typedef struct Packet_ Packet;
+void AFPCopyBypassContext(Packet *dst, const Packet *src);
+#endif
 
 #endif /* SURICATA_SOURCE_AFP_H */
