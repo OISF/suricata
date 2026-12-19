@@ -3417,3 +3417,93 @@ Example ::
       "8 OK UID FETCH completed"
     ]
   }
+
+Event type: DTLS
+----------------
+
+Fields
+~~~~~~
+
+* "type": What the event describes: the DTLS handshake message type
+  ("client_hello", "server_hello", "certificate", "server_hello_done",
+  "finished", ...) or, for a record that carries no handshake message,
+  the record content type ("change_cipher_spec", "alert",
+  "application_data", "heartbeat")
+* "version": The DTLS version used, e.g. "DTLS 1.0", "DTLS 1.0 draft"
+  (early DTLS 1.0 drafts, OpenSSL before 0.9.8f), "DTLS 1.2" or "DTLS 1.3"
+* "sni": The Server Name Indication (SNI) extension sent by the client
+* "ja3": The JA3 fingerprint of the ClientHello, consisting of both a JA3
+  hash and a JA3 string
+* "ja3s": The JA3S fingerprint of the ServerHello, consisting of both a JA3S
+  hash and a JA3S string
+* "ja4": The JA4 client fingerprint of the ClientHello
+* "extensions": List of the hello extensions, each with a "name", a numeric
+  "type" and, when the extension carries data, a "values" array
+* "alpn": Array of ALPN protocol names: offered by a ClientHello,
+  echoed by a ServerHello (RFC 7301)
+
+Example
+~~~~~~~
+
+Example of DTLS logging for a ClientHello:
+
+::
+
+  "dtls": {
+      "type": "client_hello",
+      "version": "DTLS 1.2",
+      "sni": "dtls.example.com",
+      "ja3": {
+          "hash": "f19778a4712a10fac695c1f9eeef6637",
+          "string": "65277,49199-49195-49188-49187-159-158-53-47-10,0-10-11-13-16-35-23,29-23-21,0"
+      },
+      "ja4": "dd2d0908de_01c3c29c993b_4047f81a2e58",
+      "extensions": [
+          {
+              "name": "server_name",
+              "type": 0,
+              "values": [
+                  "dtls.example.com"
+              ]
+          },
+          {
+              "name": "alpn",
+              "type": 16,
+              "values": [
+                  "dtls-example"
+              ]
+          }
+      ],
+      "alpn": [
+          "dtls-example"
+      ]
+  }
+
+A ServerHello is logged with the "ja3s" object instead of "ja3".
+
+The other handshake messages of the session are logged as their own
+event, carrying at least the "type" and "version" fields; records that
+hold no handshake message are logged with the record content type as
+"type". Protected records (an epoch already in progress) are not
+parsed: they produce no event, except the first one seen in each
+direction while the two Hellos have not both been seen yet, which is
+logged by its record type so a mid-session capture still shows.
+
+The first field of the JA3/JA3s string is the numeric version in the
+hello's ``legacy_version`` field (65277 for DTLS 1.2, including the
+DTLS 1.3 hellos that ride on the 1.2 record layer, 65279 for DTLS 1.0);
+it can differ from the record layer version, so a DTLS fingerprint
+does not match the TLS fingerprint of the same client. GREASE values
+(RFC 8701) are skipped in the strings, as in TLS.
+The JA4 fingerprint is only set on client hellos; the `dtls.ja4` rule
+keyword matches it.
+
+Protocol anomalies are reported as app-layer events on the transaction
+and can be matched with the `app-layer-event` keyword, for example
+`app-layer-event:dtls.invalid_record;`. The shipped
+`dtls-events.rules` file alerts on them.
+
+Output Reference
+~~~~~~~~~~~~~~~~
+
+.. include:: ../../_generated/dtls.rst

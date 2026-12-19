@@ -19,6 +19,7 @@ use super::error::QuicError;
 use super::quic::QUIC_MAX_CRYPTO_FRAG_LEN;
 use crate::handshake::HandshakeParams;
 use crate::quic::parser::quic_var_uint;
+use crate::tls::{tls_client_hello_ja3, tls_server_hello_ja3, ParsedTlsExtension};
 use nom8::bytes::complete::take;
 use nom8::combinator::{all_consuming, complete};
 use nom8::multi::{count, many0};
@@ -29,10 +30,7 @@ use num_traits::FromPrimitive;
 use std::fmt;
 use tls_parser::TlsMessage::Handshake;
 use tls_parser::TlsMessageHandshake::{ClientHello, ServerHello};
-use tls_parser::{
-    parse_tls_extensions, parse_tls_message_handshake, TlsCipherSuiteID, TlsExtension,
-    TlsExtensionType, TlsMessage,
-};
+use tls_parser::{parse_tls_message_handshake, TlsCipherSuiteID, TlsMessage};
 
 /// Tuple of StreamTag and offset
 type TagOffset = (StreamTag, u32);
@@ -207,139 +205,20 @@ fn parse_ack3_frame(input: &[u8]) -> IResult<&[u8], Frame, QuicError> {
     Ok((rest, ack))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QuicTlsExtension {
-    pub etype: TlsExtensionType,
-    pub values: Vec<Vec<u8>>,
-}
-
-fn quic_tls_ja3_client_extends(ja3: &mut String, exts: Vec<TlsExtension>) {
-    ja3.push(',');
-    let mut dash = false;
-    for e in &exts {
-        if let TlsExtension::EllipticCurves(x) = e {
-            for ec in x {
-                if dash {
-                    ja3.push('-');
-                } else {
-                    dash = true;
-                }
-                ja3.push_str(&ec.0.to_string());
-            }
-        }
-    }
-    ja3.push(',');
-    dash = false;
-    for e in &exts {
-        if let TlsExtension::EcPointFormats(x) = e {
-            for ec in *x {
-                if dash {
-                    ja3.push('-');
-                } else {
-                    dash = true;
-                }
-                ja3.push_str(&ec.to_string());
-            }
-        }
-    }
-}
-
-// get interesting stuff out of parsed tls extensions
-fn quic_get_tls_extensions(
-    input: Option<&[u8]>, ja3: &mut String, mut hs: Option<&mut HandshakeParams>, client: bool,
-) -> Vec<QuicTlsExtension> {
-    let mut extv = Vec::new();
-    if let Some(extr) = input {
-        if let Ok((_, exts)) = parse_tls_extensions(extr) {
-            let mut dash = false;
-            for e in &exts {
-                let etype = TlsExtensionType::from(e);
-                if dash {
-                    ja3.push('-');
-                } else {
-                    dash = true;
-                }
-                ja3.push_str(&u16::from(etype).to_string());
-                if let Some(ref mut hs) = hs {
-                    hs.add_extension(etype)
-                }
-                let mut values = Vec::new();
-                match e {
-                    TlsExtension::SupportedVersions(x) => {
-                        for version in x {
-                            let mut value = Vec::new();
-                            value.extend_from_slice(version.to_string().as_bytes());
-                            values.push(value);
-                            if let Some(ref mut hs) = hs {
-                                hs.set_tls_version(*version);
-                            }
-                        }
-                    }
-                    TlsExtension::SNI(x) => {
-                        for sni in x {
-                            let mut value = Vec::new();
-                            value.extend_from_slice(sni.1);
-                            values.push(value);
-                        }
-                    }
-                    TlsExtension::SignatureAlgorithms(x) => {
-                        for sigalgo in x {
-                            let mut value = Vec::new();
-                            value.extend_from_slice(sigalgo.to_string().as_bytes());
-                            values.push(value);
-                            if let Some(ref mut hs) = hs {
-                                hs.add_signature_algorithm(*sigalgo)
-                            }
-                        }
-                    }
-                    TlsExtension::ALPN(x) => {
-                        if !x.is_empty() {
-                            if let Some(ref mut hs) = hs {
-                                hs.add_alpn(x[0]);
-                            }
-                        }
-                        for alpn in x {
-                            let mut value = Vec::new();
-                            value.extend_from_slice(alpn);
-                            values.push(value);
-                        }
-                    }
-                    _ => {}
-                }
-                extv.push(QuicTlsExtension { etype, values })
-            }
-            if client {
-                quic_tls_ja3_client_extends(ja3, exts);
-            }
-        }
-    }
-    return extv;
-}
+/// Parsed TLS extension, shared with the DTLS parser.
+pub type QuicTlsExtension = ParsedTlsExtension;
 
 fn parse_quic_handshake(msg: TlsMessage) -> Option<Frame> {
     if let Handshake(hs) = msg {
         match hs {
             ClientHello(ch) => {
-                let mut ja3 = String::with_capacity(256);
-                ja3.push_str(&u16::from(ch.version).to_string());
-                ja3.push(',');
                 let mut hs = HandshakeParams {
                     quic: true,
                     ..Default::default()
                 };
-                let mut dash = false;
-                for c in &ch.ciphers {
-                    if dash {
-                        ja3.push('-');
-                    } else {
-                        dash = true;
-                    }
-                    ja3.push_str(&u16::from(*c).to_string());
-                    hs.add_cipher_suite(*c);
-                }
-                ja3.push(',');
+                let (ja3, extv) =
+                    tls_client_hello_ja3(u16::from(ch.version), &ch.ciphers, ch.ext, Some(&mut hs));
                 let ciphers = ch.ciphers;
-                let extv = quic_get_tls_extensions(ch.ext, &mut ja3, Some(&mut hs), true);
                 return Some(Frame::Crypto(Crypto {
                     ciphers,
                     extv,
@@ -356,13 +235,8 @@ fn parse_quic_handshake(msg: TlsMessage) -> Option<Frame> {
                 }));
             }
             ServerHello(sh) => {
-                let mut ja3 = String::with_capacity(256);
-                ja3.push_str(&u16::from(sh.version).to_string());
-                ja3.push(',');
-                ja3.push_str(&u16::from(sh.cipher).to_string());
-                ja3.push(',');
+                let (ja3, extv) = tls_server_hello_ja3(u16::from(sh.version), sh.cipher, sh.ext);
                 let ciphers = vec![sh.cipher];
-                let extv = quic_get_tls_extensions(sh.ext, &mut ja3, None, false);
                 return Some(Frame::Crypto(Crypto {
                     ciphers,
                     extv,

@@ -5,7 +5,7 @@ JA3/JA4 Keywords
 
 Suricata comes with JA3 (https://github.com/salesforce/ja3) and 
 JA4 (https://github.com/FoxIO-LLC/ja4) integration.
-JA3 and JA4 are used to fingerprint TLS and QUIC clients.
+JA3 and JA4 are used to fingerprint TLS, QUIC and DTLS clients.
 
 Support must be enabled in the Suricata config file (set
 ``app-layer.protocols.tls.ja{3,4}-fingerprints`` to ``yes``). If it is not
@@ -33,6 +33,11 @@ Match on JA3 hash (md5).
 to use the previous name, but it's recommended that rules be converted to use
 the new name.
 
+.. note::
+
+    For DTLS, the JA3 hash can be matched with the ``dtls.ja3.hash``
+    sticky buffer.
+
 ja3.string
 ----------
 
@@ -52,6 +57,11 @@ Match on JA3 string.
 to use the previous name, but it's recommended that rules be converted to use
 the new name.
 
+.. note::
+
+    For DTLS, the JA3 string can be matched with the ``dtls.ja3`` sticky
+    buffer.
+
 ja3s.hash
 ---------
 
@@ -67,6 +77,11 @@ Match on JA3S hash (md5).
 
 ``ja3s.hash`` can be used as ``fast_pattern``.
 
+.. note::
+
+    For DTLS, the JA3S hash can be matched with the ``dtls.ja3s.hash``
+    sticky buffer.
+
 ja3s.string
 -----------
 
@@ -80,6 +95,11 @@ Match on JA3S string.
 ``ja3s.string`` is a 'sticky buffer'.
 
 ``ja3s.string`` can be used as ``fast_pattern``.
+
+.. note::
+
+    For DTLS, the JA3S string can be matched with the ``dtls.ja3s`` sticky
+    buffer.
 
 ja4.hash
 --------
@@ -95,4 +115,7 @@ Match on JA4 hash (e.g. ``q13d0310h3_55b375c5d22e_cd85d2d88918``).
 ``ja4.hash`` is a 'sticky buffer'.
 
 ``ja4.hash`` can be used as ``fast_pattern``.
+
+``ja4.hash`` matches TLS and QUIC. For DTLS use the ``dtls.ja4``
+sticky buffer.
 

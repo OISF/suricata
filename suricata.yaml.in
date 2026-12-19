@@ -343,6 +343,7 @@ outputs:
         - rfb
         - sip
         - quic
+        - dtls
         - ldap
         - pop3
         - llmnr
@@ -1306,6 +1307,19 @@ app-layer:
     quic:
       enabled: yes
       # see tls for the different values
+      #encryption-handling: track-only
+
+    dtls:
+      enabled: yes
+      detection-ports:
+        dp: 5060, 5061
+
+      # What to do when the encrypted communications start:
+      # - track-only: keep tracking DTLS session, check for protocol
+      #            anomalies. (default)
+      # - bypass:  stop processing this flow as much as possible.
+      #            No further DTLS parsing and inspection.
+      # - full:    perform full stream inspection.
       #encryption-handling: track-only
 
     dhcp:
