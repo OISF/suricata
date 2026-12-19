@@ -33,7 +33,6 @@ typedef struct TmqhFlowMode_ {
  *  \param queues array of queue id's this flow handler outputs to */
 typedef struct TmqhFlowCtx_ {
     uint16_t size;
-    uint16_t last;
 
     TmqhFlowMode *queues;
 } TmqhFlowCtx;

@@ -517,6 +517,26 @@ In multi mode the filename takes a few special variables:
 .. note:: that the limit and max-files settings are enforced per thread. So the
   size limit using 8 threads with 1000mb files and 2000 files is about 16TiB.
 
+.. note:: Packet ordering: in multi-threaded run modes (for example the
+  default ``autofp`` mode), packets are written to the pcap file by the
+  worker threads as they process them. With the default
+  ``autofp-scheduler: hash``, packets that belong to a flow, and packets
+  that are not part of a flow (such as the outer packets of GRE tunnels),
+  are each kept on one worker, so the packets of a single conversation
+  are written in capture order; the order across different conversations
+  is not guaranteed. IP fragments are an exception to the
+  per-conversation guarantee: they are dispatched by address, apart from
+  the unfragmented packets of their flow, so a conversation that mixes
+  fragmented and unfragmented packets may still be written out of order.
+  Note that all outer packets of one tunnel share one IP pair, so a busy
+  tunnel is processed by a single worker, which sets that worker's
+  throughput. For a capture in exact capture order use one of:
+
+  - ``--runmode=single``: single writer, packets are written in capture
+    order.
+  - ``mode: multi``: one file per thread; merge the files (for example
+    with ``mergecap``) to obtain a single capture in capture order.
+
 Verbose Alerts Log (alert-debug.log)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

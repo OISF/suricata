@@ -225,10 +225,10 @@ void TmqhOutputFlowHash(ThreadVars *tv, Packet *p)
         uint32_t hash = p->flow_hash;
         qid = hash % ctx->size;
     } else {
-        qid = ctx->last++;
-
-        if (ctx->last == ctx->size)
-            ctx->last = 0;
+        /* non-flow packet: keep the conversation on one worker, so
+         * per-conversation order is preserved (pcap-log, Redmine #1881).
+         * FlowGetIpPairHash: no proto, as p->proto changes on fragments */
+        qid = FlowGetIpPairHash(p) % ctx->size;
     }
 
     PacketQueue *q = ctx->queues[qid].q;
@@ -279,10 +279,10 @@ static void TmqhOutputFlowFTPHash(ThreadVars *tv, Packet *p)
         }
         qid = hash % ctx->size;
     } else {
-        qid = ctx->last++;
-
-        if (ctx->last == ctx->size)
-            ctx->last = 0;
+        /* non-flow packet: keep the conversation on one worker, so
+         * per-conversation order is preserved (pcap-log, Redmine #1881).
+         * FlowGetIpPairHash: no proto, as p->proto changes on fragments */
+        qid = FlowGetIpPairHash(p) % ctx->size;
     }
 
     PacketQueue *q = ctx->queues[qid].q;
@@ -390,6 +390,170 @@ static int TmqhOutputFlowSetupCtxTest03(void)
     PASS;
 }
 
+static int TmqhOutputFlowHashTest01(void)
+{
+    TmqResetQueues();
+
+    Tmq *tmq1 = TmqCreateQueue("queue1");
+    Tmq *tmq2 = TmqCreateQueue("queue2");
+    FAIL_IF_NULL(tmq1);
+    FAIL_IF_NULL(tmq2);
+
+    void *ctx = TmqhOutputFlowSetupCtx("queue1,queue2");
+    FAIL_IF_NULL(ctx);
+
+    ThreadVars tv = {};
+    tv.outctx = ctx;
+
+    /* both directions of one non-flow conversation */
+    Packet p1 = {};
+    p1.l3.type = PACKET_L3_IPV4;
+    p1.proto = IPPROTO_GRE;
+    p1.src.family = AF_INET;
+    p1.src.addr_data32[0] = 0x01020304;
+    p1.dst.family = AF_INET;
+    p1.dst.addr_data32[0] = 0x05060708;
+
+    Packet p2 = p1;
+    p2.src.addr_data32[0] = 0x05060708;
+    p2.dst.addr_data32[0] = 0x01020304;
+
+    /* both directions must dispatch to the same queue */
+    FAIL_IF_NOT(FlowGetIpPairHash(&p1) == FlowGetIpPairHash(&p2));
+
+    TmqhOutputFlowHash(&tv, &p1);
+    TmqhOutputFlowHash(&tv, &p2);
+
+    FAIL_IF_NOT(tmq1->pq->len + tmq2->pq->len == 2);
+    /* both packets must be in the same queue, whichever it is */
+    FAIL_IF_NOT((tmq1->pq->len == 2 && tmq2->pq->len == 0) ||
+                (tmq1->pq->len == 0 && tmq2->pq->len == 2));
+
+    TmqhOutputFlowFreeCtx(ctx);
+    TmqResetQueues();
+    PASS;
+}
+
+static int TmqhOutputFlowHashTest02(void)
+{
+    TmqResetQueues();
+
+    Tmq *tmq1 = TmqCreateQueue("queue1");
+    Tmq *tmq2 = TmqCreateQueue("queue2");
+    FAIL_IF_NULL(tmq1);
+    FAIL_IF_NULL(tmq2);
+
+    void *ctx = TmqhOutputFlowSetupCtx("queue1,queue2");
+    FAIL_IF_NULL(ctx);
+
+    ThreadVars tv = {};
+    tv.outctx = ctx;
+
+    /* flow packets keep using p->flow_hash */
+    Packet p1 = {};
+    p1.flags = PKT_WANTS_FLOW;
+    p1.flow_hash = 0;
+    TmqhOutputFlowHash(&tv, &p1);
+
+    Packet p2 = {};
+    p2.flags = PKT_WANTS_FLOW;
+    p2.flow_hash = 1;
+    TmqhOutputFlowHash(&tv, &p2);
+
+    FAIL_IF_NOT(tmq1->pq->len == 1);
+    FAIL_IF_NOT(tmq2->pq->len == 1);
+
+    TmqhOutputFlowFreeCtx(ctx);
+    TmqResetQueues();
+    PASS;
+}
+
+static int TmqhOutputFlowHashTest03(void)
+{
+    TmqResetQueues();
+
+    Tmq *tmq1 = TmqCreateQueue("queue1");
+    Tmq *tmq2 = TmqCreateQueue("queue2");
+    FAIL_IF_NULL(tmq1);
+    FAIL_IF_NULL(tmq2);
+
+    void *ctx = TmqhOutputFlowSetupCtx("queue1,queue2");
+    FAIL_IF_NULL(ctx);
+
+    ThreadVars tv = {};
+    tv.outctx = ctx;
+
+    /* IPv6 GRE: an unfragmented packet (proto GRE) and a fragment
+     * (proto FRAG, set by DecodeIPV6ExtHdrs) of the same conversation
+     * must land on the same queue */
+    Packet p1 = {};
+    p1.l3.type = PACKET_L3_IPV6;
+    p1.proto = IPPROTO_GRE;
+    p1.src.family = AF_INET6;
+    p1.src.addr_data32[0] = 0x20010db8;
+    p1.dst.family = AF_INET6;
+    p1.dst.addr_data32[0] = 0x20010db8;
+
+    Packet p2 = p1;
+    p2.proto = IPPROTO_FRAGMENT;
+
+    /* the dispatch hash must ignore the proto difference */
+    FAIL_IF_NOT(FlowGetIpPairHash(&p1) == FlowGetIpPairHash(&p2));
+
+    TmqhOutputFlowHash(&tv, &p1);
+    TmqhOutputFlowHash(&tv, &p2);
+
+    FAIL_IF_NOT(tmq1->pq->len + tmq2->pq->len == 2);
+    /* both packets must be in the same queue, whichever it is */
+    FAIL_IF_NOT((tmq1->pq->len == 2 && tmq2->pq->len == 0) ||
+                (tmq1->pq->len == 0 && tmq2->pq->len == 2));
+
+    TmqhOutputFlowFreeCtx(ctx);
+    TmqResetQueues();
+    PASS;
+}
+
+static int TmqhOutputFlowFTPHashTest01(void)
+{
+    TmqResetQueues();
+
+    Tmq *tmq1 = TmqCreateQueue("queue1");
+    Tmq *tmq2 = TmqCreateQueue("queue2");
+    FAIL_IF_NULL(tmq1);
+    FAIL_IF_NULL(tmq2);
+
+    void *ctx = TmqhOutputFlowSetupCtx("queue1,queue2");
+    FAIL_IF_NULL(ctx);
+
+    ThreadVars tv = {};
+    tv.outctx = ctx;
+
+    /* both directions of one non-flow conversation */
+    Packet p1 = {};
+    p1.l3.type = PACKET_L3_IPV4;
+    p1.proto = IPPROTO_GRE;
+    p1.src.family = AF_INET;
+    p1.src.addr_data32[0] = 0x01020304;
+    p1.dst.family = AF_INET;
+    p1.dst.addr_data32[0] = 0x05060708;
+
+    Packet p2 = p1;
+    p2.src.addr_data32[0] = 0x05060708;
+    p2.dst.addr_data32[0] = 0x01020304;
+
+    TmqhOutputFlowFTPHash(&tv, &p1);
+    TmqhOutputFlowFTPHash(&tv, &p2);
+
+    FAIL_IF_NOT(tmq1->pq->len + tmq2->pq->len == 2);
+    /* both packets must be in the same queue, whichever it is */
+    FAIL_IF_NOT((tmq1->pq->len == 2 && tmq2->pq->len == 0) ||
+                (tmq1->pq->len == 0 && tmq2->pq->len == 2));
+
+    TmqhOutputFlowFreeCtx(ctx);
+    TmqResetQueues();
+    PASS;
+}
+
 #endif /* UNITTESTS */
 
 void TmqhFlowRegisterTests(void)
@@ -401,5 +565,9 @@ void TmqhFlowRegisterTests(void)
                    TmqhOutputFlowSetupCtxTest02);
     UtRegisterTest("TmqhOutputFlowSetupCtxTest03",
                    TmqhOutputFlowSetupCtxTest03);
+    UtRegisterTest("TmqhOutputFlowHashTest01", TmqhOutputFlowHashTest01);
+    UtRegisterTest("TmqhOutputFlowHashTest02", TmqhOutputFlowHashTest02);
+    UtRegisterTest("TmqhOutputFlowHashTest03", TmqhOutputFlowHashTest03);
+    UtRegisterTest("TmqhOutputFlowFTPHashTest01", TmqhOutputFlowFTPHashTest01);
 #endif
 }

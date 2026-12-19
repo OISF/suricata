@@ -85,6 +85,9 @@ Flow *FlowGetFromFlowKey(FlowKey *key, struct timespec *ttime, const uint32_t ha
 Flow *FlowGetExistingFlowFromFlowId(uint64_t flow_id);
 uint32_t FlowKeyGetHash(FlowKey *flow_key);
 uint32_t FlowGetIpPairProtoHash(const Packet *p);
+/* IP pair hash without protocol: p->proto changes on fragments, so it
+ * must not take part when dispatching non-flow packets (tmqh-flow) */
+uint32_t FlowGetIpPairHash(const Packet *p);
 
 /** \note f->fb must be locked */
 static inline void RemoveFromHash(Flow *f, Flow *prev_f)
