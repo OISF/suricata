@@ -1289,6 +1289,20 @@ app-layer:
       enabled: no
       detection-ports:
         dp: 20000
+      # Recover from link-layer errors like a resynchronizing endpoint
+      # (opendnp3, dnp3-rs Discard): skip octets that are not a start
+      # sequence (0x05 0x64) instead of ending DNP3 inspection of the flow,
+      # and after a bad transport CRC search for the next start sequence
+      # from the next octet instead of skipping the frame by its LENGTH
+      # (so frames embedded in a corrupted frame are parsed). Default: yes.
+      # Set to no to parse as earlier versions did: octets that are not a
+      # start sequence end DNP3 inspection of the flow, and a frame with a
+      # bad transport CRC is skipped by its LENGTH. The parser still
+      # resynchronizes after a bad link CRC or a short LENGTH, and
+      # dnp3.after_resync marks the frames after the error, which an
+      # outstation that drops the session on a link-layer error (dnp3-rs
+      # Close) would not process.
+      #resync-on-link-error: yes
       #max-tx: 32
       #max-points: 16384
       #max-objects: 2048
