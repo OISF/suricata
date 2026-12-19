@@ -266,10 +266,10 @@ int StreamTcpSackUpdatePacket(TcpStream *stream, Packet *p)
         const uint32_t le = SCNtohl(sack_rec->le);
         const uint32_t re = SCNtohl(sack_rec->re);
 
-        if (!first_le)
+        if (record == 0) {
             first_le = le;
-        if (!first_re)
             first_re = re;
+        }
 
         SCLogDebug("%p last_ack %u, left edge %u, right edge %u pkt ACK %u", sack_rec,
                 stream->last_ack, le, re, TCP_GET_RAW_ACK(tcph));
@@ -280,13 +280,11 @@ int StreamTcpSackUpdatePacket(TcpStream *stream, Packet *p)
                     re, TCP_GET_RAW_ACK(tcph));
             STREAM_PKT_FLAG_SET(p, STREAM_PKT_FLAG_DSACK);
             goto next;
-        } else if (record == 1) { // 2nd record
-            if (SEQ_GEQ(first_le, le) && SEQ_LEQ(first_re, re)) {
-                SCLogDebug("packet: %" PRIu64 ": D-SACK? %u-%u inside 2nd range %u-%u ACK %u",
-                        PcapPacketCntGet(p), first_le, first_re, le, re, TCP_GET_RAW_ACK(tcph));
-                STREAM_PKT_FLAG_SET(p, STREAM_PKT_FLAG_DSACK);
-            }
-            goto next;
+        } else if (record == 1 && SEQ_GEQ(first_le, le) && SEQ_LEQ(first_re, re)) {
+            /* 2nd record still SACKs data: the D-SACK only marks a dup inside it */
+            SCLogDebug("packet: %" PRIu64 ": D-SACK? %u-%u inside 2nd range %u-%u ACK %u",
+                    PcapPacketCntGet(p), first_le, first_re, le, re, TCP_GET_RAW_ACK(tcph));
+            STREAM_PKT_FLAG_SET(p, STREAM_PKT_FLAG_DSACK);
         }
 
         if (SEQ_LEQ(re, stream->last_ack)) {
@@ -450,6 +448,7 @@ void StreamTcpSackFreeList(TcpStream *stream)
 
 
 #ifdef UNITTESTS
+#include "util-unittest-helper.h"
 
 /**
  *  \test   Test the insertion of SACK ranges.
@@ -904,6 +903,111 @@ static int StreamTcpSackTest14 (void) {
     PASS;
 }
 
+/** \test every SACK block of a packet is inserted, not only the first */
+static int StreamTcpSackTest15(void)
+{
+    TcpStream stream;
+    memset(&stream, 0, sizeof(stream));
+    stream.last_ack = 1000;
+    stream.window = 9000;
+    stream.next_win = 10000;
+
+    uint8_t buf[sizeof(TCPHdr) + 2 * sizeof(TCPOptSackRecord)] = { 0 };
+    TCPHdr *tcph = (TCPHdr *)buf;
+    tcph->th_ack = htonl(1000);
+    tcph->th_flags = TH_ACK;
+    TCPOptSackRecord *rec = (TCPOptSackRecord *)(buf + sizeof(TCPHdr));
+    rec[0].le = htonl(2000);
+    rec[0].re = htonl(2100);
+    rec[1].le = htonl(3000);
+    rec[1].re = htonl(3200);
+
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    UTHSetTCPHdr(p, tcph);
+    p->l4.vars.tcp.sack_set = 1;
+    p->l4.vars.tcp.sack_cnt = 2;
+    p->l4.vars.tcp.sack_offset = (uint16_t)sizeof(TCPHdr);
+
+    FAIL_IF(StreamTcpSackUpdatePacket(&stream, p) != 0);
+    FAIL_IF_NOT(StreamTcpSackedSize(&stream) == 300);
+    FAIL_IF(p->l4.vars.tcp.stream_pkt_flags & STREAM_PKT_FLAG_DSACK);
+
+    StreamTcpSackFreeList(&stream);
+    PacketFree(p);
+    PASS;
+}
+
+/** \test D-SACK block inside the 2nd block: flagged, and the 2nd block SACKs */
+static int StreamTcpSackTest16(void)
+{
+    TcpStream stream;
+    memset(&stream, 0, sizeof(stream));
+    stream.last_ack = 1000;
+    stream.window = 9000;
+    stream.next_win = 10000;
+
+    uint8_t buf[sizeof(TCPHdr) + 2 * sizeof(TCPOptSackRecord)] = { 0 };
+    TCPHdr *tcph = (TCPHdr *)buf;
+    tcph->th_ack = htonl(1000);
+    tcph->th_flags = TH_ACK;
+    TCPOptSackRecord *rec = (TCPOptSackRecord *)(buf + sizeof(TCPHdr));
+    rec[0].le = htonl(2000);
+    rec[0].re = htonl(2100);
+    rec[1].le = htonl(2000);
+    rec[1].re = htonl(2500);
+
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    UTHSetTCPHdr(p, tcph);
+    p->l4.vars.tcp.sack_set = 1;
+    p->l4.vars.tcp.sack_cnt = 2;
+    p->l4.vars.tcp.sack_offset = (uint16_t)sizeof(TCPHdr);
+
+    FAIL_IF(StreamTcpSackUpdatePacket(&stream, p) != 0);
+    FAIL_IF_NOT(StreamTcpSackedSize(&stream) == 500);
+    FAIL_IF_NOT(p->l4.vars.tcp.stream_pkt_flags & STREAM_PKT_FLAG_DSACK);
+
+    StreamTcpSackFreeList(&stream);
+    PacketFree(p);
+    PASS;
+}
+
+/** \test a first block with left edge 0 (SEQ wrap) is not taken for the 2nd */
+static int StreamTcpSackTest17(void)
+{
+    TcpStream stream;
+    memset(&stream, 0, sizeof(stream));
+    stream.last_ack = 0xFFFFFF00;
+    stream.window = 9000;
+    stream.next_win = stream.last_ack + stream.window;
+
+    uint8_t buf[sizeof(TCPHdr) + 2 * sizeof(TCPOptSackRecord)] = { 0 };
+    TCPHdr *tcph = (TCPHdr *)buf;
+    tcph->th_ack = htonl(0xFFFFFF00);
+    tcph->th_flags = TH_ACK;
+    TCPOptSackRecord *rec = (TCPOptSackRecord *)(buf + sizeof(TCPHdr));
+    rec[0].le = htonl(0);
+    rec[0].re = htonl(100);
+    rec[1].le = htonl(200);
+    rec[1].re = htonl(300);
+
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    UTHSetTCPHdr(p, tcph);
+    p->l4.vars.tcp.sack_set = 1;
+    p->l4.vars.tcp.sack_cnt = 2;
+    p->l4.vars.tcp.sack_offset = (uint16_t)sizeof(TCPHdr);
+
+    FAIL_IF(StreamTcpSackUpdatePacket(&stream, p) != 0);
+    FAIL_IF_NOT(StreamTcpSackedSize(&stream) == 200);
+    FAIL_IF(p->l4.vars.tcp.stream_pkt_flags & STREAM_PKT_FLAG_DSACK);
+
+    StreamTcpSackFreeList(&stream);
+    PacketFree(p);
+    PASS;
+}
+
 #endif /* UNITTESTS */
 
 void StreamTcpSackRegisterTests (void)
@@ -927,5 +1031,8 @@ void StreamTcpSackRegisterTests (void)
                    StreamTcpSackTest13);
     UtRegisterTest("StreamTcpSackTest14 -- Insertion out of window",
                    StreamTcpSackTest14);
+    UtRegisterTest("StreamTcpSackTest15 -- Packet with 2 blocks", StreamTcpSackTest15);
+    UtRegisterTest("StreamTcpSackTest16 -- D-SACK inside the 2nd block", StreamTcpSackTest16);
+    UtRegisterTest("StreamTcpSackTest17 -- 1st block at SEQ 0", StreamTcpSackTest17);
 #endif
 }

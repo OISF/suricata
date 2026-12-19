@@ -3830,8 +3830,8 @@ static int StreamTcpPacketStateEstablished(
             return -1;
         }
 
-        if (!(SEQ_EQ(ack, ssn->client.isn))) {
-            SCLogDebug("ssn %p: SYN with different SEQ on SYN_RECV state", ssn);
+        if (!(SEQ_EQ(seq, ssn->client.isn))) {
+            SCLogDebug("ssn %p: SYN with different SEQ on ESTABLISHED state", ssn);
 
             StreamTcpSetEvent(p, STREAM_EST_SYN_RESEND_DIFF_SEQ);
             return -1;
@@ -5945,12 +5945,18 @@ static inline int StreamTcpStateDispatch(
                 return -1;
             }
             break;
-        case TCP_SYN_RECV:
+        case TCP_SYN_RECV: {
             SCLogDebug("packet received on TCP_SYN_RECV state");
-            if (StreamTcpPacketStateSynRecv(tv, p, stt, ssn)) {
+            const int r = StreamTcpPacketStateSynRecv(tv, p, stt, ssn);
+            /* freed after the handler: it may still hold the candidate it acked.
+             * CLOSED is kept: an ignored RST resumes SYN_RECV from pstate */
+            if (ssn->state != TCP_SYN_RECV && ssn->state != TCP_CLOSED)
+                StreamTcp3whsFreeCandidates(ssn);
+            if (r) {
                 return -1;
             }
             break;
+        }
         case TCP_ESTABLISHED:
             SCLogDebug("packet received on TCP_ESTABLISHED state");
             if (StreamTcpPacketStateEstablished(tv, p, stt, ssn)) {
