@@ -87,9 +87,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     DetectEngineThreadCtx *det_ctx = NULL;
     DetectEngineThreadCtxInit(th_v, (void *)de_ctx, (void *)&det_ctx);
 
-    /* Reset the global srep_version so that SRepLoadCatFileFromFD (which
-     * asserts version == 0) can be called, and so that CIDR reputation
-     * entries written with version 0 are visible to the matcher
+    /* Reset the global srep_version so that CIDR reputation entries
+     * written with version 0 are visible to the matcher
      * (de_ctx->srep_version also stays 0 because SRepInit returns early
      * when no reputation config is present). */
     SRepResetVersion();
