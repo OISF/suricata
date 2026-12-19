@@ -67,10 +67,16 @@ typedef struct NetmapIfaceConfig_
     void (*DerefFunc)(void *);
 } NetmapIfaceConfig;
 
+struct netmap_slot;
+
 typedef struct NetmapPacketVars_
 {
     /* NetmapThreadVars */
     void *ntv;
+    /* for zero copy forwarding: the rx slot the packet was read from and its
+     * buffer, or NULL */
+    struct netmap_slot *rx_slot;
+    uint8_t *rx_buf;
 } NetmapPacketVars;
 
 int NetmapGetRSSCount(const char *ifname);

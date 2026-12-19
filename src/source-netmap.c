@@ -106,7 +106,16 @@ void TmModuleDecodeNetmapRegister (void)
 #define POLL_EVENTS (POLLHUP|POLLERR|POLLNVAL)
 #endif
 
-enum { NETMAP_FLAG_ZERO_COPY = 1, NETMAP_FLAG_EXCL_RING_ACCESS = 2 };
+enum {
+    NETMAP_FLAG_ZERO_COPY = 1,
+    NETMAP_FLAG_EXCL_RING_ACCESS = 2,
+    /* packets are written out by the thread that read them, so the tx ring
+     * can be synced once per batch rather than per packet */
+    NETMAP_FLAG_TX_SYNC_BATCH = 4,
+    /* the source and destination ports share netmap memory, so a packet read
+     * zero-copy can be sent by handing its buffer to the tx ring */
+    NETMAP_FLAG_ZERO_COPY_TX = 8,
+};
 
 /**
  * \brief Netmap device instance. Each ring for each device gets its own
@@ -546,6 +555,9 @@ static TmEcode ReceiveNetmapThreadInit(ThreadVars *tv, const void *initdata, voi
     } else if (strcmp("autofp", active_runmode) == 0) {
         ntv->flags |= NETMAP_FLAG_EXCL_RING_ACCESS;
     }
+    if (!(ntv->flags & NETMAP_FLAG_EXCL_RING_ACCESS)) {
+        ntv->flags |= NETMAP_FLAG_TX_SYNC_BATCH;
+    }
 
     /* Need to insure open of ring 0 conveys requested ring count for open */
     bool soft = aconf->in.sw_ring || aconf->out.sw_ring;
@@ -558,6 +570,11 @@ static TmEcode ReceiveNetmapThreadInit(ThreadVars *tv, const void *initdata, voi
         if (NetmapOpen(&aconf->out, &ntv->ifdst, 1, 0, (ntv->flags & NETMAP_FLAG_ZERO_COPY) != 0,
                     soft) != 0) {
             goto error_src;
+        }
+        /* buffers can only change hands between ports using the same memory */
+        if ((ntv->flags & NETMAP_FLAG_ZERO_COPY) && ntv->ifsrc->nmd->mem == ntv->ifdst->nmd->mem) {
+            ntv->flags |= NETMAP_FLAG_ZERO_COPY_TX;
+            SCLogDebug("%s: zero copy forwarding to %s", aconf->in.iface, aconf->out.iface);
         }
     }
 
@@ -609,6 +626,39 @@ error:
 }
 
 /**
+ * \brief Send the packet in a rx slot by handing its buffer to a free slot on
+ *        one of the port's tx rings, taking that slot's buffer in exchange, as
+ *        the netmap bridge does. Both ports must use the same netmap memory.
+ * \param d Destination port.
+ * \param rs The rx slot.
+ * \retval true if sent, false if no tx ring had room.
+ */
+static bool NetmapSwapIntoTx(struct nmport_d *d, struct netmap_slot *rs)
+{
+    uint16_t ri = d->cur_tx_ring;
+    for (int c = d->first_tx_ring; c <= d->last_tx_ring; c++, ri++) {
+        if (ri > d->last_tx_ring)
+            ri = d->first_tx_ring;
+        struct netmap_ring *ring = NETMAP_TXRING(d->nifp, ri);
+        if (nm_ring_space(ring) == 0)
+            continue;
+
+        struct netmap_slot *ts = &ring->slot[ring->cur];
+        uint32_t idx = ts->buf_idx;
+        ts->buf_idx = rs->buf_idx;
+        rs->buf_idx = idx;
+        ts->len = rs->len;
+        ts->flags = NS_BUF_CHANGED;
+        rs->flags |= NS_BUF_CHANGED;
+
+        ring->head = ring->cur = nm_ring_next(ring, ring->cur);
+        d->cur_tx_ring = ri;
+        return true;
+    }
+    return false;
+}
+
+/**
  * \brief Output packet to destination interface or drop.
  * \param ntv Thread local variables.
  * \param p Source packet.
@@ -627,10 +677,16 @@ static TmEcode NetmapWritePacket(NetmapThreadVars *ntv, Packet *p)
         SCMutexLock(&ntv->ifdst->netmap_dev_lock);
     }
 
+    /* a packet read zero-copy from one slot is sent by handing its buffer
+     * over, as long as its data is still that buffer */
+    struct netmap_slot *rs = p->netmap_v.rx_slot;
+    bool swap = rs != NULL && GET_PKT_DATA(p) == p->netmap_v.rx_buf && GET_PKT_LEN(p) == rs->len;
+
     int write_tries = 0;
 try_write:
     /* attempt to write the packet into the netmap ring buffer(s) */
-    if (nmport_inject(ntv->ifdst->nmd, GET_PKT_DATA(p), GET_PKT_LEN(p)) == 0) {
+    if (!(swap ? NetmapSwapIntoTx(ntv->ifdst->nmd, rs)
+               : nmport_inject(ntv->ifdst->nmd, GET_PKT_DATA(p), GET_PKT_LEN(p)) != 0)) {
 
         /* writing the packet failed, but ask kernel to sync TX rings
          * for us as the ring buffers may simply be full */
@@ -653,8 +709,11 @@ try_write:
     SCLogDebug("sent successfully: %s(%d)->%s(%d) (%u)", ntv->ifsrc->ifname, ntv->ifsrc->ring,
             ntv->ifdst->ifname, ntv->ifdst->ring, GET_PKT_LEN(p));
 
-    /* Instruct netmap to push the data on the TX ring on the destination port */
-    (void)ioctl(ntv->ifdst->nmd->fd, NIOCTXSYNC, 0);
+    /* Instruct netmap to push the data on the TX ring on the destination port,
+     * unless the reading thread does that once it has handled its batch */
+    if (!(ntv->flags & NETMAP_FLAG_TX_SYNC_BATCH)) {
+        (void)ioctl(ntv->ifdst->nmd->fd, NIOCTXSYNC, 0);
+    }
     if (ntv->flags & NETMAP_FLAG_EXCL_RING_ACCESS) {
         SCMutexUnlock(&ntv->ifdst->netmap_dev_lock);
     }
@@ -713,6 +772,13 @@ static void NetmapProcessPacket(NetmapThreadVars *ntv, const struct nm_pkthdr *p
 
     p->ReleasePacket = NetmapReleasePacket;
     p->netmap_v.ntv = ntv;
+    if ((ntv->flags & NETMAP_FLAG_ZERO_COPY_TX) && !force_copy) {
+        p->netmap_v.rx_slot = ph->slot;
+        p->netmap_v.rx_buf = (uint8_t *)ph->buf;
+    } else {
+        p->netmap_v.rx_slot = NULL;
+        p->netmap_v.rx_buf = NULL;
+    }
 
     SCLogDebug("pktlen: %" PRIu32 " (pkt %p, pkt data %p)",
             GET_PKT_LEN(p), p, GET_PKT_DATA(p));
@@ -827,6 +893,18 @@ static TmEcode NetmapReadPackets(struct nmport_d *d, int cnt, NetmapThreadVars *
 }
 
 /**
+ * \brief Push out the packets written to the tx ring since the last sync, when
+ *        that is left to the reading thread.
+ * \param ntv Thread local variables.
+ */
+static inline void NetmapSyncTx(NetmapThreadVars *ntv)
+{
+    if ((ntv->flags & NETMAP_FLAG_TX_SYNC_BATCH) && ntv->copy_mode != NETMAP_COPY_MODE_NONE) {
+        (void)ioctl(ntv->ifdst->nmd->fd, NIOCTXSYNC, 0);
+    }
+}
+
+/**
  *  \brief Main netmap reading loop function
  */
 static TmEcode ReceiveNetmapLoop(ThreadVars *tv, void *data, void *slot)
@@ -865,6 +943,10 @@ static TmEcode ReceiveNetmapLoop(ThreadVars *tv, void *data, void *slot)
 
         } else if (r == 0) {
             /* no events, timeout */
+            /* push out anything still waiting, should a packet have been
+             * written after its batch was synced */
+            NetmapSyncTx(ntv);
+
             /* sync counters */
             NetmapDumpCounters(ntv);
             StatsSyncCountersIfSignalled(&tv->stats);
@@ -887,6 +969,8 @@ static TmEcode ReceiveNetmapLoop(ThreadVars *tv, void *data, void *slot)
         if (likely(fds.revents & POLLIN)) {
             /* have data on RX ring, so copy to Packet for processing */
             NetmapReadPackets(ntv->ifsrc->nmd, -1, ntv);
+            /* and send the batch the packets were written to */
+            NetmapSyncTx(ntv);
         }
 
         NetmapDumpCounters(ntv);
