@@ -243,6 +243,14 @@ TmEcode PcapFileDispatch(PcapFileFileVars *ptv)
 static bool PeekFirstPacketTimestamp(PcapFileFileVars *pfv)
 {
     int r = pcap_next_ex(pfv->pcap_handle, &pfv->first_pkt_hdr, &pfv->first_pkt_data);
+    if (r == -2) {
+        /* libpcap is at the end of the file: an empty capture, or none of its
+         * packets match the bpf filter. Nothing to anchor the clock on, but
+         * reading the file did not fail. */
+        pfv->first_pkt_hdr = NULL;
+        pfv->first_pkt_data = NULL;
+        return true;
+    }
     if (r <= 0 || pfv->first_pkt_hdr == NULL) {
         SCLogError("failed to get first packet timestamp. pcap_next_ex(): %d", r);
         return false;
