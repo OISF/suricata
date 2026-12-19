@@ -179,6 +179,24 @@ Packet layer hooks
 * ``pre_stream``: evaluate the rule before the stream is updated
 * ``all``: evaluate the rule on every packet
 
+In firewall rules, payload keywords like ``content`` and ``pcre`` can be used with the
+packet layer hooks. What they inspect depends on the hook:
+
+* ``all``: as in threat detection rules. For ``tcp`` this is the reassembled stream, so a
+  pattern split over several segments is matched on the packet that completes it.
+  ``tcp-pkt`` or ``flow:no_stream`` limit the inspection to the payload of each packet,
+  ``tcp-stream`` or ``flow:only_stream`` to the stream.
+* ``flow_start``: the payload of the first packet in each direction. For ``tcp`` these
+  packets normally carry no data.
+* ``pre_flow`` and ``pre_stream``: the payload of the packet itself, as these hooks are
+  evaluated before stream reassembly. ``tcp-stream`` and ``flow:only_stream`` are rejected
+  for rules with payload keywords.
+
+Example::
+
+    drop:flow tcp:all any any -> any 23 (content:"root"; sid:1;)
+    accept:hook tcp:all any any <> any 23 (sid:2;)
+
 Application layer hooks
 ~~~~~~~~~~~~~~~~~~~~~~~
 
