@@ -27,6 +27,10 @@ OPTIONS
 
    Execute command and return JSON
 
+.. option:: --list-commands
+
+   List the commands known locally without connecting to Suricata
+
 .. option:: -h, --help
 
    Print help

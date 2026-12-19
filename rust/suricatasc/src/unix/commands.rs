@@ -59,6 +59,13 @@ impl Commands {
     pub fn is_valid(&self, command: &str) -> bool {
         self.server_commands.iter().any(|c| c == command)
     }
+
+    /// Sorted names of the commands known locally, without asking Suricata.
+    pub fn local_command_names() -> Vec<String> {
+        let mut names: Vec<String> = command_defs().unwrap().into_keys().collect();
+        names.sort();
+        names
+    }
 }
 
 pub struct CommandParser<'a> {
@@ -218,10 +225,28 @@ fn command_defs() -> Result<HashMap<String, Vec<Argument>>, serde_json::Error> {
 	],
 	"shutdown": [],
 	"quit": [],
+	"command-list": [],
+	"help": [],
+	"version": [],
+	"uptime": [],
+	"running-mode": [],
+	"capture-mode": [],
+	"dump-counters": [],
+	"reload-rules": [],
+	"ruleset-reload-rules": [],
+	"ruleset-reload-nonblocking": [],
+	"ruleset-reload-time": [],
+	"ruleset-stats": [],
+	"ruleset-failed-rules": [],
+	"ruleset-profile": [],
+	"ruleset-profile-start": [],
+	"ruleset-profile-stop": [],
+	"reopen-log-files": [],
 	"pcap-file-number": [],
 	"pcap-file-list": [],
-	"pcap-file-processed": [],
 	"pcap-interrupt": [],
+	"pcap-last-processed": [],
+	"pcap-current": [],
 	"iface-list": [],
 	"iface-stat": [
             {
@@ -230,6 +255,8 @@ fn command_defs() -> Result<HashMap<String, Vec<Argument>>, serde_json::Error> {
 		"type": "string",
             },
 	],
+	"iface-bypassed-stat": [],
+	"ebpf-bypassed-stat": [],
 	"conf-get": [
             {
 		"name": "variable",
@@ -358,6 +385,8 @@ fn command_defs() -> Result<HashMap<String, Vec<Argument>>, serde_json::Error> {
 		"type": "string",
             },
 	],
+	"memcap-list": [],
+	"dataset-dump": [],
 	"dataset-add": [
             {
 		"name": "setname",
