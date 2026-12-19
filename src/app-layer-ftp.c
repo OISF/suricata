@@ -55,7 +55,6 @@ typedef struct FTPThreadCtx_ {
 
 static MpmCtx *ftp_mpm_ctx = NULL;
 
-uint64_t ftp_config_memcap = 64 * 1024 * 1024;
 uint32_t ftp_config_maxtx = 1024;
 uint32_t ftp_max_line_len = 4096;
 
@@ -65,6 +64,7 @@ uint32_t ftp_max_line_len = 4096;
  * reassembly depth. */
 static uint32_t ftp_max_preliminary_responses = 16;
 
+SC_ATOMIC_DECLARE(uint64_t, ftp_config_memcap);
 SC_ATOMIC_DECLARE(uint64_t, ftp_memuse);
 SC_ATOMIC_DECLARE(uint64_t, ftp_memcap);
 
@@ -72,8 +72,14 @@ static FTPTransaction *FTPGetOldestTx(const FtpState *, FTPTransaction *);
 
 static void FTPParseMemcap(void)
 {
-    SCFTPGetConfigValues(&ftp_config_memcap, &ftp_config_maxtx, &ftp_max_line_len,
-            &ftp_max_preliminary_responses);
+    /* SCFTPGetConfigValues writes a plain uint64_t; store it in the atomic
+     * afterwards. */
+    uint64_t memcap = 64 * 1024 * 1024;
+
+    SC_ATOMIC_INIT(ftp_config_memcap);
+    SCFTPGetConfigValues(
+            &memcap, &ftp_config_maxtx, &ftp_max_line_len, &ftp_max_preliminary_responses);
+    SC_ATOMIC_SET(ftp_config_memcap, memcap);
 
     SC_ATOMIC_INIT(ftp_memuse);
     SC_ATOMIC_INIT(ftp_memcap);
@@ -101,14 +107,29 @@ uint64_t FTPMemcapGlobalCounter(void)
     return tmpval;
 }
 
+/**
+ *  \brief Update memcap value
+ *
+ *  \param size new memcap value
+ */
 int FTPSetMemcap(uint64_t size)
 {
-    if ((uint64_t)SC_ATOMIC_GET(ftp_memcap) < size) {
-        SC_ATOMIC_SET(ftp_memcap, size);
+    if (size == 0 || (uint64_t)SC_ATOMIC_GET(ftp_memuse) < size) {
+        SC_ATOMIC_SET(ftp_config_memcap, size);
         return 1;
     }
 
     return 0;
+}
+
+/**
+ *  \brief Get memcap value
+ *
+ *  \retval memcap value
+ */
+uint64_t FTPGetMemcap(void)
+{
+    return SC_ATOMIC_GET(ftp_config_memcap);
 }
 
 /**
@@ -119,7 +140,8 @@ int FTPSetMemcap(uint64_t size)
  */
 static int FTPCheckMemcap(uint64_t size)
 {
-    if (ftp_config_memcap == 0 || size + SC_ATOMIC_GET(ftp_memuse) <= ftp_config_memcap)
+    uint64_t memcapcopy = SC_ATOMIC_GET(ftp_config_memcap);
+    if (memcapcopy == 0 || size + SC_ATOMIC_GET(ftp_memuse) <= memcapcopy)
         return 1;
     (void) SC_ATOMIC_ADD(ftp_memcap, 1);
     return 0;
@@ -175,11 +197,22 @@ static void FTPFree(void *ptr, size_t size)
 
 static FTPResponseWrapper *FTPResponseWrapperAlloc(FTPResponseLine *response)
 {
-    FTPResponseWrapper *wrapper = FTPCalloc(1, sizeof(FTPResponseWrapper));
-    if (likely(wrapper)) {
-        FTPIncrMemuse(response->total_size);
-        wrapper->response = response;
+    /* the parser has already allocated the response line; check it and the
+     * wrapper against the memcap together */
+    const uint64_t size = (uint64_t)response->total_size + sizeof(FTPResponseWrapper);
+    if (FTPCheckMemcap(size) == 0) {
+        sc_errno = SC_ELIMIT;
+        return NULL;
     }
+
+    FTPResponseWrapper *wrapper = SCCalloc(1, sizeof(FTPResponseWrapper));
+    if (unlikely(wrapper == NULL)) {
+        sc_errno = SC_ENOMEM;
+        return NULL;
+    }
+
+    FTPIncrMemuse(size);
+    wrapper->response = response;
     return wrapper;
 }
 
@@ -566,6 +599,9 @@ static AppLayerResult FTPParseRequest(Flow *f, void *ftp_state, AppLayerParserSt
                     SCAppLayerDecoderEventsSetEventRaw(&tx->tx_data.events, FtpEventFileBeforePort);
                     break;
                 }
+
+                if (FTPCheckMemcap((uint64_t)sizeof(FtpTransferCmd)) == 0)
+                    SCReturnStruct(APP_LAYER_ERROR);
 
                 FtpTransferCmd *data = SCFTPTransferCmdNew();
                 if (data == NULL)
@@ -1975,8 +2011,8 @@ static int FTPParserTest17(void)
 /** \test With a memcap set, reducing a buffer's size succeeds and lowers memuse */
 static int FTPParserTest18(void)
 {
-    const uint64_t saved_memcap = ftp_config_memcap;
-    ftp_config_memcap = 1024 * 1024;
+    const uint64_t saved_memcap = SC_ATOMIC_GET(ftp_config_memcap);
+    SC_ATOMIC_SET(ftp_config_memcap, 1024 * 1024);
 
     void *ptr = FTPCalloc(1, 1024);
     FAIL_IF_NULL(ptr);
@@ -1987,7 +2023,147 @@ static int FTPParserTest18(void)
     FAIL_IF(SC_ATOMIC_GET(ftp_memuse) != memuse - 512);
 
     FTPFree(smaller, 512);
-    ftp_config_memcap = saved_memcap;
+    SC_ATOMIC_SET(ftp_config_memcap, saved_memcap);
+    PASS;
+}
+
+/** \test The runtime memcap must not drop below the memory already in use. */
+static int FTPParserTest19(void)
+{
+    const uint64_t saved_memcap = SC_ATOMIC_GET(ftp_config_memcap);
+    const uint64_t saved_memuse = SC_ATOMIC_GET(ftp_memuse);
+
+    SC_ATOMIC_SET(ftp_memuse, 4096);
+
+    /* a limit the memory in use has already reached is refused, and the
+     * limit that is enforced is left alone */
+    SC_ATOMIC_SET(ftp_config_memcap, 8192);
+    FAIL_IF(FTPSetMemcap(2048) != 0);
+    FAIL_IF(FTPSetMemcap(4096) != 0);
+    FAIL_IF(FTPGetMemcap() != 8192);
+
+    /* one byte above the memory in use is accepted */
+    FAIL_IF(FTPSetMemcap(4097) != 1);
+    FAIL_IF(FTPGetMemcap() != 4097);
+
+    /* 0 is unlimited, so it is accepted whatever is in use */
+    FAIL_IF(FTPSetMemcap(0) != 1);
+    FAIL_IF(FTPGetMemcap() != 0);
+
+    SC_ATOMIC_SET(ftp_memuse, saved_memuse);
+    SC_ATOMIC_SET(ftp_config_memcap, saved_memcap);
+    PASS;
+}
+
+/** \test Without a configured memcap the limit is the 64 MiB default. */
+static int FTPParserTest20(void)
+{
+    const uint64_t saved_memcap = SC_ATOMIC_GET(ftp_config_memcap);
+    const uint64_t saved_memuse = SC_ATOMIC_GET(ftp_memuse);
+    const uint64_t saved_hits = SC_ATOMIC_GET(ftp_memcap);
+
+    FAIL_IF(SCConfGetNode("app-layer.protocols.ftp.memcap") != NULL);
+    FTPParseMemcap();
+    FAIL_IF(FTPGetMemcap() != 64 * 1024 * 1024);
+
+    SC_ATOMIC_SET(ftp_memcap, saved_hits);
+    SC_ATOMIC_SET(ftp_memuse, saved_memuse);
+    SC_ATOMIC_SET(ftp_config_memcap, saved_memcap);
+    PASS;
+}
+
+/** \test A response line is refused when it and its wrapper do not both fit
+ *        under the memcap. */
+static int FTPParserTest21(void)
+{
+    const char line[] = "230 Logged in";
+    const uint64_t saved_memcap = SC_ATOMIC_GET(ftp_config_memcap);
+    const uint64_t memuse = SC_ATOMIC_GET(ftp_memuse);
+
+    FTPResponseLine *response = SCFTPParseResponseLine(line, sizeof(line) - 1);
+    FAIL_IF_NULL(response);
+    const uint64_t size = (uint64_t)response->total_size + sizeof(FTPResponseWrapper);
+
+    /* one byte short of the line and its wrapper */
+    SC_ATOMIC_SET(ftp_config_memcap, memuse + size - 1);
+    FAIL_IF_NOT_NULL(FTPResponseWrapperAlloc(response));
+    FAIL_IF(SC_ATOMIC_GET(ftp_memuse) != memuse);
+
+    /* exactly the line and its wrapper */
+    SC_ATOMIC_SET(ftp_config_memcap, memuse + size);
+    FTPResponseWrapper *wrapper = FTPResponseWrapperAlloc(response);
+    FAIL_IF_NULL(wrapper);
+    FAIL_IF(SC_ATOMIC_GET(ftp_memuse) != memuse + size);
+
+    FTPResponseWrapperFree(wrapper);
+    FAIL_IF(SC_ATOMIC_GET(ftp_memuse) != memuse);
+
+    SC_ATOMIC_SET(ftp_config_memcap, saved_memcap);
+    PASS;
+}
+
+/** \test A data transfer command is refused when its FtpTransferCmd does not
+ *        fit under the memcap, and memuse stays under the memcap. */
+static int FTPParserTest22(void)
+{
+    Flow f;
+    uint8_t ftpbuf1[] = "PASV\r\n";
+    uint8_t ftpbuf2[] = "227 Entering Passive Mode (192,168,1,1,4,1)\r\n";
+    uint8_t ftpbuf3[] = "LIST\r\n";
+    TcpSession ssn;
+
+    const uint64_t saved_memcap = SC_ATOMIC_GET(ftp_config_memcap);
+
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+
+    memset(&f, 0, sizeof(f));
+    memset(&ssn, 0, sizeof(ssn));
+
+    f.protoctx = (void *)&ssn;
+    f.proto = IPPROTO_TCP;
+    f.alproto = ALPROTO_FTP;
+
+    StreamTcpInitConfig(true);
+
+    int r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_FTP, STREAM_TOSERVER | STREAM_START,
+            ftpbuf1, sizeof(ftpbuf1) - 1);
+    FAIL_IF(r != 0);
+    r = AppLayerParserParse(
+            NULL, alp_tctx, &f, ALPROTO_FTP, STREAM_TOCLIENT, ftpbuf2, sizeof(ftpbuf2) - 1);
+    FAIL_IF(r != 0);
+
+    FtpState *ftp_state = f.alstate;
+    FAIL_IF_NULL(ftp_state);
+    FAIL_IF(ftp_state->dyn_port == 0);
+
+    /* room for the LIST transaction and its request, one byte short of the
+     * transfer command */
+    const uint64_t memuse = SC_ATOMIC_GET(ftp_memuse);
+    const uint64_t hits = SC_ATOMIC_GET(ftp_memcap);
+    const uint64_t memcap =
+            memuse + sizeof(FTPTransaction) + sizeof("LIST") + sizeof(FtpTransferCmd) - 1;
+    SC_ATOMIC_SET(ftp_config_memcap, memcap);
+
+    r = AppLayerParserParse(
+            NULL, alp_tctx, &f, ALPROTO_FTP, STREAM_TOSERVER, ftpbuf3, sizeof(ftpbuf3) - 1);
+    FAIL_IF(r == 0);
+    FAIL_IF(SC_ATOMIC_GET(ftp_memcap) != hits + 1);
+    FAIL_IF(SC_ATOMIC_GET(ftp_memuse) > memcap);
+
+    /* the LIST transaction and its request fit, so the refusal was the
+     * transfer command's */
+    FTPTransaction *tx = NULL, *t;
+    TAILQ_FOREACH (t, &ftp_state->tx_list, next) {
+        tx = t;
+    }
+    FAIL_IF_NULL(tx);
+    FAIL_IF(tx->command_descriptor.command_code != FTP_COMMAND_LIST);
+    FAIL_IF_NULL(tx->request);
+
+    SC_ATOMIC_SET(ftp_config_memcap, saved_memcap);
+    FLOW_DESTROY(&f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
     PASS;
 }
 #endif /* UNITTESTS */
@@ -2004,5 +2180,9 @@ void FTPParserRegisterTests(void)
     UtRegisterTest("FTPParserTest16", FTPParserTest16);
     UtRegisterTest("FTPParserTest17", FTPParserTest17);
     UtRegisterTest("FTPParserTest18", FTPParserTest18);
+    UtRegisterTest("FTPParserTest19", FTPParserTest19);
+    UtRegisterTest("FTPParserTest20", FTPParserTest20);
+    UtRegisterTest("FTPParserTest21", FTPParserTest21);
+    UtRegisterTest("FTPParserTest22", FTPParserTest22);
 #endif /* UNITTESTS */
 }
