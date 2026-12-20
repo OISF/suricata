@@ -28,6 +28,7 @@
 #include "detect-engine.h"
 #include "detect-content.h"
 #include "detect-pcre.h"
+#include "detect-byte.h"
 #include "detect-bytejump.h"
 #include "detect-bytetest.h"
 #include "detect-byte-extract.h"
@@ -292,12 +293,9 @@ static int DetectByteExtractSetup(DetectEngineCtx *de_ctx, Signature *s, const c
         }
     }
 
-    SigMatch *prev_bed_sm = DetectGetLastSMByListId(s, sm_list,
-            DETECT_BYTE_EXTRACT, -1);
-    if (prev_bed_sm == NULL)
-        data->local_id = 0;
-    else
-        data->local_id = ((SCDetectByteExtractData *)prev_bed_sm->ctx)->local_id + 1;
+    if (!DetectByteVarAllocate(s, &data->local_id)) {
+        goto error;
+    }
     if (data->local_id > de_ctx->byte_extract_max_local_id)
         de_ctx->byte_extract_max_local_id = data->local_id;
 
@@ -1791,7 +1789,7 @@ static int DetectByteExtractTest42(void)
             bed->multiplier_value != DETECT_BYTE_EXTRACT_MULTIPLIER_DEFAULT) {
         goto end;
     }
-    if (bed->local_id != 1) {
+    if (bed->local_id != 2) {
         result = 0;
         goto end;
     }
@@ -1831,7 +1829,7 @@ static int DetectByteExtractTest42(void)
             bed->multiplier_value != DETECT_BYTE_EXTRACT_MULTIPLIER_DEFAULT) {
         goto end;
     }
-    if (bed->local_id != 0) {
+    if (bed->local_id != 1) {
         result = 0;
         goto end;
     }
@@ -3804,7 +3802,7 @@ static int DetectByteExtractTest60(void)
             bed1->multiplier_value != DETECT_BYTE_EXTRACT_MULTIPLIER_DEFAULT) {
         goto end;
     }
-    if (bed1->local_id != 0) {
+    if (bed1->local_id != 1) {
         result = 0;
         goto end;
     }
@@ -3925,7 +3923,7 @@ static int DetectByteExtractTest61(void)
             bed1->multiplier_value != DETECT_BYTE_EXTRACT_MULTIPLIER_DEFAULT) {
         goto end;
     }
-    if (bed1->local_id != 0) {
+    if (bed1->local_id != 1) {
         result = 0;
         goto end;
     }
@@ -4101,6 +4099,27 @@ end:
     return result;
 }
 
+static int DetectByteVarAllocateTest(void)
+{
+    Signature s;
+    SignatureInitData init_data;
+    memset(&s, 0, sizeof(s));
+    memset(&init_data, 0, sizeof(init_data));
+    s.init_data = &init_data;
+
+    for (uint16_t i = 0; i <= UINT8_MAX; i++) {
+        DetectByteIndexType index = 0;
+        FAIL_IF(!DetectByteVarAllocate(&s, &index));
+        FAIL_IF(index != i);
+    }
+    FAIL_IF(init_data.byte_var_cnt != UINT8_MAX + 1);
+
+    DetectByteIndexType index = 0;
+    FAIL_IF(DetectByteVarAllocate(&s, &index));
+    FAIL_IF(init_data.byte_var_cnt != UINT8_MAX + 1);
+    PASS;
+}
+
 static void DetectByteExtractRegisterTests(void)
 {
     g_file_data_buffer_id = DetectBufferTypeGetByName("file_data");
@@ -4181,5 +4200,6 @@ static void DetectByteExtractRegisterTests(void)
     UtRegisterTest("DetectByteExtractTestParseNoBase",
                    DetectByteExtractTestParseNoBase);
     UtRegisterTest("DetectByteExtractTestStringMaxBytes", DetectByteExtractTestStringMaxBytes);
+    UtRegisterTest("DetectByteVarAllocateTest", DetectByteVarAllocateTest);
 }
 #endif /* UNITTESTS */
