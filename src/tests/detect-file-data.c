@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2022 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -76,6 +76,24 @@ static const uint8_t swf_lzma_fixture[] = {
     0xca, 0xeb, 0xa2, 0xc6, 0xdb, 0x5a, 0x86,
 };
 // clang-format on
+
+/**
+ * \test FileSwfCanDecompress: false until there is data after the header for
+ *       zlib, and 5 bytes of data after the header for LZMA
+ */
+static int DetectFiledataSwfCanDecompressTest01(void)
+{
+    uint8_t cws[32] = { 'C', 'W', 'S', 0x06 };
+    uint8_t zws[32] = { 'Z', 'W', 'S', 0x0D };
+    uint8_t fws[32] = { 'F', 'W', 'S', 0x06 };
+
+    for (uint32_t len = 0; len <= sizeof(cws); len++) {
+        FAIL_IF_NOT(FileSwfCanDecompress(cws, len) == (len >= 9));
+        FAIL_IF_NOT(FileSwfCanDecompress(zws, len) == (len >= 22));
+        FAIL_IF(FileSwfCanDecompress(fws, len));
+    }
+    PASS;
+}
 
 /**
  * \test A malicious SWF whose header claims a huge decompressed size but
@@ -641,6 +659,7 @@ void DetectFiledataRegisterTests(void)
             "DetectFiledataSwfDecompressAllocTest03", DetectFiledataSwfDecompressAllocTest03);
     UtRegisterTest(
             "DetectFiledataSwfDecompressAllocTest04", DetectFiledataSwfDecompressAllocTest04);
+    UtRegisterTest("DetectFiledataSwfCanDecompressTest01", DetectFiledataSwfCanDecompressTest01);
     UtRegisterTest("DetectFiledataSwfDecompressFileLengthTest01",
             DetectFiledataSwfDecompressFileLengthTest01);
     UtRegisterTest("DetectFiledataSwfDecompressFileLengthTest02",

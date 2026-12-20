@@ -1,4 +1,4 @@
-/* Copyright (C) 2025 Open Information Security Foundation
+/* Copyright (C) 2025-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -99,15 +99,6 @@ static InspectionBuffer *GetBuffer(DetectEngineThreadCtx *det_ctx, uint8_t flags
         const DetectEngineTransforms *transforms, void *txv, struct DnsResponseGetDataArgs *cbdata,
         int list_id, bool get_rdata)
 {
-    InspectionBuffer *buffer =
-            InspectionBufferMultipleForListGet(det_ctx, list_id, cbdata->local_id);
-    if (buffer == NULL) {
-        return NULL;
-    }
-    if (buffer->initialized) {
-        return buffer;
-    }
-
     const uint8_t *data = NULL;
     uint32_t data_len = 0;
 
@@ -116,24 +107,20 @@ static InspectionBuffer *GetBuffer(DetectEngineThreadCtx *det_ctx, uint8_t flags
         switch (cbdata->response_section) {
             case DNS_RESPONSE_ANSWER:
                 if (!SCDnsTxGetAnswerRdata(txv, cbdata->response_id, &data, &data_len)) {
-                    InspectionBufferSetupMultiEmpty(buffer);
                     return NULL;
                 }
                 break;
             case DNS_RESPONSE_AUTHORITY:
                 if (!SCDnsTxGetAuthorityRdata(txv, cbdata->response_id, &data, &data_len)) {
-                    InspectionBufferSetupMultiEmpty(buffer);
                     return NULL;
                 }
                 break;
             case DNS_RESPONSE_ADDITIONAL:
                 if (!SCDnsTxGetAdditionalRdata(txv, cbdata->response_id, &data, &data_len)) {
-                    InspectionBufferSetupMultiEmpty(buffer);
                     return NULL;
                 }
                 break;
             default:
-                InspectionBufferSetupMultiEmpty(buffer);
                 return NULL;
         }
     } else {
@@ -142,35 +129,38 @@ static InspectionBuffer *GetBuffer(DetectEngineThreadCtx *det_ctx, uint8_t flags
             case DNS_RESPONSE_QUERY:
                 if (!SCDnsTxGetQueryName(
                             det_ctx, txv, STREAM_TOCLIENT, cbdata->response_id, &data, &data_len)) {
-                    InspectionBufferSetupMultiEmpty(buffer);
                     return NULL;
                 }
                 break;
             case DNS_RESPONSE_ANSWER:
                 if (!SCDnsTxGetAnswerName(
                             det_ctx, txv, STREAM_TOCLIENT, cbdata->response_id, &data, &data_len)) {
-                    InspectionBufferSetupMultiEmpty(buffer);
                     return NULL;
                 }
                 break;
             case DNS_RESPONSE_AUTHORITY:
                 if (!SCDnsTxGetAuthorityName(
                             det_ctx, txv, 0, cbdata->response_id, &data, &data_len)) {
-                    InspectionBufferSetupMultiEmpty(buffer);
                     return NULL;
                 }
                 break;
             case DNS_RESPONSE_ADDITIONAL:
                 if (!SCDnsTxGetAdditionalName(
                             det_ctx, txv, 0, cbdata->response_id, &data, &data_len)) {
-                    InspectionBufferSetupMultiEmpty(buffer);
                     return NULL;
                 }
                 break;
             default:
-                InspectionBufferSetupMultiEmpty(buffer);
                 return NULL;
         }
+    }
+
+    /* only names that exist take a buffer, so that only they count
+     * towards the buffer limit */
+    InspectionBuffer *buffer =
+            InspectionBufferMultipleForListGet(det_ctx, list_id, cbdata->local_id);
+    if (buffer == NULL || buffer->initialized) {
+        return buffer;
     }
 
     InspectionBufferSetupMulti(det_ctx, buffer, transforms, data, data_len);
@@ -192,7 +182,10 @@ static inline uint8_t CheckSectionRecords(DetectEngineCtx *de_ctx, DetectEngineT
         /* do inspection for resource record "name" */
         InspectionBuffer *buffer =
                 GetBuffer(det_ctx, flags, transforms, txv, &cbdata, engine->sm_list, false);
-        if (buffer == NULL || buffer->inspect == NULL) {
+        if (buffer == NULL) {
+            break;
+        }
+        if (buffer->inspect == NULL) {
             (*local_id)++;
             break;
         }
@@ -212,7 +205,11 @@ static inline uint8_t CheckSectionRecords(DetectEngineCtx *de_ctx, DetectEngineT
         /* do inspection for resource record "rdata" */
         cbdata.local_id = *local_id;
         buffer = GetBuffer(det_ctx, flags, transforms, txv, &cbdata, engine->sm_list, true);
-        if (buffer == NULL || buffer->inspect == NULL) {
+        if (buffer == NULL) {
+            response_id++;
+            continue;
+        }
+        if (buffer->inspect == NULL) {
             (*local_id)++;
             response_id++;
             continue;
@@ -243,7 +240,6 @@ static inline void CheckSectionRecordsPrefilter(DetectEngineThreadCtx *det_ctx, 
         InspectionBuffer *buffer =
                 GetBuffer(det_ctx, flags, ctx->transforms, txv, &cbdata, list_id, false);
         if (buffer == NULL) {
-            (*local_id)++;
             break;
         }
 
@@ -264,7 +260,6 @@ static inline void CheckSectionRecordsPrefilter(DetectEngineThreadCtx *det_ctx, 
         cbdata.local_id = *local_id;
         buffer = GetBuffer(det_ctx, flags, ctx->transforms, txv, &cbdata, list_id, true);
         if (buffer == NULL) {
-            (*local_id)++;
             response_id++;
             continue;
         }

@@ -33,6 +33,7 @@
 #include "detect-metadata.h"
 #include "detect-engine-register.h"
 #include "detect-engine-inspect-buffer.h"
+#include "app-layer-events.h"
 
 #include "util-prefilter.h"
 #include "util-mpm.h"
@@ -1576,9 +1577,10 @@ typedef struct SigTableElmt_ {
     void (*JsonAdditionalInfo)(struct SCJsonBuilder *);
 } SigTableElmt;
 
-/* event code */
+/* event code -- starts at APPLAYER_EVENT_PKT_COUNT to avoid ID collision
+ * with app-layer packet events when transferred to p->app_layer_events */
 enum {
-    FILE_DECODER_EVENT_NO_MEM,
+    FILE_DECODER_EVENT_NO_MEM = APPLAYER_EVENT_PKT_COUNT,
     FILE_DECODER_EVENT_INVALID_SWF_LENGTH,
     FILE_DECODER_EVENT_INVALID_SWF_VERSION,
     FILE_DECODER_EVENT_Z_DATA_ERROR,
@@ -1591,8 +1593,9 @@ enum {
     FILE_DECODER_EVENT_LZMA_MEMLIMIT_ERROR,
     FILE_DECODER_EVENT_LZMA_XZ_ERROR,
     FILE_DECODER_EVENT_LZMA_UNKNOWN_ERROR,
+    FILE_DECODER_EVENT_COUNT, /**< sentinel: first detect engine event ID */
 
-    DETECT_EVENT_TOO_MANY_BUFFERS,
+    DETECT_EVENT_TOO_MANY_BUFFERS = FILE_DECODER_EVENT_COUNT,
     DETECT_EVENT_POST_MATCH_QUEUE_FAILED,
 };
 

@@ -1,4 +1,4 @@
-/* Copyright (C) 2017 Open Information Security Foundation
+/* Copyright (C) 2017-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -29,6 +29,8 @@
 
 #define SWF_HEADER_LEN      8
 #define SWF_LZMA_HEADER_LEN 13
+/* SWF header, compressed length and LZMA properties */
+#define SWF_ZWS_HEADER_LEN 17
 
 #define MAX_SWF_DECOMPRESS_DEPTH (UINT32_MAX / 2 + 1 - SWF_HEADER_LEN)
 #define MAX_SWF_COMPRESS_DEPTH   (UINT32_MAX - SWF_LZMA_HEADER_LEN)
@@ -41,6 +43,7 @@ enum {
 };
 
 int FileIsSwfFile(const uint8_t *buffer, uint32_t buffer_len);
+bool FileSwfCanDecompress(const uint8_t *buffer, uint32_t buffer_len);
 int FileSwfDecompression(const uint8_t *buffer, uint32_t buffer_len,
                          DetectEngineThreadCtx *det_ctx,
                          InspectionBuffer *out_buffer,

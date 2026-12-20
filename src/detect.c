@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2025 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -1201,10 +1201,31 @@ static void DetectByteValuesClear(DetectEngineThreadCtx *det_ctx)
     }
 }
 
+/** \brief move the detect engine events to the packet for EVE logging
+ *
+ *  Events already set on the packet are not added again. The det_ctx
+ *  events are cleared afterwards. */
+static void DetectRunMoveEvents(DetectEngineThreadCtx *det_ctx, Packet *p)
+{
+    AppLayerDecoderEvents *events = det_ctx->decoder_events;
+    if (events == NULL || events->cnt == 0)
+        return;
+
+    for (uint8_t i = 0; i < events->cnt; i++) {
+        if (!AppLayerDecoderEventsIsEventSet(p->app_layer_events, events->events[i])) {
+            SCAppLayerDecoderEventsSetEventRaw(&p->app_layer_events, events->events[i]);
+        }
+    }
+    AppLayerDecoderEventsResetEvents(events);
+}
+
 static void DetectRunCleanup(DetectEngineThreadCtx *det_ctx,
         Packet *p, Flow * const pflow)
 {
     PACKET_PROFILING_DETECT_START(p, PROF_DETECT_CLEANUP);
+
+    DetectRunMoveEvents(det_ctx, p);
+
     InspectionBufferClean(det_ctx);
 
     DetectByteValuesClear(det_ctx);
@@ -2716,6 +2737,11 @@ static void DetectRunTx(ThreadVars *tv,
     SCLogDebug("total_txs %" PRIu64, total_txs);
 
     while (1) {
+        /* events raised before this point belong to an earlier tx or to
+         * packet or frame inspection: move them to the packet so the next
+         * tx only matches events raised while inspecting it */
+        DetectRunMoveEvents(det_ctx, p);
+
         AppLayerGetTxIterTuple ires = IterFunc(ipproto, alproto, alstate, tx_id_min, total_txs, &state);
         if (ires.tx_ptr == NULL) {
             SCLogDebug("%p/%" PRIu64 " no transaction to inspect", ires.tx_ptr, tx_id_min);

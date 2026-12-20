@@ -2377,6 +2377,17 @@ InspectionBuffer *DetectGetMultiData(struct DetectEngineThreadCtx_ *det_ctx,
         const DetectEngineTransforms *transforms, Flow *f, const uint8_t flow_flags, void *txv,
         const int list_id, uint32_t index, InspectionMultiBufferGetDataPtr GetBuf)
 {
+    const uint8_t *data = NULL;
+    uint32_t data_len = 0;
+
+    /* the callers ask for one index past the last item to find the end:
+     * only report the limit when an item past it exists */
+    if (unlikely(index >= INSPECTION_BUFFER_MULTI_MAX)) {
+        if (GetBuf(det_ctx, txv, flow_flags, index, &data, &data_len))
+            DetectEngineSetEvent(det_ctx, DETECT_EVENT_TOO_MANY_BUFFERS);
+        return NULL;
+    }
+
     InspectionBuffer *buffer = InspectionBufferMultipleForListGet(det_ctx, list_id, index);
     if (buffer == NULL) {
         return NULL;
@@ -2384,9 +2395,6 @@ InspectionBuffer *DetectGetMultiData(struct DetectEngineThreadCtx_ *det_ctx,
     if (buffer->initialized) {
         return buffer;
     }
-
-    const uint8_t *data = NULL;
-    uint32_t data_len = 0;
 
     if (!GetBuf(det_ctx, txv, flow_flags, index, &data, &data_len)) {
         InspectionBufferSetupMultiEmpty(buffer);
@@ -5551,6 +5559,10 @@ const char *DetectSigmatchListEnumToString(enum DetectSigmatchListEnum type)
 /* events api */
 void DetectEngineSetEvent(DetectEngineThreadCtx *det_ctx, uint8_t e)
 {
+    /* an event can be raised many times in one run, e.g. on every
+     * lookup past the buffer limit: record it only once */
+    if (AppLayerDecoderEventsIsEventSet(det_ctx->decoder_events, e))
+        return;
     SCAppLayerDecoderEventsSetEventRaw(&det_ctx->decoder_events, e);
     det_ctx->events++;
 }

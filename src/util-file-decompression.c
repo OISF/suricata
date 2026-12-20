@@ -1,4 +1,4 @@
-/* Copyright (C) 2017 Open Information Security Foundation
+/* Copyright (C) 2017-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -53,6 +53,28 @@ int FileIsSwfFile(const uint8_t *buffer, uint32_t buffer_len)
     }
 
     return FILE_IS_NOT_SWF;
+}
+
+/**
+ * \brief Check if there is enough data to start decompressing a SWF file
+ *
+ * With less data decompression fails, also for a valid file that is still
+ * being received.
+ *
+ * \retval true if decompression can start
+ * \retval false if more data is needed
+ */
+bool FileSwfCanDecompress(const uint8_t *buffer, uint32_t buffer_len)
+{
+    switch (FileIsSwfFile(buffer, buffer_len)) {
+        case FILE_SWF_ZLIB_COMPRESSION:
+            return buffer_len > SWF_HEADER_LEN;
+        case FILE_SWF_LZMA_COMPRESSION:
+            /* the LZMA decoder reads 5 bytes before it produces output */
+            return buffer_len >= SWF_ZWS_HEADER_LEN + 5;
+        default:
+            return false;
+    }
 }
 
 /**
