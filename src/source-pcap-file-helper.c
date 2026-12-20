@@ -47,6 +47,9 @@ static void PcapFileReleasePacket(Packet *p)
         PcapFileFinalizePacket(pfv);
     }
 
+    /* The file reference is gone, so the pointer has to go as well: the
+     * packet can be reused for a packet that is not read from a file. */
+    p->pcap_v.pfv = NULL;
     PacketFreeOrRelease(p);
 }
 
@@ -414,6 +417,11 @@ void PcapFileAddAlertCount(PcapFileFileVars *pfv, uint16_t alert_count)
 static void PcapCaptureOnPacketWithAlerts(const Packet *p)
 {
     PcapFileFileVars *pfv = p->pcap_v.pfv;
+    if (p->root != NULL) {
+        /* A tunnel or defrag packet holds no file reference of its own. Its
+         * root does, and is not released until this packet is done. */
+        pfv = p->root->pcap_v.pfv;
+    }
     if (pfv == NULL) {
         pfv = PcapFileGetCurrentPfv();
     }
@@ -1023,6 +1031,69 @@ static int SourcePcapFileHelperTest15(void)
 }
 
 /**
+ * \test Alerts on a tunnel or defrag packet are counted against the file of
+ *       its root, not against a pointer left in the packet itself or the
+ *       current file.
+ */
+static int SourcePcapFileTunnelAlertTest(void)
+{
+    PcapFileFileVars root_file;
+    PcapFileFileVars stale_file;
+    PcapFileFileVars current_file;
+    memset(&root_file, 0, sizeof(root_file));
+    memset(&stale_file, 0, sizeof(stale_file));
+    memset(&current_file, 0, sizeof(current_file));
+    SC_ATOMIC_INIT(root_file.alerts_count);
+    SC_ATOMIC_INIT(stale_file.alerts_count);
+    SC_ATOMIC_INIT(current_file.alerts_count);
+
+    Packet *root = PacketGetFromAlloc();
+    FAIL_IF_NULL(root);
+    Packet *child = PacketGetFromAlloc();
+    FAIL_IF_NULL(child);
+    root->pcap_v.pfv = &root_file;
+    child->root = root;
+    child->pcap_v.pfv = &stale_file;
+    child->alerts.cnt = 2;
+    PcapFileSetCurrentPfv(&current_file);
+
+    PcapCaptureOnPacketWithAlerts(child);
+
+    PcapFileSetCurrentPfv(NULL);
+    PacketFreeOrRelease(child);
+    PacketFreeOrRelease(root);
+    FAIL_IF_NOT(SC_ATOMIC_GET(root_file.alerts_count) == 2);
+    FAIL_IF_NOT(SC_ATOMIC_GET(stale_file.alerts_count) == 0);
+    FAIL_IF_NOT(SC_ATOMIC_GET(current_file.alerts_count) == 0);
+    PASS;
+}
+
+/**
+ * \test A packet released by PcapFileReleasePacket() drops its file reference
+ *       and no longer points at the file when the pool hands it out again.
+ */
+static int SourcePcapFileRecycleTest(void)
+{
+    PcapFileFileVars file;
+    memset(&file, 0, sizeof(file));
+    SC_ATOMIC_INIT(file.alerts_count);
+    SC_ATOMIC_INIT(file.ref_cnt);
+    SC_ATOMIC_SET(file.ref_cnt, 1);
+    Packet *p = PacketPoolGetPacket();
+    FAIL_IF_NULL(p);
+    p->pcap_v.pfv = &file;
+    PcapFileReleasePacket(p);
+    FAIL_IF_NOT(SC_ATOMIC_GET(file.ref_cnt) == 0);
+
+    /* the pool hands out the packet that was returned last */
+    Packet *reused = PacketPoolGetPacket();
+    FAIL_IF_NOT(reused == p);
+    FAIL_IF_NOT_NULL(reused->pcap_v.pfv);
+    PacketFreeOrRelease(reused);
+    PASS;
+}
+
+/**
  * \brief Register unit tests for pcap file helper
  */
 void SourcePcapFileHelperRegisterTests(void)
@@ -1042,5 +1113,7 @@ void SourcePcapFileHelperRegisterTests(void)
     UtRegisterTest("SourcePcapFileHelperTest13", SourcePcapFileHelperTest13);
     UtRegisterTest("SourcePcapFileHelperTest14", SourcePcapFileHelperTest14);
     UtRegisterTest("SourcePcapFileHelperTest15", SourcePcapFileHelperTest15);
+    UtRegisterTest("SourcePcapFileTunnelAlertTest", SourcePcapFileTunnelAlertTest);
+    UtRegisterTest("SourcePcapFileRecycleTest", SourcePcapFileRecycleTest);
 }
 #endif /* UNITTESTS */
