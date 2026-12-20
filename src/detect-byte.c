@@ -28,6 +28,17 @@
 #include "detect-bytemath.h"
 #include "detect-engine-buffer.h"
 
+bool DetectByteVarAllocate(Signature *s, DetectByteIndexType *index)
+{
+    if (s->init_data->byte_var_cnt > UINT8_MAX) {
+        SCLogError("Too many byte variables in signature");
+        return false;
+    }
+
+    *index = (DetectByteIndexType)s->init_data->byte_var_cnt++;
+    return true;
+}
+
 /**
  * \brief Used to retrieve args from BM.
  *

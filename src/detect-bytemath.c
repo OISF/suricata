@@ -393,12 +393,8 @@ static int DetectByteMathSetup(DetectEngineCtx *de_ctx, Signature *s, const char
         rvalue = NULL;
     }
 
-    SigMatch *prev_bmd_sm = DetectGetLastSMByListId(s, sm_list,
-            DETECT_BYTEMATH, -1);
-    if (prev_bmd_sm == NULL) {
-        data->local_id = 0;
-    } else {
-        data->local_id = ((DetectByteMathData *)prev_bmd_sm->ctx)->local_id + 1;
+    if (!DetectByteVarAllocate(s, &data->local_id)) {
+        goto error;
     }
     if (data->local_id > de_ctx->byte_extract_max_local_id) {
         de_ctx->byte_extract_max_local_id = data->local_id;

@@ -581,6 +581,10 @@ typedef struct SignatureInitData_ {
     /** Number of sigmatches. Used for assigning SigMatch::idx */
     uint16_t sm_cnt;
 
+    /** Number of byte_extract and byte_math variables. Used for assigning
+     *  their shared local_id slots. */
+    uint16_t byte_var_cnt;
+
     /** option was prefixed with '!'. Only set for sigmatches that
      *  have the SIGMATCH_HANDLE_NEGATION flag set. */
     bool negated;
