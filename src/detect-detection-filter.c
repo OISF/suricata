@@ -47,9 +47,10 @@
  *\brief Regex for parsing our detection_filter options
  */
 #define PARSE_REGEX                                                                                \
-    "^\\s*(track|count|seconds)\\s+(by_src|by_dst|by_flow|\\d+)\\s*,\\s*(track|count|seconds)\\s+" \
-    "(by_src|"                                                                                     \
-    "by_dst|by_flow|\\d+)\\s*,\\s*(track|count|seconds)\\s+(by_src|by_dst|by_flow|\\d+)"           \
+    "^\\s*(track|count|seconds)\\s+"                                                               \
+    "(by_src|by_dst|by_both|by_rule|by_flow|\\d+)\\s*,\\s*(track|count|seconds)\\s+"               \
+    "(by_src|by_dst|by_both|by_rule|by_flow|\\d+)\\s*,\\s*(track|count|seconds)\\s+"               \
+    "(by_src|by_dst|by_both|by_rule|by_flow|\\d+)"                                                 \
     "(?:\\s*,\\s*unique_on\\s+(src_port|dst_port))?\\s*$"
 
 /* minimum number of PCRE submatches expected for detection_filter parse */
@@ -167,6 +168,10 @@ static DetectThresholdData *DetectDetectionFilterParse(const char *rawstr)
             df->track = TRACK_DST;
         if (strncasecmp(args[i], "by_src", strlen("by_src")) == 0)
             df->track = TRACK_SRC;
+        if (strncasecmp(args[i], "by_both", strlen("by_both")) == 0)
+            df->track = TRACK_BOTH;
+        if (strncasecmp(args[i], "by_rule", strlen("by_rule")) == 0)
+            df->track = TRACK_RULE;
         if (strncasecmp(args[i], "by_flow", strlen("by_flow")) == 0)
             df->track = TRACK_FLOW;
         if (strncasecmp(args[i], "count", strlen("count")) == 0)
@@ -393,6 +398,29 @@ static int DetectDetectionFilterTestParse06(void)
 
     PASS;
 }
+
+/**
+ * \test DetectDetectionFilterTestParseTrackModes tests by_both and by_rule
+ */
+static int DetectDetectionFilterTestParseTrackModes(void)
+{
+    DetectThresholdData *df = DetectDetectionFilterParse("track by_both,count 10,seconds 60");
+    FAIL_IF_NULL(df);
+    FAIL_IF_NOT(df->track == TRACK_BOTH);
+    FAIL_IF_NOT(df->count == 10);
+    FAIL_IF_NOT(df->seconds == 60);
+    DetectDetectionFilterFree(NULL, df);
+
+    df = DetectDetectionFilterParse("track by_rule,count 10,seconds 60");
+    FAIL_IF_NULL(df);
+    FAIL_IF_NOT(df->track == TRACK_RULE);
+    FAIL_IF_NOT(df->count == 10);
+    FAIL_IF_NOT(df->seconds == 60);
+    DetectDetectionFilterFree(NULL, df);
+
+    PASS;
+}
+
 /**
  * \test unique_on requires tcp/udp/sctp protocol; alert ip should fail
  */
@@ -1009,6 +1037,8 @@ static void DetectDetectionFilterRegisterTests(void)
     UtRegisterTest("DetectDetectionFilterTestParse04", DetectDetectionFilterTestParse04);
     UtRegisterTest("DetectDetectionFilterTestParse05", DetectDetectionFilterTestParse05);
     UtRegisterTest("DetectDetectionFilterTestParse06", DetectDetectionFilterTestParse06);
+    UtRegisterTest(
+            "DetectDetectionFilterTestParseTrackModes", DetectDetectionFilterTestParseTrackModes);
     UtRegisterTest(
             "DetectDetectionFilterTestParseUnique01", DetectDetectionFilterTestParseUnique01);
     UtRegisterTest("DetectDetectionFilterTestSig1", DetectDetectionFilterTestSig1);
