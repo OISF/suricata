@@ -130,6 +130,7 @@ void FTPParserCleanup(void);
 int FTPSetMemcap(uint64_t size);
 uint64_t FTPMemuseGlobalCounter(void);
 uint64_t FTPMemcapGlobalCounter(void);
+uint64_t FTPGetMemcap(void);
 
 uint16_t JsonGetNextLineFromBuffer(const char *buffer, const uint16_t len);
 bool EveFTPDataAddMetadata(const void *vtx, void *jb);

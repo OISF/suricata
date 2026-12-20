@@ -461,6 +461,7 @@ noinst_HEADERS = \
 	util-bpf.h \
 	util-buffer.h \
 	util-byte.h \
+	util-cgroup.h \
 	util-checksum.h \
 	util-cidr.h \
 	util-classification-config.h \
@@ -469,6 +470,7 @@ noinst_HEADERS = \
 	util-config.h \
 	util-coredump-config.h \
 	util-cpu.h \
+	util-cpu-usage.h \
 	util-daemon.h \
 	util-datalink.h \
 	util-debug-filters.h \
@@ -539,6 +541,7 @@ noinst_HEADERS = \
 	util-mem.h \
 	util-memcmp.h \
 	util-memcpy.h \
+	util-memory-limit.h \
 	util-misc.h \
 	util-mpm-ac-ks.h \
 	util-mpm-ac-queue.h \
@@ -1021,12 +1024,14 @@ libsuricata_c_a_SOURCES = \
 	util-bpf.c \
 	util-buffer.c \
 	util-byte.c \
+	util-cgroup.c \
 	util-checksum.c \
 	util-cidr.c \
 	util-classification-config.c \
 	util-conf.c \
 	util-coredump-config.c \
 	util-cpu.c \
+	util-cpu-usage.c \
 	util-daemon.c \
 	util-datalink.c \
 	util-debug-filters.c \
@@ -1095,6 +1100,7 @@ libsuricata_c_a_SOURCES = \
 	util-magic.c \
 	util-mem.c \
 	util-memcmp.c \
+	util-memory-limit.c \
 	util-misc.c \
 	util-mpm-ac-ks-small.c \
 	util-mpm-ac-ks.c \
