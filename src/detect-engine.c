@@ -944,6 +944,7 @@ int DetectEngineAppInspectionEngine2Signature(DetectEngineCtx *de_ctx, Signature
     const int mpm_list = s->init_data->mpm_sm ? s->init_data->mpm_sm_list : -1;
     const int files_id = DetectBufferTypeGetByName("files");
     bool head_is_mpm = false;
+    bool has_app_buffer_engine = false;
     uint8_t last_id = DE_STATE_FLAG_BASE;
     SCLogDebug("%u: setup app inspect engines. %u buffers", s->id, s->init_data->buffer_index);
 
@@ -1025,13 +1026,15 @@ int DetectEngineAppInspectionEngine2Signature(DetectEngineCtx *de_ctx, Signature
                     }
                     AppendAppInspectEngine(
                             de_ctx, t, s, smd, mpm_list, files_id, &last_id, &head_is_mpm);
+                    has_app_buffer_engine = true;
                 }
             }
         }
     }
 
     /* handle rules that have an app-layer hook w/o bringing their own app inspect engine,
-     * e.g. `alert dns:request_complete ... (sid:1;)`
+     * e.g. `alert dns:request_complete ... (sid:1;)`, or rules that only use packet or
+     * frame buffers, e.g. `alert dns:request_complete ... (ip.src; bsize:4; sid:1;)`
      *
      * Here we use a minimal stub inspect engine in which we set:
      * - alproto
@@ -1041,7 +1044,7 @@ int DetectEngineAppInspectionEngine2Signature(DetectEngineCtx *de_ctx, Signature
      *
      * The inspect engine has no callback and is thus considered a straight match.
      */
-    if (s->init_data->buffer_index == 0 && s->init_data->hook.type == SIGNATURE_HOOK_TYPE_APP) {
+    if (!has_app_buffer_engine && s->init_data->hook.type == SIGNATURE_HOOK_TYPE_APP) {
         uint8_t dir = 0;
         BUG_ON((s->flags & (SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT)) ==
                 (SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT));
