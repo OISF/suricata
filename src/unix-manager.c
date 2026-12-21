@@ -219,11 +219,24 @@ static int UnixNew(UnixCommand * this)
     this->wakeup_pipe[1] = -1;
     if (pipe(this->wakeup_pipe) == 0) {
         int flags = fcntl(this->wakeup_pipe[0], F_GETFL, 0);
-        if (flags != -1)
-            fcntl(this->wakeup_pipe[0], F_SETFL, flags | O_NONBLOCK);
-        flags = fcntl(this->wakeup_pipe[1], F_GETFL, 0);
-        if (flags != -1)
-            fcntl(this->wakeup_pipe[1], F_SETFL, flags | O_NONBLOCK);
+        if (flags != -1 && fcntl(this->wakeup_pipe[0], F_SETFL, flags | O_NONBLOCK) == -1) {
+            flags = -1;
+        }
+        if (flags != -1) {
+            flags = fcntl(this->wakeup_pipe[1], F_GETFL, 0);
+            if (flags != -1 && fcntl(this->wakeup_pipe[1], F_SETFL, flags | O_NONBLOCK) == -1) {
+                flags = -1;
+            }
+        }
+        if (flags == -1) {
+            /* a blocking pipe would hang the drain loop in UnixMain() or
+             * stall a writer in UnixManagerWakeup(); fall back to polling */
+            SCLogDebug("unable to set unix-manager wakeup pipe non-blocking: %s", strerror(errno));
+            close(this->wakeup_pipe[0]);
+            close(this->wakeup_pipe[1]);
+            this->wakeup_pipe[0] = -1;
+            this->wakeup_pipe[1] = -1;
+        }
     } else {
         SCLogDebug("unable to create unix-manager wakeup pipe: %s", strerror(errno));
     }
