@@ -35,9 +35,9 @@ fn is_reply(cmd: u8) -> bool {
 fn log_dcerpc_header_tcp(
     jsb: &mut JsonBuilder, state: &DCERPCState, tx: &DCERPCTransaction,
 ) -> Result<(), JsonError> {
-    if tx.req_seen && !tx.req_lost {
-        jsb.set_string("request", &dcerpc_type_string(tx.req_cmd))?;
-        match tx.req_cmd {
+    if tx.req_seen() && !tx.req_lost {
+        jsb.set_string("request", &dcerpc_type_string(tx.req_cmd()))?;
+        match tx.req_cmd() {
             DCERPC_TYPE_REQUEST => {
                 jsb.open_object("req")?;
                 jsb.set_uint("opnum", tx.opnum as u64)?;
@@ -80,7 +80,7 @@ fn log_dcerpc_header_tcp(
                 let mark = jsb.get_mark();
                 jsb.open_array("interfaces")?;
                 for uuid in &state.interface_uuids {
-                    if tx.call_id == uuid.call_id {
+                    if tx.call_id() == uuid.call_id {
                         found = true;
                         jsb.start_object()?;
                         let ifuuid = Uuid::from_slice(uuid.uuid.as_slice()).unwrap();
@@ -105,14 +105,14 @@ fn log_dcerpc_header_tcp(
             }
             _ => {}
         }
-    } else if tx.req_lost || is_reply(tx.resp_cmd) {
+    } else if tx.req_lost || is_reply(tx.resp_cmd()) {
         jsb.set_string("request", "REQUEST_LOST")?;
     }
 
-    if tx.resp_seen && !tx.resp_lost {
-        jsb.set_string("response", &dcerpc_type_string(tx.resp_cmd))?;
+    if tx.resp_seen() && !tx.resp_lost {
+        jsb.set_string("response", &dcerpc_type_string(tx.resp_cmd()))?;
         #[allow(clippy::single_match)]
-        match tx.resp_cmd {
+        match tx.resp_cmd() {
             DCERPC_TYPE_RESPONSE => {
                 jsb.open_object("res")?;
                 jsb.set_uint("frag_cnt", tx.frag_cnt_tc as u64)?;
@@ -121,12 +121,12 @@ fn log_dcerpc_header_tcp(
             }
             _ => {} // replicating behavior from smb
         }
-    } else if tx.resp_lost || get_resp_type_for_req(tx.req_cmd) != DCERPC_TYPE_UNKNOWN {
+    } else if tx.resp_lost || get_resp_type_for_req(tx.req_cmd()) != DCERPC_TYPE_UNKNOWN {
         jsb.set_string("response", "UNREPLIED")?;
     }
 
-    jsb.set_uint("call_id", tx.call_id as u64)?;
-    let vstr = format!("5.{}", tx.min_version);
+    jsb.set_uint("call_id", tx.call_id() as u64)?;
+    let vstr = format!("5.{}", tx.min_version());
     jsb.set_string("rpc_version", &vstr)?;
 
     return Ok(());
@@ -135,10 +135,10 @@ fn log_dcerpc_header_tcp(
 fn log_dcerpc_header_udp(
     jsb: &mut JsonBuilder, _state: &DCERPCUDPState, tx: &DCERPCTransaction,
 ) -> Result<(), JsonError> {
-    if tx.req_seen && !tx.req_lost {
-        jsb.set_string("request", &dcerpc_type_string(tx.req_cmd))?;
+    if tx.req_seen() && !tx.req_lost {
+        jsb.set_string("request", &dcerpc_type_string(tx.req_cmd()))?;
         #[allow(clippy::single_match)]
-        match tx.req_cmd {
+        match tx.req_cmd() {
             DCERPC_TYPE_REQUEST => {
                 jsb.open_object("req")?;
                 jsb.set_uint("opnum", tx.opnum as u64)?;
@@ -148,14 +148,14 @@ fn log_dcerpc_header_udp(
             }
             _ => {}
         }
-    } else if tx.req_lost || is_reply(tx.resp_cmd) {
+    } else if tx.req_lost || is_reply(tx.resp_cmd()) {
         jsb.set_string("request", "REQUEST_LOST")?;
     }
 
-    if tx.resp_seen && !tx.resp_lost {
-        jsb.set_string("response", &dcerpc_type_string(tx.resp_cmd))?;
+    if tx.resp_seen() && !tx.resp_lost {
+        jsb.set_string("response", &dcerpc_type_string(tx.resp_cmd()))?;
         #[allow(clippy::single_match)]
-        match tx.resp_cmd {
+        match tx.resp_cmd() {
             DCERPC_TYPE_RESPONSE => {
                 jsb.open_object("res")?;
                 jsb.set_uint("frag_cnt", tx.frag_cnt_tc as u64)?;
@@ -164,13 +164,13 @@ fn log_dcerpc_header_udp(
             }
             _ => {} // replicating behavior from smb
         }
-    } else if tx.resp_lost || get_resp_type_for_req(tx.req_cmd) != DCERPC_TYPE_UNKNOWN {
+    } else if tx.resp_lost || get_resp_type_for_req(tx.req_cmd()) != DCERPC_TYPE_UNKNOWN {
         jsb.set_string("response", "UNREPLIED")?;
     }
-    let activityuuid =
-        Uuid::from_slice(tx.activityuuid.as_slice()).map_err(|_| JsonError::InvalidState)?;
+    let activityuuid = tx.activityuuid().ok_or(JsonError::InvalidState)?;
+    let activityuuid = Uuid::from_slice(&activityuuid).map_err(|_| JsonError::InvalidState)?;
     jsb.set_string("activityuuid", &activityuuid.as_hyphenated().to_string())?;
-    jsb.set_uint("seqnum", tx.seqnum as u64)?;
+    jsb.set_uint("seqnum", tx.seqnum() as u64)?;
     jsb.set_string("rpc_version", "4.0")?;
     return Ok(());
 }

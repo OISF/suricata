@@ -68,6 +68,33 @@ Example::
 
   dcerpc.stub_data; content:"123456";
 
+dcerpc.header
+-------------
+
+Match on the DCERPC header of the latest PDU in each direction of a
+transaction: the request side on to_server and the response side on
+to_client. It is a 'sticky buffer'.
+
+The buffer holds the header as seen on the wire:
+
+* DCERPC over TCP: the 16 byte connection-oriented header. The packet type is
+  at offset 2 and the data representation at offset 4.
+* DCERPC over UDP: the 80 byte connectionless header. The packet type is at
+  offset 1 and the data representation at offset 4.
+
+Multi-byte header fields appear in the byte order advertised in the header's
+data representation. ``byte_test``, ``byte_jump``, ``byte_extract`` and
+``byte_math`` with the ``dce`` option read them in that byte order.
+
+Only the header of the latest PDU is available. To match the header of every
+PDU of a fragmented request or response, use ``frame:dcerpc.hdr``.
+
+DCERPC over SMB is not supported by this keyword.
+
+Example::
+
+  dcerpc.header; content:"|10|"; offset:4; depth:1;
+
 
 Additional information
 ----------------------

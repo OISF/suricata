@@ -18,6 +18,7 @@
 use crate::applayer::{self, *};
 use crate::conf::{conf_get, get_memval};
 use crate::core::{self, *};
+use crate::dcerpc::dcerpc_udp::DCERPC_UDP_HDR_LEN;
 use crate::dcerpc::parser;
 use crate::direction::{Direction, DIR_BOTH};
 use crate::flow::Flow;
@@ -36,7 +37,7 @@ use suricata_sys::sys::{
 
 pub static mut DCERPC_MAX_STUB_SIZE: u32 = 1048576;
 
-// Constant DCERPC UDP Header length
+// Constant DCERPC TCP Header length
 pub const DCERPC_HDR_LEN: u16 = 16;
 // FIRST flag set on the packet
 pub const DCERPC_UUID_ENTRY_FLAG_FF: u16 = 0x0001;
@@ -199,11 +200,8 @@ pub struct DCERPCTransaction {
     pub ctxid: u16,
     pub opnum: u16,
     pub first_request_seen: u8,
-    pub min_version: u8,
-    pub call_id: u32, // ID to match any request-response pair
     pub frag_cnt_ts: u16,
     pub frag_cnt_tc: u16,
-    pub endianness: u8,
     pub stub_data_buffer_ts: Vec<u8>,
     pub stub_data_buffer_tc: Vec<u8>,
     pub stub_data_buffer_reset_ts: bool,
@@ -212,12 +210,10 @@ pub struct DCERPCTransaction {
     pub resp_done: bool,
     pub req_lost: bool,
     pub resp_lost: bool,
-    pub req_cmd: u8,
-    pub resp_cmd: u8,
-    pub req_seen: bool,
-    pub resp_seen: bool,
-    pub activityuuid: Vec<u8>,
-    pub seqnum: u32,
+    /// header of the latest request PDU, None if none seen
+    pub req_hdr: Option<DCERPCRawHdr>,
+    /// header of the latest response PDU, None if none seen
+    pub resp_hdr: Option<DCERPCRawHdr>,
     pub tx_data: AppLayerTxData,
 }
 
@@ -232,9 +228,6 @@ impl DCERPCTransaction {
         return Self {
             stub_data_buffer_ts: Vec::new(),
             stub_data_buffer_tc: Vec::new(),
-            activityuuid: Vec::new(),
-            req_cmd: DCERPC_TYPE_UNKNOWN,
-            resp_cmd: DCERPC_TYPE_UNKNOWN,
             tx_data: AppLayerTxData::new(),
             ..Default::default()
         };
@@ -250,6 +243,152 @@ impl DCERPCTransaction {
 
     pub fn get_req_opnum(&self) -> u16 {
         self.opnum
+    }
+
+    /// header of the request side, else of the response side
+    fn any_hdr(&self) -> Option<&DCERPCRawHdr> {
+        self.req_hdr.as_ref().or(self.resp_hdr.as_ref())
+    }
+
+    pub fn req_seen(&self) -> bool {
+        self.req_hdr.is_some()
+    }
+
+    pub fn resp_seen(&self) -> bool {
+        self.resp_hdr.is_some()
+    }
+
+    pub fn req_cmd(&self) -> u8 {
+        self.req_hdr
+            .as_ref()
+            .map_or(DCERPC_TYPE_UNKNOWN, |h| h.pkt_type())
+    }
+
+    pub fn resp_cmd(&self) -> u8 {
+        self.resp_hdr
+            .as_ref()
+            .map_or(DCERPC_TYPE_UNKNOWN, |h| h.pkt_type())
+    }
+
+    /// ID to match any request-response pair (TCP)
+    pub fn call_id(&self) -> u32 {
+        self.any_hdr().map_or(0, |h| h.call_id())
+    }
+
+    pub fn min_version(&self) -> u8 {
+        self.any_hdr().map_or(0, |h| h.rpc_vers_minor())
+    }
+
+    /// activity UUID (UDP)
+    pub fn activityuuid(&self) -> Option<[u8; 16]> {
+        self.any_hdr().and_then(|h| h.activityuuid())
+    }
+
+    /// sequence number (UDP)
+    pub fn seqnum(&self) -> u32 {
+        self.any_hdr().map_or(0, |h| h.seqnum())
+    }
+}
+
+/// Raw DCERPC PDU header, as seen on the wire. Fields of the transaction that
+/// come from the header are read from here.
+#[derive(Debug, Clone)]
+pub enum DCERPCRawHdr {
+    /// connection oriented header (TCP)
+    Tcp([u8; DCERPC_HDR_LEN as usize]),
+    /// connectionless header (UDP)
+    Udp(Box<[u8; DCERPC_UDP_HDR_LEN as usize]>),
+}
+
+/// offset of the first data representation byte, in both header kinds
+const DCERPC_HDR_DREP_OFFSET: usize = 4;
+/// offsets in the connectionless header, see parse_dcerpc_udp_header
+const DCERPC_UDP_ACTIVITY_OFFSET: usize = 40;
+const DCERPC_UDP_SEQNUM_OFFSET: usize = 64;
+
+impl DCERPCRawHdr {
+    /// Store a connectionless header, reusing the allocation of `slot`
+    pub fn set_udp(slot: &mut Option<DCERPCRawHdr>, hdr: &[u8; DCERPC_UDP_HDR_LEN as usize]) {
+        if let Some(DCERPCRawHdr::Udp(ref mut b)) = slot {
+            **b = *hdr;
+        } else {
+            *slot = Some(DCERPCRawHdr::Udp(Box::new(*hdr)));
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            DCERPCRawHdr::Tcp(b) => b,
+            DCERPCRawHdr::Udp(b) => &b[..],
+        }
+    }
+
+    pub fn pkt_type(&self) -> u8 {
+        match self {
+            DCERPCRawHdr::Tcp(b) => b[2],
+            DCERPCRawHdr::Udp(b) => b[1],
+        }
+    }
+
+    /// integer representation of the data representation is little endian
+    pub fn little_endian(&self) -> bool {
+        self.as_bytes()[DCERPC_HDR_DREP_OFFSET] & 0x10 != 0
+    }
+
+    /// call id, connection oriented header only
+    pub fn call_id(&self) -> u32 {
+        match self {
+            DCERPCRawHdr::Tcp(b) => {
+                let v = [b[12], b[13], b[14], b[15]];
+                if self.little_endian() {
+                    u32::from_le_bytes(v)
+                } else {
+                    u32::from_be_bytes(v)
+                }
+            }
+            DCERPCRawHdr::Udp(_) => 0,
+        }
+    }
+
+    /// minor version, connection oriented header only
+    pub fn rpc_vers_minor(&self) -> u8 {
+        match self {
+            DCERPCRawHdr::Tcp(b) => b[1],
+            DCERPCRawHdr::Udp(_) => 0,
+        }
+    }
+
+    /// activity UUID, connectionless header only, in the byte order
+    /// parse_dcerpc_udp_header produces
+    pub fn activityuuid(&self) -> Option<[u8; 16]> {
+        match self {
+            DCERPCRawHdr::Tcp(_) => None,
+            DCERPCRawHdr::Udp(b) => {
+                let mut u = [0u8; 16];
+                u.copy_from_slice(&b[DCERPC_UDP_ACTIVITY_OFFSET..DCERPC_UDP_ACTIVITY_OFFSET + 16]);
+                u[0..4].reverse();
+                u[4..6].reverse();
+                u[6..8].reverse();
+                Some(u)
+            }
+        }
+    }
+
+    /// sequence number, connectionless header only, decoded as
+    /// parse_dcerpc_udp_header does
+    pub fn seqnum(&self) -> u32 {
+        match self {
+            DCERPCRawHdr::Tcp(_) => 0,
+            DCERPCRawHdr::Udp(b) => {
+                let o = DCERPC_UDP_SEQNUM_OFFSET;
+                let v = [b[o], b[o + 1], b[o + 2], b[o + 3]];
+                if b[DCERPC_HDR_DREP_OFFSET] == 0 {
+                    u32::from_be_bytes(v)
+                } else {
+                    u32::from_le_bytes(v)
+                }
+            }
+        }
     }
 }
 
@@ -299,6 +438,27 @@ pub struct DCERPCHdr {
     pub frag_length: u16,
     pub auth_length: u16,
     pub call_id: u32,
+}
+
+impl DCERPCHdr {
+    pub fn to_bytes(&self) -> [u8; DCERPC_HDR_LEN as usize] {
+        let mut b = [0u8; DCERPC_HDR_LEN as usize];
+        b[0] = self.rpc_vers;
+        b[1] = self.rpc_vers_minor;
+        b[2] = self.hdrtype;
+        b[3] = self.pfc_flags;
+        b[4..8].copy_from_slice(&self.packed_drep);
+        if self.packed_drep[0] & 0x10 != 0 {
+            b[8..10].copy_from_slice(&self.frag_length.to_le_bytes());
+            b[10..12].copy_from_slice(&self.auth_length.to_le_bytes());
+            b[12..16].copy_from_slice(&self.call_id.to_le_bytes());
+        } else {
+            b[8..10].copy_from_slice(&self.frag_length.to_be_bytes());
+            b[10..12].copy_from_slice(&self.auth_length.to_be_bytes());
+            b[12..16].copy_from_slice(&self.call_id.to_be_bytes());
+        }
+        b
+    }
 }
 
 #[derive(Debug)]
@@ -364,13 +524,10 @@ impl DCERPCState {
         };
     }
 
-    fn create_tx(&mut self, hdr: &DCERPCHdr) -> DCERPCTransaction {
+    fn create_tx(&mut self) -> DCERPCTransaction {
         let mut tx = DCERPCTransaction::new();
-        let endianness = hdr.packed_drep[0] & 0x10;
         self.tx_id += 1;
         tx.id = self.tx_id;
-        tx.call_id = hdr.call_id;
-        tx.endianness = endianness;
         if self.transactions.len() > unsafe { DCERPC_MAX_TX } {
             let mut index = self.tx_index_completed;
             for tx_old in &mut self.transactions.range_mut(self.tx_index_completed..) {
@@ -385,7 +542,6 @@ impl DCERPCState {
             }
             self.tx_index_completed = index;
         }
-        tx.min_version = hdr.rpc_vers_minor;
         tx
     }
 
@@ -443,7 +599,7 @@ impl DCERPCState {
         &mut self, call_id: u32, dir: Direction, cmd: u8,
     ) -> Option<&mut DCERPCTransaction> {
         for tx in &mut self.transactions {
-            let found = tx.call_id == call_id;
+            let found = tx.call_id() == call_id;
             if found {
                 match dir {
                     Direction::ToServer => {
@@ -451,7 +607,7 @@ impl DCERPCState {
                             continue;
                         }
                         /* do not match if the transaction's command does not match expected */
-                        if tx.req_cmd != cmd && get_req_type_for_resp(tx.resp_cmd) != cmd {
+                        if tx.req_cmd() != cmd && get_req_type_for_resp(tx.resp_cmd()) != cmd {
                             continue;
                         }
                     }
@@ -460,7 +616,7 @@ impl DCERPCState {
                             continue;
                         }
                         /* do not match if the transaction's command does not match expected */
-                        if tx.resp_cmd != cmd && !is_resp_type_for_req(tx.req_cmd, cmd) {
+                        if tx.resp_cmd() != cmd && !is_resp_type_for_req(tx.req_cmd(), cmd) {
                             continue;
                         }
                     }
@@ -588,9 +744,8 @@ impl DCERPCState {
                     }
                     idx += retval;
                 }
-                let mut tx = self.create_tx(hdr);
-                tx.req_cmd = hdr.hdrtype;
-                tx.req_seen = true;
+                let mut tx = self.create_tx();
+                tx.req_hdr = Some(DCERPCRawHdr::Tcp(hdr.to_bytes()));
                 tx.req_done = true;
                 if let Some(flow) = self.flow {
                     sc_app_layer_parser_trigger_raw_stream_inspection(
@@ -767,16 +922,14 @@ impl DCERPCState {
                     self.get_tx_by_call_id(call_id, Direction::ToServer, hdr_type);
                 match transaction {
                     Some(ref mut tx) => {
-                        tx.req_cmd = hdr_type;
-                        tx.req_seen = true;
+                        tx.req_hdr = Some(DCERPCRawHdr::Tcp(hdr.to_bytes()));
                         tx.ctxid = request.ctxid;
                         tx.opnum = request.opnum;
                         tx.first_request_seen = request.first_request_seen;
                     }
                     None => {
-                        let mut tx = self.create_tx(hdr);
-                        tx.req_cmd = hdr_type;
-                        tx.req_seen = true;
+                        let mut tx = self.create_tx();
+                        tx.req_hdr = Some(DCERPCRawHdr::Tcp(hdr.to_bytes()));
                         tx.ctxid = request.ctxid;
                         tx.opnum = request.opnum;
                         tx.first_request_seen = request.first_request_seen;
@@ -807,13 +960,11 @@ impl DCERPCState {
     fn save_unhandled_ptypes(&mut self, hdr: &DCERPCHdr, direction: Direction) {
         /* Create tx even on unhandled PDU types to be able to
          * at least issue a match on header only fields */
-        let mut tx = self.create_tx(hdr);
+        let mut tx = self.create_tx();
         if direction == Direction::ToServer {
-            tx.req_cmd = hdr.hdrtype;
-            tx.req_seen = true;
+            tx.req_hdr = Some(DCERPCRawHdr::Tcp(hdr.to_bytes()));
         } else {
-            tx.resp_cmd = hdr.hdrtype;
-            tx.resp_seen = true;
+            tx.resp_hdr = Some(DCERPCRawHdr::Tcp(hdr.to_bytes()));
         }
         tx.req_done = true;
         tx.resp_done = true;
@@ -983,13 +1134,11 @@ impl DCERPCState {
                     let tx = if let Some(tx) =
                         self.get_tx_by_call_id(current_call_id, Direction::ToClient, hdrtype)
                     {
-                        tx.resp_cmd = hdrtype;
-                        tx.resp_seen = true;
+                        tx.resp_hdr = Some(DCERPCRawHdr::Tcp(hdr.to_bytes()));
                         tx
                     } else {
-                        let mut tx = self.create_tx(&hdr);
-                        tx.resp_cmd = hdrtype;
-                        tx.resp_seen = true;
+                        let mut tx = self.create_tx();
+                        tx.resp_hdr = Some(DCERPCRawHdr::Tcp(hdr.to_bytes()));
                         self.transactions.push_back(tx);
                         self.transactions.back_mut().unwrap()
                     };
@@ -1016,13 +1165,11 @@ impl DCERPCState {
                         self.get_tx_by_call_id(current_call_id, Direction::ToClient, hdrtype);
                     match transaction {
                         Some(tx) => {
-                            tx.resp_cmd = hdrtype;
-                            tx.resp_seen = true;
+                            tx.resp_hdr = Some(DCERPCRawHdr::Tcp(hdr.to_bytes()));
                         }
                         None => {
-                            let mut tx = self.create_tx(&hdr);
-                            tx.resp_cmd = hdrtype;
-                            tx.resp_seen = true;
+                            let mut tx = self.create_tx();
+                            tx.resp_hdr = Some(DCERPCRawHdr::Tcp(hdr.to_bytes()));
                             self.transactions.push_back(tx);
                         }
                     };
@@ -1042,15 +1189,14 @@ impl DCERPCState {
                     {
                         tx
                     } else {
-                        let mut tx = self.create_tx(&hdr);
+                        let mut tx = self.create_tx();
                         /* a request matching a failure reply can't be paired later
                          * so close the request side too */
                         tx.req_done = true;
                         self.transactions.push_back(tx);
                         self.transactions.back_mut().unwrap()
                     };
-                    tx.resp_cmd = hdrtype;
-                    tx.resp_seen = true;
+                    tx.resp_hdr = Some(DCERPCRawHdr::Tcp(hdr.to_bytes()));
                     tx.resp_done = true;
                     if let Some(flow) = self.flow {
                         sc_app_layer_parser_trigger_raw_stream_inspection(
@@ -1201,13 +1347,13 @@ pub(super) unsafe extern "C" fn get_alstate_progress(
 ) -> std::os::raw::c_int {
     let tx = cast_pointer!(tx, DCERPCTransaction);
     if direction == u8::from(Direction::ToServer) && tx.req_done {
-        SCLogDebug!("tx {} TOSERVER progress 1 => {:?}", tx.call_id, tx);
+        SCLogDebug!("tx {} TOSERVER progress 1 => {:?}", tx.call_id(), tx);
         return 1;
     } else if direction == u8::from(Direction::ToClient) && tx.resp_done {
-        SCLogDebug!("tx {} TOCLIENT progress 1 => {:?}", tx.call_id, tx);
+        SCLogDebug!("tx {} TOCLIENT progress 1 => {:?}", tx.call_id(), tx);
         return 1;
     }
-    SCLogDebug!("tx {} direction {} progress 0", tx.call_id, direction);
+    SCLogDebug!("tx {} direction {} progress 0", tx.call_id(), direction);
     return 0;
 }
 
