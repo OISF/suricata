@@ -54,7 +54,7 @@ static bool LogFileNewThreadedCtx(LogFileCtx *parent_ctx, const char *log_path, 
 // Threaded eve.json identifier
 static SC_ATOMIC_DECL_AND_INIT_WITH_VAL(uint16_t, eve_file_id, 1);
 
-/* Flush list for heartbeat-triggered flushing */
+/* Log file list for heartbeat-triggered flushing and rotation */
 static SCMutex log_file_flush_mutex = SCMUTEX_INITIALIZER;
 static TAILQ_HEAD(, LogFileFlushEntry_) log_file_flush_list = TAILQ_HEAD_INITIALIZER(
         log_file_flush_list);
@@ -273,6 +273,20 @@ static int SCLogFileWriteNoLock(const char *buffer, int buffer_len, LogFileCtx *
     }
 
     return ret;
+}
+
+/**
+ * \brief Check and perform log file rotation if needed.
+ *
+ * Called by the maintenance thread to drive rotation independently of
+ * traffic-driven writes. Takes the file lock so it is safe to run
+ * concurrently with worker threads writing to the same context.
+ */
+static void SCLogFileRotate(LogFileCtx *log_ctx)
+{
+    OutputWriteLock(&log_ctx->fp_mutex);
+    HandleLogRotation(log_ctx);
+    SCMutexUnlock(&log_ctx->fp_mutex);
 }
 
 /**
@@ -646,7 +660,7 @@ int SCConfLogOpenGeneric(
         if (rotate) {
             OutputRegisterFileRotationFlag(&log_ctx->rotation_flag);
         }
-        /* Register non-threaded regular files for direct heartbeat flushing */
+        /* Register non-threaded regular files for heartbeat maintenance */
         if (!log_ctx->threaded && log_ctx->is_regular) {
             LogFileRegisterForFlush(log_ctx);
         }
@@ -892,13 +906,8 @@ static bool LogFileNewThreadedCtx(LogFileCtx *parent_ctx, const char *log_path, 
             goto error;
         }
         thread->is_regular = true;
-        if (OutputFlushInterval() > 0) {
-            thread->Write = SCLogFileWrite;
-            thread->Close = SCLogFileClose;
-        } else {
-            thread->Write = SCLogFileWriteNoLock;
-            thread->Close = SCLogFileCloseNoLock;
-        }
+        thread->Write = SCLogFileWrite;
+        thread->Close = SCLogFileClose;
         OutputRegisterFileRotationFlag(&thread->rotation_flag);
         LogFileRegisterForFlush(thread);
     } else if (parent_ctx->type == LOGFILE_TYPE_FILETYPE) {
@@ -1013,27 +1022,22 @@ void LogFileFlush(LogFileCtx *file_ctx)
 }
 
 /**
- * \brief Register a LogFileCtx for flush operations
+ * \brief Register a LogFileCtx for maintenance operations
  *
- * Adds a LogFileCtx to the global flush list so the heartbeat thread
- * can flush it directly without using pseudo packets.
+ * Adds a LogFileCtx to the global log file list so the heartbeat thread
+ * can perform flush and rotation on it.
  *
  * \param ctx The LogFileCtx to register (must be LOGFILE_TYPE_FILE)
  */
 void LogFileRegisterForFlush(LogFileCtx *ctx)
 {
-    if (!OutputFlushInterval()) {
-        SCLogDebug("heartbeat disabled; skipping flush registration");
-        return;
-    }
-
     if (ctx == NULL || ctx->type != LOGFILE_TYPE_FILE) {
         return;
     }
 
     LogFileFlushEntry *entry = SCMalloc(sizeof(LogFileFlushEntry));
     if (entry == NULL) {
-        SCLogError("Unable to allocate memory for flush entry");
+        SCLogError("Unable to allocate memory for log file entry");
         return;
     }
 
@@ -1045,19 +1049,14 @@ void LogFileRegisterForFlush(LogFileCtx *ctx)
 }
 
 /**
- * \brief Unregister a LogFileCtx from flush operations
+ * \brief Unregister a LogFileCtx from maintenance operations
  *
- * Removes a LogFileCtx from the global flush list.
+ * Removes a LogFileCtx from the global log file list.
  *
  * \param ctx The LogFileCtx to unregister
  */
 void LogFileUnregisterForFlush(LogFileCtx *ctx)
 {
-    if (!OutputFlushInterval()) {
-        SCLogDebug("heartbeat disabled; skipping flush deregistration");
-        return;
-    }
-
     if (ctx == NULL) {
         return;
     }
@@ -1077,8 +1076,7 @@ void LogFileUnregisterForFlush(LogFileCtx *ctx)
 /**
  * \brief Flush all registered LogFileCtx instances
  *
- * Called by the heartbeat thread to flush all active file-based loggers.
- * Iterates through the flush list and calls LogFileFlush on each context.
+ * Called by the maintenance thread to flush all active file-based loggers.
  */
 void LogFileFlushAll(void)
 {
@@ -1087,6 +1085,24 @@ void LogFileFlushAll(void)
     TAILQ_FOREACH (entry, &log_file_flush_list, entries) {
         if (entry->ctx != NULL) {
             LogFileFlush(entry->ctx);
+        }
+    }
+    SCMutexUnlock(&log_file_flush_mutex);
+}
+
+/**
+ * \brief Check rotation for all registered LogFileCtx instances
+ *
+ * Called by the maintenance thread to trigger rotation checks on all
+ * registered log contexts during zero-traffic periods.
+ */
+void LogFileRotateAll(void)
+{
+    SCMutexLock(&log_file_flush_mutex);
+    LogFileFlushEntry *entry;
+    TAILQ_FOREACH (entry, &log_file_flush_list, entries) {
+        if (entry->ctx != NULL) {
+            SCLogFileRotate(entry->ctx);
         }
     }
     SCMutexUnlock(&log_file_flush_mutex);
