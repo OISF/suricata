@@ -125,6 +125,24 @@ pub struct LdapState {
     // used to retire that frame when a gap forces a resync
     request_seen: usize,
     response_seen: usize,
+
+    request_sasl: bool,
+    sasl_bound: bool,
+    has_sasl_seal: bool,
+}
+
+// RFC 4422 Section 3.7: SASL security layer buffers are prefixed with a
+// 4-octet big-endian length. Standard maxbuf is at most 2^24 - 1 (RFC 4752
+// Section 3.1), so the leading octet is 0x00 and never an LDAP SEQUENCE
+// header (0x30).
+fn is_sasl_frame(input: &[u8]) -> bool {
+    if input.first() != Some(&0x00) {
+        return false;
+    }
+    if input.len() >= 4 && input[..4] == [0, 0, 0, 0] {
+        return false;
+    }
+    true
 }
 
 // A resync after a gap accepts a message that parses within the cap, or an
@@ -161,6 +179,9 @@ impl LdapState {
             skip_tc: 0,
             request_seen: 0,
             response_seen: 0,
+            request_sasl: false,
+            sasl_bound: false,
+            has_sasl_seal: false,
         }
     }
 
@@ -280,6 +301,21 @@ impl LdapState {
         None
     }
 
+    /// After a completed SASL bind the peer may have negotiated a signing or
+    /// sealing security layer (common with GSS-SPNEGO against Active
+    /// Directory). Once that layer is active the bytes on the wire are wrapped
+    /// and no longer valid LDAP, so `ldap_parse_msg` fails. Rather than raising
+    /// a parser error on every wrapped PDU, treat the first such failure as an
+    /// upgrade and stop parsing the flow, mirroring the StartTLS handling.
+    fn sasl_seal_swallow(&mut self, input: &[u8]) -> Option<AppLayerResult> {
+        if self.sasl_bound && is_sasl_frame(input) {
+            self.has_sasl_seal = true;
+            self.sasl_bound = false;
+            return Some(AppLayerResult::ok());
+        }
+        None
+    }
+
     // A transaction that only carries an event. It bypasses new_tx(),
     // which at the queue limit force-closes every open exchange with
     // TooManyTransactions: the cap is about parsed exchanges, and a
@@ -312,6 +348,10 @@ impl LdapState {
             return AppLayerResult::ok();
         }
 
+        if self.has_sasl_seal {
+            return AppLayerResult::ok();
+        }
+
         // a skipped over-cap message consumes the front of every new
         // segment until its declared length is exhausted
         let mut start = input;
@@ -338,6 +378,7 @@ impl LdapState {
             if let Some((hdr_len, total)) =
                 ldap_oversize_skip(start, unsafe { LDAP_MAX_MESSAGE_SIZE })
             {
+                self.sasl_bound = false;
                 self.set_skip(Direction::ToServer, total as u64);
                 let ev_tx = self.message_too_large_event();
                 self.frame_skipped(flow, &stream_slice, start, hdr_len, true, ev_tx);
@@ -350,7 +391,7 @@ impl LdapState {
                 }
                 continue;
             }
-            if self.request_frame.is_none() {
+            if self.request_frame.is_none() && !(self.sasl_bound && is_sasl_frame(start)) {
                 self.request_frame = Frame::new(
                     flow,
                     &stream_slice,
@@ -363,6 +404,7 @@ impl LdapState {
             }
             match ldap_parse_msg(start, unsafe { LDAP_MAX_MESSAGE_SIZE }) {
                 Ok((rem, request)) => {
+                    self.sasl_bound = false;
                     let tx = self.new_tx();
                     if tx.is_none() {
                         return AppLayerResult::err();
@@ -374,6 +416,12 @@ impl LdapState {
                         if request.request_name.0 == STARTTLS_OID {
                             self.request_tls = true;
                         }
+                    }
+                    // check if a SASL bind was requested; its result decides
+                    // whether a security layer follows
+                    if let ProtocolOp::BindRequest(bind) = &request.protocol_op {
+                        self.request_sasl =
+                            matches!(bind.authentication, AuthenticationChoice::Sasl(_));
                     }
                     tx.complete |= tx_is_complete(&request.protocol_op, Direction::ToServer);
                     tx.request = Some(request.to_static());
@@ -393,6 +441,9 @@ impl LdapState {
                     return AppLayerResult::incomplete(consumed as u32, needed as u32);
                 }
                 Err(_) => {
+                    if let Some(r) = self.sasl_seal_swallow(start) {
+                        return r;
+                    }
                     self.set_event(LdapEvent::InvalidData);
                     return AppLayerResult::err();
                 }
@@ -405,6 +456,10 @@ impl LdapState {
     fn parse_response(&mut self, flow: *mut Flow, stream_slice: StreamSlice) -> AppLayerResult {
         let input = stream_slice.as_slice();
         if input.is_empty() {
+            return AppLayerResult::ok();
+        }
+
+        if self.has_sasl_seal {
             return AppLayerResult::ok();
         }
 
@@ -433,6 +488,7 @@ impl LdapState {
             if let Some((hdr_len, total)) =
                 ldap_oversize_skip(start, unsafe { LDAP_MAX_MESSAGE_SIZE })
             {
+                self.sasl_bound = false;
                 self.set_skip(Direction::ToClient, total as u64);
                 let ev_tx = self.message_too_large_event();
                 self.frame_skipped(flow, &stream_slice, start, hdr_len, false, ev_tx);
@@ -443,7 +499,7 @@ impl LdapState {
                 }
                 continue;
             }
-            if self.response_frame.is_none() {
+            if self.response_frame.is_none() && !(self.sasl_bound && is_sasl_frame(start)) {
                 self.response_frame = Frame::new(
                     flow,
                     &stream_slice,
@@ -456,6 +512,7 @@ impl LdapState {
             }
             match ldap_parse_msg(start, unsafe { LDAP_MAX_MESSAGE_SIZE }) {
                 Ok((rem, response)) => {
+                    self.sasl_bound = false;
                     // check if STARTTLS was requested
                     if self.request_tls {
                         if let ProtocolOp::ExtendedResponse(response) = &response.protocol_op {
@@ -468,6 +525,24 @@ impl LdapState {
                                 }
                             }
                             self.request_tls = false;
+                        }
+                    }
+                    // a successful SASL bind may bring up a signing/sealing
+                    // security layer; a multi-stage bind keeps going on
+                    // sasl_bind_in_progress, and a failed bind brings up nothing
+                    if self.request_sasl {
+                        if let ProtocolOp::BindResponse(bind) = &response.protocol_op {
+                            match bind.result.result_code {
+                                ResultCode(0) => {
+                                    SCLogDebug!("LDAP: SASL bind complete");
+                                    self.sasl_bound = true;
+                                    self.request_sasl = false;
+                                }
+                                ResultCode(14) => {}
+                                _ => {
+                                    self.request_sasl = false;
+                                }
+                            }
                         }
                     }
                     if let Some(tx) = self.find_request(response.message_id) {
@@ -530,6 +605,9 @@ impl LdapState {
                     return AppLayerResult::incomplete(consumed as u32, needed as u32);
                 }
                 Err(_) => {
+                    if let Some(r) = self.sasl_seal_swallow(start) {
+                        return r;
+                    }
                     self.set_event(LdapEvent::InvalidData);
                     return AppLayerResult::err();
                 }
@@ -1210,5 +1288,31 @@ mod tests {
         st.message_too_large_event();
         assert_eq!(st.transactions.len(), 2);
         assert!(st.transactions[1].complete);
+    }
+
+    #[test]
+    fn sasl_seal_swallow_requires_sasl_framing() {
+        // RFC 4422 4-octet length prefix with normal buffer size (leading 0x00)
+        assert!(is_sasl_frame(&bytes("00000020050406ff")));
+        assert!(is_sasl_frame(&bytes("00010000")));
+        assert!(is_sasl_frame(&bytes("0000")));
+
+        // zero-length, empty, LDAP SEQUENCE headers (0x30), and other non-SASL
+        // bytes must not be swallowed
+        assert!(!is_sasl_frame(&[]));
+        assert!(!is_sasl_frame(&bytes("00000000")));
+        assert!(!is_sasl_frame(&bytes("3005020102ff00")));
+        assert!(!is_sasl_frame(&bytes("308002010242000000")));
+        assert!(!is_sasl_frame(&bytes("ffffffff")));
+
+        let mut st = LdapState::new();
+        st.sasl_bound = true;
+        assert!(st.sasl_seal_swallow(&bytes("3005020102ff00")).is_none());
+        assert!(!st.has_sasl_seal);
+        assert!(st.sasl_bound);
+
+        assert!(st.sasl_seal_swallow(&bytes("00000020050406ff")).is_some());
+        assert!(st.has_sasl_seal);
+        assert!(!st.sasl_bound);
     }
 }
