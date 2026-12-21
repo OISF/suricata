@@ -201,15 +201,18 @@ static bool EngineInGroup(
 
 /** \brief a variable read before it is set, and the protocols where that happens */
 typedef struct ByteVarEarlyRead_ {
-    const SigMatchData *reader;
+    const char *reader; /**< name of the keyword or transform that reads it */
     const SigMatchData *setter;
     int reader_list;
     int setter_list;
     char protos[128];
 } ByteVarEarlyRead;
 
-/** \brief the keywords of one buffer, in the order buffers are inspected */
+/** \brief the transforms and keywords of one buffer, in the order buffers are
+ *         inspected; a packet buffer's transforms are left out, since no
+ *         variable they read can be set in a buffer inspected later */
 typedef struct ByteVarStep_ {
+    const DetectEngineTransforms *transforms;
     const SigMatchData *smd;
     int list;
 } ByteVarStep;
@@ -254,10 +257,45 @@ static uint32_t ByteVarsSteps(const Signature *s, const AppProto alproto, const 
                 continue;
             if (passes == 2 && e->dir != pass)
                 continue;
-            steps[n++] = (ByteVarStep){ .smd = e->smd, .list = e->sm_list };
+            steps[n++] = (ByteVarStep){
+                .transforms = e->v2.transforms, .smd = e->smd, .list = e->sm_list
+            };
         }
     }
     return n;
+}
+
+/** \brief record the variables in \a reads that are read before they are set
+ *
+ *  \param reader name of the keyword or transform that reads them
+ *  \param list   the buffer it reads them in
+ *  \param set    the variables set so far in inspection order
+ *  \param noted  the variables already reported for this protocol
+ */
+static void ByteVarsNoteEarly(const Signature *s, const ByteVarSet *reads, const char *reader,
+        const int list, const ByteVarSet *set, ByteVarSet *noted, const SigMatchData **set_by,
+        const int *set_in, const char *proto, ByteVarEarlyRead *early)
+{
+    for (uint32_t id = 0; id < s->byte_var_count && id < 256; id++) {
+        /* a variable no buffer of this protocol sets is not read before it is
+         * set here */
+        if (!ByteVarSetHas(reads, id) || ByteVarSetHas(set, id) || ByteVarSetHas(noted, id) ||
+                set_by[id] == NULL)
+            continue;
+        ByteVarEarlyRead *r = &early[id];
+        if (r->reader == NULL) {
+            r->reader = reader;
+            r->reader_list = list;
+            r->setter = set_by[id];
+            r->setter_list = set_in[id];
+        }
+        if (proto != NULL) {
+            if (r->protos[0] != '\0')
+                strlcat(r->protos, ", ", sizeof(r->protos));
+            strlcat(r->protos, proto, sizeof(r->protos));
+        }
+        ByteVarSetAdd(noted, id);
+    }
 }
 
 /**
@@ -292,29 +330,23 @@ static void ByteVarsCheckOrderForGroup(const Signature *s, const AppProto alprot
     ByteVarSet set = { { 0 } };
     ByteVarSet noted = { { 0 } };
     for (uint32_t i = 0; i < n; i++) {
+        /* a transform builds the buffer, before its keywords run */
+        const DetectEngineTransforms *t = steps[i].transforms;
+        for (int x = 0; t != NULL && x < t->cnt; x++) {
+            uint8_t id;
+            if (!SCDetectTransformByteVar(
+                        t->transforms[x].transform, t->transforms[x].options, &id))
+                continue;
+            ByteVarSet reads = { { 0 } };
+            ByteVarSetAdd(&reads, id);
+            ByteVarsNoteEarly(s, &reads, sigmatch_table[t->transforms[x].transform].name,
+                    steps[i].list, &set, &noted, set_by, set_in, proto, early);
+        }
         for (const SigMatchData *smd = steps[i].smd;; smd++) {
             ByteVarSet reads = { { 0 } };
             ByteVarsReadBy(smd, &reads);
-            for (uint32_t id = 0; id < s->byte_var_count && id < 256; id++) {
-                /* a variable no buffer of this protocol sets is not read
-                 * before it is set here */
-                if (!ByteVarSetHas(&reads, id) || ByteVarSetHas(&set, id) ||
-                        ByteVarSetHas(&noted, id) || set_by[id] == NULL)
-                    continue;
-                ByteVarEarlyRead *r = &early[id];
-                if (r->reader == NULL) {
-                    r->reader = smd;
-                    r->reader_list = steps[i].list;
-                    r->setter = set_by[id];
-                    r->setter_list = set_in[id];
-                }
-                if (proto != NULL) {
-                    if (r->protos[0] != '\0')
-                        strlcat(r->protos, ", ", sizeof(r->protos));
-                    strlcat(r->protos, proto, sizeof(r->protos));
-                }
-                ByteVarSetAdd(&noted, id);
-            }
+            ByteVarsNoteEarly(s, &reads, sigmatch_table[smd->type].name, steps[i].list, &set,
+                    &noted, set_by, set_in, proto, early);
             const int id = ByteVarSetBy(smd);
             if (id >= 0)
                 ByteVarSetAdd(&set, (uint32_t)id);
@@ -400,12 +432,12 @@ uint32_t DetectByteVarsCheckOrder(const DetectEngineCtx *de_ctx, const Signature
         if (r->protos[0] != '\0') {
             SCLogWarning("rule %u: %s in %s reads byte variable \"%s\" before %s sets it in %s, "
                          "which is inspected later for %s; the rule may not match there",
-                    s->id, sigmatch_table[r->reader->type].name, reader_buf, ByteVarName(r->setter),
+                    s->id, r->reader, reader_buf, ByteVarName(r->setter),
                     sigmatch_table[r->setter->type].name, setter_buf, r->protos);
         } else {
             SCLogWarning("rule %u: %s in %s reads byte variable \"%s\" before %s sets it in %s, "
                          "which is inspected later; the rule may not match",
-                    s->id, sigmatch_table[r->reader->type].name, reader_buf, ByteVarName(r->setter),
+                    s->id, r->reader, reader_buf, ByteVarName(r->setter),
                     sigmatch_table[r->setter->type].name, setter_buf);
         }
         cnt++;
