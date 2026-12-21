@@ -1,4 +1,4 @@
-/* Copyright (C) 2024 Open Information Security Foundation
+/* Copyright (C) 2024-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -432,9 +432,7 @@ static void TransformLuaxform(
                     tlua->flags |= LFLAG_ERROR_LOGGED;
                 }
             } else if (transformed_buffer_byte_count > 0) {
-                /* 0 is a valid empty result: the buffer stays as it was. A
-                 * zero-length copy would empty it only when the thread's
-                 * buffer was expanded before (history dependent) */
+                /* 0 is a valid empty result: the buffer stays as it was */
                 InspectionBufferCopy(buffer, (uint8_t *)transformed_buffer,
                         (uint32_t)transformed_buffer_byte_count);
                 SCLogDebug("transform returns [nbytes %" PRIi64 "] \"%p\"",

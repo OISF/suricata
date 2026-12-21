@@ -1,4 +1,4 @@
-/* Copyright (C) 2021-2024 Open Information Security Foundation
+/* Copyright (C) 2021-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -86,6 +86,8 @@ pub unsafe extern "C" fn SCBase64DecodeBufferSize(input_len: u32) -> u32 {
 /// Rust code.
 ///
 /// It allows decoding in the modes described by ``SCBase64Mode`` enum.
+///
+/// The output must have room for ``SCBase64DecodeBufferSize(len)`` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn SCBase64Decode(
     input: *const u8, len: usize, mode: SCBase64Mode, output: *mut u8,
@@ -93,9 +95,15 @@ pub unsafe extern "C" fn SCBase64Decode(
     if input.is_null() || len == 0 {
         return 0;
     }
+    let Ok(len32) = u32::try_from(len) else {
+        return 0;
+    };
 
     let in_vec = build_slice!(input, len);
-    let out_vec = std::slice::from_raw_parts_mut(output, len);
+    // Callers such as the string dataset loader and the from_base64 transform
+    // allocate only the decoded size, so the output slice must not exceed it.
+    let out_len = get_decoded_buffer_size(len32) as usize;
+    let out_vec = std::slice::from_raw_parts_mut(output, out_len);
     let mut num_decoded: u32 = 0;
     let mut decoder = Decoder::new();
     match mode {
@@ -193,4 +201,96 @@ pub unsafe extern "C" fn SCBase64Encode(
 #[no_mangle]
 pub extern "C" fn SCBase64EncodeBufferSize(len: c_ulong) -> c_ulong {
     (4 * ((len) + 2) / 3) + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(input: &[u8], mode: SCBase64Mode) -> Vec<u8> {
+        // allocate exactly what C callers allocate
+        let size = unsafe { SCBase64DecodeBufferSize(input.len() as u32) } as usize;
+        let mut out = vec![0xffu8; size];
+        let n = unsafe { SCBase64Decode(input.as_ptr(), input.len(), mode, out.as_mut_ptr()) };
+        assert!(n as usize <= size);
+        out.truncate(n as usize);
+        out
+    }
+
+    #[test]
+    fn test_decode_output_size() {
+        let modes = [
+            SCBase64Mode::SCBase64ModeRFC2045,
+            SCBase64Mode::SCBase64ModeRFC4648,
+            SCBase64Mode::SCBase64ModeStrict,
+            SCBase64Mode::SCBase64ModeNoPad,
+            SCBase64Mode::SCBase64ModePadOpt,
+        ];
+        // every input length mod 4, with and without padding, whitespace and
+        // invalid bytes
+        let inputs: [&[u8]; 14] = [
+            b"Z",
+            b"Zm",
+            b"Zm9",
+            b"Zm9v",
+            b"Zm8=",
+            b"Zg==",
+            b"Zm9vYg",
+            b"Zm9vYmE",
+            b"Zm9vYmFy",
+            b"Zm9vYmFyYg==",
+            b"Zm 9v Ym Fy",
+            b"Zm9v\r\nYmFy",
+            b"Zm9v!YmFy",
+            b"!!!!!!!",
+        ];
+        for mode in modes {
+            for input in inputs {
+                decode(input, mode);
+            }
+        }
+        assert_eq!(
+            decode(b"Zm9vYmFy", SCBase64Mode::SCBase64ModeStrict),
+            b"foobar"
+        );
+        assert_eq!(decode(b"Zm9vYg", SCBase64Mode::SCBase64ModeNoPad), b"foob");
+        assert_eq!(
+            decode(b"Zm9vYmE", SCBase64Mode::SCBase64ModePadOpt),
+            b"fooba"
+        );
+        assert_eq!(
+            decode(b"Zm 9v Ym Fy", SCBase64Mode::SCBase64ModeRFC2045),
+            b"foobar"
+        );
+        assert_eq!(
+            decode(b"Zm9vYmFyYg==", SCBase64Mode::SCBase64ModeRFC4648),
+            b"foobarb"
+        );
+    }
+
+    // a length above u32::MAX needs a 64-bit usize
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn test_decode_input_too_long() {
+        // the length check returns before the input is read, so a small
+        // buffer can stand in for one longer than u32::MAX
+        let input = *b"Zm9v";
+        let mut out = [0u8; 4];
+        let n = unsafe {
+            SCBase64Decode(
+                input.as_ptr(),
+                u32::MAX as usize + 1,
+                SCBase64Mode::SCBase64ModeRFC2045,
+                out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(n, 0);
+        // one byte shorter is still decoded
+        assert_eq!(decode(b"Zm9v", SCBase64Mode::SCBase64ModeRFC2045), b"foo");
+    }
+
+    #[test]
+    fn test_decode_buffer_size_large() {
+        assert_eq!(get_decoded_buffer_size(u32::MAX), 3221225472);
+    }
 }
