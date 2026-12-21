@@ -4418,6 +4418,37 @@ static int DetectByteExtractTestOrder06(void)
     PASS;
 }
 
+/** \test an xor transform with a var key reads the variable when its buffer is
+ *        built, so a key set in a buffer inspected later is reported */
+static int DetectByteExtractTestOrder07(void)
+{
+    /* http.uri is inspected before http.request_body */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (http.method; content:\"POST\"; "
+                    "fast_pattern; http.request_body; byte_extract:1,0,k; http.uri; "
+                    "xor:var k; content:\"zzz\"; sid:1;)") != 1);
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (http.method; content:\"POST\"; "
+                    "fast_pattern; http.uri; byte_extract:1,0,k; http.request_body; "
+                    "xor:var k; content:\"zzz\"; sid:1;)") != 0);
+    /* a byte_math result is read the same way */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (http.method; content:\"POST\"; "
+                    "fast_pattern; http.request_body; byte_math:bytes 1, offset 0, oper +, "
+                    "rvalue 1, result k; http.uri; xor:var k 1; content:\"zzz\"; sid:1;)") != 1);
+    /* an extract key reads no variable */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (http.method; content:\"POST\"; "
+                    "fast_pattern; http.request_body; byte_extract:1,0,k; http.uri; "
+                    "xor:extract 1 0; content:\"zzz\"; sid:1;)") != 0);
+    /* a hex key reads no variable */
+    FAIL_IF(DetectByteExtractTestOrderWarnings(
+                    "alert http any any -> any any (http.method; content:\"POST\"; "
+                    "fast_pattern; http.request_body; byte_extract:1,0,k; http.uri; "
+                    "xor:\"0d0ac8ff\"; content:\"zzz\"; sid:1;)") != 0);
+    PASS;
+}
+
 static void DetectByteExtractRegisterTests(void)
 {
     g_file_data_buffer_id = DetectBufferTypeGetByName("file_data");
@@ -4508,5 +4539,6 @@ static void DetectByteExtractRegisterTests(void)
     UtRegisterTest("DetectByteExtractTestOrder04", DetectByteExtractTestOrder04);
     UtRegisterTest("DetectByteExtractTestOrder05", DetectByteExtractTestOrder05);
     UtRegisterTest("DetectByteExtractTestOrder06", DetectByteExtractTestOrder06);
+    UtRegisterTest("DetectByteExtractTestOrder07", DetectByteExtractTestOrder07);
 }
 #endif /* UNITTESTS */
