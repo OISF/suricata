@@ -694,13 +694,30 @@ static AppLayerResult SMTPGetLine(Flow *f, StreamSlice *slice, SMTPState *state,
             /* can't set tx id before (possibly) creating it */
 
         } else if (direction == 1) {
-            frame = AppLayerFrameNewByPointer(
-                    f, slice, input->buf + input->consumed, -1, 1, SMTP_FRAME_RESPONSE_LINE);
+            /* POC tx-child frame model: the reply belongs to a tx
+             * (SMTPGetReplyTx); when known, the frame is created in that
+             * tx's frames container and frame detection runs in the
+             * transaction pass. */
             SMTPTransaction *reply_tx = SMTPGetReplyTx(state);
-            if (frame != NULL && reply_tx != NULL) {
-                AppLayerFrameSetTxId(frame, reply_tx->tx_id);
+            if (reply_tx != NULL) {
+                frame = AppLayerFrameNewInTxByAbsoluteOffset(f, f->alstate, reply_tx->tx_id, slice,
+                        slice->offset + (uint64_t)(input->buf + input->consumed - slice->input), -1,
+                        1, SMTP_FRAME_RESPONSE_LINE);
+                if (frame != NULL) {
+                    /* the response is complete once the tx progress has
+                     * reached response complete */
+                    frame->close_progress = SMTP_RESPONSE_COMPLETE;
+                }
+            } else {
+                frame = AppLayerFrameNewByPointer(
+                        f, slice, input->buf + input->consumed, -1, 1, SMTP_FRAME_RESPONSE_LINE);
             }
         }
+    }
+    if (direction == 0 && frame != NULL) {
+        /* carry the frame to the command parser: it is the one covering this
+         * line, and the transaction is only known once the command is parsed. */
+        state->cmd_frame_id = frame->id;
     }
     SCLogDebug("frame %p", frame);
 
@@ -1387,15 +1404,26 @@ static int SMTPProcessRequest(
     SCEnter();
     SMTPTransaction *tx = state->curr_tx;
 
-    Frame *frame = AppLayerFrameGetLastOpenByType(f, 0, SMTP_FRAME_COMMAND_LINE);
-    if (frame) {
-        frame->len = (int64_t)line->len;
-    } else {
-        if (!(state->current_command == SMTP_COMMAND_DATA &&
-                    (state->parser_state & SMTP_PARSER_STATE_COMMAND_DATA_MODE))) {
-            frame = AppLayerFrameNewByPointer(
-                    f, slice, line->buf, line->len, 0, SMTP_FRAME_COMMAND_LINE);
+    /* The frame of this line is normally the one SMTPGetLine() started: its id
+     * is carried in the state, because by the time the command is parsed that
+     * frame is no longer open (its length was set when the line ending was
+     * found), so an open-frame lookup would miss it and a second frame would be
+     * cut over the same bytes - which is what an older version of this parser
+     * did, and made every frame rule alert twice per command line. */
+    Frame *frame =
+            state->cmd_frame_id != 0 ? AppLayerFrameGetById(f, 0, state->cmd_frame_id) : NULL;
+    state->cmd_frame_id = 0;
+    if (frame != NULL) {
+        if (frame->len == -1) {
+            /* a line the reader cut at the line limit before its ending: close
+             * it at what was returned, as the command parser has no delimiter
+             * to add. */
+            frame->len = (int64_t)line->len;
         }
+    } else if (!(state->current_command == SMTP_COMMAND_DATA &&
+                       (state->parser_state & SMTP_PARSER_STATE_COMMAND_DATA_MODE))) {
+        frame = AppLayerFrameNewByPointer(
+                f, slice, line->buf, line->len, 0, SMTP_FRAME_COMMAND_LINE);
     }
 
     /* If current input is to be discarded because it completes a long line,
@@ -1422,7 +1450,24 @@ static int SMTPProcessRequest(
                 smtp_config.content_inspect_min_size);
     }
     if (frame != NULL && state->curr_tx) {
-        AppLayerFrameSetTxId(frame, state->curr_tx->tx_id);
+        /* POC tx-child frame model (deferred attach): the command line frame
+         * was cut in SMTPGetLine, before this tx existed - the command is
+         * only known once the line is parsed. Now that the tx is known, move
+         * the frame into the tx's frames container so frame detection on it
+         * runs in the transaction pass. The close state is set before the
+         * move, because attaching copies the frame.
+         *
+         * A frame that already carries a tx id is in a tx container already,
+         * and attaching it again would duplicate it; the parser does not put an
+         * unfinished frame there today, so this is a guard rather than a case. */
+        if (!(frame->flags & FRAME_FLAG_TX_ID_SET)) {
+            frame->close_progress = SMTP_REQUEST_COMPLETE;
+            if (AppLayerFrameAttachToTx(f, f->alstate, state->curr_tx->tx_id, 0, frame->id) != 0) {
+                /* not moved: keep the old flow-level attribution */
+                AppLayerFrameSetTxId(frame, state->curr_tx->tx_id);
+            }
+            frame = NULL;
+        }
     }
     if (tx != NULL) {
         tx->tx_data.updated_ts = true;
@@ -1473,12 +1518,19 @@ static int SMTPProcessRequest(
             }
             state->curr_tx->is_data = true;
 
-            Frame *data_frame = AppLayerFrameNewByPointer(
-                    f, slice, input->buf + input->consumed, -1, 0, SMTP_FRAME_DATA);
+            /* POC tx-child frame model: the DATA body belongs to the
+             * current tx; the frame is created in that tx's frames
+             * container and frame detection runs in the transaction
+             * pass. */
+            Frame *data_frame = AppLayerFrameNewInTxByAbsoluteOffset(f, f->alstate,
+                    state->curr_tx->tx_id, slice,
+                    slice->offset + (uint64_t)(input->buf + input->consumed - slice->input), -1, 0,
+                    SMTP_FRAME_DATA);
             if (data_frame == NULL) {
                 SCLogDebug("data_frame %p - no data frame set up", data_frame);
             } else {
-                AppLayerFrameSetTxId(data_frame, state->curr_tx->tx_id);
+                /* the body is complete once the tx request is complete */
+                data_frame->close_progress = SMTP_REQUEST_COMPLETE;
             }
 
             /* Enter immediately data mode without waiting for server reply */

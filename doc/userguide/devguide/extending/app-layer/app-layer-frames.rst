@@ -25,6 +25,22 @@ What the Frame support offers is the ability to "point" to a specific portion of
 
 The goal of the stream *Frame* is to expose application layer protocol `PDUs <https://en.wikipedia.org/wiki/Protocol_data_unit>`_ and other such arbitrary elements to the detection engine directly, instead of relying on Transactions. The main purpose is to bring *TCP data* processing times down by specialising/ filtering down traffic detection.
 
+A frame describes a range of stream bytes, and the frames of a parser are
+expected to tile its traffic without leaving ranges out. For line oriented
+protocols that means the line ending belongs to the line's frame: a
+``sip.request.line`` frame covers ``INVITE sip:bob@example.com SIP/2.0\r\n``, and
+so do the SMTP ``command_line`` and ``response_line`` frames. The consequence for
+rule writers is that a buffer always ends where the next frame begins, so a test
+for the end of a line has to include the terminator, as in
+``frame:smtp.command_line; content:"QUIT|0d 0a|"; endswith;``.
+
+Covering exactly one element also means a frame ends where its message ends.
+When the RFB parser was handed more than one handshake message at once, every
+frame after the first was given a length that ran past the end of its message,
+so a frame rule could match bytes of the next message and ``endswith`` did not
+match at the message end; that framing bug is fixed, and the FailureReason
+message now gets a ``pdu`` frame of its own.
+
 Adding Frame Support to a Parser
 ================================
 
@@ -101,6 +117,18 @@ This section shows how Frame support is added in Rust, using examples from the `
     :language: rust
     :start-after: // app-layer-frame-documentation tag start: function to add frames
     :end-before: // app-layer-frame-documentation tag end: function to add frames
+
+.. note::
+
+    **Frames owned by a transaction.** A parser whose transactions own their
+    frames (the tx-child frame model) creates the frames it knows belong to a
+    transaction with ``Frame::new_in_tx``, passing the transaction id and the
+    tx progress state at which the frame is complete. A frame that has to be
+    created *before* the transaction exists, such as the ``pdu`` frame above,
+    is created in the flow container and then moved into the transaction's
+    frames container with ``Frame::attach_to_tx`` as soon as the transaction
+    is formed. Parsers that keep their frames in the flow container use
+    ``Frame::new`` and need no attach step.
 
 **Register relevant frame callbacks.** As these are inferred from the ``#[derive(AppLayerFrameType)]`` statement, all that is needed is:
 

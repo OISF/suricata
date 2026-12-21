@@ -640,6 +640,21 @@ static void AppendStreamInspectEngine(
     }
     SCLogDebug("sid %u: engine %p/%u added", s->id, new_engine, new_engine->id);
 }
+/**
+ *  \brief POC tx-child frame model: does the rule have content in a
+ *   non-frame, non-packet (app-layer) buffer? Such a rule "mixes" frame
+ *   keywords with app-layer keywords.
+ */
+static bool SigMixesAppLayerBuffers(const DetectEngineCtx *de_ctx, const Signature *s)
+{
+    for (uint32_t x = 0; x < s->init_data->buffer_index; x++) {
+        const DetectBufferType *b =
+                DetectEngineBufferTypeGetById(de_ctx, s->init_data->buffers[x].id);
+        if (b != NULL && !b->frame && !b->packet)
+            return true;
+    }
+    return false;
+}
 
 static void AppendFrameInspectEngine(DetectEngineCtx *de_ctx,
         const DetectEngineFrameInspectionEngine *u, Signature *s, SigMatchData *smd,
@@ -651,13 +666,23 @@ static void AppendFrameInspectEngine(DetectEngineCtx *de_ctx,
         /* special case, inspect engine applies to all protocols */
     } else if (s->alproto != ALPROTO_UNKNOWN && !AppProtoEquals(s->alproto, u->alproto))
         return;
+    /* POC tx-child frame model: for rules mixing frame keywords with
+     * app-layer keywords, the frame part can target frames of either
+     * direction: a mixed rule whose regular part is in one direction and
+     * whose frame part in the other is evaluated on visits of the regular
+     * part's direction, against the frames in the other direction's
+     * container (DetectRunTxFramePart). Keep the frame engines of both
+     * directions for such rules; the rule's direction only filters the
+     * frame engines of frame-only rules. */
+    if (!SigMixesAppLayerBuffers(de_ctx, s)) {
 
-    if (s->flags & SIG_FLAG_TOSERVER && !(s->flags & SIG_FLAG_TOCLIENT)) {
-        if (u->dir == 1)
-            return;
-    } else if (s->flags & SIG_FLAG_TOCLIENT && !(s->flags & SIG_FLAG_TOSERVER)) {
-        if (u->dir == 0)
-            return;
+        if (s->flags & SIG_FLAG_TOSERVER && !(s->flags & SIG_FLAG_TOCLIENT)) {
+            if (u->dir == 1)
+                return;
+        } else if (s->flags & SIG_FLAG_TOCLIENT && !(s->flags & SIG_FLAG_TOSERVER)) {
+            if (u->dir == 0)
+                return;
+        }
     }
 
     DetectEngineFrameInspectionEngine *new_engine =
@@ -671,6 +696,7 @@ static void AppendFrameInspectEngine(DetectEngineCtx *de_ctx,
         new_engine->mpm = true;
     }
 
+    new_engine->dir = u->dir;
     new_engine->type = u->type;
     new_engine->sm_list = u->sm_list;
     new_engine->sm_list_base = u->sm_list_base;
@@ -1462,7 +1488,7 @@ int DetectBufferTypeGetByName(const char *name)
     return exists->id;
 }
 
-static DetectBufferType *DetectEngineBufferTypeLookupByName(
+DetectBufferType *DetectEngineBufferTypeLookupByName(
         const DetectEngineCtx *de_ctx, const char *string)
 {
     DetectBufferType map;

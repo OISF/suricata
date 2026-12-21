@@ -131,6 +131,9 @@ impl SIPState {
     // app-layer-frame-documentation tag start: parse_request
     fn parse_request(&mut self, flow: *mut Flow, stream_slice: StreamSlice) -> AppLayerResult {
         let input = stream_slice.as_slice();
+        // tx-child frame model: the Pdu is created before the tx exists
+        // (frame-first), so it is created in the flow container and attached
+        // to the tx's frames container once the tx is formed (deferred-attach).
         let _pdu = Frame::new(
             flow,
             &stream_slice,
@@ -147,12 +150,21 @@ impl SIPState {
                 if request.invalid_header_value {
                     tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
                 }
-                sip_frames_ts(flow, &stream_slice, &request, tx.id);
-                tx.request = Some(request);
+                let tx_id = tx.id - 1; // 0-based (FFI convention)
                 if let Ok((_, req_line)) = sip_take_line(input) {
                     tx.request_line = req_line;
                 }
                 self.transactions.push_back(tx);
+                // attach the (frame-first) Pdu to the tx's frames container
+                if let Some(pdu) = &_pdu {
+                    pdu.attach_to_tx(flow, tx_id);
+                }
+                // the sub-frames are tx-known: create them in the tx's container
+                sip_frames_ts_in_tx(flow, &stream_slice, input, &request, tx_id);
+                // set the request on the (pushed) tx
+                if let Some(back_tx) = self.transactions.back_mut() {
+                    back_tx.request = Some(request);
+                }
                 return AppLayerResult::ok();
             }
             // app-layer-frame-documentation tag end: parse_request
@@ -225,9 +237,7 @@ impl SIPState {
                     if request.invalid_header_value {
                         tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
                     }
-                    let tx_id = tx.id;
-                    sip_frames_ts(flow, &stream_slice, &request, tx_id);
-                    tx.request = Some(request);
+                    let tx_id = tx.id - 1; // 0-based (FFI convention)
                     if let Ok((_, req_line)) = sip_take_line(start) {
                         tx.request_line = req_line;
                     }
@@ -237,11 +247,23 @@ impl SIPState {
                         Direction::ToServer as i32,
                     );
                     let consumed = start.len() - rem.len();
+                    // the PDU's own bytes, before the cursor moves on
+                    let pdu = &start[..consumed];
                     start = rem;
+
+                    // the sub-frames are tx-known: create them in the tx's
+                    // container (the tx is pushed, so it can be resolved)
+                    sip_frames_ts_in_tx(flow, &stream_slice, pdu, &request, tx_id);
+                    // set the request on the (pushed) tx
+                    if let Some(back_tx) = self.transactions.back_mut() {
+                        back_tx.request = Some(request);
+                    }
 
                     if let Some(frame) = &self.request_frame {
                         frame.set_len(flow, consumed as i64);
-                        frame.set_tx(flow, tx_id);
+                        // attach the (frame-first) Pdu to the tx's frames
+                        // container (deferred-attach)
+                        frame.attach_to_tx(flow, tx_id);
                         self.request_frame = None;
                     }
                 }
@@ -268,6 +290,8 @@ impl SIPState {
 
     fn parse_response(&mut self, flow: *mut Flow, stream_slice: StreamSlice) -> AppLayerResult {
         let input = stream_slice.as_slice();
+        // tx-child frame model: the Pdu is created before the tx exists
+        // (frame-first) and attached once the tx is formed (deferred-attach).
         let _pdu = Frame::new(
             flow,
             &stream_slice,
@@ -284,12 +308,21 @@ impl SIPState {
                 if response.invalid_header_value {
                     tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
                 }
-                sip_frames_tc(flow, &stream_slice, &response, tx.id);
-                tx.response = Some(response);
+                let tx_id = tx.id - 1; // 0-based (FFI convention)
                 if let Ok((_, resp_line)) = sip_take_line(input) {
                     tx.response_line = resp_line;
                 }
                 self.transactions.push_back(tx);
+                // attach the (frame-first) Pdu to the tx's frames container
+                if let Some(pdu) = &_pdu {
+                    pdu.attach_to_tx(flow, tx_id);
+                }
+                // the sub-frames are tx-known: create them in the tx's container
+                sip_frames_tc_in_tx(flow, &stream_slice, input, &response, tx_id);
+                // set the response on the (pushed) tx
+                if let Some(back_tx) = self.transactions.back_mut() {
+                    back_tx.response = Some(response);
+                }
                 return AppLayerResult::ok();
             }
             Err(_) => {
@@ -327,9 +360,7 @@ impl SIPState {
                     if response.invalid_header_value {
                         tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
                     }
-                    let tx_id = tx.id;
-                    sip_frames_tc(flow, &stream_slice, &response, tx_id);
-                    tx.response = Some(response);
+                    let tx_id = tx.id - 1; // 0-based (FFI convention)
                     if let Ok((_, resp_line)) = sip_take_line(start) {
                         tx.response_line = resp_line;
                     }
@@ -339,11 +370,23 @@ impl SIPState {
                         Direction::ToClient as i32,
                     );
                     let consumed = start.len() - rem.len();
+                    // the PDU's own bytes, before the cursor moves on
+                    let pdu = &start[..consumed];
                     start = rem;
+
+                    // the sub-frames are tx-known: create them in the tx's
+                    // container (the tx is pushed, so it can be resolved)
+                    sip_frames_tc_in_tx(flow, &stream_slice, pdu, &response, tx_id);
+                    // set the response on the (pushed) tx
+                    if let Some(back_tx) = self.transactions.back_mut() {
+                        back_tx.response = Some(response);
+                    }
 
                     if let Some(frame) = &self.response_frame {
                         frame.set_len(flow, consumed as i64);
-                        frame.set_tx(flow, tx_id);
+                        // attach the (frame-first) Pdu to the tx's frames
+                        // container (deferred-attach)
+                        frame.attach_to_tx(flow, tx_id);
                         self.response_frame = None;
                     }
                 }
@@ -383,76 +426,85 @@ impl SIPTransaction {
 }
 
 // app-layer-frame-documentation tag start: function to add frames
-fn sip_frames_ts(flow: *mut Flow, stream_slice: &StreamSlice, r: &Request, tx_id: u64) {
-    let oi = stream_slice.as_slice();
-    let _f = Frame::new(
+
+// tx-child frame model: the SIP sub-frames (line/headers/body) are created
+// in the owning tx's frames container (the tx is known at creation). The
+// Pdu frame is created before the tx (frame-first) and attached via
+// AppLayerFrameAttachToTx (deferred-attach) - see the parse functions.
+fn sip_frames_ts_in_tx(
+    flow: *mut Flow, stream_slice: &StreamSlice, pdu: &[u8], r: &Request, tx_id: u64,
+) {
+    let oi = pdu;
+    let _f = Frame::new_in_tx(
         flow,
         stream_slice,
         oi,
         r.request_line_len as i64,
         SIPFrameType::RequestLine as u8,
-        Some(tx_id),
+        tx_id,
+        0,
     );
-    SCLogDebug!("ts: request_line {:?}", _f);
     let hi = &oi[r.request_line_len as usize..];
-    let _f = Frame::new(
+    let _f = Frame::new_in_tx(
         flow,
         stream_slice,
         hi,
         r.headers_len as i64,
         SIPFrameType::RequestHeaders as u8,
-        Some(tx_id),
+        tx_id,
+        0,
     );
-    SCLogDebug!("ts: request_headers {:?}", _f);
     if r.body_len > 0 {
         let bi = &oi[r.body_offset as usize..];
-        let _f = Frame::new(
+        let _f = Frame::new_in_tx(
             flow,
             stream_slice,
             bi,
             r.body_len as i64,
             SIPFrameType::RequestBody as u8,
-            Some(tx_id),
+            tx_id,
+            0,
         );
-        SCLogDebug!("ts: request_body {:?}", _f);
     }
 }
-// app-layer-frame-documentation tag end: function to add frames
 
-fn sip_frames_tc(flow: *mut Flow, stream_slice: &StreamSlice, r: &Response, tx_id: u64) {
-    let oi = stream_slice.as_slice();
-    let _f = Frame::new(
+fn sip_frames_tc_in_tx(
+    flow: *mut Flow, stream_slice: &StreamSlice, pdu: &[u8], r: &Response, tx_id: u64,
+) {
+    let oi = pdu;
+    let _f = Frame::new_in_tx(
         flow,
         stream_slice,
         oi,
         r.response_line_len as i64,
         SIPFrameType::ResponseLine as u8,
-        Some(tx_id),
+        tx_id,
+        0,
     );
     let hi = &oi[r.response_line_len as usize..];
-    SCLogDebug!("tc: response_line {:?}", _f);
-    let _f = Frame::new(
+    let _f = Frame::new_in_tx(
         flow,
         stream_slice,
         hi,
         r.headers_len as i64,
         SIPFrameType::ResponseHeaders as u8,
-        Some(tx_id),
+        tx_id,
+        0,
     );
-    SCLogDebug!("tc: response_headers {:?}", _f);
     if r.body_len > 0 {
         let bi = &oi[r.body_offset as usize..];
-        let _f = Frame::new(
+        let _f = Frame::new_in_tx(
             flow,
             stream_slice,
             bi,
             r.body_len as i64,
             SIPFrameType::ResponseBody as u8,
-            Some(tx_id),
+            tx_id,
+            0,
         );
-        SCLogDebug!("tc: response_body {:?}", _f);
     }
 }
+// app-layer-frame-documentation tag end: function to add frames
 
 extern "C" fn sip_state_new(
     _orig_state: *mut std::os::raw::c_void, _orig_proto: AppProto,

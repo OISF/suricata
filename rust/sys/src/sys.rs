@@ -1612,6 +1612,8 @@ pub struct AppLayerTxData {
     pub de_state: *mut DetectEngineState,
     pub events: *mut AppLayerDecoderEvents,
     pub txbits: *mut GenericVar,
+    #[doc = " frames owned by this tx (tx-child frame model). NULL if the tx\n  has no frames. Owned by the tx: freed with the tx in\n  SCAppLayerTxDataCleanup."]
+    pub frames: *mut FramesContainer,
 }
 impl Default for AppLayerTxData {
     fn default() -> Self {
@@ -1900,12 +1902,33 @@ pub struct Frame {
     pub tx_id: u64,
     #[doc = "< inspection tracker relative to the start of the frame"]
     pub inspect_progress: u64,
+    #[doc = " tx progress state (in the frame's direction) at which the frame is\n  logically complete; set by the parser. 0 = not tied to a state."]
+    pub close_progress: u8,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct FramesContainer {
+    pub _address: u8,
 }
 extern "C" {
     pub fn SCAppLayerFrameNewByRelativeOffset(
         f: *mut Flow, stream_slice: *const ::std::os::raw::c_void, frame_start_rel: u32, len: i64,
         dir: ::std::os::raw::c_int, frame_type: u8,
     ) -> *mut Frame;
+}
+extern "C" {
+    #[doc = " tx-child frame model (FFI): create a frame owned by the given tx, at a\n  relative offset from the start of the stream slice. The frame is stored\n  in the frames container owned by the tx and is freed with the tx.\n  \\param close_progress tx progress state (in the frame's direction) at\n  which the frame is logically complete; 0 = not tied to a state."]
+    pub fn SCAppLayerFrameNewInTxByRelativeOffset(
+        f: *mut Flow, tx_id: u64, stream_slice: *const ::std::os::raw::c_void,
+        frame_start_rel: u32, len: i64, dir: ::std::os::raw::c_int, frame_type: u8,
+        close_progress: u8,
+    ) -> *mut Frame;
+}
+extern "C" {
+    #[doc = " FFI wrapper for AppLayerFrameAttachToTx (uses the flow's app-layer state)."]
+    pub fn SCAppLayerFrameAttachToTx(
+        f: *mut Flow, tx_id: u64, dir: ::std::os::raw::c_int, id: FrameId,
+    ) -> ::std::os::raw::c_int;
 }
 extern "C" {
     pub fn SCAppLayerFrameAddEventById(
@@ -1921,6 +1944,10 @@ extern "C" {
     pub fn SCAppLayerFrameSetTxIdById(
         f: *const Flow, dir: ::std::os::raw::c_int, id: FrameId, tx_id: u64,
     );
+}
+extern "C" {
+    #[doc = "  \\retval true at least one frame type is enabled for the protocol"]
+    pub fn SCAppLayerFramesProtoEnabled(p: AppProto) -> bool;
 }
 extern "C" {
     pub fn SCFlowGetLastTimeAsParts(flow: *const Flow, secs: *mut u64, usecs: *mut u64);

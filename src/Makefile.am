@@ -1178,6 +1178,7 @@ EXTRA_DIST = \
 	tests/app-layer-htp-file.c \
 	tests/detect-engine-alert.c \
 	tests/detect-engine-content-inspection.c \
+	tests/detect-engine-frame.c \
 	tests/detect-icmpv4hdr.c \
 	tests/detect-parse.c \
 	tests/util-plugin.c \

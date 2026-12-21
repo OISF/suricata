@@ -487,7 +487,7 @@ struct DetectEngineFrameInspectionEngine;
  */
 typedef int (*InspectionBufferFrameInspectFunc)(struct DetectEngineThreadCtx_ *,
         const struct DetectEngineFrameInspectionEngine *engine, const struct Signature_ *s,
-        Packet *p, const struct Frames *frames, const struct Frame *frame);
+        Packet *p, const struct Frames *frames, const struct Frame *frame, const uint8_t dir);
 
 typedef struct DetectEngineFrameInspectionEngine {
     AppProto alproto;
@@ -1401,6 +1401,7 @@ typedef struct DetectEngineThreadCtx_ {
      *  handed to a keyword). Valid while tx_id_set is true. */
     struct AppLayerTxData *tx_data;
     int64_t frame_id;
+    uint8_t frame_dir;               /**< direction (0=toserver,1=toclient) of the matched frame */
     uint64_t frame_inspect_progress; /**< used to set Frame::inspect_progress after all inspection
                                         on a frame is complete. */
     Packet *p;
@@ -1630,8 +1631,32 @@ typedef struct MpmStore_ {
 } MpmStore;
 
 typedef void (*PrefilterPktFn)(DetectEngineThreadCtx *det_ctx, Packet *p, const void *pectx);
+
+/**
+ * \name frame prefilter engine direction.
+ *
+ * A frame prefilter engine only targets frames of its own direction: the
+ * engine's MPM patterns come from direction-constrained rules of the
+ * direction the engine was built for, and running it against a frame of the
+ * other container can only produce candidates that fail the direction check
+ * at inspect time - while still advancing the frame's inspect_progress and
+ * thereby suppressing the frame's own direction's matches. Frame-direction
+ * less engines (non-prefilter frame candidates) use FRAME_DIR_ANY.
+ */
+#define FRAME_DIR_TOSERVER 0
+#define FRAME_DIR_TOCLIENT 1
+#define FRAME_DIR_ANY      2
+
+/**
+ * \brief frame prefilter callback.
+ *
+ * \param dir direction of the frame's container (STREAM_TOSERVER / STREAM_TOCLIENT):
+ *        the callback selects the frame's stream from it, not from the packet's
+ *        direction (a frame of the other container is scanned during visits of
+ *        the opposite direction).
+ */
 typedef void (*PrefilterFrameFn)(DetectEngineThreadCtx *det_ctx, const void *pectx, Packet *p,
-        const struct Frames *frames, const struct Frame *frame);
+        const struct Frames *frames, const struct Frame *frame, const uint8_t dir);
 
 typedef struct AppLayerTxData AppLayerTxData;
 typedef void (*PrefilterTxFn)(DetectEngineThreadCtx *det_ctx, const void *pectx, Packet *p, Flow *f,
@@ -1647,6 +1672,10 @@ typedef struct PrefilterEngineList_ {
     int8_t tx_min_progress;
 
     uint8_t frame_type;
+
+    /** Direction of the frames this engine targets: FRAME_DIR_TOSERVER,
+     *  FRAME_DIR_TOCLIENT or FRAME_DIR_ANY. Only used with frame engines. */
+    uint8_t frame_dir;
 
     SignatureMask pkt_mask; /**< mask for pkt engines */
 
@@ -1698,6 +1727,10 @@ typedef struct PrefilterEngine_ {
         } app;
         uint8_t frame_type;
     } ctx;
+
+    /** Direction of the frames this engine targets: FRAME_DIR_TOSERVER,
+     *  FRAME_DIR_TOCLIENT or FRAME_DIR_ANY. Only used with frame engines. */
+    uint8_t frame_dir;
 
     bool is_last;
     bool is_last_for_progress;

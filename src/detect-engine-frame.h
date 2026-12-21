@@ -25,11 +25,21 @@
 #include "rust.h"
 #include "app-layer-frames.h"
 
+/**
+ *  \brief run the frame prefilter engines for a single frame
+ *  \param dir direction of the frame's container (STREAM_TOSERVER / STREAM_TOCLIENT):
+ *         the prefilter selects the frame's stream from it, not from the
+ *         packet's direction
+ */
 void DetectRunPrefilterFrame(DetectEngineThreadCtx *det_ctx, const SigGroupHead *sgh, Packet *p,
-        const Frames *frames, const Frame *frame, const AppProto alproto);
+        const Frames *frames, const Frame *frame, const AppProto alproto, const uint8_t dir);
 bool DetectRunFrameInspectRule(ThreadVars *tv, DetectEngineThreadCtx *det_ctx, const Signature *s,
-        Flow *f, Packet *p, const Frames *frames, const Frame *frame);
+        Flow *f, Packet *p, const Frames *frames, const Frame *frame, const uint8_t dir);
 
 int DetectEngineInspectFrameBufferGeneric(DetectEngineThreadCtx *det_ctx,
         const DetectEngineFrameInspectionEngine *engine, const Signature *s, Packet *p,
-        const Frames *frames, const Frame *frame);
+        const Frames *frames, const Frame *frame, const uint8_t dir);
+
+#ifdef UNITTESTS
+void DetectFramePrefilterRegisterTests(void);
+#endif

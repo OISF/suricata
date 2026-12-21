@@ -789,16 +789,21 @@ static inline bool StreamTcpReturnSegmentCheck(const TcpStream *stream, const Tc
 
 static inline uint64_t GetLeftEdgeForApp(Flow *f, TcpSession *ssn, TcpStream *stream)
 {
-    const FramesContainer *frames_container = AppLayerFramesGetContainer(f);
-    if (frames_container == NULL)
+    /* the tx-frame API uses STREAM_TOSERVER/STREAM_TOCLIENT (not a 0/1
+     * index): a 0/1 value would select toclient for both directions */
+    const uint8_t dir = (stream == &ssn->client) ? STREAM_TOSERVER : STREAM_TOCLIENT;
+    /* tx-child-only configurations (only tx-child frame rules loaded, no
+     * frame JSON output) have no legacy frames container: the tx-owned
+     * containers still pin stream data, so only fall back to the app
+     * progress when no container with frames exists in the direction. */
+    if (AppLayerFramesGetContainer(f) == NULL && !AppLayerFlowHasTxFrames(f, dir))
         return STREAM_APP_PROGRESS(stream);
 
-    const Frames *frames =
-            stream == &ssn->client ? &frames_container->toserver : &frames_container->toclient;
-    //    const uint64_t x = FramesLeftEdge(stream, frames);
-    //  BUG_ON(x != (frames->left_edge_rel + STREAM_BASE_OFFSET(stream)));
-    //    return x;
-    const uint64_t o = (uint64_t)frames->left_edge_rel + STREAM_BASE_OFFSET(stream);
+    /* legacy frames container + tx-owned frames (tx-child frame model):
+     * AppLayerFramesGetLeftEdge() takes the minimum left edge across all of
+     * them. A value of 0 (before the first prune/slide update) is a valid
+     * "no slide" value, like the pre-tx-child behavior. */
+    const uint64_t o = AppLayerFramesGetLeftEdge(f, dir);
     SCLogDebug(
             "%s: frames left edge: %" PRIu64, &ssn->client == stream ? "toserver" : "toclient", o);
     return o;
@@ -974,6 +979,7 @@ void StreamTcpPruneSession(Flow *f, uint8_t flags)
 
         if (!(ssn->flags & STREAMTCP_FLAG_APP_LAYER_DISABLED)) {
             AppLayerFramesSlide(f, slide, flags & (STREAM_TOSERVER | STREAM_TOCLIENT));
+            AppLayerFramesSlideTx(f, slide, flags & (STREAM_TOSERVER | STREAM_TOCLIENT));
         }
         StreamingBufferSlideToOffset(&stream->sb, &stream_config.sbcnf, left_edge);
         stream->base_seq += slide;

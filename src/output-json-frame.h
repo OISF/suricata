@@ -30,7 +30,7 @@
 #include "app-layer-frames.h"
 #include "stream-tcp-private.h"
 
-void FrameJsonLogOneFrame(const uint8_t ipproto, const Frame *frame, Flow *f,
+void FrameJsonLogOneFrame(const uint8_t ipproto, const Frame *frame, const uint8_t dir, Flow *f,
         const TcpStream *stream, const Packet *p, SCJsonBuilder *jb, MemBuffer *);
 void JsonFrameLogRegister(void);
 

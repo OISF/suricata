@@ -816,6 +816,20 @@ uint64_t AppLayerParserGetTransactionInspectId(AppLayerParserState *pstate, uint
     SCReturnCT(pstate->inspect_id[(direction & STREAM_TOSERVER) ? 0 : 1], "uint64_t");
 }
 
+/* tx-child frame model: the named tx gained a frame in this direction; if
+ * the direction's inspect watermark has already moved past the tx (see
+ * AppLayerFrameAttachToTx), pull it back so detection revisits the tx. */
+void AppLayerParserTxGainedFrames(const Flow *f, const uint64_t tx_id, const int dir)
+{
+    AppLayerParserState *pstate = f->alparser;
+    if (pstate == NULL)
+        return;
+    const int d = dir ? 1 : 0;
+    if (tx_id < pstate->inspect_id[d]) {
+        pstate->inspect_id[d] = tx_id;
+    }
+}
+
 inline uint8_t AppLayerParserGetTxDetectProgress(AppLayerTxData *txd, const uint8_t dir)
 {
     uint8_t p = (dir & STREAM_TOSERVER) ? txd->detect_progress_ts : txd->detect_progress_tc;
@@ -837,6 +851,12 @@ void SCAppLayerTxDataCleanup(AppLayerTxData *txd)
     }
     if (txd->txbits) {
         SCGenericVarFree(txd->txbits);
+    }
+    if (txd->frames) {
+        FramesFree(&txd->frames->toserver);
+        FramesFree(&txd->frames->toclient);
+        SCFree(txd->frames);
+        txd->frames = NULL;
     }
 }
 
@@ -1118,6 +1138,11 @@ void AppLayerParserTransactionsCleanup(Flow *f, const uint8_t pkt_dir)
         }
 
         /* if we are here, the tx can be freed. */
+        /* tx-child frame model: re-parent the tx's frames to the flow
+         * frame container before the tx (and its frames container) is
+         * freed, so frame events are not lost. */
+        if (txd->frames != NULL)
+            AppLayerTxFramesDetachToFlow(f, txd);
         p->StateTransactionFree(alstate, i);
         SCLogDebug("%p/%"PRIu64" freed", tx, i);
 
