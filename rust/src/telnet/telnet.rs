@@ -983,7 +983,7 @@ impl TelnetState {
                 }
                 // waiting for the auth result
                 TelnetProtocolState::PasswordSent => {
-                    if is_auth_success(line) {
+                    if is_auth_success(line) && !is_login_echo(tx, line) {
                         // the tx stays open until the first command
                         // line (or a re-login prompt): the post-login
                         // banner lines are logged with the exchange
