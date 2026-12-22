@@ -66,6 +66,21 @@ It is possible to set the user and group to run Suricata as:
     group: suri
 
 
+File creation mask
+------------------
+
+The top-level ``umask`` option sets the file creation mask in octal. If you
+omit this option, Suricata inherits the mask from the process that starts it.
+
+::
+
+  umask: 022
+
+This mask removes write permission for the group and others. For example,
+if Suricata requests permissions of ``0666`` when creating a log file, the
+resulting permissions are ``0644``. The mask does not change existing files.
+
+
 PID File
 --------
 
