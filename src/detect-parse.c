@@ -33,6 +33,7 @@
 #include "detect-engine-state.h"
 #include "detect-engine-build.h"
 
+#include "detect-config.h"
 #include "detect-content.h"
 #include "detect-bsize.h"
 #include "detect-isdataat.h"
@@ -3267,6 +3268,41 @@ static int SigValidatePacketStream(const Signature *s)
     SCReturnInt(1);
 }
 
+/** \internal
+ *  \brief config with scope tx needs a rule that is evaluated per transaction
+ *
+ *  A rule on a packet hook is only evaluated per transaction if it also uses an
+ *  app-layer buffer.
+ *
+ *  \retval 1 good signature
+ *  \retval 0 bad signature
+ */
+static int SigValidateConfigTxScope(const DetectEngineCtx *de_ctx, const Signature *s)
+{
+    if (s->init_data->hook.type != SIGNATURE_HOOK_TYPE_PKT) {
+        SCReturnInt(1);
+    }
+    for (uint32_t x = 0; x < s->init_data->buffer_index; x++) {
+        if (!DetectEngineBufferTypeSupportsPacketGetById(de_ctx, s->init_data->buffers[x].id)) {
+            SCReturnInt(1);
+        }
+    }
+    for (const SigMatch *sm = s->init_data->smlists[DETECT_SM_LIST_POSTMATCH]; sm != NULL;
+            sm = sm->next) {
+        if (sm->type != DETECT_CONFIG) {
+            continue;
+        }
+        const DetectConfigData *cd = (const DetectConfigData *)sm->ctx;
+        if (cd->scope == CONFIG_SCOPE_TX) {
+            SCLogError("rule %u: config with scope tx in a packet hook rule needs an app-layer "
+                       "buffer",
+                    s->id);
+            SCReturnInt(0);
+        }
+    }
+    SCReturnInt(1);
+}
+
 static int SigConsolidateDirection(
         Signature *s, const int ts_excl, const int tc_excl, const int dir_amb)
 {
@@ -3461,6 +3497,9 @@ static int SigValidateConsolidate(
     SigConsolidateTcpBuffer(s);
 
     SignatureSetType(de_ctx, s);
+    if (SigValidateConfigTxScope(de_ctx, s) == 0) {
+        SCReturnInt(0);
+    }
     DetectRuleSetTable(s);
 
     if (!SigValidateProtoPkthdr(s)) {

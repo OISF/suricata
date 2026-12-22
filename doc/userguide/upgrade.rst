@@ -209,6 +209,10 @@ Keyword Changes
 
 - Packet keywords such as ``dsize`` are no longer accepted in app-hook rules.
 
+- ``config`` with ``scope tx`` is rejected in rules that use a packet hook (e.g. ``udp:all``,
+  ``tcp:pre_flow``) and no app-layer buffer such as ``http.uri``. It was applied to the first
+  transaction of the flow.
+
 - HTTP keywords that are only to server (like http.accept) no longer accept
   an optional argument (they were never meant to).
 

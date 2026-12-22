@@ -43,7 +43,11 @@ Syntax::
 
 `scope` can be set to:
 
-* `tx` setting affects the matching transaction.
+* `tx` setting affects the matching transaction. A rule that uses a packet hook (e.g.
+  ``udp:all``, ``tcp:pre_flow``) is only evaluated per transaction if it also uses an app-layer
+  buffer, e.g. ``http.uri`` or ``dns.query`` (``app-layer-protocol`` is not enough): without one,
+  `scope tx` is rejected. Rules that use ``frame`` are accepted, but are not evaluated per
+  transaction: `scope tx` does not apply to the transaction of the frame.
 * `packet` setting affects the matching packet.
 
 The `action` in `<subsys>` is currently limited to `disable`.
