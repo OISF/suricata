@@ -7,7 +7,10 @@ use crate::{
     error::Result,
     headers::HeaderFlags,
     hook::DataHook,
-    parsers::{parse_chunked_length, parse_content_length, parse_protocol},
+    parsers::{
+        chunk_term_condition, chunk_term_partial, parse_chunked_length, parse_content_length,
+        parse_protocol, TERM_NONE,
+    },
     transaction::{
         Data, Header, HtpProtocol, HtpRequestProgress, HtpResponseProgress, HtpTransferCoding,
     },
@@ -332,12 +335,25 @@ impl ConnectionParser {
         if let Ok((_, line)) = take_till_lf(input.as_slice()) {
             let len = line.len();
             req.request_message_len = req.request_message_len.wrapping_add(len as u64);
+            // Anything but CRLF here shifts the framing of what follows; part of
+            // the terminator may have arrived in an earlier segment.
+            let cond = chunk_term_condition(self.request_chunk_term, line);
+            self.request_chunk_term = TERM_NONE;
             self.request_data_consume(input, len);
+            if cond != 0 {
+                self.chunk_conditions(cond, false);
+            }
             self.request_state = State::BodyChunkedLength;
             Ok(())
         } else {
+            // Bytes after chunk data are the terminator, not part of the next
+            // size line: buffering them here makes the following size parse
+            // wrong. What they say about the terminator is kept in the term
+            // state, so the condition is still reported once the LF lands.
             req.request_message_len = req.request_message_len.wrapping_add(input.len() as u64);
-            self.handle_request_absent_lf(input)
+            self.request_chunk_term = chunk_term_partial(self.request_chunk_term, input.as_slice());
+            self.request_data_consume(input, input.len());
+            Err(HtpStatus::DATA_BUFFER)
         }
     }
 
@@ -365,6 +381,7 @@ impl ConnectionParser {
             if *len == 0 {
                 // End of the chunk.
                 self.request_state = State::BodyChunkedDataEnd;
+                self.request_chunk_term = TERM_NONE;
                 return Ok(());
             }
         }
@@ -397,19 +414,9 @@ impl ConnectionParser {
                 let req = self.request_mut().unwrap();
                 req.request_message_len = req.request_message_len.wrapping_add(data2.len() as u64);
                 // Handle chunk length.
-                let (len, ext) = parse_chunked_length(&data2)?;
+                let (len, conditions) = parse_chunked_length(&data2)?;
                 self.request_chunked_length = len;
-                if ext {
-                    let mut flags = 0; // unused but needed by macro
-                    htp_warn_once!(
-                        self.logger,
-                        HtpLogCode::REQUEST_CHUNK_EXTENSION,
-                        "Request chunk extension",
-                        self.request_mut().unwrap().flags,
-                        flags,
-                        HtpFlags::FIELD_REQ_CHUNK_EXTENSION
-                    );
-                }
+                self.chunk_conditions(conditions, false);
                 let len = len.as_ref().ok_or(HtpStatus::ERROR).map_err(|e| {
                     // Invalid chunk length
                     htp_error!(
@@ -745,6 +752,7 @@ impl ConnectionParser {
                 let new_cl = parse_content_length(&header.value, None);
                 // Ambiguous response C-L value.
                 if existing_cl.is_none() || new_cl.is_none() || existing_cl != new_cl {
+                    h_existing.flags.set(HeaderFlags::FIELD_CL_CONFLICT);
                     htp_warn!(
                         self.logger,
                         HtpLogCode::DUPLICATE_CONTENT_LENGTH_FIELD_IN_REQUEST,
@@ -861,6 +869,11 @@ impl ConnectionParser {
                         flags,
                         HtpFlags::FIELD_INVALID
                     );
+                }
+                // A continued line moves the end of the value, so keep folding
+                // with the header. The header word is HtpFlags, not HeaderFlags.
+                if h.value.flags.is_set(HeaderFlags::FOLDING) {
+                    flags |= HtpFlags::FIELD_FOLDED;
                 }
                 self.process_request_header(Header::new_with_flags(
                     h.name.name.into(),
