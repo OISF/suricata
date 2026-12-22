@@ -97,6 +97,7 @@ pub mod utils;
 pub mod encryption;
 pub mod handshake;
 pub mod ja4;
+pub mod tls;
 pub mod tls_version;
 
 pub mod lua;
@@ -110,6 +111,8 @@ pub mod mdns;
 pub mod modbus;
 pub mod nfs;
 pub mod smb;
+
+pub mod dtls;
 
 pub mod ike;
 pub mod snmp;

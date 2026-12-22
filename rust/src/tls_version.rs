@@ -33,6 +33,17 @@ pub const TLS_VERSION_13_DRAFT22_FB: u16 = 0xfb16;
 pub const TLS_VERSION_13_DRAFT23_FB: u16 = 0xfb17;
 pub const TLS_VERSION_13_DRAFT26_FB: u16 = 0xfb1a;
 
+/* DTLS versions, as used in the record layer version field. DTLS 1.3
+ * does not use a dedicated record layer version, its version is only
+ * seen in the supported_versions extension. */
+pub const DTLS_VERSION_10: u16 = 0xfeff;
+pub const DTLS_VERSION_12: u16 = 0xfefd;
+pub const DTLS_VERSION_13: u16 = 0xfefc;
+/* Early DTLS 1.0 drafts (draft-omote-dtls-*, used by OpenSSL before
+ * 0.9.8f) carried 0x0100 in the record layer version field. The record
+ * and message layout is identical to the final DTLS 1.0 (RFC 4347). */
+pub const DTLS_VERSION_10_DRAFT: u16 = 0x0100;
+
 /* SSL versions.  We'll use a unified format for all, with the top byte
  * holding the major version and the lower byte the minor version */
 #[repr(u16)]
@@ -65,6 +76,10 @@ pub enum SCTlsVersion {
     Tls13Draft22Fb = TLS_VERSION_13_DRAFT22_FB,
     Tls13Draft23Fb = TLS_VERSION_13_DRAFT23_FB,
     Tls13Draft26Fb = TLS_VERSION_13_DRAFT26_FB,
+    DtlsV1_0 = DTLS_VERSION_10,
+    DtlsV1_0Draft = DTLS_VERSION_10_DRAFT,
+    DtlsV1_2 = DTLS_VERSION_12,
+    DtlsV1_3 = DTLS_VERSION_13,
 }
 
 impl TryFrom<u16> for SCTlsVersion {
@@ -98,6 +113,10 @@ impl TryFrom<u16> for SCTlsVersion {
             0xfb16 => Ok(Self::Tls13Draft22Fb),
             0xfb17 => Ok(Self::Tls13Draft23Fb),
             0xfb1a => Ok(Self::Tls13Draft26Fb),
+            0xfeff => Ok(Self::DtlsV1_0),
+            0x0100 => Ok(Self::DtlsV1_0Draft),
+            0xfefd => Ok(Self::DtlsV1_2),
+            0xfefc => Ok(Self::DtlsV1_3),
             _ => Err(()),
         }
     }
@@ -132,10 +151,25 @@ impl SCTlsVersion {
             Self::Tls13Draft22Fb => "TLS 1.3 draft-22-fb",
             Self::Tls13Draft23Fb => "TLS 1.3 draft-23-fb",
             Self::Tls13Draft26Fb => "TLS 1.3 draft-26-fb",
+            Self::DtlsV1_0 => "DTLS 1.0",
+            Self::DtlsV1_0Draft => "DTLS 1.0 draft",
+            Self::DtlsV1_2 => "DTLS 1.2",
+            Self::DtlsV1_3 => "DTLS 1.3",
         }
     }
 
+    /// The TLS validation predicate, as used by the TCP TLS record
+    /// layer. The DTLS values are nameable (they share this table for
+    /// display purposes) but are not TLS versions: accepting them
+    /// here would loosen the version gate of `alert tls` flows.
     fn is_valid(v: u16) -> bool {
+        if v == DTLS_VERSION_10
+            || v == DTLS_VERSION_10_DRAFT
+            || v == DTLS_VERSION_12
+            || v == DTLS_VERSION_13
+        {
+            return false;
+        }
         match Self::try_from(v) {
             Ok(SCTlsVersion::Unknown) => false,
             Ok(SCTlsVersion::SslV2) => false,
@@ -179,6 +213,19 @@ mod tests {
         assert!(SCTlsVersion::is_valid(TLS_VERSION_11));
         assert!(SCTlsVersion::is_valid(TLS_VERSION_12));
         assert!(SCTlsVersion::is_valid(TLS_VERSION_13_DRAFT16));
+    }
+
+    #[test]
+    fn test_dtls_values_are_not_valid_tls_versions() {
+        // The DTLS entries exist in this table for name formatting,
+        // but the TLS version validation predicate must keep
+        // rejecting the versions of base, so the TCP TLS paths that
+        // use it are unchanged. The DTLS parser has its own
+        // predicate, is_dtls_record_version().
+        assert!(!SCTlsVersion::is_valid(DTLS_VERSION_10));
+        assert!(!SCTlsVersion::is_valid(DTLS_VERSION_10_DRAFT));
+        assert!(!SCTlsVersion::is_valid(DTLS_VERSION_12));
+        assert!(!SCTlsVersion::is_valid(DTLS_VERSION_13));
     }
 
     #[test]

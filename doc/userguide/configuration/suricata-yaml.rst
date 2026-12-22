@@ -2137,6 +2137,52 @@ with 3 values
 - auto : hassh be enabled if rules use hassh keywords
 - no : disables hassh and will refuse to load rules that use hassh keywords
 
+DTLS
+~~~~
+
+DTLS is the Datagram (UDP) variant of TLS. Detection runs with a probing
+parser over the ports configured with ``detection-ports``; the default is
+``5060, 5061`` (SIP over DTLS). DTLS is not bound to a single well-known
+port, so add the ports your sites use.
+
+The ``encryption-handling`` action applies once the handshake has been
+seen from start: a decoded ClientHello to server, a decoded final
+ServerHello to client, and protected traffic in both directions. In
+DTLS 1.0 and 1.2, handshake messages such as the certificates keep
+flowing in clear text after the Hellos (RFC 6347 4.2.4), so protected
+records in both directions, not the Hellos alone, are required as well.
+A flow started mid-handshake shows none of this evidence, so it is never
+bypassed and detection keeps running on it.
+
+Protocol behaviour (versions, fragment reassembly, protected records,
+connection ids) and rule keywords are documented with the
+:doc:`DTLS keywords </rules/dtls-keywords>`, the events with the ``dtls``
+event in the :doc:`EVE JSON format reference </output/eve/eve-json-format>`.
+
+::
+
+    dtls:
+      enabled: yes
+      detection-ports:
+        dp: 5060, 5061
+
+      # What to do when the encrypted communications start:
+      # - track-only: keep tracking the DTLS session, check for protocol
+      #            anomalies. (default)
+      # - bypass:  stop processing this flow as much as possible. No further
+      #            DTLS parsing and inspection.
+      # - full:    perform full stream inspection.
+      #
+      # For best performance, select 'bypass'.
+      #
+      #encryption-handling: track-only
+
+DTLS transactions are logged in the ``dtls`` eve-log object. The format is
+documented in :ref:`Eve JSON Format <eve-json-format>`. The
+:doc:`DTLS keywords <../rules/dtls-keywords>` (``dtls.version``,
+``dtls.sni``, ``dtls.ja4``, the JA3/JA3S buffers, ``dtls.alpn`` and the
+DTLS app-layer events) can be used to match on them.
+
 Modbus
 ~~~~~~
 

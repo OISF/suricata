@@ -352,3 +352,8 @@ Matches on the ALPN buffers.
 
 ``tls.alpn`` is a sticky buffer.
 
+.. note::
+
+    For DTLS, the ALPN protocols can be matched with the ``dtls.alpn``
+    sticky buffer.
+

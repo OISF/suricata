@@ -43,6 +43,8 @@ Major Changes
 - Encrypted quic traffic bypass is now independently controlled through
   ``app-layer.protocols.quic.encryption-handling`` setting. The setting can either
   be ``bypass``, ``track-only`` or ``full``.
+- GREASE values (RFC 8701) are no longer included in the JA3 string and
+  hash computed for QUIC, matching how the TLS decoder treats them.
 - Default value for ``stream.reassembly.depth`` when the value is not specified in
   suricata.yaml is now 1 MiB instead of 0/unlimited.
 - Default value for ``app-layer.protocols.ftp.memcap`` when the value is not
