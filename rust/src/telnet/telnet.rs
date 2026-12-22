@@ -361,6 +361,18 @@ pub struct TelnetState {
     /// next chunk ends the tail (a CR NUL split across chunks)
     request_tail_prev_cr: bool,
     response_tail_prev_cr: bool,
+    /// a bare CR ended a line at the end of the previous call: a LF
+    /// or NUL starting the next call is the second half of that
+    /// same terminator and is not data
+    // a command-response span whose line closed at a bare CR and
+    // whose terminator half has not arrived yet: the view it
+    // belongs to, kept so the late byte charges that span and no
+    // other
+    response_debt_open: bool,
+    response_debt_gen: u64,
+    cmd_gen: u64,
+    request_cr_swallow: bool,
+    response_cr_swallow: bool,
     /// the server holds WILL ECHO: in line mode the client's tty
     /// echo is off, so a client line now is a password (su/sudo/…)
     server_echo: bool,
@@ -448,6 +460,11 @@ impl TelnetState {
             response_tail_len: 0,
             request_tail_prev_cr: false,
             response_tail_prev_cr: false,
+            response_debt_open: false,
+            response_debt_gen: 0,
+            cmd_gen: 0,
+            request_cr_swallow: false,
+            response_cr_swallow: false,
             server_echo: false,
             password_prompt_pending: false,
             cmd_frame: false,
@@ -774,6 +791,7 @@ impl TelnetState {
         self.response_specific_frame = None;
         self.response_cmd_len = 0;
         self.cmd_frame = false;
+        self.cmd_gen += 1;
     }
 
     /// Server option negotiation: the ECHO state. In line mode the
@@ -982,7 +1000,11 @@ impl TelnetState {
                         tx.progress_tc = TelnetLoginTc::Result as u8;
                         tx.complete(TelnetAuth::Failure);
                         self.last_auth = Some(TelnetAuth::Failure);
-                    } else if from_held && !clipped && parser::is_login_prompt(line) {
+                    } else if from_held
+                        && !clipped
+                        && !tx.typed_after_pw
+                        && parser::is_login_prompt(line)
+                    {
                         // a prompt the server waits on, with no line
                         // end behind it, re-arms the retry loop. A
                         // completed line that merely ends in `user:`
@@ -1067,7 +1089,6 @@ impl TelnetState {
         // otherwise: unattributed output, frames only
     }
 
-    // app-layer-frame-documentation tag start: parse_request
     fn parse_request(
         &mut self, flow: *mut Flow, stream_slice: &StreamSlice, input: &[u8],
     ) -> AppLayerResult {
@@ -1079,6 +1100,29 @@ impl TelnetState {
         // telnet is a line stream: after a gap any data can start a
         // line, so clear the gap and keep parsing
         self.request_gap = false;
+        let mut input = input;
+        let mut request_swallowed: usize = 0;
+
+        if self.request_cr_swallow {
+            self.request_cr_swallow = false;
+            if matches!(input.first(), Some(b'\n') | Some(&0x00)) {
+                // the second half of a terminator whose bare CR ended
+                // the previous call: it belongs to that line end, but
+                // it is still a consumed stream byte and must count
+                // in every incomplete answer to the stream layer
+                input = &input[1..];
+                request_swallowed = 1;
+                // the request side keeps no cross-call span
+                // totals; the discard view still owns the byte if
+                // it is still discarding
+                if self.request_sb_discard || self.request_tail_discard {
+                    self.request_tail_len += 1;
+                }
+                if input.is_empty() {
+                    return AppLayerResult::ok();
+                }
+            }
+        }
         let max_line = unsafe { TELNET_MAX_LINE_LEN };
 
         // a partial data line held from the previous call is
@@ -1169,8 +1213,15 @@ impl TelnetState {
                 sb_discard,
                 self.request_sb_prev_iac,
             ) {
-                Ok((rem, request)) => {
+                Ok((rem, mut request)) => {
+                    if let parser::TelnetMessageType::TrailingCr(d) = request {
+                        self.request_cr_swallow = true;
+                        request = parser::TelnetMessageType::Data(d);
+                    }
                     let consumed = start.len() - rem.len();
+                    // the request side keeps no span totals: the
+                    // frame lengths are message-local and the
+                    // boundary byte is charged where it is swallowed
                     if consumed == 0 {
                         // the parser's one zero-consume message: the
                         // tail of a clipped line that ended on the
@@ -1213,6 +1264,8 @@ impl TelnetState {
                         // step below must not reset its state
                         let mut new_tail = false;
                         let new_cmd = match request {
+                            // already converted at the call head
+                            parser::TelnetMessageType::TrailingCr(_) => None,
                             parser::TelnetMessageType::Data(d) => {
                                 let mut joined = std::mem::take(&mut line_prefix);
                                 joined.extend_from_slice(d);
@@ -1277,6 +1330,10 @@ impl TelnetState {
                             }
                         };
 
+                        // frame lengths count this message's own
+                        // bytes: the swallowed half of a terminator
+                        // opened no frame here and stays out (the
+                        // span totals see it via the counters above)
                         let fresh = {
                             let take = held_left.min(consumed as i64).max(0);
                             held_left -= take;
@@ -1342,7 +1399,7 @@ impl TelnetState {
                         // a split IAC at the start of a message: the
                         // stream layer holds the control bytes, the
                         // line bytes seen so far stay held here
-                        let consumed = (pos - old) as u32;
+                        let consumed = (pos - old + request_swallowed) as u32;
                         self.request_held = std::mem::take(&mut line_prefix);
                         // these bytes were framed by the call that
                         // held them: the length of the completing
@@ -1394,6 +1451,40 @@ impl TelnetState {
         // telnet is a line stream: after a gap any data can start a
         // line, so clear the gap and keep parsing
         self.response_gap = false;
+        let mut input = input;
+        let mut response_swallowed: usize = 0;
+        if self.response_cr_swallow {
+            self.response_cr_swallow = false;
+            if matches!(input.first(), Some(b'\n') | Some(&0x00)) {
+                // the second half of a terminator whose bare CR ended
+                // the previous call: it belongs to that line end, but
+                // it is still a consumed stream byte and must count
+                // in every incomplete answer to the stream layer
+                input = &input[1..];
+                response_swallowed = 1;
+                // the terminator half joins the span whose line
+                // closed at the CR, and only that span: the same
+                // command frame, still open, unclosed since
+                if self.response_debt_open
+                    && self.cmd_frame
+                    && self.cmd_gen == self.response_debt_gen
+                {
+                    self.response_cmd_len += 1;
+                    if let Some(tx) = self.active_tx() {
+                        if tx.command {
+                            tx.response_len += 1;
+                        }
+                    }
+                }
+                if self.response_sb_discard || self.response_tail_discard {
+                    self.response_tail_len += 1;
+                }
+                self.response_debt_open = false;
+                if input.is_empty() {
+                    return AppLayerResult::ok();
+                }
+            }
+        }
         let max_line = unsafe { TELNET_MAX_LINE_LEN };
 
         // a partial data line held from the previous call is
@@ -1506,8 +1597,18 @@ impl TelnetState {
                 )
             };
             match r {
-                Ok((rem, response)) => {
+                Ok((rem, mut response)) => {
+                    if let parser::TelnetMessageType::TrailingCr(d) = response {
+                        self.response_cr_swallow = true;
+                        response = parser::TelnetMessageType::Data(d);
+                        // the span this message closes owns the
+                        // terminator half, if it is still the same
+                        // command's frame when the byte arrives
+                        self.response_debt_open = self.cmd_frame;
+                        self.response_debt_gen = self.cmd_gen;
+                    }
                     let consumed = start.len() - rem.len();
+                    let span = consumed;
                     if consumed == 0 {
                         // tail close of a clipped line that ended on
                         // a bare CR; see the request side
@@ -1533,7 +1634,7 @@ impl TelnetState {
                     // prefix was counted when it arrived
                     let c_old = consumed.min(old_left);
                     old_left -= c_old;
-                    let c_new = consumed - c_old;
+                    let c_new = span - c_old;
                     if self.cmd_frame {
                         self.response_cmd_len += c_new as i64;
                     }
@@ -1556,6 +1657,8 @@ impl TelnetState {
                         // step below must not reset its state
                         let mut new_tail = false;
                         match response {
+                            // already converted at the call head
+                            parser::TelnetMessageType::TrailingCr(_) => (),
                             parser::TelnetMessageType::Data(d) => {
                                 // a control sequence may have split the
                                 // line: the prefix joins it
@@ -1647,7 +1750,7 @@ impl TelnetState {
                         // a split IAC at the start of a message: the
                         // stream layer holds the control bytes, the
                         // line bytes seen so far stay held here
-                        let consumed = (pos - old) as u32;
+                        let consumed = (pos - old + response_swallowed) as u32;
                         self.response_held = std::mem::take(&mut line_prefix);
                         // these bytes were framed by the call that
                         // held them: the length of the completing
@@ -2921,11 +3024,57 @@ mod tests {
         assert!(!last_tx(&s).command);
         assert_eq!(s.transactions[0].request, b"root\npw");
         // the localized failure shape inside the window is still the
-        // recognized one, and a re-login prompt after the window
-        // still re-arms the exchange (a waiting prompt, from held)
+        // recognized one. A waiting `login: ` after the window once
+        // commands were typed does NOT re-arm: it is some in-session
+        // prompt (su, a pager), not a re-login, and re-arming here
+        // would complete this still-pending login as a failure on
+        // the next unrelated name. The record stays pending, which
+        // is what the docs promise for a server that never told
         s.process_response_line(b"login: ", false, true);
         assert!(!last_tx(&s).command);
+        assert_eq!(last_tx(&s).state, TelnetProtocolState::PasswordSent);
+        assert_eq!(s.transactions[0].result, TelnetAuth::Pending);
+        assert_eq!(s.last_auth, None);
+    }
+
+    #[test]
+    fn test_prompt_rearms_only_before_typing() {
+        // with no commands typed, the waiting prompt is the retry
+        // loop of the same login and still re-arms
+        let mut s = TelnetState::new();
+        s.process_response_line(b"host login: ", false, false);
+        s.process_request_line(b"root", false);
+        s.process_response_line(b"Password: ", false, false);
+        s.process_request_line(b"pw", false);
+        for _ in 0..14 {
+            s.process_response_line(b"some banner line", false, false);
+        }
+        s.process_response_line(b"login: ", false, true);
         assert_eq!(last_tx(&s).state, TelnetProtocolState::LoginPrompt);
+    }
+
+    #[test]
+    fn test_password_ended_by_a_lone_cr() {
+        // BINARY-mode client: the password ends at a lone CR at the
+        // end of the segment; it is complete now, not held. The
+        // success that follows must not sit on a pending password,
+        // and the LF that arrives first next time is part of that
+        // same terminator: it opens no empty line
+        let (rem, msg) =
+            parser::parse_message(b"secret\r", 4096, false, false, false, false).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(
+            msg,
+            parser::TelnetMessageType::TrailingCr(b"secret".as_slice())
+        );
+        let mut s = TelnetState::new();
+        s.process_response_line(b"host login: ", false, false);
+        s.process_request_line(b"root", false);
+        s.process_response_line(b"Password: ", false, false);
+        s.process_request_line(b"secret", false);
+        s.process_response_line(b"Last login: Fri Jan 1 00:00:00 2027", false, false);
+        assert_eq!(s.transactions[0].result, TelnetAuth::Success);
+        assert!(!s.transactions[0].redacted.is_empty());
     }
 
     #[test]
@@ -3027,5 +3176,244 @@ mod tests {
         s.process_response_line(&line, true, true);
         assert!(last_tx(&s).command);
         assert_eq!(s.last_auth, Some(TelnetAuth::Success));
+    }
+
+    // reviewer tests for the swallowed terminator half across a split IAC
+
+    #[cfg(test)]
+    // A segment that opens with the LF or NUL half of a terminator
+    // whose bare CR ended the previous call, and closes inside a
+    // control sequence: nothing may be counted twice.
+    mod split_after_cr {
+        use super::*;
+        use crate::core::{STREAM_TOCLIENT, STREAM_TOSERVER};
+
+        fn feed_side(
+            s: &mut TelnetState, ts: bool, seg: &[u8], buf: &mut Vec<u8>, need: &mut usize,
+        ) {
+            buf.extend_from_slice(seg);
+            if buf.len() < *need {
+                return;
+            }
+            let r = if ts {
+                s.parse_request(
+                    std::ptr::null_mut(),
+                    &StreamSlice::from_slice(buf, STREAM_TOSERVER, 0),
+                    buf,
+                )
+            } else {
+                s.parse_response(
+                    std::ptr::null_mut(),
+                    &StreamSlice::from_slice(buf, STREAM_TOCLIENT, 0),
+                    buf,
+                )
+            };
+            if r.status == 1 {
+                *need = r.needed as usize;
+                buf.drain(..r.consumed as usize);
+            } else {
+                *need = 0;
+                buf.clear();
+            }
+        }
+
+        fn login_then(cl: &[&[u8]]) -> Vec<String> {
+            let mut s = TelnetState::new();
+            let (mut b, mut n, mut b2, mut n2) = (Vec::new(), 0, Vec::new(), 0);
+            for (ts, seg) in [
+                (false, &b"host login: "[..]),
+                (true, b"root\r\n"),
+                (false, b"Password: "),
+                (true, b"pw\r\n"),
+                (false, b"\r\nLast login: Fri Jan 1 00:00:00 2027\r\n$ "),
+            ] {
+                feed_side(
+                    &mut s,
+                    ts,
+                    seg,
+                    if ts { &mut b } else { &mut b2 },
+                    if ts { &mut n } else { &mut n2 },
+                );
+            }
+            for seg in cl {
+                feed_side(&mut s, true, seg, &mut b, &mut n);
+            }
+            s.transactions
+                .iter()
+                .filter(|t| t.command)
+                .map(|t| String::from_utf8_lossy(&t.request).into_owned())
+                .collect()
+        }
+
+        #[test]
+        fn test_commands_after_a_lone_cr_segment_end() {
+            for (name, segs) in [
+                ("control", vec![&b"id\r\n"[..], b"cat /etc/shadow\r\n"]),
+                ("lf_next", vec![&b"id\r"[..], b"\ncat /etc/shadow\r\n"]),
+                (
+                    "split_iac_only",
+                    vec![&b"id\r\n"[..], b"cat /etc/shadow\xff", b"\xf1\r\n"],
+                ),
+                (
+                    "lf_next_split_iac",
+                    vec![&b"id\r"[..], b"\ncat /etc/shadow\xff", b"\xf1\r\n"],
+                ),
+                (
+                    "nul_next_split_iac",
+                    vec![&b"id\r"[..], b"\0cat /etc/shadow\xff", b"\xf1\r\n"],
+                ),
+                (
+                    "lf_next_iac_mid",
+                    vec![&b"id\r"[..], b"\ncat /etc/sh\xff", b"\xf1adow\r\n"],
+                ),
+                (
+                    "lf_then_iac",
+                    vec![&b"id\r"[..], b"\n\xff", b"\xf1cat /etc/shadow\r\n"],
+                ),
+                ("lone_cr", vec![&b"id\r"[..], b"cat /etc/shadow\r"]),
+                (
+                    "lf_alone",
+                    vec![&b"id\r"[..], b"\n", b"cat /etc/shadow\r\n"],
+                ),
+                (
+                    "split_opt",
+                    vec![&b"id\r"[..], b"\ncat /etc/shadow\xff\xfb", b"\x01\r\n"],
+                ),
+                (
+                    "split_sb",
+                    vec![
+                        &b"id\r"[..],
+                        b"\ncat /etc/shadow\xff\xfa\x18\0xt",
+                        b"erm\xff\xf0\r\n",
+                    ],
+                ),
+            ] {
+                assert_eq!(login_then(&segs), vec!["id", "cat /etc/shadow"], "{name}");
+            }
+        }
+
+        /// The same exchange in one piece and split at a lone CR
+        /// must attribute identical byte totals, independent of the
+        /// parsed line text.
+        fn span_totals(segs: &[(&str, &[u8])]) -> (Vec<Vec<u8>>, Vec<i64>) {
+            let mut s = TelnetState::new();
+            let (mut b, mut n, mut b2, mut n2) = (Vec::new(), 0, Vec::new(), 0);
+            for (dir, seg) in segs {
+                if *dir == "c" {
+                    feed_side(&mut s, true, seg, &mut b, &mut n);
+                } else {
+                    feed_side(&mut s, false, seg, &mut b2, &mut n2);
+                }
+            }
+            let mut cmds = Vec::new();
+            let mut lens = Vec::new();
+            for tx in s.transactions.iter() {
+                cmds.push(tx.request.clone());
+                lens.push(tx.response_len);
+            }
+            (cmds, lens)
+        }
+
+        #[test]
+        fn test_span_totals_are_split_independent() {
+            let unsplit = span_totals(&[
+                ("s", &b"host login: "[..]),
+                ("c", b"root\r\n"),
+                ("s", b"Password: "),
+                ("c", b"pw\r\n"),
+                ("s", b"\r\nLast login: Fri Jan 1 00:00:00 2027\r\n$ "),
+                ("c", b"id\r\n"),
+                ("s", b"uid=0(root)\r\n$ "),
+                ("c", b"cat /etc/shadow\r\n"),
+                ("s", b"line one\r\nline two\r\n$ "),
+            ]);
+            // the same stream, but the client's line ends ride the
+            // segment boundary: every CR closes a segment and the
+            // LF opens the next
+            let split = span_totals(&[
+                ("s", &b"host login: "[..]),
+                ("c", b"root\r\n"),
+                ("s", b"Password: "),
+                ("c", b"pw\r\n"),
+                ("s", b"\r\nLast login: Fri Jan 1 00:00:00 2027\r\n$ "),
+                ("c", b"id\r"),
+                ("c", b"\n"),
+                ("s", b"uid=0(root)\r\n$ "),
+                ("c", b"cat /etc/shadow\r"),
+                ("c", b"\n"),
+                ("s", b"line one\r"),
+                ("s", b"\nline two\r\n$ "),
+            ]);
+            assert_eq!(unsplit, split, "byte attribution differs across CR splits");
+        }
+
+        /// A span that closes while the second half of its line
+        /// terminator is still in flight keeps the length of its own
+        /// bytes: the late byte is never moved into the command that
+        /// happens to be open when it arrives. A span that is still
+        /// open when the byte lands gets it, which is why
+        /// `test_span_totals_are_split_independent` stays exact.
+        #[test]
+        fn test_late_terminator_stays_with_its_span() {
+            let (cmds, lens) = span_totals(&[
+                ("s", &b"host login: "[..]),
+                ("c", b"root\r\n"),
+                ("s", b"Password: "),
+                ("c", b"pw\r\n"),
+                ("s", b"\r\nLast login: x\r\n$ "),
+                ("c", b"id\r\n"),
+                ("s", b"uid=0(root)\r"),
+                ("c", b"w\r\n"),
+                ("s", b"\nsecond\r\n"),
+            ]);
+            assert_eq!(cmds[1], b"id".to_vec(), "the second command is id");
+            // its response span is the CR line: ten bytes of text
+            // plus the CR, plus the LF that arrived under the next
+            // command -- it stays with the span that owns it
+            assert_eq!(lens[1], 12, "the late byte stayed put");
+            // the w response totals only its own line, no visitor
+            assert_eq!(lens[2], b"second\r\n".len() as i64);
+        }
+
+        #[test]
+        fn test_results_after_a_lone_cr_segment_end() {
+            for (name, segs, want) in [
+                (
+                    "whole",
+                    vec![&b"\r\nLogin incorrect\r\n"[..]],
+                    TelnetAuth::Failure,
+                ),
+                (
+                    "lf_split_iac",
+                    vec![&b"\r"[..], b"\nLogin incorrect\xff", b"\xf1\r\n"],
+                    TelnetAuth::Failure,
+                ),
+                (
+                    "lf_split_mid",
+                    vec![&b"\r"[..], b"\nLogin inc\xff", b"\xf1orrect\r\n"],
+                    TelnetAuth::Failure,
+                ),
+                (
+                    "lf_split_ok",
+                    vec![&b"\r"[..], b"\nLast login: Fri\xff", b"\xf1 Jan 1\r\n"],
+                    TelnetAuth::Success,
+                ),
+            ] {
+                let mut s = TelnetState::new();
+                let (mut b, mut n) = (Vec::new(), 0usize);
+                for (ts, seg) in [
+                    (false, &b"host login: "[..]),
+                    (true, b"root\r\n"),
+                    (false, b"Password: "),
+                    (true, b"pw\r\n"),
+                ] {
+                    feed_side(&mut s, ts, seg, &mut b, &mut n);
+                }
+                for g in &segs {
+                    feed_side(&mut s, false, g, &mut b, &mut n);
+                }
+                assert_eq!(s.transactions[0].result, want, "{name}");
+            }
+        }
     }
 }

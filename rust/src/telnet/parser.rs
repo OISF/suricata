@@ -35,6 +35,13 @@ pub enum TelnetMessageType<'a> {
     Control(&'a [u8]),
     /// A complete data line; the terminator is consumed.
     Data(&'a [u8]),
+    /// A data line ended by a bare CR that is the buffer's last byte.
+    /// The CR is Enter (servers run it that way for BINARY-mode
+    /// clients), so the line is complete now and nothing waits for
+    /// the next byte; the caller notes the end and swallows a LF or
+    /// NUL that arrives first next time, which would only be the
+    /// second half of the same terminator.
+    TrailingCr(&'a [u8]),
     /// The discarded rest of a suboption that went past TELNET_SB_MAX:
     /// (open, pending IAC). `open`: its IAC SE was not in sight, the
     /// discard continues; `pending`: the consumed bytes ended on an IAC
@@ -476,12 +483,18 @@ pub fn parse_message(
                 }
             }
             None => {
+                if i.last() == Some(&b'\r') && i.len() - 1 <= max_line {
+                    // the buffer ends on a CR within the cap: the
+                    // line is over, the CR was Enter; a LF or NUL
+                    // that arrives next is the tail of this same
+                    // terminator and is swallowed by the caller
+                    return Ok((
+                        &i[i.len()..],
+                        TelnetMessageType::TrailingCr(&i[..i.len() - 1]),
+                    ));
+                }
                 if i.len() > max_line {
                     if i[max_line] == b'\r' {
-                        if i.len() == max_line + 1 {
-                            // the byte after the CR decides it
-                            return Err(nom8::Err::Incomplete(nom8::Needed::new(1)));
-                        }
                         // a full line terminated at the cap, by the
                         // CR itself whatever follows
                         return Ok((&i[max_line + 1..], TelnetMessageType::Data(&i[..max_line])));
@@ -529,12 +542,12 @@ mod tests {
             }
             assert_eq!(rem.len(), expect, "unexpected remainder");
         }
-        // a trailing bare CR: not a terminator yet, the next byte
-        // decides
-        match parse_message(b"abc\r", 4096, false, false, false, false) {
-            Err(nom8::Err::Incomplete(_)) => {}
-            _ => panic!("expected incomplete for a trailing bare CR"),
-        }
+        // a trailing bare CR: BINARY-mode clients send Enter as a
+        // lone CR, so the line is complete now; the caller swallows
+        // a LF or NUL that starts the next call
+        let (rem, msg) = parse_message(b"abc\r", 4096, false, false, false, false).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(msg, TelnetMessageType::TrailingCr(b"abc".as_slice()));
         // no line end at all: not a data line
         match parse_message(b"abc", 4096, false, false, false, false) {
             Err(nom8::Err::Incomplete(_)) => {}
@@ -572,13 +585,17 @@ mod tests {
             Err(nom8::Err::Incomplete(_))
         ));
 
-        // the terminator can split too: a CR at the limit still holds
+        // the terminator can arrive as a lone CR at the limit: the
+        // line is complete, a following LF or NUL is swallowed by
+        // the caller
         let mut at_cr = b"A".repeat(4096);
         at_cr.push(b'\r');
-        assert!(matches!(
-            parse_message(at_cr.as_slice(), 4096, false, false, false, false),
-            Err(nom8::Err::Incomplete(_))
-        ));
+        assert_eq!(
+            parse_message(at_cr.as_slice(), 4096, false, false, false, false)
+                .unwrap()
+                .1,
+            TelnetMessageType::TrailingCr(full.as_slice())
+        );
 
         // CR LF or CR NUL after a full-length line end it at the
         // limit, untruncated
@@ -638,14 +655,18 @@ mod tests {
         assert_eq!(rem, b"rest");
         assert_eq!(msg, TelnetMessageType::TailDiscard(false));
 
-        // a CR NUL terminator split across the cap boundary: the CR
-        // holds the decision, the NUL ends a full, untruncated line
+        // a CR NUL terminator split across calls: the CR alone
+        // already ends the line (servers run it as Enter), the NUL
+        // arriving next is swallowed by the caller's flag; either
+        // way the line is complete, never held
         let mut split = b"A".repeat(4095);
         split.push(b'\r');
-        assert!(matches!(
-            parse_message(split.as_slice(), 4096, false, false, false, false),
-            Err(nom8::Err::Incomplete(_))
-        ));
+        let (rem, msg) = parse_message(split.as_slice(), 4096, false, false, false, false).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(
+            msg,
+            TelnetMessageType::TrailingCr(b"A".repeat(4095).as_slice())
+        );
         let mut whole = split.clone();
         whole.push(b'\x00');
         let (rem, msg) = parse_message(whole.as_slice(), 4096, false, false, false, false).unwrap();
