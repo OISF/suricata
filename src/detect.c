@@ -3359,8 +3359,49 @@ static void DetectNoFlow(ThreadVars *tv,
     DetectRun(tv, de_ctx, det_ctx, p);
 }
 
+/** \internal
+ *  \brief get the thread ctx of the engine that inspects a packet
+ *
+ *  With tenants this looks up the tenant of the packet and stores it in the packet.
+ *
+ *  \retval det_ctx thread ctx of the packet's tenant, the given thread ctx if the packet
+ *                  has no tenant, or NULL if the tenant has no detection engine
+ */
+static DetectEngineThreadCtx *DetectGetTenantThreadCtx(DetectEngineThreadCtx *det_ctx, Packet *p)
+{
+    /* only in MT mode _and_ with tenants registered */
+    if (det_ctx->mt_det_ctxs_cnt == 0 || det_ctx->TenantGetId == NULL) {
+        return det_ctx;
+    }
+
+    uint32_t tenant_id = p->tenant_id;
+    if (tenant_id == 0) {
+        tenant_id = det_ctx->TenantGetId(det_ctx, p);
+    }
+    if (tenant_id == 0 || tenant_id >= det_ctx->mt_det_ctxs_cnt) {
+        /* use default if no tenants are registered for this packet */
+        return det_ctx;
+    }
+
+    p->tenant_id = tenant_id;
+    det_ctx = GetTenantById(det_ctx->mt_det_ctxs_hash, tenant_id);
+    if (det_ctx == NULL || det_ctx->de_ctx == NULL) {
+        return NULL;
+    }
+
+    if (unlikely(SC_ATOMIC_GET(det_ctx->so_far_used_by_detect) == 0)) {
+        (void)SC_ATOMIC_SET(det_ctx->so_far_used_by_detect, 1);
+        SCLogDebug("MT de_ctx %p det_ctx %p (tenant %u)", det_ctx->de_ctx, det_ctx, tenant_id);
+    }
+    return det_ctx;
+}
+
 uint8_t DetectPreFlow(ThreadVars *tv, DetectEngineThreadCtx *det_ctx, Packet *p)
 {
+    det_ctx = DetectGetTenantThreadCtx(det_ctx, p);
+    if (det_ctx == NULL || det_ctx->de_ctx->PreFlowHook == NULL) {
+        return 0;
+    }
     const DetectEngineCtx *de_ctx = det_ctx->de_ctx;
     const SigGroupHead *sgh = de_ctx->pre_flow_sgh;
 
@@ -3371,6 +3412,10 @@ uint8_t DetectPreFlow(ThreadVars *tv, DetectEngineThreadCtx *det_ctx, Packet *p)
 
 uint8_t DetectPreStream(ThreadVars *tv, DetectEngineThreadCtx *det_ctx, Packet *p)
 {
+    det_ctx = DetectGetTenantThreadCtx(det_ctx, p);
+    if (det_ctx == NULL || det_ctx->de_ctx->PreStreamHook == NULL) {
+        return 0;
+    }
     const DetectEngineCtx *de_ctx = det_ctx->de_ctx;
     const int direction = (PKT_IS_TOCLIENT(p) != 0);
     const SigGroupHead *sgh = de_ctx->pre_stream_sgh[direction];
@@ -3405,33 +3450,11 @@ TmEcode Detect(ThreadVars *tv, Packet *p, void *data)
                   det_ctx);
     }
 
-    /* if in MT mode _and_ we have tenants registered, use
-     * MT logic. */
-    if (det_ctx->mt_det_ctxs_cnt > 0 && det_ctx->TenantGetId != NULL)
-    {
-        uint32_t tenant_id = p->tenant_id;
-        if (tenant_id == 0)
-            tenant_id = det_ctx->TenantGetId(det_ctx, p);
-        if (tenant_id > 0 && tenant_id < det_ctx->mt_det_ctxs_cnt) {
-            p->tenant_id = tenant_id;
-            det_ctx = GetTenantById(det_ctx->mt_det_ctxs_hash, tenant_id);
-            if (det_ctx == NULL)
-                return TM_ECODE_OK;
-            de_ctx = det_ctx->de_ctx;
-            if (de_ctx == NULL)
-                return TM_ECODE_OK;
-
-            if (unlikely(SC_ATOMIC_GET(det_ctx->so_far_used_by_detect) == 0)) {
-                (void)SC_ATOMIC_SET(det_ctx->so_far_used_by_detect, 1);
-                SCLogDebug("MT de_ctx %p det_ctx %p (tenant %u)", de_ctx, det_ctx, tenant_id);
-            }
-        } else {
-            /* use default if no tenants are registered for this packet */
-            de_ctx = det_ctx->de_ctx;
-        }
-    } else {
-        de_ctx = det_ctx->de_ctx;
+    det_ctx = DetectGetTenantThreadCtx(det_ctx, p);
+    if (det_ctx == NULL) {
+        return TM_ECODE_OK;
     }
+    de_ctx = det_ctx->de_ctx;
 
     if (p->flow) {
         DetectFlow(tv, de_ctx, det_ctx, p);

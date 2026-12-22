@@ -213,6 +213,12 @@ Keyword Changes
   ``tcp:pre_flow``) and no app-layer buffer such as ``http.uri``. It was applied to the first
   transaction of the flow.
 
+- With multi-tenancy, ``pre_flow`` and ``pre_stream`` rules of a tenant are evaluated in those
+  hooks. They were evaluated after the flow and the TCP session had been updated. The
+  ``pre_flow`` and ``pre_stream`` rules of the default detection engine no longer apply to the
+  packets of a tenant. EVE records of packets without a flow, e.g. the ``drop`` record of a
+  packet dropped in ``pre_flow``, have the ``tenant_id`` of the packet.
+
 - HTTP keywords that are only to server (like http.accept) no longer accept
   an optional argument (they were never meant to).
 

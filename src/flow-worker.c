@@ -369,8 +369,10 @@ static inline void UpdateCounters(ThreadVars *tv,
 static inline void FlowWorkerStreamTCPUpdate(ThreadVars *tv, FlowWorkerThreadData *fw, Packet *p,
         DetectEngineThreadCtx *det_ctx, const bool timeout)
 {
-    if (det_ctx != NULL && det_ctx->de_ctx->PreStreamHook != NULL) {
-        const uint8_t action = det_ctx->de_ctx->PreStreamHook(tv, det_ctx, p);
+    /* with tenants the hook can be in the engine of the packet's tenant */
+    if (det_ctx != NULL &&
+            (det_ctx->de_ctx->PreStreamHook != NULL || det_ctx->mt_det_ctxs_cnt > 0)) {
+        const uint8_t action = DetectPreStream(tv, det_ctx, p);
         if (action & ACTION_DROP) {
             PacketDrop(p, ACTION_DROP, PKT_DROP_REASON_FW_STREAM_PRE_HOOK);
             return;
@@ -573,8 +575,9 @@ static TmEcode FlowWorker(ThreadVars *tv, Packet *p, void *data)
     SCLogDebug("packet %" PRIu64, PcapPacketCntGet(p));
 
     /* handle Flow */
-    if (det_ctx != NULL && det_ctx->de_ctx->PreFlowHook != NULL) {
-        const uint8_t action = det_ctx->de_ctx->PreFlowHook(tv, det_ctx, p);
+    /* with tenants the hook can be in the engine of the packet's tenant */
+    if (det_ctx != NULL && (det_ctx->de_ctx->PreFlowHook != NULL || det_ctx->mt_det_ctxs_cnt > 0)) {
+        const uint8_t action = DetectPreFlow(tv, det_ctx, p);
         if (action & ACTION_DROP) {
             PacketDrop(p, ACTION_DROP, PKT_DROP_REASON_FW_FLOW_PRE_HOOK);
             goto pre_flow_drop;
