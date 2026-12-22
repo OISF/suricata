@@ -260,7 +260,7 @@ pub fn is_password_prompt_loose(line: &[u8]) -> bool {
     // the prompt stems per language, as sudo and PAM translate them;
     // a word list always trails the translations, so extend it from
     // the prompt strings themselves, not from guesswork
-    const STEMS: [&str; 21] = [
+    const STEMS: [&str; 27] = [
         "password",
         "passwd",
         "passphrase",
@@ -282,6 +282,14 @@ pub fn is_password_prompt_loose(line: &[u8]) -> bool {
         "密码",
         "パスワード",
         "암호",
+        // challenge-response secrets: an OTP or PIN answer is
+        // payload, not a command, whatever the server called it
+        "pin",
+        "otp",
+        "verification code",
+        "security code",
+        "access code",
+        "one-time",
     ];
     let lower = s.to_lowercase();
     // a prompt waits for a line: it ends in the colon, in either
@@ -293,39 +301,47 @@ pub fn is_password_prompt_loose(line: &[u8]) -> bool {
         && STEMS.iter().any(|stem| lower.contains(stem))
 }
 
-/// The first IAC that starts a control sequence, past doubled IAC
-/// escapes. A trailing lone IAC counts: what follows it is decided
-/// when it arrives, the same way the line terminators are.
-fn find_ctl_start(i: &[u8]) -> Option<usize> {
+/// The end (exclusive) of a data line: a line ends at LF, CR NUL,
+/// CR LF or a bare CR. RFC 854 says a client sends CR NUL, but
+/// servers run a bare CR as Enter too (FreeBSD telnetd passes the CR
+/// to the pty, and BINARY-mode clients send it), so a CR followed by
+/// any byte other than LF or NUL terminates the line and that next
+/// byte starts the following line. A CR at the buffer end decides
+/// with the byte that follows: it returns None and the caller keeps
+/// or holds as the surrounding paths prescribe.
+fn line_terminator_end(i: &[u8]) -> Option<usize> {
+    i.iter().enumerate().find_map(|(pos, &b)| match b {
+        b'\n' => Some(pos + 1),
+        b'\r' => match i.get(pos + 1) {
+            Some(&b'\n') | Some(&b'\x00') => Some(pos + 2),
+            Some(_) => Some(pos + 1),
+            None => None,
+        },
+        _ => None,
+    })
+}
+
+/// What decides a data line, in one pass: its terminator end, or the
+/// start of a control sequence before `max_line`. The scan stops at
+/// the first of the two, so a chunk of short pieces stays linear.
+fn scan_line(i: &[u8], max_line: usize) -> (Option<usize>, Option<usize>) {
     let mut k = 0;
     while k < i.len() {
-        if i[k] == b'\xff' {
-            if i.get(k + 1) == Some(&b'\xff') {
+        match i[k] {
+            b'\xff' if k < max_line => {
+                if i.get(k + 1) != Some(&b'\xff') {
+                    return (None, Some(k));
+                }
                 // the escaped data byte 255: it stays in the line
                 k += 2;
                 continue;
             }
-            return Some(k);
+            b'\n' | b'\r' => return (line_terminator_end(&i[k..]).map(|e| k + e), None),
+            _ => {}
         }
         k += 1;
     }
-    None
-}
-
-/// The end (exclusive) of a data line: a line ends at LF, CR NUL or
-/// CR LF (RFC 854 sends a bare CR as CR NUL); a bare CR is data.
-fn line_terminator_end(i: &[u8]) -> Option<usize> {
-    i.iter().enumerate().find_map(|(pos, &b)| match b {
-        b'\n' => Some(pos + 1),
-        b'\r'
-            if i.get(pos + 1)
-                .copied()
-                .is_some_and(|b| b == b'\n' || b == b'\x00') =>
-        {
-            Some(pos + 2)
-        }
-        _ => None,
-    })
+    (None, None)
 }
 
 /// The end (exclusive) of an IAC SE, past doubled IAC escapes, or
@@ -393,9 +409,16 @@ pub fn parse_message(
     if tail_discard {
         // the tail of an over-long line is dropped as it arrives, up
         // to its line end, byte by byte, ctl or not
-        if tail_prev_cr && i.first() == Some(&b'\x00') {
-            // the NUL of a CR NUL terminator split across the chunks
-            return Ok((&i[1..], TelnetMessageType::TailDiscard(false)));
+        if tail_prev_cr {
+            if i.first() == Some(&b'\x00') || i.first() == Some(&b'\n') {
+                // the NUL (or LF) of a terminator split across the
+                // chunks: consumed, the line is over
+                return Ok((&i[1..], TelnetMessageType::TailDiscard(false)));
+            }
+            // a bare CR ended the over-long line at the previous
+            // chunk's last byte: this byte already starts the next
+            // line, the tail is done and nothing is consumed here
+            return Ok((i, TelnetMessageType::TailDiscard(false)));
         }
         return match line_terminator_end(i) {
             Some(end) => Ok((&i[end..], TelnetMessageType::TailDiscard(false))),
@@ -415,8 +438,6 @@ pub fn parse_message(
                 }
                 Ok((rem, TelnetMessageType::Control(c)))
             }
-            // a suboption past the cap with no IAC SE in sight: stop
-            // holding it, the rest is discarded as it arrives
             Err(nom8::Err::Incomplete(_))
                 if i.len() > 2 && i[1] == 250 && i.len() - 2 >= TELNET_SB_MAX =>
             {
@@ -431,11 +452,9 @@ pub fn parse_message(
         // a control sequence is not line data: an IAC that is not an
         // escape ends the line region here, the line continues after
         // the control message
-        let term = line_terminator_end(i);
-        if let Some(p) = find_ctl_start(i) {
-            if p > 0 && p < max_line && term.is_none_or(|e| p < e) {
-                return Ok((&i[p..], TelnetMessageType::PartialData(&i[..p])));
-            }
+        let (term, ctl) = scan_line(i, max_line);
+        if let Some(p) = ctl.filter(|p| *p > 0) {
+            return Ok((&i[p..], TelnetMessageType::PartialData(&i[..p])));
         }
         // the terminator is consumed
         match term {
@@ -446,7 +465,8 @@ pub fn parse_message(
                     end - 1
                 };
                 if line_end > max_line {
-                    // the line ends here: clip it, nothing carries over
+                    // the line is long and ends in this buffer:
+                    // clip it, its terminator is consumed: no tail is open
                     Ok((
                         &i[end..],
                         TelnetMessageType::TruncatedData(&i[..max_line], false),
@@ -462,13 +482,9 @@ pub fn parse_message(
                             // the byte after the CR decides it
                             return Err(nom8::Err::Incomplete(nom8::Needed::new(1)));
                         }
-                        if i[max_line + 1] == b'\n' || i[max_line + 1] == b'\x00' {
-                            // a full line, terminated at the cap
-                            return Ok((
-                                &i[max_line + 2..],
-                                TelnetMessageType::Data(&i[..max_line]),
-                            ));
-                        }
+                        // a full line terminated at the cap, by the
+                        // CR itself whatever follows
+                        return Ok((&i[max_line + 1..], TelnetMessageType::Data(&i[..max_line])));
                     }
                     // a data byte past the cap: the line is clipped
                     // here, the tail is discarded as it arrives, up
@@ -494,13 +510,14 @@ mod tests {
 
     #[test]
     fn test_data_line_ends() {
-        // RFC 854 line ends: LF, CR NUL and CR LF end a data line,
-        // the terminator is consumed; a bare CR is data
+        // line ends: LF, CR NUL, CR LF and a bare CR all end a data
+        // line, the terminator is consumed; whatever follows a bare
+        // CR starts the next line (servers run the CR as Enter)
         let cases: [(&[u8], &[u8], usize); 6] = [
             (b"abc\r\x00", b"abc", 0),
             (b"abc\r\n", b"abc", 0),
             (b"abc\n", b"abc", 0),
-            (b"abc\rd\r\n", b"abc\rd", 0),
+            (b"abc\rd\r\n", b"abc", 3),
             (b"abc\r\x00def\r\n", b"abc", 5),
             (b"\r\n", b"", 0),
         ];
@@ -579,12 +596,29 @@ mod tests {
         assert!(rem.is_empty());
         assert_eq!(msg, TelnetMessageType::Data(b"A".repeat(4096).as_slice()));
 
-        // a data byte past the limit: clipped and open, the tail is
-        // discarded as it arrives, up to the next line end
+        // a bare CR right after a full-length line ends it: the CR
+        // is Enter, so this is a complete line and A starts the next
         let mut over_cr = b"A".repeat(4096);
         over_cr.extend_from_slice(b"\rA");
         let (rem, msg) =
             parse_message(over_cr.as_slice(), 4096, false, false, false, false).unwrap();
+        assert_eq!(rem, b"A");
+        assert_eq!(msg, TelnetMessageType::Data(b"A".repeat(4096).as_slice()));
+        // a data byte past the limit clips: with a line end in this
+        // buffer the line is simply long and nothing carries over
+        let mut over = b"A".repeat(4096);
+        over.extend_from_slice(b"AB\r\n");
+        let (rem, msg) = parse_message(over.as_slice(), 4096, false, false, false, false).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(
+            msg,
+            TelnetMessageType::TruncatedData(b"A".repeat(4096).as_slice(), false)
+        );
+        // and a line with no end anywhere in the buffer clips open:
+        // the tail is discarded as it arrives
+        let open_over = b"A".repeat(4596);
+        let (rem, msg) =
+            parse_message(open_over.as_slice(), 4096, false, false, false, false).unwrap();
         assert!(rem.is_empty());
         assert_eq!(
             msg,
@@ -625,6 +659,68 @@ mod tests {
         let (rem, msg) = parse_message(b"\x00rest", 4096, true, true, false, false).unwrap();
         assert_eq!(rem, b"rest");
         assert_eq!(msg, TelnetMessageType::TailDiscard(false));
+        // a tail that ended on a bare CR: the next chunk already
+        // holds the following line, the tail is over and the byte
+        // is not consumed by the discard
+        let (rem, msg) = parse_message(b"abc", 4096, true, true, false, false).unwrap();
+        assert_eq!(rem, b"abc");
+        assert_eq!(msg, TelnetMessageType::TailDiscard(false));
+    }
+
+    #[test]
+    fn test_iac_pieces_before_a_late_line_end_stay_linear() {
+        // control sequences and no line end for hundreds of kilobytes:
+        // the scan must stop at the next control, not at the end of
+        // the buffer, so a whole delivery stays linear in time
+        let mut buf: Vec<u8> = Vec::new();
+        for _ in 0..100_000 {
+            buf.extend_from_slice(&[b'a', 0xff, 0xf1]); // "a" IAC NOP
+        }
+        let t0 = std::time::Instant::now();
+        let mut rem = buf.as_slice();
+        while let Ok((r, msg)) = parse_message(rem, 4096, false, false, false, false) {
+            if matches!(
+                msg,
+                TelnetMessageType::Data(_) | TelnetMessageType::PartialData(_)
+            ) {
+                // no line end: the data message runs to the clip cap
+            }
+            if r.len() == rem.len() {
+                break;
+            }
+            rem = r;
+        }
+        // quadratic would need minutes at this size; allow generously
+        assert!(t0.elapsed().as_secs() < 10, "parse scaled badly");
+    }
+
+    #[test]
+
+    fn test_many_lines_stay_linear() {
+        // a chunk of one-byte lines must parse in linear time: no
+        // per-line scan may run past the line's own terminator,
+        // whatever the chunk behind it holds
+        let nl = vec![b'\n'; 65536];
+        let mut pos = 0usize;
+        let mut n = 0usize;
+        while pos < nl.len() {
+            parse_message(&nl[pos..], 4096, false, false, false, false).unwrap();
+            pos += 1;
+            n += 1;
+        }
+        assert_eq!(n, 65536);
+        // CR x pairs: every CR ends its line, so no line is ever
+        // unterminated and no scan runs long
+        let mut buf = Vec::new();
+        for k in 0..32768 {
+            buf.extend_from_slice(if k % 2 == 0 { b"\r" } else { b"\n" });
+        }
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let (rem, _) = parse_message(&buf[pos..], 4096, false, false, false, false).unwrap();
+            assert!(rem.len() < buf.len() - pos);
+            pos = buf.len() - rem.len();
+        }
     }
 
     #[test]

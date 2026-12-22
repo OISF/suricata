@@ -9473,7 +9473,7 @@
                 },
                 "login": {
                     "type": "string",
-                    "description": "Login name, when a login prompt preceded the line or a password prompt follows it"
+                    "description": "Login name, when a login prompt preceded the line; a name rejected by the server is still recorded, with auth_result failure"
                 },
                 "password_redacted": {
                     "type": "boolean",

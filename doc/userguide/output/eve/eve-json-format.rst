@@ -3376,7 +3376,7 @@ One record is written per login exchange, and - after a successful
 login - one per client line (command). The post-login session is a
 raw shell: there is no protocol to delimit a command's response, so
 a command transaction stays open until the next client line, a
-re-login prompt (the waiting `login: ` shape, not a prompt line
+re-login prompt (the waiting ``login:`` shape, not a prompt line
 printed by output), or the end of the flow; the response is not
 buffered in the transaction, the record keeps the full length of the
 span and, when command output logging is enabled,
@@ -3384,12 +3384,13 @@ an excerpt of the lines seen.
 
 - "login" (optional, login exchanges only): the login name. A
   client line becomes the login only when a login prompt preceded
-  it. A line that is answered by a result line is not recorded, and
-  neither is a line sent before any prompt the capture saw: it has
-  no proven identity (it can be a password re-prompted after a wrong
-  password), so it stays out of "login" and is redacted in
-  "request". A password-only exchange (the server asked only for a
-  password) has no login field.
+  it. A name that is then rejected (`Login incorrect`) stays
+  recorded: it is the login of a failed exchange, with
+  ``auth_result: failure``. A line sent before the capture saw any
+  prompt is not recorded: it has no proven identity (it can be a
+  password re-prompted after a wrong password), so it stays out of
+  "login" and is redacted in "request". A password-only exchange
+  (the server asked only for a password) has no login field.
 - "auth_result" (string, login exchanges only): the login result,
   one of "success", "failure" or "pending". "pending" when the flow
   ended before a result line was seen. Failure markers are only
