@@ -649,7 +649,9 @@ static inline bool DetectRunInspectRuleHeader(
 static inline void DetectRunPrefilterPkt(ThreadVars *tv, const DetectEngineCtx *de_ctx,
         DetectEngineThreadCtx *det_ctx, Packet *p, DetectRunScratchpad *scratch)
 {
-    /* create our prefilter mask */
+    /* create our prefilter mask. An earlier run (pre_flow, pre_stream hooks) created it for
+     * what was known of the packet then: PacketCreateMask() only adds to it. */
+    p->sig_mask = 0;
     PacketCreateMask(p, &p->sig_mask, scratch->alproto, scratch->app_decoder_events);
     /* run the prefilter engines */
     Prefilter(det_ctx, scratch->sgh, p, scratch->flow_flags, p->sig_mask);
