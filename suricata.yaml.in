@@ -953,19 +953,24 @@ app-layer:
       # transactions do not consume the limit, so a pasted block of
       # commands raises no event below it
       # max-tx: 256
-      # Max line length. A longer line is clipped to this length,
+      # Max line length in bytes: a plain number, size suffixes like
+      # 4kb are not accepted. A longer line is clipped to this length,
       # flagged with "truncated": true, and the rest of the line is
       # dropped up to the next line end
       # max-line-length: 4096
       # passwords: yes           # enable output of passwords. Disabled by default
                                  # If a password line is seen but this setting
                                  # is disabled, it is redacted and
-                                 # "password_redacted": true is logged
+                                 # "password_redacted": true is logged. The
+                                 # setting also governs the data shown in
+                                 # alert metadata, not just telnet events
       # log-command-output: yes  # log the command response lines in the
                                  # eve records. Disabled by default: the
                                  # output of a command is session payload
                                  # like file data. The response_len field
-                                 # is logged either way
+                                 # is logged either way. Like passwords,
+                                 # this governs alert metadata as well as
+                                 # the telnet event
     rfb:
       enabled: yes
       detection-ports:

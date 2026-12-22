@@ -301,6 +301,15 @@ Other Changes
 - Lua scripts used by the ``lua`` and ``luaxform`` rule keywords must now
   be Lua source. Precompiled Lua bytecode (``luac`` output) is now rejected.
 
+Logging changes
+~~~~~~~~~~~~~~~
+- The ``telnet`` event type is logged by default, covering the login
+  exchange and one event per command; passwords are redacted unless
+  ``app-layer.protocols.telnet.passwords`` is enabled.
+- Telnet framing changed: after a recognised login the data frames
+  span whole command responses, control bytes included, so rules on
+  ``frame:telnet.*`` may see different byte spans than before.
+
 Changes for Library Users and Plugin Developers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -496,12 +505,6 @@ Keyword changes
 
 Logging changes
 ~~~~~~~~~~~~~~~
-- The ``telnet`` event type is logged by default, covering the login
-  exchange and one event per command; passwords are redacted unless
-  ``app-layer.protocols.telnet.passwords`` is enabled.
-- Telnet framing changed: after a recognised login the data frames
-  span whole command responses, control bytes included, so rules on
-  ``frame:telnet.*`` may see different byte spans than before.
 - RFB security result is now consistently logged as ``security_result`` when it was
   sometimes logged with a dash instead of an underscore.
 - Application layer metadata is logged with alerts by default **only for rules that

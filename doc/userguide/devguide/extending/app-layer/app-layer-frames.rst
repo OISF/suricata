@@ -122,7 +122,7 @@ The telnet parser has examples of using the Frame API directly for registering t
     :language: rust
     :start-after: // app-layer-frame-documentation tag start: parse_request
     :end-before: // app-layer-frame-documentation tag end: parse_request
-    :lines: 1-3, 14-44
+    :lines: 1-3, 14-98
     :dedent: 4
 
 We then update the length later: an over-long line keeps the frames
