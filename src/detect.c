@@ -1230,21 +1230,27 @@ static inline void DetectRunPostRules(ThreadVars *tv, const DetectEngineCtx *de_
     /* PR: installed "tag" keywords are handled after the threshold inspection */
 
     PACKET_PROFILING_DETECT_START(p, PROF_DETECT_ALERT);
+    /* the packet can have alerts of an earlier run (pre_flow, pre_stream hooks), which
+     * that run counted */
+    const uint16_t prev_cnt = p->alerts.cnt;
+    const uint16_t prev_discarded = p->alerts.discarded;
+    const uint16_t prev_suppressed = p->alerts.suppressed;
     PacketAlertFinalize(de_ctx, det_ctx, p);
-    if (p->alerts.cnt > 0) {
-        StatsCounterAddI64(&tv->stats, det_ctx->counter_alerts, (uint64_t)p->alerts.cnt);
-    }
-    if (p->alerts.discarded > 0) {
+    if (p->alerts.cnt > prev_cnt) {
         StatsCounterAddI64(
-                &tv->stats, det_ctx->counter_alerts_overflow, (uint64_t)p->alerts.discarded);
+                &tv->stats, det_ctx->counter_alerts, (uint64_t)(p->alerts.cnt - prev_cnt));
+    }
+    if (p->alerts.discarded > prev_discarded) {
+        StatsCounterAddI64(&tv->stats, det_ctx->counter_alerts_overflow,
+                (uint64_t)(p->alerts.discarded - prev_discarded));
     }
     if (p->alerts.firewall_discarded > 0) {
         StatsCounterAddI64(&tv->stats, det_ctx->counter_firewall_discarded_alerts,
                 (uint64_t)p->alerts.firewall_discarded);
     }
-    if (p->alerts.suppressed > 0) {
-        StatsCounterAddI64(
-                &tv->stats, det_ctx->counter_alerts_suppressed, (uint64_t)p->alerts.suppressed);
+    if (p->alerts.suppressed > prev_suppressed) {
+        StatsCounterAddI64(&tv->stats, det_ctx->counter_alerts_suppressed,
+                (uint64_t)(p->alerts.suppressed - prev_suppressed));
     }
     PACKET_PROFILING_DETECT_END(p, PROF_DETECT_ALERT);
 
