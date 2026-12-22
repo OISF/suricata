@@ -219,6 +219,30 @@ Keyword Changes
   packets of a tenant. EVE records of packets without a flow, e.g. the ``drop`` record of a
   packet dropped in ``pre_flow``, have the ``tenant_id`` of the packet.
 
+- A packet the firewall drops in ``pre_stream`` is not evaluated by any later rule.
+  It does not count as the first packet of its direction.
+
+- ``ip`` rules on these hooks no longer match frames without an IP header, such as ARP,
+  unless they use ``decode-event`` or ``engine-event``.
+
+- ``ip`` rules on ``pre_stream`` only match TCP packets, and no rule on it matches IP
+  fragments or TCP packets without a flow (e.g. with flow tracking disabled by a ``config``
+  rule, or a broken TCP header).
+
+- Rules on ``pre_stream`` see the stream and app-layer state before the packet:
+  ``stream_size`` and ``app-layer-protocol`` there match one packet later than before. Use
+  the ``all`` hook for rules that need the state including the packet.
+
+- Rules on  ``pre_flow``: ``flowbits``, ``flowint``, ``stream_size``,
+  ``bypass``, ``flow`` except with ``no_stream`` or ``only_stream`` (a direction did not
+  limit ``alert`` and ``drop`` rules there), ``tag`` with ``session`` and ``track
+  by_flow`` are rejected in ``pre_flow`` rules, and a ``threshold.config`` entry with
+  ``track by_flow`` is not applied to them
+
+- The default policy of these hooks also applies to tunneled packets and reassembled IP
+  datagrams in a direction the hook has no rules for. It no longer applies to the pseudo
+  packets that end a flow.
+
 - HTTP keywords that are only to server (like http.accept) no longer accept
   an optional argument (they were never meant to).
 

@@ -34,6 +34,8 @@
 #include "detect-engine-build.h"
 
 #include "detect-config.h"
+#include "detect-tag.h"
+#include "detect-threshold.h"
 #include "detect-content.h"
 #include "detect-bsize.h"
 #include "detect-isdataat.h"
@@ -2955,18 +2957,106 @@ static void SigSetupPrefilter(DetectEngineCtx *de_ctx, Signature *s)
  */
 static bool DetectRuleValidateTable(const Signature *s)
 {
-    if (s->detect_table == 0)
+    uint8_t table = s->detect_table;
+    /* threat detection rules on the pre_flow and pre_stream hooks are in the packet:td
+     * table, but are evaluated in their hook */
+    if (s->type == SIG_TYPE_PKT && s->init_data->hook.type == SIGNATURE_HOOK_TYPE_PKT) {
+        if (s->init_data->hook.t.pkt.ph == SIGNATURE_HOOK_PKT_PRE_FLOW) {
+            table = DETECT_TABLE_PACKET_PRE_FLOW;
+        } else if (s->init_data->hook.t.pkt.ph == SIGNATURE_HOOK_PKT_PRE_STREAM) {
+            table = DETECT_TABLE_PACKET_PRE_STREAM;
+        }
+    }
+    if (table == 0)
         return true;
 
-    const uint8_t table_as_flag = BIT_U8(s->detect_table);
+    const uint8_t table_as_flag = BIT_U8(table);
+    const int lists[] = { DETECT_SM_LIST_MATCH, DETECT_SM_LIST_POSTMATCH };
 
-    for (SigMatch *sm = s->init_data->smlists[DETECT_SM_LIST_MATCH]; sm != NULL; sm = sm->next) {
-        const uint8_t kw_tables_supported = sigmatch_table[sm->type].tables;
-        if (kw_tables_supported != 0 && (kw_tables_supported & table_as_flag) == 0) {
-            SCLogError("rule %u uses hook \"%s\", but keyword \"%s\" doesn't support this hook",
-                    s->id, DetectTableToString(s->detect_table), sigmatch_table[sm->type].name);
+    for (size_t i = 0; i < ARRAY_SIZE(lists); i++) {
+        for (SigMatch *sm = s->init_data->smlists[lists[i]]; sm != NULL; sm = sm->next) {
+            const uint8_t kw_tables_supported = sigmatch_table[sm->type].tables;
+            if (kw_tables_supported != 0 && (kw_tables_supported & table_as_flag) == 0) {
+                SCLogError("rule %u uses hook \"%s\", but keyword \"%s\" doesn't support this "
+                           "hook",
+                        s->id, DetectTableToString(table), sigmatch_table[sm->type].name);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/** \internal
+ *  \brief check that a rule on the pre_flow hook doesn't need the flow
+ *
+ *  The keywords are checked with the tables they support. This checks the keyword options
+ *  that need the flow.
+ */
+static bool SigValidatePreFlow(const Signature *s)
+{
+    if (s->type != SIG_TYPE_PKT || s->init_data->hook.type != SIGNATURE_HOOK_TYPE_PKT ||
+            s->init_data->hook.t.pkt.ph != SIGNATURE_HOOK_PKT_PRE_FLOW) {
+        return true;
+    }
+    /* the direction is not known before the flow lookup */
+    const uint32_t dir = s->flags & (SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT);
+    if (dir == SIG_FLAG_TOSERVER || dir == SIG_FLAG_TOCLIENT) {
+        SCLogError("rule %u uses hook \"pre_flow\", but \"flow\" with a direction doesn't "
+                   "support this hook",
+                s->id);
+        return false;
+    }
+    for (const SigMatch *sm = s->init_data->smlists[DETECT_SM_LIST_THRESHOLD]; sm != NULL;
+            sm = sm->next) {
+        if (sm->type != DETECT_THRESHOLD && sm->type != DETECT_DETECTION_FILTER) {
+            continue;
+        }
+        const DetectThresholdData *td = (const DetectThresholdData *)sm->ctx;
+        if (td->track == TRACK_FLOW) {
+            SCLogError("rule %u uses hook \"pre_flow\", but \"%s\" with \"track by_flow\" "
+                       "doesn't support this hook",
+                    s->id, sigmatch_table[sm->type].name);
             return false;
         }
+    }
+    for (const SigMatch *sm = s->init_data->smlists[DETECT_SM_LIST_TMATCH]; sm != NULL;
+            sm = sm->next) {
+        if (sm->type != DETECT_TAG) {
+            continue;
+        }
+        const DetectTagData *td = (const DetectTagData *)sm->ctx;
+        if (td->type == DETECT_TAG_TYPE_SESSION) {
+            SCLogError("rule %u uses hook \"pre_flow\", but \"tag\" with \"session\" doesn't "
+                       "support this hook",
+                    s->id);
+            return false;
+        }
+    }
+    return true;
+}
+
+/** \internal
+ *  \brief check that a rule on the pre_stream hook can match there
+ *
+ *  Rules on this hook are only evaluated in the hook, and only TCP packets reach it.
+ */
+static bool SigValidatePreStreamProto(const Signature *s)
+{
+    if (s->init_data->hook.type != SIGNATURE_HOOK_TYPE_PKT ||
+            s->init_data->hook.t.pkt.ph != SIGNATURE_HOOK_PKT_PRE_STREAM) {
+        return true;
+    }
+    /* other rule types are not evaluated in the hook */
+    if (!s->init_data->firewall_rule && s->type != SIG_TYPE_PKT) {
+        return true;
+    }
+    // pre_stream hook is only valid for TCP packets over plain ethernet (not arp) rule
+    if (!DetectProtoContainsProto(&s->init_data->proto, IPPROTO_TCP) &&
+            (s->init_data->proto.flags & (DETECT_PROTO_ETHERNET | DETECT_PROTO_ARP)) !=
+                    DETECT_PROTO_ETHERNET) {
+        SCLogError("rule %u: the \"pre_stream\" hook is only evaluated for TCP packets", s->id);
+        return false;
     }
     return true;
 }
@@ -2988,15 +3078,6 @@ static bool DetectFirewallRuleValidate(const DetectEngineCtx *de_ctx, const Sign
         SCLogError("rule %u: action scope (\"%s\") is not valid for the \"pre_flow\" hook. Valid "
                    "scopes: %s",
                 s->id, ActionScopeToString((enum ActionScope)s->action_scope), hint);
-        return false;
-    }
-    // pre_stream hook is only valid for TCP packets over plain ethernet (not arp) rule
-    if (s->init_data->hook.type == SIGNATURE_HOOK_TYPE_PKT &&
-            s->init_data->hook.t.pkt.ph == SIGNATURE_HOOK_PKT_PRE_STREAM &&
-            !DetectProtoContainsProto(&s->init_data->proto, IPPROTO_TCP) &&
-            (s->init_data->proto.flags & (DETECT_PROTO_ETHERNET | DETECT_PROTO_ARP)) !=
-                    DETECT_PROTO_ETHERNET) {
-        SCLogError("rule %u: the \"pre_stream\" hook is only evaluated for TCP packets", s->id);
         return false;
     }
     if (s->init_data->hook.type == SIGNATURE_HOOK_TYPE_APP) {
@@ -3547,6 +3628,9 @@ static int SigValidateConsolidate(
         SCReturnInt(0);
     }
     if (!DetectRuleSetTable(s)) {
+        SCReturnInt(0);
+    }
+    if (!SigValidatePreStreamProto(s) || !SigValidatePreFlow(s)) {
         SCReturnInt(0);
     }
 

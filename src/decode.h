@@ -1320,7 +1320,9 @@ void DecodeGlobalConfigDeinit(void);
 /** Packet is part of established stream */
 #define PKT_STREAM_EST BIT_U32(6)
 
-// vacancy
+/** A pass rule matched in the pre_flow or pre_stream hook: the matches of threat detection
+ *  rules in the later hooks are discarded for this packet */
+#define PKT_PRE_HOOK_PASS BIT_U32(7)
 
 #define PKT_HAS_FLOW   BIT_U32(8)
 /** Pseudo packet to end the stream */
@@ -1329,7 +1331,9 @@ void DecodeGlobalConfigDeinit(void);
                    reinject/replace */
 #define PKT_STREAM_MODIFIED BIT_U32(10)
 
-// vacancy
+/** A pass rule with flow scope matched in the pre_flow hook: to apply to the flow once the
+ *  packet has it */
+#define PKT_PRE_FLOW_PASS_FLOW BIT_U32(11)
 
 /** Exclude packet from pcap logging as it's part of a stream that has reassembly \
                    depth reached. */

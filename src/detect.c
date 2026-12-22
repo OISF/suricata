@@ -99,6 +99,10 @@ static inline void DetectRunPostRules(ThreadVars *tv, const DetectEngineCtx *de_
 static void DetectRunCleanup(DetectEngineThreadCtx *det_ctx,
         Packet *p, Flow * const pflow);
 static inline void DetectRunAppendDefaultAccept(DetectEngineThreadCtx *det_ctx, Packet *p);
+static inline bool SkipFwRules(const Packet *p);
+static uint8_t DetectRunApplyPacketPolicy(const DetectEngineCtx *de_ctx,
+        DetectEngineThreadCtx *det_ctx, const enum DetectFirewallPacketPolicies policy, Packet *p,
+        const bool final);
 
 /** \internal
  */
@@ -234,11 +238,17 @@ static void DetectRunPacketHook(ThreadVars *th_v, const DetectEngineCtx *de_ctx,
 
     DetectRunScratchpad scratch = DetectRunSetup(de_ctx, det_ctx, p, pflow, fw_pkt_policy);
     scratch.sgh = sgh;
+    const bool accepted = (p->action & ACTION_ACCEPT) != 0;
+    uint8_t pkt_policy = 0;
 
-    /* if we didn't get a sig group head, we
-     * have nothing to do.... */
+    /* if we didn't get a sig group head, we have no rules to match against. The hook has
+     * rules for the other direction, so its default policy applies. */
     if (scratch.sgh == NULL) {
         SCLogDebug("no sgh for this packet, nothing to match against");
+        if (EngineModeIsFirewall() && !PKT_IS_PSEUDOPKT(p) &&
+                (p->action & (ACTION_ACCEPT | ACTION_DROP)) == 0 && !SkipFwRules(p)) {
+            pkt_policy = DetectRunApplyPacketPolicy(de_ctx, det_ctx, fw_pkt_policy, p, false);
+        }
         goto end;
     }
 
@@ -247,15 +257,23 @@ static void DetectRunPacketHook(ThreadVars *th_v, const DetectEngineCtx *de_ctx,
 
     //    PACKET_PROFILING_DETECT_START(p, PROF_DETECT_RULES); // TODO
     /* inspect the rules against the packet */
-    const uint8_t pkt_policy = DetectRulePacketRules(th_v, de_ctx, det_ctx, p, pflow, &scratch);
+    pkt_policy = DetectRulePacketRules(th_v, de_ctx, det_ctx, p, pflow, &scratch);
     //    PACKET_PROFILING_DETECT_END(p, PROF_DETECT_RULES);
-    if (pkt_policy & (ACTION_DROP | ACTION_ACCEPT)) {
-        goto end;
-    }
 
 end:
     DetectRunPostRules(th_v, de_ctx, det_ctx, p, pflow, &scratch);
 
+    /* the alert of an accept:packet default policy accepted the packet. Only a rule, or an
+     * accept:flow policy, of this hook does that. */
+    if (!accepted && (pkt_policy & ACTION_ACCEPT) == 0) {
+        p->action &= ~ACTION_ACCEPT;
+    }
+
+    /* a drop rule matched, but its drop was not applied (e.g. threshold): it is not the rule
+     * of a drop in a later run */
+    if (!PacketCheckAction(p, ACTION_DROP)) {
+        PacketAlertDropReset(p);
+    }
     DetectRunCleanup(det_ctx, p, pflow);
     SCReturn;
 }
@@ -540,6 +558,16 @@ static inline bool DetectRunInspectRuleHeader(
         }
     }
 
+    /* the rule groups of the pre_flow and pre_stream hooks are not per protocol: they also
+     * get the packets without an IP header, which only ether and arp rules are for */
+    /* a rule on a decoder event is for packets whose IP header didn't decode */
+    if (s->pkt_hook != SIGNATURE_HOOK_PKT_NOT_SET && !PacketIsIPv4(p) && !PacketIsIPv6(p) &&
+            (s->mask & SIG_MASK_REQUIRE_ENGINE_EVENT) == 0 &&
+            (s->proto == NULL ||
+                    (s->proto->flags & (DETECT_PROTO_ETHERNET | DETECT_PROTO_ARP)) == 0)) {
+        return false;
+    }
+
     if (!(s->proto == NULL)) {
         const uint8_t s_proto_flags = s->proto->flags;
         /* TODO does it make sense to move these flags to s->flags? */
@@ -717,7 +745,12 @@ static uint8_t DetectRunApplyPacketPolicy(const DetectEngineCtx *de_ctx,
     } else if (pol->action & ACTION_ACCEPT) {
         SCLogDebug("packet %" PRIu64 ": accept", PcapPacketCntGet(p));
         if (pol->action_scope == ACTION_SCOPE_PACKET) {
-            p->action |= pol->action;
+            /* an accept:packet default policy of pre_flow or pre_stream doesn't end the
+             * evaluation of the packet as a rule would: the policy can be inherited and
+             * packet:filter has to see the packet */
+            if (policy == DETECT_FIREWALL_POLICY_PACKET_FILTER) {
+                p->action |= pol->action;
+            }
             SCLogDebug("packet %" PRIu64 ": accept scope packet", PcapPacketCntGet(p));
         } else if (pol->action_scope == ACTION_SCOPE_HOOK) {
             SCLogDebug("packet %" PRIu64 ": accept scope hook", PcapPacketCntGet(p));
@@ -742,7 +775,14 @@ static uint8_t DetectRunApplyPacketPolicy(const DetectEngineCtx *de_ctx,
     }
     Signature *s = de_ctx->fw_policies->pkt_policy_signatures[policy];
     if (s != NULL) {
-        AlertQueueAppendPacket(det_ctx, s, p, PACKET_ALERT_FLAG_APPLY_ACTION_TO_PACKET);
+        /* after an accept:hook or accept:packet policy of pre_flow or pre_stream the packet
+         * continues with the next hook: the alert of the policy must not accept the packet */
+        const bool next_hook = policy != DETECT_FIREWALL_POLICY_PACKET_FILTER &&
+                               (pol->action & ACTION_ACCEPT) &&
+                               (pol->action_scope == ACTION_SCOPE_HOOK ||
+                                       pol->action_scope == ACTION_SCOPE_PACKET);
+        AlertQueueAppendPacket(
+                det_ctx, s, p, next_hook ? 0 : PACKET_ALERT_FLAG_APPLY_ACTION_TO_PACKET);
     }
     return p->action;
 }
@@ -825,6 +865,14 @@ static inline uint8_t DetectRulePacketRules(ThreadVars *const tv,
 
     const uint8_t pkt_hook = DetectRunGetPacketHook(scratch->fw_pkt_policy);
     bool skip_fw = SkipFwRules(p);
+    /* an earlier hook accepted the packet: no firewall rules and no default policy for it */
+    if (have_fw_rules && (p->action & ACTION_ACCEPT)) {
+        /* in an accepted flow the app-layer rules still inspect the packet */
+        if (!skip_fw) {
+            action = ACTION_ACCEPT;
+        }
+        skip_fw = true;
+    }
     uint32_t sflags, next_sflags = 0;
     if (match_cnt) {
         next_s = *match_array++;
@@ -847,10 +895,11 @@ static inline uint8_t DetectRulePacketRules(ThreadVars *const tv,
         SCLogDebug("packet %" PRIu64 ": inspecting signature id %" PRIu32 "", PcapPacketCntGet(p),
                 s->id);
 
-        /* the pre_flow and pre_stream hooks only evaluate their own rules. The rule group
-         * doesn't guarantee it: a prefilter shared between rule groups returns rules of
-         * other groups. */
-        if (pkt_hook != SIGNATURE_HOOK_PKT_NOT_SET && s->pkt_hook != pkt_hook) {
+        /* the pre_flow and pre_stream hooks only evaluate their own rules, and these rules
+         * are only evaluated in their hook. The rule group doesn't guarantee it: the rules
+         * are also in the regular rule groups, and a prefilter shared between rule groups
+         * returns rules of other groups. */
+        if (s->pkt_hook != pkt_hook) {
             goto next;
         }
 
@@ -1047,6 +1096,9 @@ next:
         if (skip_fw || fw_verdict) {
             /* apply fw action */
             p->action |= action;
+        } else if (pkt_hook != SIGNATURE_HOOK_PKT_NOT_SET && PKT_IS_PSEUDOPKT(p)) {
+            /* the default policies of the pre_flow and pre_stream hooks are not for pseudo
+             * packets */
         } else {
             DEBUG_VALIDATE_BUG_ON(action & ACTION_DROP);
             /* non-final call as we may have to consider app-layer still */
@@ -1086,7 +1138,10 @@ static DetectRunScratchpad DetectRunSetup(const DetectEngineCtx *de_ctx,
     det_ctx->byte_values_max = -1;
 
     det_ctx->alert_queue_size = 0;
-    PacketAlertDropReset(p);
+    /* keep the rule that dropped the packet in an earlier run (pre_flow, pre_stream hooks) */
+    if (!PacketCheckAction(p, ACTION_DROP)) {
+        PacketAlertDropReset(p);
+    }
     p->alerts.firewall_discarded = 0;
 
 #ifdef DEBUG
@@ -1194,10 +1249,12 @@ static inline void DetectRunPostRules(ThreadVars *tv, const DetectEngineCtx *de_
     PACKET_PROFILING_DETECT_END(p, PROF_DETECT_ALERT);
 
     /* firewall: "fail" closed if we don't have an ACCEPT. This can happen
-     * if there was no rule group. */
+     * if there was no rule group. Not for the pre_flow and pre_stream hooks: after an
+     * accept:hook there the packet continues with the next hook. */
     // TODO review packet src types here
     if (EngineModeIsFirewall() && ((p->action & (ACTION_ACCEPT | ACTION_DROP)) == 0) &&
-            p->pkt_src == PKT_SRC_WIRE) {
+            p->pkt_src == PKT_SRC_WIRE &&
+            scratch->fw_pkt_policy == DETECT_FIREWALL_POLICY_PACKET_FILTER) {
         SCLogDebug("packet %" PRIu64 ": default action as no verdict set %02x (pkt %s)",
                 PcapPacketCntGet(p), p->action, PktSrcToString(p->pkt_src));
         (void)DetectRunApplyPacketPolicy(de_ctx, det_ctx, scratch->fw_pkt_policy, p, true);
