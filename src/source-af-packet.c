@@ -930,8 +930,10 @@ static int AFPReadFromRing(AFPThreadVars *ptv)
         const struct sockaddr_ll *sll =
                 (const struct sockaddr_ll *)((uint8_t *)h.h2 +
                                              TPACKET_ALIGN(sizeof(struct tpacket2_hdr)));
-        if (unlikely(AFPShouldIgnoreFrame(ptv, sll)))
+        if (unlikely(AFPShouldIgnoreFrame(ptv, sll))) {
+            h.h2->tp_status = TP_STATUS_KERNEL;
             goto next_frame;
+        }
 
         Packet *p = PacketGetFromQueueOrAlloc();
         if (p == NULL) {
