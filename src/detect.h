@@ -705,6 +705,10 @@ typedef struct Signature_ {
     /** detect: pseudo table this rule is part of (enum DetectTable) */
     uint8_t detect_table;
 
+    /** enum SignatureHookPkt: set for a rule in the rule group of the pre_flow or pre_stream
+     *  hook */
+    uint8_t pkt_hook;
+
     /** firewall: progress value for this signature */
     uint8_t app_progress_hook;
     /** firewall: sub state (transaction type) of the hook on protocols with sub

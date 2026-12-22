@@ -1928,6 +1928,7 @@ static void DetectEngineAddEthernetSig(DetectEngineCtx *de_ctx, Signature *s)
 static void DetectEngineAddSigToPreStreamHook(DetectEngineCtx *de_ctx, Signature *s)
 {
     SCLogDebug("adding signature %" PRIu32 " to the pre_stream hook sgh", s->id);
+    s->pkt_hook = SIGNATURE_HOOK_PKT_PRE_STREAM;
 
     if ((s->flags & (SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT)) ==
             (SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT)) {
@@ -1943,6 +1944,7 @@ static void DetectEngineAddSigToPreStreamHook(DetectEngineCtx *de_ctx, Signature
 static void DetectEngineAddSigToPreFlowHook(DetectEngineCtx *de_ctx, Signature *s)
 {
     SCLogDebug("adding signature %" PRIu32 " to the pre_flow hook sgh", s->id);
+    s->pkt_hook = SIGNATURE_HOOK_PKT_PRE_FLOW;
     SigGroupHeadAppendSig(de_ctx, &de_ctx->pre_flow_sgh, s);
 }
 

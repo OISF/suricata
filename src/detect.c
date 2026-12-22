@@ -782,6 +782,22 @@ static void DetectRulePacketAppendAlert(const DetectEngineCtx *de_ctx,
     AlertQueueAppendPacket(det_ctx, s, p, alert_flags_in);
 }
 
+/** \internal
+ *  \retval hook enum SignatureHookPkt of the rules a detection run evaluates
+ */
+static uint8_t DetectRunGetPacketHook(const enum DetectFirewallPacketPolicies fw_pkt_policy)
+{
+    switch (fw_pkt_policy) {
+        case DETECT_FIREWALL_POLICY_PRE_FLOW:
+            return SIGNATURE_HOOK_PKT_PRE_FLOW;
+        case DETECT_FIREWALL_POLICY_PRE_STREAM:
+            return SIGNATURE_HOOK_PKT_PRE_STREAM;
+        case DETECT_FIREWALL_POLICY_PACKET_FILTER:
+            break;
+    }
+    return SIGNATURE_HOOK_PKT_NOT_SET;
+}
+
 static inline uint8_t DetectRulePacketRules(ThreadVars *const tv,
         const DetectEngineCtx *const de_ctx, DetectEngineThreadCtx *const det_ctx, Packet *const p,
         Flow *const pflow, const DetectRunScratchpad *scratch)
@@ -807,6 +823,7 @@ static inline uint8_t DetectRulePacketRules(ThreadVars *const tv,
         RulesDumpMatchArray(det_ctx, scratch->sgh, p);
 #endif
 
+    const uint8_t pkt_hook = DetectRunGetPacketHook(scratch->fw_pkt_policy);
     bool skip_fw = SkipFwRules(p);
     uint32_t sflags, next_sflags = 0;
     if (match_cnt) {
@@ -829,6 +846,13 @@ static inline uint8_t DetectRulePacketRules(ThreadVars *const tv,
 
         SCLogDebug("packet %" PRIu64 ": inspecting signature id %" PRIu32 "", PcapPacketCntGet(p),
                 s->id);
+
+        /* the pre_flow and pre_stream hooks only evaluate their own rules. The rule group
+         * doesn't guarantee it: a prefilter shared between rule groups returns rules of
+         * other groups. */
+        if (pkt_hook != SIGNATURE_HOOK_PKT_NOT_SET && s->pkt_hook != pkt_hook) {
+            goto next;
+        }
 
         /* if we accept:hook'd the `packet_filter` hook, we skip the rest of the firewall rules. */
         if (s->flags & SIG_FLAG_FIREWALL) {
