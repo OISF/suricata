@@ -1146,8 +1146,11 @@ static DetectRunScratchpad DetectRunSetup(const DetectEngineCtx *de_ctx,
             /* update flow flags with knowledge on disruptions */
             flow_flags = FlowGetDisruptionFlags(pflow, flow_flags);
             alproto = SCFlowGetAppProtocol(pflow);
-            if (p->proto == IPPROTO_TCP && pflow->protoctx &&
-                    StreamReassembleRawHasDataReady(pflow->protoctx, p)) {
+            /* not for the pre_stream hook: its rules don't inspect the stream, and the
+             * cleanup of its run would mark stream data as inspected that the regular run
+             * has yet to see */
+            if (fw_pkt_policy == DETECT_FIREWALL_POLICY_PACKET_FILTER && p->proto == IPPROTO_TCP &&
+                    pflow->protoctx && StreamReassembleRawHasDataReady(pflow->protoctx, p)) {
                 p->flags |= PKT_DETECT_HAS_STREAMDATA;
             }
             SCLogDebug("alproto %u", alproto);
