@@ -52,11 +52,24 @@ pub unsafe extern "C" fn ParseDatasets(
     let filename = Path::new(file_string);
     let mut no_rep = false;
     let mut with_rep = false;
-    let lines = match read_or_create_file(filename, mode) {
-        Ok(fp) => fp,
+    let mut lines = match read_or_create_file(filename, mode) {
+        Ok(lines) => lines,
         Err(_) => return -1,
     };
-    for line in lines.map_while(Result::ok) {
+    loop {
+        let line = match lines.next() {
+            Some(Ok(line)) => line,
+            Some(Err(err)) => {
+                SCFatalErrorOnInit!(
+                    "dataset {} load from {} failed: {}",
+                    set_name,
+                    filename.display(),
+                    err
+                );
+                return -1;
+            }
+            None => break,
+        };
         let v: Vec<&str> = line.split(',').collect();
         // Ignore empty and invalid lines in dataset/rep file
         if v.is_empty() || v.len() > 2 {
@@ -296,4 +309,83 @@ where
     }
 
     Ok(io::BufReader::new(file).lines())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn temp_file(name: &str, content: &[u8]) -> std::path::PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!("suricata-datasets-{}-{}", std::process::id(), name));
+        let mut file = File::create(&path).unwrap();
+        file.write_all(content).unwrap();
+        path
+    }
+
+    /// A well formed file keeps loading record by record, including a last
+    /// record that the file does not terminate.
+    #[test]
+    fn test_records_are_read_in_order() {
+        let path = temp_file("records", b"one\ntwo,3\nthree\nfour");
+        let records: Vec<String> = read_or_create_file(&path, "r")
+            .unwrap()
+            .map_while(Result::ok)
+            .collect();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(records, vec!["one", "two,3", "three", "four"]);
+    }
+
+    /// A fifo hands out data with no end in sight. It is refused at open
+    /// rather than buffered, so a load can never grow until it is killed.
+    #[cfg(unix)]
+    #[test]
+    fn test_record_without_end_is_not_buffered() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("suricata-datasets-{}-fifo", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let c_path =
+            std::ffi::CString::new(path.as_os_str().to_string_lossy().into_owned()).unwrap();
+        assert_eq!(
+            unsafe { libc::mkfifo(c_path.as_ptr(), 0o600 as libc::mode_t) },
+            0
+        );
+        assert!(read_or_create_file(&path, "r").is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A regular file has no per record length limit: a string entry is not
+    /// length bounded, so a state file this build saves can hold a record of
+    /// any size and has to load back.
+    #[test]
+    fn test_long_record_in_a_regular_file_is_read() {
+        let path = temp_file("long-record", &vec![b'a'; 256 * 1024]);
+        let mut records = read_or_create_file(&path, "r").unwrap();
+        let line = records.next();
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(&line, Some(Ok(line)) if line.len() == 256 * 1024));
+    }
+
+    /// A record that is not valid UTF-8 is an error from the reader, not the
+    /// end of the records: the load can fail loudly instead of finishing
+    /// silently with a truncated dataset.
+    #[test]
+    fn test_record_that_is_not_valid_utf8_is_an_error() {
+        let path = temp_file("not-utf8", b"ok\n\xff\xff\nmore\n");
+        let mut records = read_or_create_file(&path, "r").unwrap();
+        let first = records.next();
+        let second = records.next();
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(&first, Some(Ok(line)) if line == "ok"));
+        assert!(matches!(&second, Some(Err(_))));
+    }
+
+    #[test]
+    fn test_empty_file_has_no_records() {
+        let path = temp_file("empty", b"");
+        let count = read_or_create_file(&path, "r").unwrap().count();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(count, 0);
+    }
 }
