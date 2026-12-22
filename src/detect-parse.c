@@ -3032,11 +3032,17 @@ static bool DetectFirewallRuleValidate(const DetectEngineCtx *de_ctx, const Sign
     return true;
 }
 
-static void DetectRuleSetTable(Signature *s)
+/** \internal
+ *  \retval false if the rule can't be put in a table
+ */
+static bool DetectRuleSetTable(Signature *s)
 {
     enum DetectTable table;
     if (s->flags & SIG_FLAG_FIREWALL) {
-        if (s->type == SIG_TYPE_PKT) {
+        /* packet rules go in the table of their hook, whether they inspect packet headers
+         * or payload */
+        if (s->type == SIG_TYPE_PKT || s->type == SIG_TYPE_PKT_STREAM ||
+                s->type == SIG_TYPE_STREAM) {
             if (s->init_data->hook.type == SIGNATURE_HOOK_TYPE_PKT &&
                     s->init_data->hook.t.pkt.ph == SIGNATURE_HOOK_PKT_PRE_STREAM)
                 table = DETECT_TABLE_PACKET_PRE_STREAM;
@@ -3048,7 +3054,8 @@ static void DetectRuleSetTable(Signature *s)
         } else if (s->type == SIG_TYPE_APP_TX) {
             table = DETECT_TABLE_APP_FILTER;
         } else {
-            BUG_ON(1);
+            SCLogError("rule %u: keywords of the rule are not supported by its hook", s->id);
+            return false;
         }
     } else {
         // TODO pre_flow/pre_stream
@@ -3060,6 +3067,7 @@ static void DetectRuleSetTable(Signature *s)
     }
 
     s->detect_table = (uint8_t)table;
+    return true;
 }
 
 static int SigValidateFirewall(const DetectEngineCtx *de_ctx, const Signature *s)
@@ -3303,6 +3311,40 @@ static int SigValidateConfigTxScope(const DetectEngineCtx *de_ctx, const Signatu
     SCReturnInt(1);
 }
 
+/** \internal
+ *  \brief payload keywords in firewall rules on the pre_flow and pre_stream hooks
+ *
+ *  These hooks run before the stream engine handled the packet, so only the
+ *  payload of the packet itself can be inspected.
+ *
+ *  \retval 1 good signature
+ *  \retval 0 bad signature
+ */
+static int SigConsolidatePreHookPayload(Signature *s)
+{
+    if (!s->init_data->firewall_rule || s->init_data->hook.type != SIGNATURE_HOOK_TYPE_PKT ||
+            s->init_data->smlists[DETECT_SM_LIST_PMATCH] == NULL) {
+        SCReturnInt(1);
+    }
+    /* rules with a sticky buffer and ether rules don't get their type from the payload
+     * keywords: leave them as they are */
+    if (s->init_data->buffer_index != 0 || (s->init_data->proto.flags & DETECT_PROTO_ETHERNET)) {
+        SCReturnInt(1);
+    }
+    const enum SignatureHookPkt ph = s->init_data->hook.t.pkt.ph;
+    if (ph != SIGNATURE_HOOK_PKT_PRE_FLOW && ph != SIGNATURE_HOOK_PKT_PRE_STREAM) {
+        SCReturnInt(1);
+    }
+    if (s->flags & SIG_FLAG_REQUIRE_STREAM) {
+        SCLogError("rule %u: hook \"%s\" is evaluated before stream reassembly, payload keywords "
+                   "can't be used with tcp-stream or flow:only_stream",
+                s->id, ph == SIGNATURE_HOOK_PKT_PRE_FLOW ? "pre_flow" : "pre_stream");
+        SCReturnInt(0);
+    }
+    s->flags |= SIG_FLAG_REQUIRE_PACKET;
+    SCReturnInt(1);
+}
+
 static int SigConsolidateDirection(
         Signature *s, const int ts_excl, const int tc_excl, const int dir_amb)
 {
@@ -3474,6 +3516,10 @@ static int SigValidateConsolidate(
     if (SigValidateFirewall(de_ctx, s) == 0)
         SCReturnInt(0);
 
+    if (SigConsolidatePreHookPayload(s) == 0) {
+        SCReturnInt(0);
+    }
+
     if (SigValidatePacketStream(s) == 0) {
         SCReturnInt(0);
     }
@@ -3500,7 +3546,9 @@ static int SigValidateConsolidate(
     if (SigValidateConfigTxScope(de_ctx, s) == 0) {
         SCReturnInt(0);
     }
-    DetectRuleSetTable(s);
+    if (!DetectRuleSetTable(s)) {
+        SCReturnInt(0);
+    }
 
     if (!SigValidateProtoPkthdr(s)) {
         SCReturnInt(0);
