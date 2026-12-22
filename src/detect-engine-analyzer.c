@@ -1191,6 +1191,9 @@ void EngineAnalysisRules2(const DetectEngineCtx *de_ctx, const Signature *s)
     if (s->mask & SIG_MASK_REQUIRE_REAL_PKT) {
         SCJbAppendString(ctx.js, "real_pkt");
     }
+    if (s->mask & SIG_MASK_REQUIRE_FLOW_START) {
+        SCJbAppendString(ctx.js, "flow_start");
+    }
     SCJbClose(ctx.js);
 
     SCJbOpenObject(ctx.js, "match_policy");

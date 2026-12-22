@@ -289,7 +289,7 @@ typedef struct DetectPort_ {
 #define SIG_MASK_REQUIRE_FLAGS_UNUSUAL      BIT_U8(3)    /* URG, ECN, CWR */
 #define SIG_MASK_REQUIRE_NO_PAYLOAD         BIT_U8(4)
 #define SIG_MASK_REQUIRE_REAL_PKT           BIT_U8(5)
-// vacancy 1x
+#define SIG_MASK_REQUIRE_FLOW_START         BIT_U8(6)
 #define SIG_MASK_REQUIRE_ENGINE_EVENT       BIT_U8(7)
 
 #define FILE_SIG_NEED_FILE          0x01
