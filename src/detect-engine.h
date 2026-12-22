@@ -28,6 +28,7 @@
 #include "suricata.h"
 
 const char *DetectTableToString(enum DetectTable table);
+bool DetectTableIsFirewallPacketTable(enum DetectTable table);
 
 /* start up registry funcs */
 

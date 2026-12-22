@@ -156,6 +156,13 @@ const char *DetectTableToString(enum DetectTable table)
     }
 }
 
+/** \retval true for the firewall tables of the packet layer hooks */
+bool DetectTableIsFirewallPacketTable(enum DetectTable table)
+{
+    return table == DETECT_TABLE_PACKET_PRE_FLOW || table == DETECT_TABLE_PACKET_PRE_STREAM ||
+           table == DETECT_TABLE_PACKET_FILTER;
+}
+
 /** \brief register inspect engine at start up time
  *
  *  \note errors are fatal */
