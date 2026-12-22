@@ -20,9 +20,17 @@ use super::dcerpc::{
     DCERPC_UUID_ENTRY_FLAG_FF,
 };
 use crate::core::{STREAM_TOCLIENT, STREAM_TOSERVER};
-use crate::detect::uint::{detect_match_uint, detect_parse_uint, DetectUintData};
-use crate::detect::{helper_keyword_register_sticky_buffer, SigTableElmtStickyBuffer};
-use crate::smb::detect::{smb_tx_get_stub_data, smb_tx_match_dce_iface, smb_tx_match_dce_opnum};
+use crate::detect::uint::{
+    detect_match_uint, detect_parse_array_uint, detect_parse_uint, detect_uint_match_at_index,
+    DetectUintArrayData, DetectUintData,
+};
+use crate::detect::{
+    helper_keyword_register_sticky_buffer, SigTableElmtStickyBuffer, SIGMATCH_INFO_MULTI_UINT,
+    SIGMATCH_INFO_UINT16,
+};
+use crate::smb::detect::{
+    smb_tx_get_stub_data, smb_tx_match_dce_flags, smb_tx_match_dce_iface, smb_tx_match_dce_opnum,
+};
 use crate::smb::smb::ALPROTO_SMB;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
@@ -393,6 +401,75 @@ unsafe extern "C" fn dcerpc_opnum_free(_de: *mut DetectEngineCtx, ptr: *mut c_vo
     }
 }
 
+unsafe extern "C" fn dcerpc_tx_match_dce_flags(
+    tx: *mut c_void, ctx: *const SigMatchCtx, flags: u8,
+) -> c_int {
+    let tx = cast_pointer!(tx, DCERPCTransaction);
+    let ctx = cast_pointer!(ctx, DetectUintArrayData<u16>);
+    // request flags on to_server, response flags on to_client
+    let (frag_flags, done) = if flags & STREAM_TOSERVER != 0 {
+        (&tx.req_flags, tx.req_done)
+    } else {
+        (&tx.resp_flags, tx.resp_done)
+    };
+
+    return detect_uint_match_at_index::<u16, u16>(frag_flags, ctx, |v| Some(*v), done);
+}
+
+unsafe fn dcerpc_flags_parse(carg: *const c_char) -> *mut c_void {
+    let arg = match CStr::from_ptr(carg).to_str() {
+        Ok(arg) => arg,
+        Err(_) => {
+            return std::ptr::null_mut();
+        }
+    };
+    match detect_parse_array_uint::<u16>(arg) {
+        Some(ctx) => Box::into_raw(Box::new(ctx)) as *mut c_void,
+        None => std::ptr::null_mut(),
+    }
+}
+
+unsafe extern "C" fn dcerpc_flags_match(
+    _de: *mut DetectEngineThreadCtx, f: *mut crate::flow::Flow, flags: u8, _state: *mut c_void,
+    tx: *mut c_void, _sig: *const Signature, ctx: *const SigMatchCtx,
+) -> c_int {
+    if SCFlowGetAppProtocol(f) == ALPROTO_DCERPC {
+        return dcerpc_tx_match_dce_flags(tx, ctx, flags);
+    }
+    return smb_tx_match_dce_flags(tx, ctx, flags);
+}
+
+unsafe extern "C" fn dcerpc_flags_setup(
+    de: *mut DetectEngineCtx, s: *mut Signature, raw: *const libc::c_char,
+) -> c_int {
+    if SCDetectSignatureSetAppProto(s, ALPROTO_DCERPC) != 0 {
+        return -1;
+    }
+    let ctx = dcerpc_flags_parse(raw);
+    if ctx.is_null() {
+        return -1;
+    }
+    if SCSigMatchAppendSMToList(
+        de,
+        s,
+        G_DCERPC_FLAGS_KW_ID,
+        ctx as *mut SigMatchCtx,
+        G_DCERPC_GENERIC_BUFFER_ID,
+    )
+    .is_null()
+    {
+        dcerpc_flags_free(std::ptr::null_mut(), ctx);
+        return -1;
+    }
+    return 0;
+}
+
+unsafe extern "C" fn dcerpc_flags_free(_de: *mut DetectEngineCtx, ptr: *mut c_void) {
+    if !ptr.is_null() {
+        std::mem::drop(Box::from_raw(ptr as *mut DetectUintArrayData<u16>));
+    }
+}
+
 unsafe extern "C" fn dcerpc_stub_data_setup(
     de_ctx: *mut DetectEngineCtx, s: *mut Signature, _str: *const c_char,
 ) -> c_int {
@@ -440,6 +517,7 @@ unsafe extern "C" fn dcerpc_tx_get_stub_data(
 }
 
 static mut G_DCERPC_OPNUM_KW_ID: u16 = 0;
+static mut G_DCERPC_FLAGS_KW_ID: u16 = 0;
 static mut G_DCERPC_GENERIC_BUFFER_ID: c_int = 0;
 static mut G_DCERPC_IFACE_KW_ID: u16 = 0;
 static mut G_DCERPC_STUB_BUFFER_ID: c_int = 0;
@@ -457,6 +535,18 @@ pub unsafe extern "C" fn SCDetectDcerpcRegister() {
         flags: 0,
     };
     G_DCERPC_OPNUM_KW_ID = SCDetectHelperKeywordRegister(&kw);
+
+    let kw = SCSigTableAppLiteElmt {
+        name: b"dcerpc.flags\0".as_ptr() as *const libc::c_char,
+        desc: b"match on the PFC flags in a DCERPC header\0".as_ptr() as *const libc::c_char,
+        url: b"/rules/dcerpc-keywords.html#dcerpc-flags\0".as_ptr() as *const libc::c_char,
+        AppLayerTxMatch: Some(dcerpc_flags_match),
+        Setup: Some(dcerpc_flags_setup),
+        Free: Some(dcerpc_flags_free),
+        flags: SIGMATCH_INFO_UINT16 | SIGMATCH_INFO_MULTI_UINT,
+    };
+    G_DCERPC_FLAGS_KW_ID = SCDetectHelperKeywordRegister(&kw);
+
     G_DCERPC_GENERIC_BUFFER_ID = SCDetectHelperBufferProgressRegister(
         b"dce_generic\0".as_ptr() as *const libc::c_char,
         ALPROTO_DCERPC,
@@ -522,6 +612,7 @@ pub unsafe extern "C" fn SCDetectDcerpcRegister() {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::dcerpc::dcerpc::{dcerpc_store_frag_flags, DCERPC_MAX_FRAG_FLAGS};
     use crate::detect::uint::DetectUintMode;
 
     fn extract_op_version(i: &str) -> Result<(DetectUintMode, u16), ()> {
@@ -715,5 +806,60 @@ mod test {
         let arg = "12-14,12,121,62-8";
         let opnum_data = parse_opnum_data(arg);
         assert!(opnum_data.is_err());
+    }
+
+    fn match_flags(arg: &str, tx: &mut DCERPCTransaction, dir: u8) -> c_int {
+        let arg = std::ffi::CString::new(arg).unwrap();
+        unsafe {
+            let ctx = dcerpc_flags_parse(arg.as_ptr());
+            assert!(!ctx.is_null());
+            let r = dcerpc_tx_match_dce_flags(
+                tx as *mut _ as *mut c_void,
+                ctx as *const SigMatchCtx,
+                dir,
+            );
+            dcerpc_flags_free(std::ptr::null_mut(), ctx);
+            r
+        }
+    }
+
+    #[test]
+    fn test_flags_multi_integer() {
+        let mut tx = DCERPCTransaction::new();
+        tx.req_flags = vec![0x01, 0x00, 0x02];
+
+        // request still open: any and fixed index can match already
+        assert_eq!(1, match_flags("0x01", &mut tx, STREAM_TOSERVER));
+        assert_eq!(1, match_flags("&0x01=0x01,0", &mut tx, STREAM_TOSERVER));
+        assert_eq!(0, match_flags("&0x01=0x01,1", &mut tx, STREAM_TOSERVER));
+        // ... but all and an exact count need the final number of fragments
+        assert_eq!(0, match_flags("<4,all", &mut tx, STREAM_TOSERVER));
+        assert_eq!(0, match_flags("count 3", &mut tx, STREAM_TOSERVER));
+
+        tx.req_done = true;
+        assert_eq!(1, match_flags("<4,all", &mut tx, STREAM_TOSERVER));
+        assert_eq!(0, match_flags("0x01,all", &mut tx, STREAM_TOSERVER));
+        assert_eq!(1, match_flags("count 3", &mut tx, STREAM_TOSERVER));
+        assert_eq!(1, match_flags("0x02,-1", &mut tx, STREAM_TOSERVER));
+
+        // no response seen: must not match as if flags were 0
+        assert_eq!(0, match_flags("0", &mut tx, STREAM_TOCLIENT));
+    }
+
+    #[test]
+    fn test_flags_parse_invalid() {
+        for arg in ["", "foo", "0x10000", "1,foo", "1,all,0:1,2"] {
+            let arg = std::ffi::CString::new(arg).unwrap();
+            assert!(unsafe { dcerpc_flags_parse(arg.as_ptr()) }.is_null());
+        }
+    }
+
+    #[test]
+    fn test_flags_store_limit() {
+        let mut flags = Vec::new();
+        for _ in 0..DCERPC_MAX_FRAG_FLAGS + 1 {
+            dcerpc_store_frag_flags(&mut flags, 0);
+        }
+        assert_eq!(DCERPC_MAX_FRAG_FLAGS, flags.len());
     }
 }

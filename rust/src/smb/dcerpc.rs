@@ -94,6 +94,10 @@ pub struct SMBTransactionDCERPC {
     pub res_cmd: u8,
     pub res_set: bool,
     pub call_id: u32,
+    /// header flags of each request fragment
+    pub req_flags: Vec<u16>,
+    /// header flags of each response fragment
+    pub resp_flags: Vec<u16>,
     pub frag_cnt_ts: u16,
     pub frag_cnt_tc: u16,
     pub stub_data_ts: Vec<u8>,
@@ -101,12 +105,13 @@ pub struct SMBTransactionDCERPC {
 }
 
 impl SMBTransactionDCERPC {
-    fn new_request(req: u8, call_id: u32) -> Self {
+    fn new_request(req: u8, call_id: u32, flags: u8) -> Self {
         return Self {
             opnum: 0,
             context_id: 0,
             req_cmd: req,
             req_set: true,
+            req_flags: vec![flags as u16],
             call_id,
             ..Default::default()
         };
@@ -126,12 +131,13 @@ impl SMBTransactionDCERPC {
 impl SMBState {
     fn new_dcerpc_tx(
         &mut self, hdr: SMBCommonHdr, vercmd: SMBVerCmdStat, cmd: u8, call_id: u32,
+        packet_flags: u8,
     ) -> Option<&mut SMBTransaction> {
         let mut tx = self.new_tx()?;
         tx.hdr = hdr;
         tx.vercmd = vercmd;
         tx.type_data = Some(SMBTransactionTypeData::DCERPC(
-            SMBTransactionDCERPC::new_request(cmd, call_id),
+            SMBTransactionDCERPC::new_request(cmd, call_id, packet_flags),
         ));
 
         SCLogDebug!("SMB: TX DCERPC created: ID {} hdr {:?}", tx.id, tx.hdr);
@@ -214,6 +220,10 @@ pub fn smb_write_dcerpc_record(
                                     tx.type_data
                                 {
                                     tdn.frag_cnt_ts = tdn.frag_cnt_ts.saturating_add(1);
+                                    dcerpc_store_frag_flags(
+                                        &mut tdn.req_flags,
+                                        dcer.packet_flags as u16,
+                                    );
                                     let max_size = cfg_max_stub_size() as usize;
                                     if recr.data.len() + tdn.stub_data_ts.len() < max_size {
                                         SCLogDebug!("additional frag of size {}", recr.data.len());
@@ -249,7 +259,13 @@ pub fn smb_write_dcerpc_record(
                 }
             }
 
-            let Some(tx) = state.new_dcerpc_tx(hdr, vercmd, dcer.packet_type, dcer.call_id) else {
+            let Some(tx) = state.new_dcerpc_tx(
+                hdr,
+                vercmd,
+                dcer.packet_type,
+                dcer.call_id,
+                dcer.packet_flags,
+            ) else {
                 return false;
             };
             match dcer.packet_type {
@@ -390,6 +406,7 @@ fn smb_dcerpc_response_bindack(
                 Some(tx) => {
                     if let Some(SMBTransactionTypeData::DCERPC(ref mut tdn)) = tx.type_data {
                         tdn.set_result(DCERPC_TYPE_BINDACK);
+                        dcerpc_store_frag_flags(&mut tdn.resp_flags, dcer.packet_flags as u16);
                     }
                     tx.vercmd.set_ntstatus(ntstatus);
                     tx.response_done = true;
@@ -445,6 +462,9 @@ fn smb_read_dcerpc_record_error(
 
 fn dcerpc_response_handle(tx: &mut SMBTransaction, vercmd: SMBVerCmdStat, dcer: &DceRpcRecord) {
     let (_, ntstatus) = vercmd.get_ntstatus();
+    if let Some(SMBTransactionTypeData::DCERPC(ref mut tdn)) = tx.type_data {
+        dcerpc_store_frag_flags(&mut tdn.resp_flags, dcer.packet_flags as u16);
+    }
     match dcer.packet_type {
         DCERPC_TYPE_RESPONSE => match parse_dcerpc_response_record(dcer.data, dcer.frag_len) {
             Ok((_, respr)) => {
@@ -591,4 +611,42 @@ pub fn smb_dcerpc_probe(data: &[u8]) -> bool {
         }
     }
     return false;
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_response_flags_per_fragment() {
+        fn record(packet_flags: u8, data: &[u8]) -> DceRpcRecord<'_> {
+            DceRpcRecord {
+                version_major: 5,
+                version_minor: 0,
+                first_frag: packet_flags & 1 != 0,
+                last_frag: packet_flags & 2 != 0,
+                frag_len: 16 + data.len() as u16,
+                little_endian: true,
+                packet_type: DCERPC_TYPE_RESPONSE,
+                packet_flags,
+                call_id: 1,
+                data,
+            }
+        }
+        let mut state = SMBState::new();
+        let vercmd = SMBVerCmdStat::new2(SMB2_COMMAND_READ);
+        // response without a request: flags must be stored once per fragment
+        let tx = state
+            .new_dcerpc_tx_for_response(SMBCommonHdr::default(), vercmd.clone(), 1)
+            .unwrap();
+        dcerpc_response_handle(tx, vercmd.clone(), &record(0x01, &[0; 12]));
+        assert!(!tx.response_done);
+        dcerpc_response_handle(tx, vercmd, &record(0x02, &[0; 12]));
+        assert!(tx.response_done);
+        let Some(SMBTransactionTypeData::DCERPC(ref tdn)) = tx.type_data else {
+            panic!("expected a DCERPC tx");
+        };
+        assert_eq!(vec![0x01, 0x02], tdn.resp_flags);
+        assert!(tdn.req_flags.is_empty());
+    }
 }

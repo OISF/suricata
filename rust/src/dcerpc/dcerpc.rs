@@ -193,6 +193,22 @@ pub fn cfg_max_stub_size() -> u32 {
     unsafe { DCERPC_MAX_STUB_SIZE }
 }
 
+/// Maximum number of fragments per direction for which the header flags are
+/// stored in a transaction.
+///
+/// This is not a protocol limit. The stub data limit counts bytes and not
+/// fragments, so without a cap many tiny fragments could grow the list
+/// endlessly. 1024 entries use 2KB per direction, and should be more than
+/// enough for regular traffic. Flags of any further fragments are not stored.
+pub const DCERPC_MAX_FRAG_FLAGS: usize = 1024;
+
+/// Store the header flags of a fragment, up to `DCERPC_MAX_FRAG_FLAGS` entries.
+pub(crate) fn dcerpc_store_frag_flags(frag_flags: &mut Vec<u16>, flags: u16) {
+    if frag_flags.len() < DCERPC_MAX_FRAG_FLAGS {
+        frag_flags.push(flags);
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct DCERPCTransaction {
     pub id: u64, // internal transaction ID
@@ -216,6 +232,10 @@ pub struct DCERPCTransaction {
     pub resp_cmd: u8,
     pub req_seen: bool,
     pub resp_seen: bool,
+    /// header flags of each request fragment
+    pub req_flags: Vec<u16>,
+    /// header flags of each response fragment
+    pub resp_flags: Vec<u16>,
     pub activityuuid: Vec<u8>,
     pub seqnum: u32,
     pub tx_data: AppLayerTxData,
@@ -544,8 +564,6 @@ impl DCERPCState {
                 uuidentry.version = ctxitem.version;
                 uuidentry.versionminor = ctxitem.versionminor;
                 let pfcflags = hdr.pfc_flags;
-                // Store the first frag flag in the uuid as pfc_flags will
-                // be overwritten by new packets
                 if pfcflags & PFC_FIRST_FRAG > 0 {
                     uuidentry.flags |= DCERPC_UUID_ENTRY_FLAG_FF;
                 }
@@ -591,6 +609,7 @@ impl DCERPCState {
                 let mut tx = self.create_tx(hdr);
                 tx.req_cmd = hdr.hdrtype;
                 tx.req_seen = true;
+                dcerpc_store_frag_flags(&mut tx.req_flags, hdr.pfc_flags as u16);
                 tx.req_done = true;
                 if let Some(flow) = self.flow {
                     sc_app_layer_parser_trigger_raw_stream_inspection(
@@ -769,6 +788,7 @@ impl DCERPCState {
                     Some(ref mut tx) => {
                         tx.req_cmd = hdr_type;
                         tx.req_seen = true;
+                        dcerpc_store_frag_flags(&mut tx.req_flags, hdr.pfc_flags as u16);
                         tx.ctxid = request.ctxid;
                         tx.opnum = request.opnum;
                         tx.first_request_seen = request.first_request_seen;
@@ -777,6 +797,7 @@ impl DCERPCState {
                         let mut tx = self.create_tx(hdr);
                         tx.req_cmd = hdr_type;
                         tx.req_seen = true;
+                        dcerpc_store_frag_flags(&mut tx.req_flags, hdr.pfc_flags as u16);
                         tx.ctxid = request.ctxid;
                         tx.opnum = request.opnum;
                         tx.first_request_seen = request.first_request_seen;
@@ -811,9 +832,11 @@ impl DCERPCState {
         if direction == Direction::ToServer {
             tx.req_cmd = hdr.hdrtype;
             tx.req_seen = true;
+            dcerpc_store_frag_flags(&mut tx.req_flags, hdr.pfc_flags as u16);
         } else {
             tx.resp_cmd = hdr.hdrtype;
             tx.resp_seen = true;
+            dcerpc_store_frag_flags(&mut tx.resp_flags, hdr.pfc_flags as u16);
         }
         tx.req_done = true;
         tx.resp_done = true;
@@ -985,11 +1008,13 @@ impl DCERPCState {
                     {
                         tx.resp_cmd = hdrtype;
                         tx.resp_seen = true;
+                        dcerpc_store_frag_flags(&mut tx.resp_flags, hdr.pfc_flags as u16);
                         tx
                     } else {
                         let mut tx = self.create_tx(&hdr);
                         tx.resp_cmd = hdrtype;
                         tx.resp_seen = true;
+                        dcerpc_store_frag_flags(&mut tx.resp_flags, hdr.pfc_flags as u16);
                         self.transactions.push_back(tx);
                         self.transactions.back_mut().unwrap()
                     };
@@ -1018,11 +1043,13 @@ impl DCERPCState {
                         Some(tx) => {
                             tx.resp_cmd = hdrtype;
                             tx.resp_seen = true;
+                            dcerpc_store_frag_flags(&mut tx.resp_flags, hdr.pfc_flags as u16);
                         }
                         None => {
                             let mut tx = self.create_tx(&hdr);
                             tx.resp_cmd = hdrtype;
                             tx.resp_seen = true;
+                            dcerpc_store_frag_flags(&mut tx.resp_flags, hdr.pfc_flags as u16);
                             self.transactions.push_back(tx);
                         }
                     };
@@ -1051,6 +1078,7 @@ impl DCERPCState {
                     };
                     tx.resp_cmd = hdrtype;
                     tx.resp_seen = true;
+                    dcerpc_store_frag_flags(&mut tx.resp_flags, hdr.pfc_flags as u16);
                     tx.resp_done = true;
                     if let Some(flow) = self.flow {
                         sc_app_layer_parser_trigger_raw_stream_inspection(

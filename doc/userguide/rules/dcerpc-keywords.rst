@@ -59,6 +59,30 @@ Examples::
 
 dcerpc.opnum can since suricata 9 use an :ref:`unsigned 16-bits integer <rules-integer-keywords>`.
 
+dcerpc.flags
+------------
+
+Match on the flags in a DCERPC header.
+
+dcerpc.flags uses an :ref:`unsigned 16-bit integer <rules-integer-keywords>`.
+
+dcerpc.flags is also a :ref:`multi-integer <multi-integers>`, with one value per
+fragment, in the order the fragments were seen. Requests and responses are
+tracked separately, and only the first 1024 fragments in each direction are
+stored.
+
+Over TCP and SMB the low byte holds ``pfc_flags``; over UDP the low byte holds
+``flags1`` and the high byte holds ``flags2``.
+
+Examples::
+
+  dcerpc.flags:0x03;
+  dcerpc.flags:&0x03=0x03;
+  dcerpc.flags:&0x01=0x01,0;
+  dcerpc.flags:&0x80=0x00,all;
+  dcerpc.flags:count >5;
+
+
 dcerpc.stub_data
 ----------------
 
