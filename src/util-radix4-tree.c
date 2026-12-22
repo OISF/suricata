@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2022 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -920,6 +920,42 @@ static int SCRadix4TestIPV4InsertRemove01(void)
 
     PASS;
 }
+
+/**
+ * \test A shorter netblock stored at the same address as a longer one is
+ *       found by its own netmask, before and after the longer one is removed.
+ */
+static int SCRadix4TestIPV4NetblockSameAddress(void)
+{
+    struct sockaddr_in sa;
+    const SCRadix4Config cfg = { free, NULL };
+    SCRadix4Tree tree = SCRadix4TreeInitialize();
+
+    char *short_str = SCStrdup("/16");
+    FAIL_IF_NULL(short_str);
+    char *long_str = SCStrdup("/24");
+    FAIL_IF_NULL(long_str);
+    GET_IPV4("10.0.0.0");
+    FAIL_IF_NULL(SCRadix4AddKeyIPV4Netblock(&tree, &cfg, (uint8_t *)&sa.sin_addr, 16, short_str));
+    FAIL_IF_NULL(SCRadix4AddKeyIPV4Netblock(&tree, &cfg, (uint8_t *)&sa.sin_addr, 24, long_str));
+
+    void *user = NULL;
+    FAIL_IF_NULL(SCRadix4TreeFindNetblock(&tree, (uint8_t *)&sa.sin_addr, 16, &user));
+    FAIL_IF_NOT(user == short_str);
+    user = NULL;
+    FAIL_IF_NULL(SCRadix4TreeFindNetblock(&tree, (uint8_t *)&sa.sin_addr, 24, &user));
+    FAIL_IF_NOT(user == long_str);
+    FAIL_IF_NOT_NULL(SCRadix4TreeFindNetblock(&tree, (uint8_t *)&sa.sin_addr, 20, NULL));
+
+    SCRadix4RemoveKeyIPV4Netblock(&tree, &cfg, (uint8_t *)&sa.sin_addr, 24);
+    FAIL_IF_NOT_NULL(SCRadix4TreeFindNetblock(&tree, (uint8_t *)&sa.sin_addr, 24, NULL));
+    user = NULL;
+    FAIL_IF_NULL(SCRadix4TreeFindNetblock(&tree, (uint8_t *)&sa.sin_addr, 16, &user));
+    FAIL_IF_NOT(user == short_str);
+
+    SCRadix4TreeRelease(&tree, &cfg);
+    PASS;
+}
 #endif
 
 void SCRadix4RegisterTests(void)
@@ -938,6 +974,7 @@ void SCRadix4RegisterTests(void)
     UtRegisterTest("SCRadix4TestIPV4NetblockInsertion25", SCRadix4TestIPV4NetblockInsertion25);
     UtRegisterTest("SCRadix4TestIPV4NetblockInsertion26", SCRadix4TestIPV4NetblockInsertion26);
     UtRegisterTest("SCRadix4TestIPV4InsertRemove01", SCRadix4TestIPV4InsertRemove01);
+    UtRegisterTest("SCRadix4TestIPV4NetblockSameAddress", SCRadix4TestIPV4NetblockSameAddress);
 #endif
     return;
 }
