@@ -2989,6 +2989,15 @@ static bool DetectFirewallRuleValidate(const DetectEngineCtx *de_ctx, const Sign
                 s->id, ActionScopeToString((enum ActionScope)s->action_scope), hint);
         return false;
     }
+    // pre_stream hook is only valid for TCP packets over plain ethernet (not arp) rule
+    if (s->init_data->hook.type == SIGNATURE_HOOK_TYPE_PKT &&
+            s->init_data->hook.t.pkt.ph == SIGNATURE_HOOK_PKT_PRE_STREAM &&
+            !DetectProtoContainsProto(&s->init_data->proto, IPPROTO_TCP) &&
+            (s->init_data->proto.flags & (DETECT_PROTO_ETHERNET | DETECT_PROTO_ARP)) !=
+                    DETECT_PROTO_ETHERNET) {
+        SCLogError("rule %u: the \"pre_stream\" hook is only evaluated for TCP packets", s->id);
+        return false;
+    }
     if (s->init_data->hook.type == SIGNATURE_HOOK_TYPE_APP) {
         switch (s->action_scope) {
             case ACTION_SCOPE_PACKET:

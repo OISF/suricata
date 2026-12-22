@@ -176,7 +176,7 @@ Packet layer hooks
 
 * ``flow_start``: evaluate the rule only on the first packet in both the directions
 * ``pre_flow``: evaluate the rule before the flow is created/updated
-* ``pre_stream``: evaluate the rule before the stream is updated
+* ``pre_stream``: evaluate the rule before the stream is updated (TCP-only).
 * ``all``: evaluate the rule on every packet
 
 Application layer hooks
