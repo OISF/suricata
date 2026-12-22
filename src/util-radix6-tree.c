@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2022 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -944,6 +944,44 @@ static int SCRadix6TestIPV6NetblockInsertion26(void)
 
     PASS;
 }
+/**
+ * \test A shorter netblock stored at the same address as a longer one is
+ *       found by its own netmask, before and after the longer one is removed.
+ */
+static int SCRadix6TestIPV6NetblockSameAddress(void)
+{
+    struct sockaddr_in6 sa;
+    const SCRadix6Config cfg = { free, NULL };
+    SCRadix6Tree tree = SCRadix6TreeInitialize();
+
+    char *short_str = SCStrdup("/32");
+    FAIL_IF_NULL(short_str);
+    char *long_str = SCStrdup("/48");
+    FAIL_IF_NULL(long_str);
+    GET_IPV6("2001:db8::");
+    FAIL_IF_NULL(SCRadix6AddKeyIPV6Netblock(&tree, &cfg, (uint8_t *)&sa.sin6_addr, 32, short_str));
+    FAIL_IF_NULL(SCRadix6AddKeyIPV6Netblock(&tree, &cfg, (uint8_t *)&sa.sin6_addr, 48, long_str));
+
+    void *user = NULL;
+    FAIL_IF_NULL(SCRadix6TreeFindNetblock(&tree, (uint8_t *)&sa.sin6_addr, 32, &user));
+    FAIL_IF_NOT(user == short_str);
+    user = NULL;
+    FAIL_IF_NULL(SCRadix6TreeFindNetblock(&tree, (uint8_t *)&sa.sin6_addr, 48, &user));
+    FAIL_IF_NOT(user == long_str);
+    FAIL_IF_NOT_NULL(SCRadix6TreeFindNetblock(&tree, (uint8_t *)&sa.sin6_addr, 40, NULL));
+
+    SCRadix6RemoveKeyIPV6Netblock(&tree, &cfg, (uint8_t *)&sa.sin6_addr, 48);
+    /* removing one of several netblocks at an address does not free its data */
+    SCFree(long_str);
+    FAIL_IF_NOT_NULL(SCRadix6TreeFindNetblock(&tree, (uint8_t *)&sa.sin6_addr, 48, NULL));
+    user = NULL;
+    FAIL_IF_NULL(SCRadix6TreeFindNetblock(&tree, (uint8_t *)&sa.sin6_addr, 32, &user));
+    FAIL_IF_NOT(user == short_str);
+
+    SCRadix6TreeRelease(&tree, &cfg);
+    PASS;
+}
+
 #endif
 
 void SCRadix6RegisterTests(void)
@@ -961,6 +999,7 @@ void SCRadix6RegisterTests(void)
             "SCRadix6TestIPV6NetBlocksAndBestSearch19", SCRadix6TestIPV6NetBlocksAndBestSearch19);
     UtRegisterTest("SCRadix6TestIPV6NetblockInsertion25", SCRadix6TestIPV6NetblockInsertion25);
     UtRegisterTest("SCRadix6TestIPV6NetblockInsertion26", SCRadix6TestIPV6NetblockInsertion26);
+    UtRegisterTest("SCRadix6TestIPV6NetblockSameAddress", SCRadix6TestIPV6NetblockSameAddress);
 #endif
     return;
 }
