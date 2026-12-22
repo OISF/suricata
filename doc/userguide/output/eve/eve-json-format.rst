@@ -3391,6 +3391,13 @@ an excerpt of the lines seen.
   password re-prompted after a wrong password), so it stays out of
   "login" and is redacted in "request". A password-only exchange
   (the server asked only for a password) has no login field.
+  A server that greets the client with the bare prompt, without
+  negotiation or a banner ahead of it, and a client that types the
+  name one character at a time, can land in that corner too: the
+  name reads as an unproven line, is redacted, and "login" is
+  missing. In that corner the echo guard has no captured name to
+  match, so a name that spells a success marker (``Last login: x``)
+  is logged by its echo as a success even when the login fails.
 - "auth_result" (string, login exchanges only): the login result,
   one of "success", "failure" or "pending". "pending" when the flow
   ended before a result line was seen. Failure markers are only

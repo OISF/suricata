@@ -496,17 +496,12 @@ Keyword changes
 
 Logging changes
 ~~~~~~~~~~~~~~~
-- The ``telnet`` event type is logged by default: it carries the login
-  exchange (name, outcome, clipped flag) and one event per command
-  line of an authenticated session. Passwords are redacted unless
-  ``app-layer.protocols.telnet.passwords`` is enabled, and command
-  output needs ``log-command-output``.
-- Telnet framing changed: after a recognised login the server stream
-  is framed one data frame per command response, control bytes
-  included, where lines used to close a frame each and IAC sequences
-  took their own ``ctl`` frames. Rules on ``frame:telnet.data``,
-  ``frame:telnet.pdu`` and ``frame:telnet.ctl`` may see different byte
-  spans than before.
+- The ``telnet`` event type is logged by default, covering the login
+  exchange and one event per command; passwords are redacted unless
+  ``app-layer.protocols.telnet.passwords`` is enabled.
+- Telnet framing changed: after a recognised login the data frames
+  span whole command responses, control bytes included, so rules on
+  ``frame:telnet.*`` may see different byte spans than before.
 - RFB security result is now consistently logged as ``security_result`` when it was
   sometimes logged with a dash instead of an underscore.
 - Application layer metadata is logged with alerts by default **only for rules that

@@ -211,6 +211,8 @@ pub struct TelnetTransaction {
     /// server lines left in the failure window after the password,
     /// 0 once it elapsed
     result_window: u8,
+    /// a client line landed after the password was sent
+    typed_after_pw: bool,
     /// state of this login exchange
     state: TelnetProtocolState,
     progress_ts: u8,
@@ -232,6 +234,7 @@ impl TelnetTransaction {
             redacted: Vec::new(),
             result: TelnetAuth::Pending,
             result_window: 0,
+            typed_after_pw: false,
             state: TelnetProtocolState::LoginPrompt,
             progress_ts: TelnetLoginTs::Login as u8,
             progress_tc: TelnetLoginTc::PasswordPrompt as u8,
@@ -339,11 +342,11 @@ pub struct TelnetState {
     /// discarded as it arrives, up to the next line end
     request_tail_discard: bool,
     response_tail_discard: bool,
-    /// an IAC SB that went past TELNET_SB_MAX: the rest of it is
-    /// discarded as it arrives, up to its IAC SE
     /// The bytes in `request_held` were already counted by a frame
     /// that closed; a held line from an unfinished message was not
     request_held_framed: bool,
+    /// an IAC SB that went past TELNET_SB_MAX: the rest of it is
+    /// discarded as it arrives, up to its IAC SE
     request_sb_discard: bool,
     /// see the request side
     response_held_framed: bool,
@@ -678,7 +681,7 @@ impl TelnetState {
                         .chars()
                         .take(64)
                         .collect();
-                    if !name.is_empty() && tx.login.as_deref().map_or(false, |p| p != name) {
+                    if !name.is_empty() && tx.login.as_deref().is_some_and(|p| p != name) {
                         tx.progress_tc = TelnetLoginTc::Result as u8;
                         tx.complete(TelnetAuth::Failure);
                         if let Some(index) = self.new_tx() {
@@ -709,12 +712,13 @@ impl TelnetState {
                     // side; the to_client side keeps its own progress
                     tx.progress_ts = TelnetLoginTs::Complete as u8;
                 }
-                // the client typed again: whatever the server said,
-                // the attempt it was answering is over. The failure
-                // window closes here, so `Permission denied` from a
-                // command behind the password cannot fail the login
+                // the client typed again after the password: what the
+                // server prints behind it is command output, not the
+                // login's verdict. Generic markers stop failing the
+                // attempt; the login-specific wording still can, so a
+                // type-ahead client is not silently let in
                 TelnetProtocolState::PasswordSent => {
-                    tx.result_window = 0;
+                    tx.typed_after_pw = true;
                 }
                 // past the failure window with no result marker at
                 // all: what the server never said, the parser does
@@ -916,11 +920,16 @@ impl TelnetState {
                 TelnetProtocolState::LoginSent => {
                     if parser::is_password_prompt(line) {
                         tx.state = TelnetProtocolState::PasswordPrompt;
-                    } else if is_auth_success(line) {
+                    } else if is_auth_success(line) && !is_login_echo(tx, line) {
                         // no password was asked: autologin, telnet -a,
                         // an empty password skipped by the server. The
                         // success marker counts the same as it does
-                        // after a password
+                        // after a password, but the server echoing the
+                        // login name back is not that line. Limit: an
+                        // echo is matched against a name that must
+                        // have arrived whole on its own line; typed
+                        // one character at a time, there is nothing
+                        // to match and the echo reads as success
                         tx.result = TelnetAuth::Success;
                         tx.state = TelnetProtocolState::AuthOk;
                         tx.progress_tc = TelnetLoginTc::Result as u8;
@@ -942,7 +951,7 @@ impl TelnetState {
                         tx.progress_tc = TelnetLoginTc::Result as u8;
                         tx.complete(TelnetAuth::Failure);
                         self.last_auth = Some(TelnetAuth::Failure);
-                    } else if is_auth_success(line) {
+                    } else if is_auth_success(line) && !is_login_echo(tx, line) {
                         // the server let the user in without waiting
                         // for the password: the prompt was answered by
                         // an empty or skipped password
@@ -966,7 +975,10 @@ impl TelnetState {
                         tx.tx_data.0.updated_tc = true;
                         self.last_auth = Some(TelnetAuth::Success);
                         self.echo_at_success = self.server_echo;
-                    } else if tx.result_window > 0 && is_auth_fail(line) {
+                    } else if tx.result_window > 0
+                        && is_auth_fail(line)
+                        && !(tx.typed_after_pw && !is_login_specific_fail(line))
+                    {
                         tx.progress_tc = TelnetLoginTc::Result as u8;
                         tx.complete(TelnetAuth::Failure);
                         self.last_auth = Some(TelnetAuth::Failure);
@@ -1209,7 +1221,7 @@ impl TelnetState {
                                 // on the password must see it to move
                                 // on to the result
                                 let empty_pw = joined.is_empty()
-                                    && self.active_tx().map_or(false, |t| {
+                                    && self.active_tx().is_some_and(|t| {
                                         matches!(t.state, TelnetProtocolState::PasswordPrompt)
                                     });
                                 if joined.is_empty() && !empty_pw {
@@ -1707,6 +1719,25 @@ impl TelnetState {
     }
 }
 
+/// Wording that only a login dialogue prints: evaluated even behind
+/// typed-ahead commands, where the generic markers are output.
+const LOGIN_SPECIFIC_FAIL: &[&str] = &[
+    "login incorrect",
+    "login invalid",
+    "login failed",
+    "login timeout",
+    "logon failed",
+    "invalid username",
+    "invalid password",
+    "invalid login",
+    "incorrect password",
+    "password incorrect",
+    "password invalid",
+    "bad password",
+    "unknown user",
+    "user not found",
+];
+
 /// Auth failure markers, case-insensitive substrings. Heuristic:
 /// evaluated only while a tx waits for the auth result, so a match
 /// outside that window is shell output, not a failed login.
@@ -1730,6 +1761,49 @@ const AUTH_FAIL_PATTERNS: &[&str] = &[
     "user not found",
     "bad password",
 ];
+
+/// Wording that only a login dialogue prints. Behind typed-ahead
+/// input, the generic markers are command output; these still
+/// describe the login.
+fn is_login_specific_fail(line: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(line).to_ascii_lowercase();
+    LOGIN_SPECIFIC_FAIL.iter().any(|p| lower.contains(p))
+}
+
+/// The line is the server echoing the login name just sent: with a
+/// user name like `Last login: x` the echo would read as the success
+/// marker, so the echo is recognised and ignored. A canonical line
+/// editor prints control characters of the name in caret notation,
+/// so the name renders both ways before the comparison gives up.
+fn is_login_echo(tx: &TelnetTransaction, line: &[u8]) -> bool {
+    let Some(name) = tx.login.as_deref() else {
+        return false;
+    };
+    let t: String = String::from_utf8_lossy(line)
+        .trim()
+        .chars()
+        .take(64)
+        .collect();
+    !t.is_empty() && (name == t || caret_render(name).chars().take(64).eq(t.chars()))
+}
+
+/// The line editor's echo of printable characters as they are, of
+/// control characters in caret notation: 0x01 comes back as `^A`.
+/// Characters, not bytes: `é` echoes as `é`, not as its two UTF-8
+/// bytes in caret notation.
+fn caret_render(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\u{0}'..='\u{1f}' | '\u{7f}' => {
+                out.push('^');
+                out.push(((c as u32) ^ 0x40) as u8 as char);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 fn is_auth_fail(line: &[u8]) -> bool {
     let Ok(s) = std::str::from_utf8(line) else {
@@ -2122,6 +2196,84 @@ mod tests {
         s.process_request_line(b"id", false);
         s.process_response_line(b"Permission denied", false, true);
         assert_eq!(last_tx(&s).result, TelnetAuth::Pending);
+    }
+
+    #[test]
+    fn test_type_ahead_fail_still_fails() {
+        // a login bot sends the password and its first commands in
+        // one breath; `Login incorrect` behind that is still the
+        // login's verdict, not command output
+        let mut s = TelnetState::new();
+        s.process_response_line(b"login: ", false, false);
+        s.process_request_line(b"alice", false);
+        s.process_response_line(b"Password: ", false, false);
+        s.process_request_line(b"bad", false);
+        s.process_request_line(b"enable", false);
+        s.process_request_line(b"system", false);
+        s.process_response_line(b"Login incorrect", false, true);
+        assert_eq!(last_tx(&s).result, TelnetAuth::Failure);
+    }
+
+    #[test]
+    fn test_login_name_echo_is_not_the_success_marker() {
+        // the server echoes the login name while waiting for the
+        // prompt: a name spelled `Last login: x` must not fake a
+        // success on its own echo
+        let mut s = TelnetState::new();
+        s.process_response_line(b"login: ", false, false);
+        s.process_request_line(b"Last login: x", false);
+        s.process_response_line(b"Last login: x", false, true);
+        assert_eq!(last_tx(&s).state, TelnetProtocolState::LoginSent);
+        assert_ne!(s.last_auth, Some(TelnetAuth::Success));
+        s.process_response_line(b"Password: ", false, false);
+        s.process_request_line(b"hunter2", false);
+        s.process_response_line(b"Login incorrect", false, true);
+        assert_eq!(last_tx(&s).result, TelnetAuth::Failure);
+    }
+
+    #[test]
+    fn test_caret_echo_is_not_the_success_marker() {
+        // the canonical line editor prints control characters of
+        // the echoed name in caret notation: `Last login: x` plus
+        // 0x01 echoes as `Last login: x^A`, still not the marker
+        let mut s = TelnetState::new();
+        s.process_response_line(b"login: ", false, false);
+        s.process_request_line(b"Last login: x\x01", false);
+        s.process_response_line(b"Last login: x^A", false, true);
+        assert_ne!(s.last_auth, Some(TelnetAuth::Success));
+        s.process_response_line(b"Password: ", false, false);
+        s.process_request_line(b"hunter2", false);
+        s.process_response_line(b"Login incorrect", false, true);
+        assert_eq!(last_tx(&s).result, TelnetAuth::Failure);
+    }
+
+    #[test]
+    fn test_caret_echo_utf8_and_cut_names() {
+        // a name with a non-ASCII character echoes it unchanged,
+        // and an echo past the comparison cap is cut the same way
+        // the compared line is: neither may fake a success
+        let mut cases: Vec<Vec<u8>> = vec![
+            b"Last login: x\xc3\xa9\x01".to_vec(),
+            b"Last login: xyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\x01".to_vec(),
+        ];
+        // every control byte, so no range edge can hide again
+        for c in 0u8..=0x1f {
+            cases.push([b"Last login: x".as_slice(), &[c, 0x7f]].concat());
+        }
+        let cases: Vec<&[u8]> = cases.iter().map(Vec::as_slice).collect();
+        for long in cases {
+            let mut s = TelnetState::new();
+            s.process_response_line(b"login: ", false, false);
+            s.process_request_line(long, false);
+            let name = std::str::from_utf8(long).unwrap();
+            let echo = caret_render(name);
+            s.process_response_line(echo.as_bytes(), false, true);
+            assert_ne!(s.last_auth, Some(TelnetAuth::Success));
+            s.process_response_line(b"Password: ", false, false);
+            s.process_request_line(b"hunter2", false);
+            s.process_response_line(b"Login incorrect", false, true);
+            assert_eq!(last_tx(&s).result, TelnetAuth::Failure);
+        }
     }
 
     #[test]
