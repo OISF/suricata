@@ -784,6 +784,12 @@ void DecodeRegisterPerfCounters(DecodeThreadVars *dtv, ThreadVars *tv)
     dtv->counter_flow_get_used_eval_busy =
             StatsRegisterCounter("flow.get_used_eval_busy", &tv->stats);
     dtv->counter_flow_get_used_failed = StatsRegisterCounter("flow.get_used_failed", &tv->stats);
+#ifdef CAPTURE_OFFLOAD
+    dtv->counter_flow_bypassed_pkts = StatsRegisterCounter("flow_bypassed.pkts", &tv->stats);
+    dtv->counter_flow_bypassed_bytes = StatsRegisterCounter("flow_bypassed.bytes", &tv->stats);
+    dtv->counter_flow_bypassed_downgraded =
+            StatsRegisterCounter("flow_bypassed.downgraded", &tv->stats);
+#endif
 
     dtv->counter_flow_spare_sync_avg =
             StatsRegisterAvgCounter("flow.wrk.spare_sync_avg", &tv->stats);

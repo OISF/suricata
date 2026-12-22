@@ -474,9 +474,12 @@ In the case of XDP, the eBPF filter is attached to the interface so if you
 activate `pinned-maps` the eBPF will remain attached to the interface and
 the maps will remain accessible upon Suricata start.
 If XDP bypass is activated, Suricata will try at start to open the pinned maps
-`flow_v4_table` and `flow_v6_table`. If they are present, this means the XDP filter
+`flow_table_v4` and `flow_table_v6`. If they are present, this means the XDP filter
 is still there and Suricata will just use them instead of attaching the XDP file to
-the interface.
+the interface. When Suricata stops, the entries of the bypassed flows that have not
+reached their ``bypassed`` flow timeout are left in these maps. These flows stay
+bypassed while Suricata is not running and Suricata tracks them again once started,
+with their ``bypassed`` flow timeout starting again at that point.
 
 So if you want to reload the XDP filter, you need to remove the files from `/sys/fs/bpf/`
 before starting Suricata.
@@ -588,7 +591,7 @@ each interface ::
  }
 
 The stats entry also contains a `stats.flow_bypassed` object that has local and capture
-bytes and packets counters as well as a bypassed and closed flow counter ::
+bytes and packets counters as well as closed and downgraded flow counters ::
 
  {
    "local_pkts": 0,
@@ -596,6 +599,7 @@ bytes and packets counters as well as a bypassed and closed flow counter ::
    "local_capture_pkts": 20,
    "local_capture_bytes": 25000,
    "closed": 84,
+   "downgraded": 0,
    "pkts": 4799,
    "bytes": 2975133
  }
@@ -603,7 +607,17 @@ bytes and packets counters as well as a bypassed and closed flow counter ::
 `local_pkts` and `local_bytes` are for Suricata bypassed flows. This can be because
 local bypass is used or because the capture method can not bypass more flows.
 `pkts` and `bytes` are counters coming from the capture method. They can take some
-time to appear due to the accounting at timeout.
+time to appear: Suricata reads them from the capture method each time a bypassed flow
+reaches its ``bypassed`` flow timeout, when a bypassed flow is downgraded to local
+bypass, and a last time when Suricata stops.
+`closed` is the number of bypassed flows that have ended. A flow is counted when it
+reaches its ``bypassed`` flow timeout without new packets and Suricata removes it from
+the capture method, or when it is still in the flow table as Suricata stops. Flows that
+are kept in pinned maps at the stop are counted as well.
+`downgraded` is the number of flows that have been downgraded to local bypass.
+They are not counted in `closed`.
+It shows that the capture method misses some packets of the flows it bypasses, 
+for example because the eBPF/XDP filter does not parse their encapsulation.
 `local_capture_pkts` and `local_capture_bytes` are counters for packets that are seen
 by Suricata before the capture method efficiently bypass the traffic. There is almost
 always some for each flow because of the buffer in front of Suricata reading threads.
