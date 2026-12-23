@@ -1,4 +1,4 @@
-/* Copyright (C) 2018-2020 Open Information Security Foundation
+/* Copyright (C) 2018-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -167,6 +167,9 @@ static int DetectDatarepParse(const char *str, char *cmd, int cmd_len, char *nam
                     *type = DATASET_TYPE_IPV6;
                 } else if (strcmp(val, "ipv6") == 0) {
                     *type = DATASET_TYPE_IPV6;
+                } else if (strcmp(val, "cidr") == 0) {
+                    SCLogError("datarep does not support type cidr");
+                    return -1;
                 } else {
                     SCLogDebug("bad type %s", val);
                     return -1;
@@ -311,8 +314,8 @@ static int DetectDatarepSetup (DetectEngineCtx *de_ctx, Signature *s, const char
         SCReturnInt(-1);
     }
 
-    if (!DetectDatarepParse(rawstr, cmd_str, sizeof(cmd_str), name, sizeof(name), &type, load,
-                sizeof(load), &value, &memcap, &hashsize)) {
+    if (DetectDatarepParse(rawstr, cmd_str, sizeof(cmd_str), name, sizeof(name), &type, load,
+                sizeof(load), &value, &memcap, &hashsize) != 1) {
         return -1;
     }
 
@@ -336,6 +339,11 @@ static int DetectDatarepSetup (DetectEngineCtx *de_ctx, Signature *s, const char
     Dataset *set = DatasetGet(name, type, /* no save */ NULL, load, memcap, hashsize);
     if (set == NULL) {
         SCLogError("failed to set up datarep set '%s'.", name);
+        return -1;
+    }
+    /* the rule may omit 'type' and still resolve to a CIDR set */
+    if (set->type == DATASET_TYPE_CIDR) {
+        SCLogError("datarep does not support CIDR dataset '%s'", name);
         return -1;
     }
 

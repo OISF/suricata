@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2022 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -122,11 +122,18 @@ static void AppendToUserDataList(RadixUserData *add, RadixUserData **list)
  * \param netmask The netmask value (cidr) that has to be added to the prefix.
  * \param user    The pointer to the user data corresponding to the above
  *                netmask.
+ *
+ * \retval true if the netmask was added
+ * \retval false if memory ran out; the node is unchanged
  */
-static void AddNetmaskUserDataToNode(RADIX_NODE_TYPE *node, uint8_t netmask, void *user)
+static bool AddNetmaskUserDataToNode(RADIX_NODE_TYPE *node, uint8_t netmask, void *user)
 {
     BUG_ON(!node);
-    AppendToUserDataList(AllocUserData(netmask, user), &node->user_data);
+    RadixUserData *user_data = AllocUserData(netmask, user);
+    if (user_data == NULL)
+        return false;
+    AppendToUserDataList(user_data, &node->user_data);
+    return true;
 }
 
 /**
@@ -205,31 +212,17 @@ static int NetmaskCount(RADIX_NODE_TYPE *node)
  *
  * \param prefix      Pointer to the ip prefix that is being checked.
  * \param netmask     The netmask value for which we will have to return the user_data
- * \param exact_match Bool flag which indicates if we should check if the prefix
- *                    holds proper netblock or not.
  * \param[out] user_data_result user data pointer
  *
  * \retval 1 On match.
  * \retval 0 On no match.
  */
 static int ContainNetmaskAndSetUserData(
-        RADIX_NODE_TYPE *node, uint8_t netmask, bool exact_match, void **user_data_result)
+        RADIX_NODE_TYPE *node, uint8_t netmask, void **user_data_result)
 {
     DEBUG_VALIDATE_BUG_ON(!node);
 
     RadixUserData *user_data = node->user_data;
-    /* Check if we have a match for an exact ip.  An exact ip as in not a proper
-     * netblock, i.e. an ip with a netmask of 32. */
-    if (exact_match) {
-        if (user_data->netmask == netmask) {
-            if (user_data_result)
-                *user_data_result = user_data->user;
-            return 1;
-        } else {
-            goto no_match;
-        }
-    }
-
     /* Check for the user_data entry for this netmask_value */
     while (user_data != NULL) {
         if (user_data->netmask == netmask) {
@@ -240,7 +233,6 @@ static int ContainNetmaskAndSetUserData(
         user_data = user_data->next;
     }
 
-no_match:
     if (user_data_result != NULL)
         *user_data_result = NULL;
     return 0;
@@ -467,7 +459,8 @@ static RADIX_NODE_TYPE *AddKey(RADIX_TREE_TYPE *tree, const RADIX_CONFIG_TYPE *c
                  * have an entry for this particular netmask value for this
                  * prefix.  For example, we have an entry for 192.168.0.0 and
                  * 192.168.0.0/16 and now we are trying to enter 192.168.0.0/20 */
-                AddNetmaskUserDataToNode(node, netmask, user);
+                if (!AddNetmaskUserDataToNode(node, netmask, user))
+                    return NULL;
 
                 /* if we are adding a netmask of 32 it indicates we are adding
                  * an exact host ip into the radix tree, in which case we don't
@@ -755,7 +748,7 @@ static inline RADIX_NODE_TYPE *FindKeyIPNetblock(const uint8_t *key_stream, RADI
             return NULL;
 
         if (SCMemcmp(node->prefix_stream, tmp_stream, sizeof(tmp_stream)) == 0) {
-            if (ContainNetmaskAndSetUserData(node, m, false, user_data_result)) {
+            if (ContainNetmaskAndSetUserData(node, m, user_data_result)) {
                 *out_netmask = m;
                 return node;
             }
@@ -801,7 +794,7 @@ static RADIX_NODE_TYPE *FindKey(const RADIX_TREE_TYPE *tree, const uint8_t *key_
 
     if (SCMemcmp(node->prefix_stream, tmp_stream, sizeof(tmp_stream)) == 0) {
         SCLogDebug("stream match");
-        if (ContainNetmaskAndSetUserData(node, netmask, true, user_data_result)) {
+        if (ContainNetmaskAndSetUserData(node, netmask, user_data_result)) {
             SCLogDebug("contains netmask etc");
             *out_netmask = netmask;
             return node;

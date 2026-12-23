@@ -1353,6 +1353,7 @@ datasets:
   # yaml entry or in the rule, a dataset uses a memcap of 32 MiB, or the
   # memory in use after loading a file if that is larger. A memcap that is
   # set also applies while loading, so a file that needs more fails to load.
+  # A cidr dataset has no memory limit unless a memcap is set.
   defaults:
     #memcap: 32 MiB
     #hashsize: 2048

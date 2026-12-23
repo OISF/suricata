@@ -65,6 +65,7 @@
 
 #include "util-action.h"
 #include "util-radix4-tree.h"
+#include "datasets-cidr.h"
 #include "util-radix6-tree.h"
 #include "util-host-os-info.h"
 #include "util-cidr.h"
@@ -188,6 +189,7 @@ static void RegisterUnittests(void)
     IPPairRegisterUnittests();
     SCSigRegisterSignatureOrderingTests();
     SCRadix4RegisterTests();
+    CIDRRegisterTests();
     SCRadix6RegisterTests();
     DefragRegisterTests();
     SigGroupHeadRegisterTests();
