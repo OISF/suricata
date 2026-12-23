@@ -1343,6 +1343,21 @@ app-layer:
         dp: 5355
         sp: 5355
 
+    socks:
+      enabled: yes
+      detection-ports:
+        dp: 1080
+        # dp replaces the port list, it does not extend it: setting dp=9200
+        # stops detection on 1080. To cover both, comma-separate on one line:
+        # dp: 1080, 9200. The YAML list form dp: [1080, 9200] registers no
+        # port, silently disabling detection.
+      # Maximum number of live SOCKS transactions per flow. The handshake has
+      # at most three transactions (greeting, subnegotiation, CONNECT), so only
+      # values 1 and 2 can bind; 0 disables the limit and values >=3 are no-ops.
+      # Hitting the limit raises socks.too_many_transactions and stops parsing
+      # for the flow.
+      # max-tx: 256
+
 # Limit for the maximum number of asn1 frames to decode (default 256)
 asn1-max-frames: 256
 
