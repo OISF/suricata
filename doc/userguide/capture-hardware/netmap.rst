@@ -96,6 +96,27 @@ Packets that are blocked by the IPS policy, are simply not transmitted.
         copy-mode: ips
         copy-iface: igb0
 
+Performance
+^^^^^^^^^^^
+
+Use the ``workers`` runmode for the best performance. Each thread then writes
+out the packets it has read itself, which allows it to:
+
+- tell netmap to transmit once per batch of packets, instead of once per packet
+- forward packets without copying them, by handing the buffer a packet was
+  received in to the other interface
+
+Packets can only be forwarded without a copy if both interfaces use the same
+netmap memory region. When this is the case, the following is logged at startup
+with the ``perf`` log level (``-vv``)::
+
+    igb0: zero copy forwarding to igb1
+
+If it is not logged, packets are copied. Packets that use more than one netmap
+buffer, such as jumbo frames, are always copied.
+
+In the ``autofp`` runmode packets are copied and transmitted one at a time.
+
 Advanced setups
 ---------------
 

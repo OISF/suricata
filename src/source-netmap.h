@@ -71,6 +71,11 @@ typedef struct NetmapPacketVars_
 {
     /* NetmapThreadVars */
     void *ntv;
+    /* for zero copy forwarding: the rx ring and slot the packet was read from,
+     * only set if zero_copy_tx is */
+    uint32_t rx_slot;
+    uint16_t rx_ring;
+    bool zero_copy_tx;
 } NetmapPacketVars;
 
 int NetmapGetRSSCount(const char *ifname);
