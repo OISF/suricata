@@ -68,7 +68,8 @@ Example::
 
 .. _datasets_default_memcap:
 
-.. note:: A dataset with no memcap in the rule, its yaml entry or
+.. note:: This note does not apply to ``cidr`` datasets, which are
+   described below. A dataset with no memcap in the rule, its yaml entry or
    ``datasets.defaults.memcap`` uses a memcap of 32 MiB. A dataset with no
    memcap that loads a file with ``load`` or ``state`` loads the whole file,
    and its memcap is then 32 MiB or the memory in use after the load,
@@ -90,12 +91,13 @@ Syntax::
     dataset:<cmd>,<name>,<options>;
 
     dataset:<set|unset|isset|isnotset>,<name> \
-        [, type <string|md5|sha256|ipv4|ip>, save <file name>, load <file name>, state <file name>, memcap <size>, hashsize <size>
+        [, type <string|md5|sha256|ipv4|ip|cidr>, save <file name>, load <file name>,
+         state <file name>, memcap <size>, hashsize <size>
          , format <csv|json|ndjson>, context_key <output_key>, value_key <json_key>, array_key <json_path>,
          remove_key, match subdomain];
 
 type <type>
-  the data type: string, md5, sha256, ipv4, ip
+  the data type: string, md5, sha256, ipv4, ip, cidr
 load <file name>
   file name for load the data when Suricata starts up
 state
@@ -181,6 +183,72 @@ Notice how it is not possible to do certain operations alone with datasets
 keywords. Keep in mind the cost of additional keywords though e.g. in the
 second example rule above, negative performance impact can be expected due
 to ``pcrexform``.
+
+CIDR datasets
+~~~~~~~~~~~~~
+
+The ``cidr`` dataset type holds IPv4 and IPv6 network ranges. A rule
+checks whether the packet's address falls in any of them by using
+``dataset`` with ``isset`` or ``isnotset`` after the ``ip.src`` or
+``ip.dst`` sticky buffer. Other buffers, and ``set`` and ``unset``, are
+rejected at rule load.
+
+The set is filled from its ``load`` file at startup and changed at
+runtime with the ``dataset-add``, ``dataset-remove`` and
+``dataset-clear`` unix socket commands.
+
+The file holds one range per line. A bare address is a single host
+(``/32`` or ``/128``). A prefix length of 0 is not accepted. Blank
+lines are skipped; comment lines are not supported. A line with an
+invalid address or prefix length is skipped with a warning, and makes
+``suricata -T`` fail::
+
+    192.168.0.0/16
+    10.0.0.0/8
+    8.8.8.8
+    fc00::/7
+    2001:4860:4860::8888
+
+Example rules:
+
+.. container:: example-rule
+
+    alert ip any any -> any any (msg:"Traffic from RFC1918 range"; ip.src; dataset:isset,rfc1918,type cidr,load rfc1918.lst; sid:1; rev:1;)
+
+.. container:: example-rule
+
+    alert ip any any -> any any (msg:"Traffic to non-allowlisted destination"; ip.dst; dataset:isnotset,allowed-nets,type cidr,load allowed-nets.lst; sid:2; rev:1;)
+
+A stored ``192.168.0.0/16`` matches a source of ``192.168.1.5``.
+
+``dataset-add`` and ``dataset-remove`` take a range or a bare address.
+``dataset-remove`` removes only a range stored with the same prefix
+length. ``dataset-lookup`` takes one address and reports whether any
+stored range covers it.
+
+On rule reload, a set defined in a rule with a ``load`` file is rebuilt
+from that file, and entries added over the unix socket are lost.
+Other sets keep their entries.
+
+Each ``dataset-add`` or ``dataset-remove`` takes longer as the set grows:
+about 2 ms with 10,000 entries and 0.4 s with a million. It also needs
+memory for a second copy of the set until it finishes. To change many
+entries in a large set that is defined in a rule, edit the ``load`` file
+and reload the rules instead.
+
+.. note:: ``save``, ``state``, ``datarep`` and the ``json`` and
+   ``ndjson`` formats are not supported for CIDR datasets.
+
+.. note::
+
+   ``memcap`` applies to IPv4 and IPv6 entries separately and covers
+   entries from the ``load`` file as well as ones added at runtime. A
+   ``load`` file that does not fit fails to load. Each entry counts as
+   128 bytes (IPv4) or 192 bytes (IPv6); some memory used by the tree
+   is not counted, so memory use can be somewhat higher. Once the cap
+   is reached, ``dataset-add`` fails and existing entries are kept. Unlike
+   other dataset types, a CIDR dataset with no ``memcap`` and no
+   ``datasets.defaults.memcap`` has no memory limit.
 
 datarep
 ~~~~~~~
@@ -273,9 +341,10 @@ Syntax::
 set name
   Name of an already defined dataset
 type
-  Data type: string, md5, sha256, ipv4, ip
+  Data type: string, md5, sha256, ipv4, ip, cidr
 data
   Data to add in serialized form (base64 for string, hex notation for md5/sha256, string representation for ipv4/ip)
+  or, for cidr, a range or a bare address
 
 Example adding 'google.com' to set 'myset'::
 
@@ -294,9 +363,10 @@ Syntax::
 set name
   Name of an already defined dataset
 type
-  Data type: string, md5, sha256, ipv4, ip
+  Data type: string, md5, sha256, ipv4, ip, cidr
 data
   Data to remove in serialized form (base64 for string, hex notation for md5/sha256, string representation for ipv4/ip)
+  or, for cidr, a range or a bare address
 
 dataset-clear
 ~~~~~~~~~~~~~
@@ -311,7 +381,7 @@ Syntax::
 set name
   Name of an already defined dataset
 type
-  Data type: string, md5, sha256, ipv4, ip
+  Data type: string, md5, sha256, ipv4, ip, cidr
 
 dataset-lookup
 ~~~~~~~~~~~~~~
@@ -325,9 +395,10 @@ Syntax::
 set name
   Name of an already defined dataset
 type
-  Data type: string, md5, sha256, ipv4, ip
+  Data type: string, md5, sha256, ipv4, ip, cidr
 data
   Data to test in serialized form (base64 for string, hex notation for md5/sha256, string notation for ipv4/ip)
+  or, for cidr, a single address
 
 Example testing if 'google.com' is in the set 'myset'::
 
@@ -382,6 +453,9 @@ ipv4
   in the file as string
 ip
   in the file as string, it can be IPv6 or IPv4 address (standard notation or IPv4 in IPv6 one)
+cidr
+  in the file as a CIDR block in standard notation (e.g. ``192.168.0.0/16``, ``fc00::/7``);
+  a bare address without a prefix length is a single host (``/32`` or ``/128``)
 
 
 dataset
