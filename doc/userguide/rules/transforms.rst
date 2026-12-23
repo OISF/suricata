@@ -350,7 +350,9 @@ compared with the undecoded bytes.
 On a buffer with several instances, such as ``dns.query`` or ``file.data``,
 ``byte_extract`` and ``byte_math`` stop at the first instance that matches. The
 variable holds that instance's value, and every instance of the transformed
-buffer is decoded with it. ``xor:extract`` reads the key from each instance.
+buffer is decoded with it. ``xor:extract`` reads the key from each instance. In
+a rule with a file keyword such as ``filesize``, the value comes from the file
+that matches the keyword too.
 
 ``byte_extract`` and ``byte_math`` store their result as a number, while
 ``xor`` needs a key of a fixed number of bytes. ``<width>`` (1-8) sets the key
