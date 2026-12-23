@@ -261,6 +261,13 @@ static void PacketApplySignatureActions(Packet *p, const Signature *s, const Pac
                 (pa->flags & PACKET_ALERT_FLAG_APPLY_ACTION_TO_FLOW)) {
             RuleActionToFlow(pa->action, p->flow, is_fw_rule);
         }
+        /* the rules of the later hooks are not part of this alert queue */
+        if ((pa->action & ACTION_PASS) && s->pkt_hook != SIGNATURE_HOOK_PKT_NOT_SET) {
+            p->flags |= PKT_PRE_HOOK_PASS;
+            if (p->flow == NULL && (pa->flags & PACKET_ALERT_FLAG_APPLY_ACTION_TO_FLOW)) {
+                p->flags |= PKT_PRE_FLOW_PASS_FLOW;
+            }
+        }
     }
 }
 
@@ -615,6 +622,10 @@ static struct DetectFirewallPolicy HandleFirewallRule(
                     SCLogDebug("packet %" PRIu64 ": FLOW_ACTION_PASS set by firewall by sid %u",
                             PcapPacketCntGet(p), s->id);
                 }
+                /* the rules of the later hooks are not part of this alert queue */
+                if (s->pkt_hook != SIGNATURE_HOOK_PKT_NOT_SET) {
+                    p->flags |= PKT_PRE_HOOK_PASS;
+                }
             }
         }
         /* add the alert for logging if required. */
@@ -687,6 +698,10 @@ static inline void PacketAlertFinalizeProcessQueue(
     if (p->flags & PKT_FW_BYPASSED) {
         skip_td = true;
     }
+    /* a pass rule matched in an earlier hook. Its alert queue is gone, so it can't be
+     * sorted ahead of the matches in this one: they are discarded, except for other pass
+     * rules, which may pass the flow. */
+    const bool pre_hook_pass = (p->flags & PKT_PRE_HOOK_PASS) != 0;
 
     for (uint16_t i = 0; i < det_ctx->alert_queue_size; i++) {
         PacketAlert *pa = &det_ctx->alert_queue[i];
@@ -747,12 +762,16 @@ static inline void PacketAlertFinalizeProcessQueue(
 
         /* if a firewall rule told us to skip, we don't count the skipped
          * alerts. */
-        if (have_fw_rules && skip_td) {
+        if (skip_td || (pre_hook_pass && (s->action & ACTION_PASS) == 0)) {
             continue;
         }
 
         int res = PacketAlertHandle(de_ctx, det_ctx, s, p, pa);
         SCLogDebug("sid %u: res %d", pa->s->id, res);
+        /* a rate_filter changed the action of a pass rule */
+        if (pre_hook_pass && (pa->action & ACTION_PASS) == 0) {
+            continue;
+        }
         if (res > 0) {
             /* Now, if we have an alert, we have to check if we want
              * to tag this session or src/dst host */
@@ -867,6 +886,32 @@ fw_dropped:
      * so capture impl can update per-capture context (e.g. pcap-file alert counts). */
     if (alerted) {
         CaptureHooksOnPacketWithAlerts(p);
+    }
+}
+
+/**
+ * \brief Apply the matches of the pre_flow hook to the flow
+ *
+ * The packet had no flow yet when these matches were added: flag the flow for the alerts
+ * and apply a pass with flow scope.
+ */
+void PacketAlertPreFlowUpdateFlow(Packet *p)
+{
+    DEBUG_VALIDATE_BUG_ON(p->flow == NULL);
+
+    if (p->flags & PKT_PRE_FLOW_PASS_FLOW) {
+        RuleActionToFlow(ACTION_PASS, p->flow, false);
+    }
+    if (FlowHasAlerts(p->flow)) {
+        return;
+    }
+    for (uint16_t i = 0; i < p->alerts.cnt; i++) {
+        /* exclude pass-only entries */
+        if (p->alerts.alerts[i].action & ACTION_ALERT) {
+            FlowSetHasAlertsFlag(p->flow);
+            p->flags |= PKT_FIRST_ALERTS;
+            break;
+        }
     }
 }
 

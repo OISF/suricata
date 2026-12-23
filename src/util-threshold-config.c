@@ -378,6 +378,23 @@ error:
 }
 
 /** \internal
+ *  \retval true if the entry can't be applied to the rule: tracking by flow for a rule on the
+ *          pre_flow hook, where a packet has no flow yet
+ */
+static bool ThresholdSkipPreFlowRule(const Signature *s, const uint8_t parsed_track)
+{
+    if (parsed_track != TRACK_FLOW || s->type != SIG_TYPE_PKT ||
+            s->init_data->hook.type != SIGNATURE_HOOK_TYPE_PKT ||
+            s->init_data->hook.t.pkt.ph != SIGNATURE_HOOK_PKT_PRE_FLOW) {
+        return false;
+    }
+    SCLogWarning("threshold config with \"track by_flow\" not applied to sid %" PRIu32
+                 ": the rule uses hook \"pre_flow\", which doesn't support it",
+            s->id);
+    return true;
+}
+
+/** \internal
  *  \brief setup suppress rules
  *  \retval 0 ok
  *  \retval -1 error
@@ -401,6 +418,9 @@ static int SetupThresholdRule(DetectEngineCtx *de_ctx, uint32_t id, uint32_t gid
                 SCLogDebug("Ignoring rule sid %" PRIu32 ": firewall rules can't be thresholded",
                         s->id);
                 fw_rules_count++;
+                continue;
+            }
+            if (ThresholdSkipPreFlowRule(s, parsed_track)) {
                 continue;
             }
 
@@ -460,6 +480,9 @@ static int SetupThresholdRule(DetectEngineCtx *de_ctx, uint32_t id, uint32_t gid
                     fw_rules_count++;
                     continue;
                 }
+                if (ThresholdSkipPreFlowRule(s, parsed_track)) {
+                    continue;
+                }
                 sm = DetectGetLastSMByListId(s, DETECT_SM_LIST_THRESHOLD,
                         DETECT_THRESHOLD, DETECT_DETECTION_FILTER, -1);
                 if (sm != NULL) {
@@ -513,6 +536,9 @@ static int SetupThresholdRule(DetectEngineCtx *de_ctx, uint32_t id, uint32_t gid
                                  "%" PRIu32 ", gid %" PRIu32 ": firewall rule",
                         s->id, gid);
                 goto error;
+            }
+            if (ThresholdSkipPreFlowRule(s, parsed_track)) {
+                goto end;
             }
             if (parsed_type != TYPE_SUPPRESS && parsed_type != TYPE_THRESHOLD &&
                 parsed_type != TYPE_BOTH && parsed_type != TYPE_LIMIT)

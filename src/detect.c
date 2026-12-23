@@ -99,6 +99,10 @@ static inline void DetectRunPostRules(ThreadVars *tv, const DetectEngineCtx *de_
 static void DetectRunCleanup(DetectEngineThreadCtx *det_ctx,
         Packet *p, Flow * const pflow);
 static inline void DetectRunAppendDefaultAccept(DetectEngineThreadCtx *det_ctx, Packet *p);
+static inline bool SkipFwRules(const Packet *p);
+static uint8_t DetectRunApplyPacketPolicy(const DetectEngineCtx *de_ctx,
+        DetectEngineThreadCtx *det_ctx, const enum DetectFirewallPacketPolicies policy, Packet *p,
+        const bool final);
 
 /** \internal
  */
@@ -234,11 +238,17 @@ static void DetectRunPacketHook(ThreadVars *th_v, const DetectEngineCtx *de_ctx,
 
     DetectRunScratchpad scratch = DetectRunSetup(de_ctx, det_ctx, p, pflow, fw_pkt_policy);
     scratch.sgh = sgh;
+    const bool accepted = (p->action & ACTION_ACCEPT) != 0;
+    uint8_t pkt_policy = 0;
 
-    /* if we didn't get a sig group head, we
-     * have nothing to do.... */
+    /* if we didn't get a sig group head, we have no rules to match against. The hook has
+     * rules for the other direction, so its default policy applies. */
     if (scratch.sgh == NULL) {
         SCLogDebug("no sgh for this packet, nothing to match against");
+        if (EngineModeIsFirewall() && !PKT_IS_PSEUDOPKT(p) &&
+                (p->action & (ACTION_ACCEPT | ACTION_DROP)) == 0 && !SkipFwRules(p)) {
+            pkt_policy = DetectRunApplyPacketPolicy(de_ctx, det_ctx, fw_pkt_policy, p, false);
+        }
         goto end;
     }
 
@@ -247,15 +257,23 @@ static void DetectRunPacketHook(ThreadVars *th_v, const DetectEngineCtx *de_ctx,
 
     //    PACKET_PROFILING_DETECT_START(p, PROF_DETECT_RULES); // TODO
     /* inspect the rules against the packet */
-    const uint8_t pkt_policy = DetectRulePacketRules(th_v, de_ctx, det_ctx, p, pflow, &scratch);
+    pkt_policy = DetectRulePacketRules(th_v, de_ctx, det_ctx, p, pflow, &scratch);
     //    PACKET_PROFILING_DETECT_END(p, PROF_DETECT_RULES);
-    if (pkt_policy & (ACTION_DROP | ACTION_ACCEPT)) {
-        goto end;
-    }
 
 end:
     DetectRunPostRules(th_v, de_ctx, det_ctx, p, pflow, &scratch);
 
+    /* the alert of an accept:packet default policy accepted the packet. Only a rule, or an
+     * accept:flow policy, of this hook does that. */
+    if (!accepted && (pkt_policy & ACTION_ACCEPT) == 0) {
+        p->action &= ~ACTION_ACCEPT;
+    }
+
+    /* a drop rule matched, but its drop was not applied (e.g. threshold): it is not the rule
+     * of a drop in a later run */
+    if (!PacketCheckAction(p, ACTION_DROP)) {
+        PacketAlertDropReset(p);
+    }
     DetectRunCleanup(det_ctx, p, pflow);
     SCReturn;
 }
@@ -540,6 +558,16 @@ static inline bool DetectRunInspectRuleHeader(
         }
     }
 
+    /* the rule groups of the pre_flow and pre_stream hooks are not per protocol: they also
+     * get the packets without an IP header, which only ether and arp rules are for */
+    /* a rule on a decoder event is for packets whose IP header didn't decode */
+    if (s->pkt_hook != SIGNATURE_HOOK_PKT_NOT_SET && !PacketIsIPv4(p) && !PacketIsIPv6(p) &&
+            (s->mask & SIG_MASK_REQUIRE_ENGINE_EVENT) == 0 &&
+            (s->proto == NULL ||
+                    (s->proto->flags & (DETECT_PROTO_ETHERNET | DETECT_PROTO_ARP)) == 0)) {
+        return false;
+    }
+
     if (!(s->proto == NULL)) {
         const uint8_t s_proto_flags = s->proto->flags;
         /* TODO does it make sense to move these flags to s->flags? */
@@ -621,7 +649,9 @@ static inline bool DetectRunInspectRuleHeader(
 static inline void DetectRunPrefilterPkt(ThreadVars *tv, const DetectEngineCtx *de_ctx,
         DetectEngineThreadCtx *det_ctx, Packet *p, DetectRunScratchpad *scratch)
 {
-    /* create our prefilter mask */
+    /* create our prefilter mask. An earlier run (pre_flow, pre_stream hooks) created it for
+     * what was known of the packet then: PacketCreateMask() only adds to it. */
+    p->sig_mask = 0;
     PacketCreateMask(p, &p->sig_mask, scratch->alproto, scratch->app_decoder_events);
     /* run the prefilter engines */
     Prefilter(det_ctx, scratch->sgh, p, scratch->flow_flags, p->sig_mask);
@@ -717,7 +747,12 @@ static uint8_t DetectRunApplyPacketPolicy(const DetectEngineCtx *de_ctx,
     } else if (pol->action & ACTION_ACCEPT) {
         SCLogDebug("packet %" PRIu64 ": accept", PcapPacketCntGet(p));
         if (pol->action_scope == ACTION_SCOPE_PACKET) {
-            p->action |= pol->action;
+            /* an accept:packet default policy of pre_flow or pre_stream doesn't end the
+             * evaluation of the packet as a rule would: the policy can be inherited and
+             * packet:filter has to see the packet */
+            if (policy == DETECT_FIREWALL_POLICY_PACKET_FILTER) {
+                p->action |= pol->action;
+            }
             SCLogDebug("packet %" PRIu64 ": accept scope packet", PcapPacketCntGet(p));
         } else if (pol->action_scope == ACTION_SCOPE_HOOK) {
             SCLogDebug("packet %" PRIu64 ": accept scope hook", PcapPacketCntGet(p));
@@ -742,7 +777,14 @@ static uint8_t DetectRunApplyPacketPolicy(const DetectEngineCtx *de_ctx,
     }
     Signature *s = de_ctx->fw_policies->pkt_policy_signatures[policy];
     if (s != NULL) {
-        AlertQueueAppendPacket(det_ctx, s, p, PACKET_ALERT_FLAG_APPLY_ACTION_TO_PACKET);
+        /* after an accept:hook or accept:packet policy of pre_flow or pre_stream the packet
+         * continues with the next hook: the alert of the policy must not accept the packet */
+        const bool next_hook = policy != DETECT_FIREWALL_POLICY_PACKET_FILTER &&
+                               (pol->action & ACTION_ACCEPT) &&
+                               (pol->action_scope == ACTION_SCOPE_HOOK ||
+                                       pol->action_scope == ACTION_SCOPE_PACKET);
+        AlertQueueAppendPacket(
+                det_ctx, s, p, next_hook ? 0 : PACKET_ALERT_FLAG_APPLY_ACTION_TO_PACKET);
     }
     return p->action;
 }
@@ -782,6 +824,22 @@ static void DetectRulePacketAppendAlert(const DetectEngineCtx *de_ctx,
     AlertQueueAppendPacket(det_ctx, s, p, alert_flags_in);
 }
 
+/** \internal
+ *  \retval hook enum SignatureHookPkt of the rules a detection run evaluates
+ */
+static uint8_t DetectRunGetPacketHook(const enum DetectFirewallPacketPolicies fw_pkt_policy)
+{
+    switch (fw_pkt_policy) {
+        case DETECT_FIREWALL_POLICY_PRE_FLOW:
+            return SIGNATURE_HOOK_PKT_PRE_FLOW;
+        case DETECT_FIREWALL_POLICY_PRE_STREAM:
+            return SIGNATURE_HOOK_PKT_PRE_STREAM;
+        case DETECT_FIREWALL_POLICY_PACKET_FILTER:
+            break;
+    }
+    return SIGNATURE_HOOK_PKT_NOT_SET;
+}
+
 static inline uint8_t DetectRulePacketRules(ThreadVars *const tv,
         const DetectEngineCtx *const de_ctx, DetectEngineThreadCtx *const det_ctx, Packet *const p,
         Flow *const pflow, const DetectRunScratchpad *scratch)
@@ -807,7 +865,16 @@ static inline uint8_t DetectRulePacketRules(ThreadVars *const tv,
         RulesDumpMatchArray(det_ctx, scratch->sgh, p);
 #endif
 
+    const uint8_t pkt_hook = DetectRunGetPacketHook(scratch->fw_pkt_policy);
     bool skip_fw = SkipFwRules(p);
+    /* an earlier hook accepted the packet: no firewall rules and no default policy for it */
+    if (have_fw_rules && (p->action & ACTION_ACCEPT)) {
+        /* in an accepted flow the app-layer rules still inspect the packet */
+        if (!skip_fw) {
+            action = ACTION_ACCEPT;
+        }
+        skip_fw = true;
+    }
     uint32_t sflags, next_sflags = 0;
     if (match_cnt) {
         next_s = *match_array++;
@@ -829,6 +896,14 @@ static inline uint8_t DetectRulePacketRules(ThreadVars *const tv,
 
         SCLogDebug("packet %" PRIu64 ": inspecting signature id %" PRIu32 "", PcapPacketCntGet(p),
                 s->id);
+
+        /* the pre_flow and pre_stream hooks only evaluate their own rules, and these rules
+         * are only evaluated in their hook. The rule group doesn't guarantee it: the rules
+         * are also in the regular rule groups, and a prefilter shared between rule groups
+         * returns rules of other groups. */
+        if (s->pkt_hook != pkt_hook) {
+            goto next;
+        }
 
         /* if we accept:hook'd the `packet_filter` hook, we skip the rest of the firewall rules. */
         if (s->flags & SIG_FLAG_FIREWALL) {
@@ -1023,6 +1098,9 @@ next:
         if (skip_fw || fw_verdict) {
             /* apply fw action */
             p->action |= action;
+        } else if (pkt_hook != SIGNATURE_HOOK_PKT_NOT_SET && PKT_IS_PSEUDOPKT(p)) {
+            /* the default policies of the pre_flow and pre_stream hooks are not for pseudo
+             * packets */
         } else {
             DEBUG_VALIDATE_BUG_ON(action & ACTION_DROP);
             /* non-final call as we may have to consider app-layer still */
@@ -1062,7 +1140,10 @@ static DetectRunScratchpad DetectRunSetup(const DetectEngineCtx *de_ctx,
     det_ctx->byte_values_max = -1;
 
     det_ctx->alert_queue_size = 0;
-    PacketAlertDropReset(p);
+    /* keep the rule that dropped the packet in an earlier run (pre_flow, pre_stream hooks) */
+    if (!PacketCheckAction(p, ACTION_DROP)) {
+        PacketAlertDropReset(p);
+    }
     p->alerts.firewall_discarded = 0;
 
 #ifdef DEBUG
@@ -1122,8 +1203,11 @@ static DetectRunScratchpad DetectRunSetup(const DetectEngineCtx *de_ctx,
             /* update flow flags with knowledge on disruptions */
             flow_flags = FlowGetDisruptionFlags(pflow, flow_flags);
             alproto = SCFlowGetAppProtocol(pflow);
-            if (p->proto == IPPROTO_TCP && pflow->protoctx &&
-                    StreamReassembleRawHasDataReady(pflow->protoctx, p)) {
+            /* not for the pre_stream hook: its rules don't inspect the stream, and the
+             * cleanup of its run would mark stream data as inspected that the regular run
+             * has yet to see */
+            if (fw_pkt_policy == DETECT_FIREWALL_POLICY_PACKET_FILTER && p->proto == IPPROTO_TCP &&
+                    pflow->protoctx && StreamReassembleRawHasDataReady(pflow->protoctx, p)) {
                 p->flags |= PKT_DETECT_HAS_STREAMDATA;
             }
             SCLogDebug("alproto %u", alproto);
@@ -1148,29 +1232,37 @@ static inline void DetectRunPostRules(ThreadVars *tv, const DetectEngineCtx *de_
     /* PR: installed "tag" keywords are handled after the threshold inspection */
 
     PACKET_PROFILING_DETECT_START(p, PROF_DETECT_ALERT);
+    /* the packet can have alerts of an earlier run (pre_flow, pre_stream hooks), which
+     * that run counted */
+    const uint16_t prev_cnt = p->alerts.cnt;
+    const uint16_t prev_discarded = p->alerts.discarded;
+    const uint16_t prev_suppressed = p->alerts.suppressed;
     PacketAlertFinalize(de_ctx, det_ctx, p);
-    if (p->alerts.cnt > 0) {
-        StatsCounterAddI64(&tv->stats, det_ctx->counter_alerts, (uint64_t)p->alerts.cnt);
-    }
-    if (p->alerts.discarded > 0) {
+    if (p->alerts.cnt > prev_cnt) {
         StatsCounterAddI64(
-                &tv->stats, det_ctx->counter_alerts_overflow, (uint64_t)p->alerts.discarded);
+                &tv->stats, det_ctx->counter_alerts, (uint64_t)(p->alerts.cnt - prev_cnt));
+    }
+    if (p->alerts.discarded > prev_discarded) {
+        StatsCounterAddI64(&tv->stats, det_ctx->counter_alerts_overflow,
+                (uint64_t)(p->alerts.discarded - prev_discarded));
     }
     if (p->alerts.firewall_discarded > 0) {
         StatsCounterAddI64(&tv->stats, det_ctx->counter_firewall_discarded_alerts,
                 (uint64_t)p->alerts.firewall_discarded);
     }
-    if (p->alerts.suppressed > 0) {
-        StatsCounterAddI64(
-                &tv->stats, det_ctx->counter_alerts_suppressed, (uint64_t)p->alerts.suppressed);
+    if (p->alerts.suppressed > prev_suppressed) {
+        StatsCounterAddI64(&tv->stats, det_ctx->counter_alerts_suppressed,
+                (uint64_t)(p->alerts.suppressed - prev_suppressed));
     }
     PACKET_PROFILING_DETECT_END(p, PROF_DETECT_ALERT);
 
     /* firewall: "fail" closed if we don't have an ACCEPT. This can happen
-     * if there was no rule group. */
+     * if there was no rule group. Not for the pre_flow and pre_stream hooks: after an
+     * accept:hook there the packet continues with the next hook. */
     // TODO review packet src types here
     if (EngineModeIsFirewall() && ((p->action & (ACTION_ACCEPT | ACTION_DROP)) == 0) &&
-            p->pkt_src == PKT_SRC_WIRE) {
+            p->pkt_src == PKT_SRC_WIRE &&
+            scratch->fw_pkt_policy == DETECT_FIREWALL_POLICY_PACKET_FILTER) {
         SCLogDebug("packet %" PRIu64 ": default action as no verdict set %02x (pkt %s)",
                 PcapPacketCntGet(p), p->action, PktSrcToString(p->pkt_src));
         (void)DetectRunApplyPacketPolicy(de_ctx, det_ctx, scratch->fw_pkt_policy, p, true);
@@ -3335,8 +3427,49 @@ static void DetectNoFlow(ThreadVars *tv,
     DetectRun(tv, de_ctx, det_ctx, p);
 }
 
+/** \internal
+ *  \brief get the thread ctx of the engine that inspects a packet
+ *
+ *  With tenants this looks up the tenant of the packet and stores it in the packet.
+ *
+ *  \retval det_ctx thread ctx of the packet's tenant, the given thread ctx if the packet
+ *                  has no tenant, or NULL if the tenant has no detection engine
+ */
+static DetectEngineThreadCtx *DetectGetTenantThreadCtx(DetectEngineThreadCtx *det_ctx, Packet *p)
+{
+    /* only in MT mode _and_ with tenants registered */
+    if (det_ctx->mt_det_ctxs_cnt == 0 || det_ctx->TenantGetId == NULL) {
+        return det_ctx;
+    }
+
+    uint32_t tenant_id = p->tenant_id;
+    if (tenant_id == 0) {
+        tenant_id = det_ctx->TenantGetId(det_ctx, p);
+    }
+    if (tenant_id == 0 || tenant_id >= det_ctx->mt_det_ctxs_cnt) {
+        /* use default if no tenants are registered for this packet */
+        return det_ctx;
+    }
+
+    p->tenant_id = tenant_id;
+    det_ctx = GetTenantById(det_ctx->mt_det_ctxs_hash, tenant_id);
+    if (det_ctx == NULL || det_ctx->de_ctx == NULL) {
+        return NULL;
+    }
+
+    if (unlikely(SC_ATOMIC_GET(det_ctx->so_far_used_by_detect) == 0)) {
+        (void)SC_ATOMIC_SET(det_ctx->so_far_used_by_detect, 1);
+        SCLogDebug("MT de_ctx %p det_ctx %p (tenant %u)", det_ctx->de_ctx, det_ctx, tenant_id);
+    }
+    return det_ctx;
+}
+
 uint8_t DetectPreFlow(ThreadVars *tv, DetectEngineThreadCtx *det_ctx, Packet *p)
 {
+    det_ctx = DetectGetTenantThreadCtx(det_ctx, p);
+    if (det_ctx == NULL || det_ctx->de_ctx->PreFlowHook == NULL) {
+        return 0;
+    }
     const DetectEngineCtx *de_ctx = det_ctx->de_ctx;
     const SigGroupHead *sgh = de_ctx->pre_flow_sgh;
 
@@ -3347,6 +3480,10 @@ uint8_t DetectPreFlow(ThreadVars *tv, DetectEngineThreadCtx *det_ctx, Packet *p)
 
 uint8_t DetectPreStream(ThreadVars *tv, DetectEngineThreadCtx *det_ctx, Packet *p)
 {
+    det_ctx = DetectGetTenantThreadCtx(det_ctx, p);
+    if (det_ctx == NULL || det_ctx->de_ctx->PreStreamHook == NULL) {
+        return 0;
+    }
     const DetectEngineCtx *de_ctx = det_ctx->de_ctx;
     const int direction = (PKT_IS_TOCLIENT(p) != 0);
     const SigGroupHead *sgh = de_ctx->pre_stream_sgh[direction];
@@ -3381,33 +3518,11 @@ TmEcode Detect(ThreadVars *tv, Packet *p, void *data)
                   det_ctx);
     }
 
-    /* if in MT mode _and_ we have tenants registered, use
-     * MT logic. */
-    if (det_ctx->mt_det_ctxs_cnt > 0 && det_ctx->TenantGetId != NULL)
-    {
-        uint32_t tenant_id = p->tenant_id;
-        if (tenant_id == 0)
-            tenant_id = det_ctx->TenantGetId(det_ctx, p);
-        if (tenant_id > 0 && tenant_id < det_ctx->mt_det_ctxs_cnt) {
-            p->tenant_id = tenant_id;
-            det_ctx = GetTenantById(det_ctx->mt_det_ctxs_hash, tenant_id);
-            if (det_ctx == NULL)
-                return TM_ECODE_OK;
-            de_ctx = det_ctx->de_ctx;
-            if (de_ctx == NULL)
-                return TM_ECODE_OK;
-
-            if (unlikely(SC_ATOMIC_GET(det_ctx->so_far_used_by_detect) == 0)) {
-                (void)SC_ATOMIC_SET(det_ctx->so_far_used_by_detect, 1);
-                SCLogDebug("MT de_ctx %p det_ctx %p (tenant %u)", de_ctx, det_ctx, tenant_id);
-            }
-        } else {
-            /* use default if no tenants are registered for this packet */
-            de_ctx = det_ctx->de_ctx;
-        }
-    } else {
-        de_ctx = det_ctx->de_ctx;
+    det_ctx = DetectGetTenantThreadCtx(det_ctx, p);
+    if (det_ctx == NULL) {
+        return TM_ECODE_OK;
     }
+    de_ctx = det_ctx->de_ctx;
 
     if (p->flow) {
         DetectFlow(tv, de_ctx, det_ctx, p);

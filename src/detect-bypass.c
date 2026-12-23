@@ -66,6 +66,10 @@ void DetectBypassRegister(void)
     sigmatch_table[DETECT_BYPASS].flags = SIGMATCH_NOOPT | SIGMATCH_SUPPORT_FIREWALL |
                                           SIGMATCH_BAN_TD_FIREWALL_MODE |
                                           SIGMATCH_FIREWALL_ACCEPT_FLOW_ONLY;
+    /* all but pre_flow: there is no flow to bypass yet */
+    sigmatch_table[DETECT_BYPASS].tables =
+            DETECT_TABLE_PACKET_PRE_STREAM_FLAG | DETECT_TABLE_PACKET_FILTER_FLAG |
+            DETECT_TABLE_PACKET_TD_FLAG | DETECT_TABLE_APP_FILTER_FLAG | DETECT_TABLE_APP_TD_FLAG;
 }
 
 static int DetectBypassSetup(DetectEngineCtx *de_ctx, Signature *s, const char *str)

@@ -406,6 +406,9 @@ void EveAddCommonOptions(const OutputJsonCommonSettings *cfg, const Packet *p, c
     }
     if (f != NULL && f->tenant_id > 0) {
         SCJbSetUint(js, "tenant_id", f->tenant_id);
+    } else if (f == NULL && p != NULL && p->tenant_id > 0) {
+        /* a packet without a flow, e.g. dropped in the pre_flow hook */
+        SCJbSetUint(js, "tenant_id", p->tenant_id);
     }
 }
 

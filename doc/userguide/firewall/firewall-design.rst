@@ -176,8 +176,23 @@ Packet layer hooks
 
 * ``flow_start``: evaluate the rule only on the first packet in both the directions
 * ``pre_flow``: evaluate the rule before the flow is created/updated
-* ``pre_stream``: evaluate the rule before the stream is updated
+* ``pre_stream``: evaluate the rule before the stream is updated (TCP-only).
 * ``all``: evaluate the rule on every packet
+
+In the ``pre_flow`` hook a packet has no flow yet. Rules on this hook can't use
+``flowbits``, ``flowint``, ``stream_size``, ``bypass``, ``flow`` (except with ``no_stream``
+or ``only_stream``), ``tag`` with ``session``, or ``threshold`` and ``detection_filter``
+with ``track by_flow``; a ``threshold.config`` entry with ``track by_flow`` is not applied to
+such a rule. Other keywords that need a flow, like ``flow.age``, ``tcp.session`` or
+``app-layer-protocol``, don't match there, and a ``pcre`` capture into a flow variable is not
+stored.
+
+Only TCP packets that have a flow reach the ``pre_stream`` hook. However, the stream engine
+and the app-layer handle the packet after the hook so therefore, keywords such as
+``tcp.session``, ``stream_size`` and ``app-layer-protocol`` see the
+state before the packet there. Likewise, ``stream-event``, stream events of ``engine-event`` and
+the ``applayer_`` events of ``app-layer-event`` can't be used/don't match on the ``pre_flow`` and
+``pre_stream`` hooks.
 
 Application layer hooks
 ~~~~~~~~~~~~~~~~~~~~~~~

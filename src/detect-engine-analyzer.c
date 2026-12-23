@@ -1191,6 +1191,9 @@ void EngineAnalysisRules2(const DetectEngineCtx *de_ctx, const Signature *s)
     if (s->mask & SIG_MASK_REQUIRE_REAL_PKT) {
         SCJbAppendString(ctx.js, "real_pkt");
     }
+    if (s->mask & SIG_MASK_REQUIRE_FLOW_START) {
+        SCJbAppendString(ctx.js, "flow_start");
+    }
     SCJbClose(ctx.js);
 
     SCJbOpenObject(ctx.js, "match_policy");
@@ -2323,7 +2326,7 @@ int FirewallAnalyzer(const DetectEngineCtx *de_ctx)
     for (Signature *s = de_ctx->sig_list; s != NULL; s = s->next) {
         if ((s->flags & SIG_FLAG_FIREWALL) == 0)
             break;
-        if (s->type != SIG_TYPE_PKT)
+        if (!DetectTableIsFirewallPacketTable(s->detect_table))
             continue;
         /* don't double list <> sigs */
         if (last_sid == s->id)

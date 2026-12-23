@@ -440,6 +440,9 @@ PacketCreateMask(Packet *p, SignatureMask *mask, AppProto alproto,
         SCLogDebug("packet has flow");
         (*mask) |= SIG_MASK_REQUIRE_FLOW;
     }
+    if (p->pkt_hooks & BIT_U16(SIGNATURE_HOOK_PKT_FLOW_START)) {
+        (*mask) |= SIG_MASK_REQUIRE_FLOW_START;
+    }
 }
 
 static int SignatureCreateMask(Signature *s)
@@ -449,6 +452,11 @@ static int SignatureCreateMask(Signature *s)
     if ((s->flags & (SIG_FLAG_REQUIRE_PACKET | SIG_FLAG_REQUIRE_STREAM)) ==
             SIG_FLAG_REQUIRE_PACKET) {
         s->mask |= SIG_MASK_REQUIRE_REAL_PKT;
+    }
+    /* enforced by the mask, so that it also holds for rules selected by a prefilter */
+    if (s->init_data->hook.type == SIGNATURE_HOOK_TYPE_PKT &&
+            s->init_data->hook.t.pkt.ph == SIGNATURE_HOOK_PKT_FLOW_START) {
+        s->mask |= SIG_MASK_REQUIRE_FLOW_START;
     }
     if (s->init_data->smlists[DETECT_SM_LIST_PMATCH] != NULL) {
         s->mask |= SIG_MASK_REQUIRE_PAYLOAD;
@@ -1928,6 +1936,7 @@ static void DetectEngineAddEthernetSig(DetectEngineCtx *de_ctx, Signature *s)
 static void DetectEngineAddSigToPreStreamHook(DetectEngineCtx *de_ctx, Signature *s)
 {
     SCLogDebug("adding signature %" PRIu32 " to the pre_stream hook sgh", s->id);
+    s->pkt_hook = SIGNATURE_HOOK_PKT_PRE_STREAM;
 
     if ((s->flags & (SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT)) ==
             (SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT)) {
@@ -1943,6 +1952,7 @@ static void DetectEngineAddSigToPreStreamHook(DetectEngineCtx *de_ctx, Signature
 static void DetectEngineAddSigToPreFlowHook(DetectEngineCtx *de_ctx, Signature *s)
 {
     SCLogDebug("adding signature %" PRIu32 " to the pre_flow hook sgh", s->id);
+    s->pkt_hook = SIGNATURE_HOOK_PKT_PRE_FLOW;
     SigGroupHeadAppendSig(de_ctx, &de_ctx->pre_flow_sgh, s);
 }
 

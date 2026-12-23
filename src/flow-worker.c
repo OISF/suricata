@@ -41,6 +41,7 @@
 #include "stream-tcp.h"
 #include "app-layer.h"
 #include "detect-engine.h"
+#include "detect-engine-alert.h"
 #include "output.h"
 #include "app-layer-parser.h"
 #include "app-layer-frames.h"
@@ -365,15 +366,40 @@ static inline void UpdateCounters(ThreadVars *tv,
  *  forge for flushing pipelines should not leave our scope. If the original
  *  packet is real (or related to a real packet) we need to push the packets
  *  on, so IPS logic stays valid.
+ *
+ *  \retval false if the firewall dropped the packet in the pre_stream hook: no further rules
+ *           are evaluated for it
  */
-static inline void FlowWorkerStreamTCPUpdate(ThreadVars *tv, FlowWorkerThreadData *fw, Packet *p,
+static inline bool FlowWorkerStreamTCPUpdate(ThreadVars *tv, FlowWorkerThreadData *fw, Packet *p,
         DetectEngineThreadCtx *det_ctx, const bool timeout)
 {
-    if (det_ctx != NULL && det_ctx->de_ctx->PreStreamHook != NULL) {
-        const uint8_t action = det_ctx->de_ctx->PreStreamHook(tv, det_ctx, p);
+    /* with tenants the hook can be in the engine of the packet's tenant */
+    if (det_ctx != NULL &&
+            (det_ctx->de_ctx->PreStreamHook != NULL || det_ctx->mt_det_ctxs_cnt > 0)) {
+        const uint8_t action = DetectPreStream(tv, det_ctx, p);
         if (action & ACTION_DROP) {
             PacketDrop(p, ACTION_DROP, PKT_DROP_REASON_FW_STREAM_PRE_HOOK);
-            return;
+            /* a packet dropped by a threat detection rule is still inspected by the other
+             * rules, e.g. the IP-only rules, which only see the first packet of a flow */
+            if (p->drop_reason <= PKT_DROP_REASON_NON_FW_MAX) {
+                return true;
+            }
+            /* no rules are evaluated for this packet: if it was the first of its direction,
+             * the next one is, for the rules that only see that one (IP-only, flow_start) */
+            if (p->flowflags & FLOW_PKT_TOSERVER_FIRST) {
+                p->flow->flags &= ~FLOW_TO_DST_SEEN;
+            } else if (p->flowflags & FLOW_PKT_TOCLIENT_FIRST) {
+                p->flow->flags &= ~FLOW_TO_SRC_SEEN;
+            }
+            /* likewise for the packet that tells the rules the app-layer protocol was
+             * detected */
+            if (p->flags & PKT_PROTO_DETECT_TS_DONE) {
+                p->flow->flags |= FLOW_PROTO_DETECT_TS_DONE;
+            }
+            if (p->flags & PKT_PROTO_DETECT_TC_DONE) {
+                p->flow->flags |= FLOW_PROTO_DETECT_TC_DONE;
+            }
+            return false;
         }
     }
 
@@ -403,7 +429,23 @@ static inline void FlowWorkerStreamTCPUpdate(ThreadVars *tv, FlowWorkerThreadDat
 
         if (det_ctx != NULL) {
             FLOWWORKER_PROFILING_START(x, PROFILE_FLOWWORKER_DETECT);
-            Detect(tv, x, det_ctx);
+            /* this packet didn't come through FlowWorker(): the rules of the pre_flow and
+             * pre_stream hooks are evaluated for it here, so that their pass or accept
+             * also holds for it */
+            if (x->flags & PKT_PSEUDO_DETECTLOG_FLUSH) {
+                if (det_ctx->de_ctx->PreFlowHook != NULL || det_ctx->mt_det_ctxs_cnt > 0) {
+                    (void)DetectPreFlow(tv, det_ctx, x);
+                }
+                if (!PacketCheckAction(x, ACTION_DROP) &&
+                        (det_ctx->de_ctx->PreStreamHook != NULL || det_ctx->mt_det_ctxs_cnt > 0)) {
+                    (void)DetectPreStream(tv, det_ctx, x);
+                }
+            }
+            /* not if the firewall dropped it in one of the hooks */
+            if (!PacketCheckAction(x, ACTION_DROP) ||
+                    x->drop_reason <= PKT_DROP_REASON_NON_FW_MAX) {
+                Detect(tv, x, det_ctx);
+            }
             FLOWWORKER_PROFILING_END(x, PROFILE_FLOWWORKER_DETECT);
         }
 
@@ -436,6 +478,7 @@ static inline void FlowWorkerStreamTCPUpdate(ThreadVars *tv, FlowWorkerThreadDat
             PacketDrop(p, ACTION_DROP, PKT_DROP_REASON_FLOW_DROP);
         }
     }
+    return true;
 }
 
 static void FlowWorkerFlowTimeout(
@@ -449,13 +492,13 @@ static void FlowWorkerFlowTimeout(
     DEBUG_ASSERT_FLOW_LOCKED(p->flow);
 
     /* handle TCP and app layer */
-    FlowWorkerStreamTCPUpdate(tv, fw, p, det_ctx, true);
+    const bool run_detect = FlowWorkerStreamTCPUpdate(tv, fw, p, det_ctx, true);
 
     PacketUpdateEngineEventCounters(tv, fw->dtv, p);
 
     /* handle Detect */
     SCLogDebug("packet %" PRIu64 " calling Detect", PcapPacketCntGet(p));
-    if (det_ctx != NULL) {
+    if (det_ctx != NULL && run_detect) {
         FLOWWORKER_PROFILING_START(p, PROFILE_FLOWWORKER_DETECT);
         Detect(tv, p, det_ctx);
         FLOWWORKER_PROFILING_END(p, PROFILE_FLOWWORKER_DETECT);
@@ -566,6 +609,7 @@ static TmEcode FlowWorker(ThreadVars *tv, Packet *p, void *data)
 {
     FlowWorkerThreadData *fw = data;
     DetectEngineThreadCtx *det_ctx = SC_ATOMIC_GET(fw->detect_thread);
+    bool run_detect = true;
 
     DEBUG_VALIDATE_BUG_ON(p == NULL);
     DEBUG_VALIDATE_BUG_ON(tv->flow_queue == NULL);
@@ -573,8 +617,9 @@ static TmEcode FlowWorker(ThreadVars *tv, Packet *p, void *data)
     SCLogDebug("packet %" PRIu64, PcapPacketCntGet(p));
 
     /* handle Flow */
-    if (det_ctx != NULL && det_ctx->de_ctx->PreFlowHook != NULL) {
-        const uint8_t action = det_ctx->de_ctx->PreFlowHook(tv, det_ctx, p);
+    /* with tenants the hook can be in the engine of the packet's tenant */
+    if (det_ctx != NULL && (det_ctx->de_ctx->PreFlowHook != NULL || det_ctx->mt_det_ctxs_cnt > 0)) {
+        const uint8_t action = DetectPreFlow(tv, det_ctx, p);
         if (action & ACTION_DROP) {
             PacketDrop(p, ACTION_DROP, PKT_DROP_REASON_FW_FLOW_PRE_HOOK);
             goto pre_flow_drop;
@@ -587,6 +632,10 @@ static TmEcode FlowWorker(ThreadVars *tv, Packet *p, void *data)
         FlowHandlePacket(tv, &fw->fls, p);
         if (likely(p->flow != NULL)) {
             DEBUG_ASSERT_FLOW_LOCKED(p->flow);
+            /* the pre_flow hook alerted or passed the flow */
+            if (unlikely(p->alerts.cnt > 0 || (p->flags & PKT_PRE_FLOW_PASS_FLOW))) {
+                PacketAlertPreFlowUpdateFlow(p);
+            }
             if (FlowUpdate(tv, fw, p) == TM_ECODE_DONE) {
                 /* update time */
                 if (!(PKT_IS_PSEUDOPKT(p))) {
@@ -644,7 +693,7 @@ static TmEcode FlowWorker(ThreadVars *tv, Packet *p, void *data)
                 DisableDetectFlowFileFlags(p->flow);
             }
 
-            FlowWorkerStreamTCPUpdate(tv, fw, p, det_ctx, false);
+            run_detect = FlowWorkerStreamTCPUpdate(tv, fw, p, det_ctx, false);
             PacketAppUpdate2FlowFlags(p);
 
             /* handle the app layer part of the UDP packet payload */
@@ -661,7 +710,7 @@ static TmEcode FlowWorker(ThreadVars *tv, Packet *p, void *data)
     /* handle Detect */
     DEBUG_ASSERT_FLOW_LOCKED(p->flow);
     SCLogDebug("packet %" PRIu64 " calling Detect", PcapPacketCntGet(p));
-    if (det_ctx != NULL) {
+    if (det_ctx != NULL && run_detect) {
         FLOWWORKER_PROFILING_START(p, PROFILE_FLOWWORKER_DETECT);
         Detect(tv, p, det_ctx);
         FLOWWORKER_PROFILING_END(p, PROFILE_FLOWWORKER_DETECT);

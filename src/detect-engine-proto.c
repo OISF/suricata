@@ -166,6 +166,15 @@ int DetectProtoFinalizeSignature(Signature *s)
             !(s->init_data->proto.flags & DETECT_PROTO_ANY))
         goto full;
 
+    /* The pre_flow and pre_stream hooks each have a rule group that is not per protocol:
+     * pre_flow sees every packet, pre_stream every TCP packet. */
+    if (s->init_data->hook.type == SIGNATURE_HOOK_TYPE_PKT &&
+            (s->init_data->hook.t.pkt.ph == SIGNATURE_HOOK_PKT_PRE_FLOW ||
+                    s->init_data->hook.t.pkt.ph == SIGNATURE_HOOK_PKT_PRE_STREAM) &&
+            !(s->init_data->proto.flags & DETECT_PROTO_ANY)) {
+        goto full;
+    }
+
     /* for now, we use the full protocol logic for DETECT_PROTO_IPV4/DETECT_PROTO_IPV6,
      * but we should address that as well. */
     if (s->init_data->proto.flags & (DETECT_PROTO_IPV4 | DETECT_PROTO_IPV6)) {
