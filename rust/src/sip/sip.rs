@@ -27,7 +27,7 @@ use crate::direction::Direction;
 use crate::flow::Flow;
 use crate::frames::*;
 use crate::sip::parser::*;
-use nom8::Err;
+use nom8::{Err, IResult};
 use std;
 use std::collections::VecDeque;
 use std::ffi::CString;
@@ -129,7 +129,43 @@ impl SIPState {
     }
 
     // app-layer-frame-documentation tag start: parse_request
-    fn parse_request(&mut self, flow: *mut Flow, stream_slice: StreamSlice) -> AppLayerResult {
+    fn parse_message<'a>(
+        &mut self, flow: *mut Flow, stream_slice: &StreamSlice, input: &'a [u8],
+        direction: Direction,
+    ) -> IResult<&'a [u8], u64> {
+        let (rem, tx) = if sip_is_response(input) {
+            let (rem, response) = parse_response(input)?;
+            let mut tx = self.new_tx(direction);
+            if response.invalid_header_value {
+                tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
+            }
+            sip_frames_tc(flow, stream_slice, &response, tx.id);
+            tx.response = Some(response);
+            if let Ok((_, resp_line)) = sip_take_line(input) {
+                tx.response_line = resp_line;
+            }
+            (rem, tx)
+        } else {
+            let (rem, request) = parse_request(input)?;
+            let mut tx = self.new_tx(direction);
+            if request.invalid_header_value {
+                tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
+            }
+            sip_frames_ts(flow, stream_slice, &request, tx.id);
+            tx.request = Some(request);
+            if let Ok((_, req_line)) = sip_take_line(input) {
+                tx.request_line = req_line;
+            }
+            (rem, tx)
+        };
+        let tx_id = tx.id;
+        self.transactions.push_back(tx);
+        Ok((rem, tx_id))
+    }
+
+    fn parse_udp(
+        &mut self, flow: *mut Flow, stream_slice: StreamSlice, direction: Direction,
+    ) -> AppLayerResult {
         let input = stream_slice.as_slice();
         let _pdu = Frame::new(
             flow,
@@ -139,20 +175,10 @@ impl SIPState {
             SIPFrameType::Pdu as u8,
             None,
         );
-        SCLogDebug!("ts: pdu {:?}", _pdu);
+        SCLogDebug!("pdu {:?}", _pdu);
 
-        match parse_request(input) {
-            Ok((_, request)) => {
-                let mut tx = self.new_tx(Direction::ToServer);
-                if request.invalid_header_value {
-                    tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
-                }
-                sip_frames_ts(flow, &stream_slice, &request, tx.id);
-                tx.request = Some(request);
-                if let Ok((_, req_line)) = sip_take_line(input) {
-                    tx.request_line = req_line;
-                }
-                self.transactions.push_back(tx);
+        match self.parse_message(flow, &stream_slice, input, direction) {
+            Ok(_) => {
                 return AppLayerResult::ok();
             }
             // app-layer-frame-documentation tag end: parse_request
@@ -197,7 +223,17 @@ impl SIPState {
         ))
     }
 
-    fn parse_request_tcp(&mut self, flow: *mut Flow, stream_slice: StreamSlice) -> AppLayerResult {
+    fn pdu_frame(&mut self, direction: Direction) -> &mut Option<Frame> {
+        if direction == Direction::ToServer {
+            &mut self.request_frame
+        } else {
+            &mut self.response_frame
+        }
+    }
+
+    fn parse_tcp(
+        &mut self, flow: *mut Flow, stream_slice: StreamSlice, direction: Direction,
+    ) -> AppLayerResult {
         let input = stream_slice.as_slice();
         if input.is_empty() {
             return AppLayerResult::ok();
@@ -205,8 +241,9 @@ impl SIPState {
 
         let mut start = input;
         while !start.is_empty() {
-            if self.request_frame.is_none() {
-                self.request_frame = Frame::new(
+            let frame = self.pdu_frame(direction);
+            if frame.is_none() {
+                *frame = Frame::new(
                     flow,
                     &stream_slice,
                     start,
@@ -214,137 +251,20 @@ impl SIPState {
                     SIPFrameType::Pdu as u8,
                     None,
                 );
-                SCLogDebug!("ts: pdu {:?}", self.request_frame);
+                SCLogDebug!("pdu {:?}", frame);
             }
-            if let Some(r) = self.tcp_wait_headers(input, start, Direction::ToServer) {
+            if let Some(r) = self.tcp_wait_headers(input, start, direction) {
                 return r;
             }
-            match parse_request(start) {
-                Ok((rem, request)) => {
-                    let mut tx = self.new_tx(Direction::ToServer);
-                    if request.invalid_header_value {
-                        tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
-                    }
-                    let tx_id = tx.id;
-                    sip_frames_ts(flow, &stream_slice, &request, tx_id);
-                    tx.request = Some(request);
-                    if let Ok((_, req_line)) = sip_take_line(start) {
-                        tx.request_line = req_line;
-                    }
-                    self.transactions.push_back(tx);
-                    sc_app_layer_parser_trigger_raw_stream_inspection(
-                        flow,
-                        Direction::ToServer as i32,
-                    );
+            match self.parse_message(flow, &stream_slice, start, direction) {
+                Ok((rem, tx_id)) => {
+                    sc_app_layer_parser_trigger_raw_stream_inspection(flow, direction as i32);
                     let consumed = start.len() - rem.len();
                     start = rem;
 
-                    if let Some(frame) = &self.request_frame {
+                    if let Some(frame) = self.pdu_frame(direction).take() {
                         frame.set_len(flow, consumed as i64);
                         frame.set_tx(flow, tx_id);
-                        self.request_frame = None;
-                    }
-                }
-                Err(Err::Incomplete(_needed)) => {
-                    let consumed = input.len() - start.len();
-                    let needed_estimation = start.len() + 1;
-                    SCLogDebug!(
-                        "Needed: {:?}, estimated needed: {:?}",
-                        _needed,
-                        needed_estimation
-                    );
-                    return AppLayerResult::incomplete(consumed as u32, needed_estimation as u32);
-                }
-                Err(_) => {
-                    self.set_event(SIPEvent::InvalidData);
-                    return AppLayerResult::err();
-                }
-            }
-        }
-
-        // input fully consumed.
-        return AppLayerResult::ok();
-    }
-
-    fn parse_response(&mut self, flow: *mut Flow, stream_slice: StreamSlice) -> AppLayerResult {
-        let input = stream_slice.as_slice();
-        let _pdu = Frame::new(
-            flow,
-            &stream_slice,
-            input,
-            input.len() as i64,
-            SIPFrameType::Pdu as u8,
-            None,
-        );
-        SCLogDebug!("tc: pdu {:?}", _pdu);
-
-        match parse_response(input) {
-            Ok((_, response)) => {
-                let mut tx = self.new_tx(Direction::ToClient);
-                if response.invalid_header_value {
-                    tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
-                }
-                sip_frames_tc(flow, &stream_slice, &response, tx.id);
-                tx.response = Some(response);
-                if let Ok((_, resp_line)) = sip_take_line(input) {
-                    tx.response_line = resp_line;
-                }
-                self.transactions.push_back(tx);
-                return AppLayerResult::ok();
-            }
-            Err(_) => {
-                self.set_event(SIPEvent::InvalidData);
-                return AppLayerResult::err();
-            }
-        }
-    }
-
-    fn parse_response_tcp(&mut self, flow: *mut Flow, stream_slice: StreamSlice) -> AppLayerResult {
-        let input = stream_slice.as_slice();
-        if input.is_empty() {
-            return AppLayerResult::ok();
-        }
-
-        let mut start = input;
-        while !start.is_empty() {
-            if self.response_frame.is_none() {
-                self.response_frame = Frame::new(
-                    flow,
-                    &stream_slice,
-                    start,
-                    -1_i64,
-                    SIPFrameType::Pdu as u8,
-                    None,
-                );
-                SCLogDebug!("tc: pdu {:?}", self.request_frame);
-            }
-            if let Some(r) = self.tcp_wait_headers(input, start, Direction::ToClient) {
-                return r;
-            }
-            match parse_response(start) {
-                Ok((rem, response)) => {
-                    let mut tx = self.new_tx(Direction::ToClient);
-                    if response.invalid_header_value {
-                        tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
-                    }
-                    let tx_id = tx.id;
-                    sip_frames_tc(flow, &stream_slice, &response, tx_id);
-                    tx.response = Some(response);
-                    if let Ok((_, resp_line)) = sip_take_line(start) {
-                        tx.response_line = resp_line;
-                    }
-                    self.transactions.push_back(tx);
-                    sc_app_layer_parser_trigger_raw_stream_inspection(
-                        flow,
-                        Direction::ToClient as i32,
-                    );
-                    let consumed = start.len() - rem.len();
-                    start = rem;
-
-                    if let Some(frame) = &self.response_frame {
-                        frame.set_len(flow, consumed as i64);
-                        frame.set_tx(flow, tx_id);
-                        self.response_frame = None;
                     }
                 }
                 Err(Err::Incomplete(_needed)) => {
@@ -500,7 +420,7 @@ unsafe extern "C" fn sip_parse_request(
     stream_slice: StreamSlice, _data: *mut std::os::raw::c_void,
 ) -> AppLayerResult {
     let state = cast_pointer!(state, SIPState);
-    state.parse_request(flow, stream_slice)
+    state.parse_udp(flow, stream_slice, Direction::ToServer)
 }
 
 unsafe extern "C" fn sip_parse_request_tcp(
@@ -516,7 +436,7 @@ unsafe extern "C" fn sip_parse_request_tcp(
     }
 
     let state = cast_pointer!(state, SIPState);
-    state.parse_request_tcp(flow, stream_slice)
+    state.parse_tcp(flow, stream_slice, Direction::ToServer)
 }
 
 unsafe extern "C" fn sip_parse_response(
@@ -524,7 +444,7 @@ unsafe extern "C" fn sip_parse_response(
     stream_slice: StreamSlice, _data: *mut std::os::raw::c_void,
 ) -> AppLayerResult {
     let state = cast_pointer!(state, SIPState);
-    state.parse_response(flow, stream_slice)
+    state.parse_udp(flow, stream_slice, Direction::ToClient)
 }
 
 unsafe extern "C" fn sip_parse_response_tcp(
@@ -540,7 +460,7 @@ unsafe extern "C" fn sip_parse_response_tcp(
     }
 
     let state = cast_pointer!(state, SIPState);
-    state.parse_response_tcp(flow, stream_slice)
+    state.parse_tcp(flow, stream_slice, Direction::ToClient)
 }
 
 // enough for the longest probed method, the separator and the scheme

@@ -8,7 +8,7 @@ In such cases, the header name is normalized to its regular form to be matched b
 corresponding sticky buffer.
 
 ============================== ==================
-Keyword                        Direction
+Keyword                        Message type
 ============================== ==================
 sip.method                     Request
 sip.uri                        Request
@@ -24,6 +24,9 @@ sip.user_agent                 Both
 sip.content_type               Both
 sip.content_length             Both
 ============================== ==================
+
+Requests and responses can occur in either flow direction. Use ``flow:to_server``
+or ``flow:to_client`` to restrict matching to a flow direction.
 
 sip.method
 ----------

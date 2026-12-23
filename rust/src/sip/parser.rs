@@ -130,11 +130,15 @@ fn expand_header_name(h: &str) -> &str {
     }
 }
 
+pub fn sip_is_response(i: &[u8]) -> bool {
+    tag::<_, _, Error<&[u8]>>("SIP/").parse(i).is_ok()
+}
+
 pub fn sip_probe_protocol(input: &[u8]) -> IResult<&[u8], ()> {
     let len = std::cmp::min(input.len(), 65536);
     let i = &input[..len];
 
-    if tag::<_, _, Error<&[u8]>>("SIP/").parse(i).is_ok() {
+    if sip_is_response(i) {
         return Ok((input, ()));
     }
 
