@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2022 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -442,8 +442,9 @@ static InspectionBuffer *FiledataGetDataCallback(DetectEngineThreadCtx *det_ctx,
     /* update inspected tracker */
     buffer->inspect_offset = offset;
 
-    if (ips && file_size < cur_file->inspect_min_size) {
-        // don't update content_inspected yet
+    if ((ips && file_size < cur_file->inspect_min_size) || det_ctx->inspect.use_xdir) {
+        /* don't update content_inspected yet. The pass for the direction of the
+         * file has to inspect this data too, for the other rules. */
     } else {
         SCLogDebug("content inspected: %" PRIu64, cur_file->content_inspected);
         cur_file->content_inspected = MAX(cur_file->content_inspected, offset + data_len);
