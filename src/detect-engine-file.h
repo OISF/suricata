@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2011 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -23,6 +23,28 @@
 
 #ifndef SURICATA_DETECT_ENGINE_FILE_H
 #define SURICATA_DETECT_ENGINE_FILE_H
+
+/** \brief get the first file of a container that the current inspection covers
+ *  \param id set to the position of the file in the container */
+static inline File *DetectFileFirst(
+        const DetectEngineThreadCtx *det_ctx, const FileContainer *ffc, int *id)
+{
+    if (unlikely(det_ctx->file_one.fc == ffc)) {
+        *id = det_ctx->file_one.id;
+        return det_ctx->file_one.file;
+    }
+    *id = 0;
+    return ffc->head;
+}
+
+/** \brief get the next file of a container that the current inspection covers */
+static inline File *DetectFileNext(
+        const DetectEngineThreadCtx *det_ctx, const FileContainer *ffc, const File *file)
+{
+    if (unlikely(det_ctx->file_one.fc == ffc))
+        return NULL;
+    return file->next;
+}
 
 uint8_t DetectFileInspectGeneric(DetectEngineCtx *de_ctx, DetectEngineThreadCtx *det_ctx,
         const struct DetectEngineAppInspectionEngine_ *engine, const Signature *s, Flow *f,

@@ -28,6 +28,7 @@
 typedef uint8_t DetectByteIndexType;
 
 bool DetectByteRetrieveSMVar(const char *, const Signature *, int sm_list, DetectByteIndexType *);
+void DetectByteVarsMarkFileReads(const Signature *s);
 uint32_t DetectByteVarsCheckOrder(const DetectEngineCtx *de_ctx, const Signature *s);
 
 #endif /* SURICATA_DETECT_BYTE_H */

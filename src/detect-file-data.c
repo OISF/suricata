@@ -513,9 +513,9 @@ uint8_t DetectEngineInspectFiledata(DetectEngineCtx *de_ctx, DetectEngineThreadC
                    : DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
     }
 
-    int local_file_id = 0;
-    File *file = ffc->head;
-    for (; file != NULL; file = file->next) {
+    int local_file_id;
+    for (File *file = DetectFileFirst(det_ctx, ffc, &local_file_id); file != NULL;
+            file = DetectFileNext(det_ctx, ffc, file)) {
         InspectionBuffer *buffer = FiledataGetDataCallback(det_ctx, transforms, f, flags, file,
                 engine->sm_list, engine->sm_list_base, local_file_id, txv);
         if (buffer == NULL) {

@@ -396,6 +396,8 @@ typedef struct DetectEngineAppInspectionEngine_ {
     bool stream;
     /** will match on a NULL buffer (so an absent buffer) */
     bool match_on_null;
+    /** reads a byte variable that depends on a file buffer of the rule */
+    bool file_byte_var;
     uint16_t sm_list;
     uint16_t sm_list_base; /**< base buffer being transformed */
     uint8_t progress;
@@ -1258,6 +1260,7 @@ typedef struct RuleMatchCandidateTx {
     SigIntId id;           /**< internal signature id */
     bool fw_lte_counted;   /**< counted in the firewall LTE hook coverage */
     bool fw_lte_header_ok; /**< firewall LTE coverage already passed the rule header check */
+    bool files_done;       /**< the files of earlier runs are decided for the rule */
     uint32_t *flags;       /**< inspect flags ptr */
     union {
         struct {
@@ -1376,6 +1379,13 @@ typedef struct DetectEngineThreadCtx_ {
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
     uint64_t fuzzed_pcre_len;
 #endif
+
+    /** the only file of its container to inspect, if ::fc is set */
+    struct {
+        const FileContainer *fc;
+        File *file;
+        int id; /**< position in the container */
+    } file_one;
 
     struct {
         InspectionBuffer *buffers;

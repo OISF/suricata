@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2021 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -123,6 +123,8 @@ typedef struct SCMd5 SCMd5;
 #define FILE_STORED     BIT_U16(11)
 #define FILE_NOTRACK    BIT_U16(12) /**< track size of file */
 #define FILE_USE_DETECT BIT_U16(13) /**< use content_inspected tracker */
+#define FILE_DETECT_SEEN                                                                           \
+    BIT_U16(14) /**< an earlier detection run on the tx inspected rules with this file */
 #define FILE_HAS_GAPS   BIT_U16(15)
 
 // to be used instead of PATH_MAX which depends on the OS

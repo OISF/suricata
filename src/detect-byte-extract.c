@@ -4263,6 +4263,80 @@ static uint32_t DetectByteExtractTestOrderWarnings(const char *rule)
     return cnt;
 }
 
+/** \brief load one rule and check which buffer engines are marked as reading a
+ *         byte variable that depends on a file
+ *  \param marked names of the buffers, separated by spaces */
+static bool DetectByteExtractTestFileReads(const char *rule, const char *marked)
+{
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    if (de_ctx == NULL)
+        return false;
+    de_ctx->flags |= DE_QUIET;
+    char names[256] = "";
+    Signature *s = DetectEngineAppendSig(de_ctx, rule);
+    bool ok = s != NULL && SigGroupBuild(de_ctx) == 0 && s->app_inspect != NULL;
+    for (const DetectEngineAppInspectionEngine *e = ok ? s->app_inspect : NULL; e != NULL;
+            e = e->next) {
+        /* a transformed list has no name of its own */
+        const char *name = DetectEngineBufferTypeGetNameById(de_ctx, e->sm_list_base);
+        if (!e->file_byte_var || name == NULL || strstr(names, name) != NULL)
+            continue;
+        if (names[0] != '\0')
+            strlcat(names, " ", sizeof(names));
+        strlcat(names, name, sizeof(names));
+    }
+    DetectEngineCtxFree(de_ctx);
+    if (ok && strcmp(names, marked) != 0) {
+        printf("marked \"%s\", expected \"%s\": ", names, marked);
+        ok = false;
+    }
+    return ok;
+}
+
+/** \test only the buffers that read a variable set from a file are marked */
+static int DetectByteExtractTestFileReads01(void)
+{
+    /* the body reads the variable of the file, the uri does not */
+    FAIL_IF_NOT(DetectByteExtractTestFileReads(
+            "alert http any any -> any any (http.uri; content:\"/\"; file.data; content:\"x\"; "
+            "byte_extract:1,0,a,relative; filesize:>1; http.request_body; content:\"y\"; "
+            "byte_test:1,=,a,0,relative; sid:1;)",
+            "http_client_body"));
+    /* the body does not read it */
+    FAIL_IF_NOT(DetectByteExtractTestFileReads(
+            "alert http any any -> any any (file.data; content:\"x\"; "
+            "byte_extract:1,0,a,relative; byte_test:1,=,a,0; filesize:>1; http.request_body; "
+            "content:\"y\"; sid:1;)",
+            ""));
+    /* the file reads the variable of the body */
+    FAIL_IF_NOT(DetectByteExtractTestFileReads(
+            "alert http any any -> any any (http.request_body; content:\"y\"; "
+            "byte_extract:1,0,a,relative; file.data; content:\"x\"; byte_test:1,=,a,0; "
+            "filesize:>1; sid:1;)",
+            ""));
+    /* the body reads a variable of the uri */
+    FAIL_IF_NOT(DetectByteExtractTestFileReads(
+            "alert http any any -> any any (http.uri; content:\"/\"; "
+            "byte_extract:1,0,a,relative; file.data; content:\"x\"; "
+            "byte_extract:1,0,b,relative; filesize:>1; http.request_body; content:\"y\"; "
+            "byte_test:1,=,a,0,relative; sid:1;)",
+            ""));
+    /* the uri reads what the body computes from the variable of the file */
+    FAIL_IF_NOT(DetectByteExtractTestFileReads(
+            "alert http any any -> any any (file.data; content:\"x\"; "
+            "byte_extract:1,0,a,relative; filesize:>1; http.request_body; content:\"y\"; "
+            "byte_math:bytes 1, offset 0, oper +, rvalue a, result b, relative; http.uri; "
+            "content:\"/\"; byte_test:1,=,b,0; sid:1;)",
+            "http_uri http_client_body"));
+    /* a transform reads it */
+    FAIL_IF_NOT(DetectByteExtractTestFileReads(
+            "alert http any any -> any any (file.data; content:\"x\"; "
+            "byte_extract:4,0,a,relative; filesize:>1; http.request_body; xor:var a; "
+            "content:\"y\"; sid:1;)",
+            "http_client_body"));
+    PASS;
+}
+
 /** \test a variable set in a buffer inspected after the one that reads it is
  *        reported once; set before it is read, it is not */
 static int DetectByteExtractTestOrder01(void)
@@ -4533,6 +4607,7 @@ static void DetectByteExtractRegisterTests(void)
     UtRegisterTest("DetectByteExtractTestParseNoBase",
                    DetectByteExtractTestParseNoBase);
     UtRegisterTest("DetectByteExtractTestStringMaxBytes", DetectByteExtractTestStringMaxBytes);
+    UtRegisterTest("DetectByteExtractTestFileReads01", DetectByteExtractTestFileReads01);
     UtRegisterTest("DetectByteExtractTestOrder01", DetectByteExtractTestOrder01);
     UtRegisterTest("DetectByteExtractTestOrder02", DetectByteExtractTestOrder02);
     UtRegisterTest("DetectByteExtractTestOrder03", DetectByteExtractTestOrder03);

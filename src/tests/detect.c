@@ -4861,7 +4861,9 @@ static int DetectRunTxMergeStoredStateTest01(void)
             det_ctx.tx_candidates[i].id = pf[i];
             det_ctx.tx_candidates[i].flags = NULL;
         }
-        RuleMatchCandidateMergeStoredState(&de_ctx, &det_ctx, &dir, &array_idx, &fw_lte);
+        const DetectTransaction tx = { .de_state = &dir };
+        RuleMatchCandidateMergeStoredState(
+                &de_ctx, &det_ctx, NULL, &tx, STREAM_TOSERVER, &array_idx, &fw_lte);
         FAIL_IF(array_idx != n + 20);
         FAIL_IF(fw_lte);
         for (uint32_t i = 1; i < array_idx; i++) {
@@ -4932,7 +4934,9 @@ static int DetectRunTxMergeStoredStateTest02(void)
 
     uint32_t array_idx = 1;
     bool fw_lte = false;
-    RuleMatchCandidateMergeStoredState(&de_ctx, &det_ctx, &dir, &array_idx, &fw_lte);
+    const DetectTransaction tx = { .de_state = &dir };
+    RuleMatchCandidateMergeStoredState(
+            &de_ctx, &det_ctx, NULL, &tx, STREAM_TOSERVER, &array_idx, &fw_lte);
     FAIL_IF(array_idx != 21);
     for (uint32_t i = 1; i < array_idx; i++)
         FAIL_IF(det_ctx.tx_candidates[i - 1].id > det_ctx.tx_candidates[i].id);

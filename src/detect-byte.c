@@ -33,6 +33,8 @@
 #include "detect-isdataat.h"
 #include "detect-lua.h"
 #include "detect-engine.h"
+#include "detect-engine-mpm.h"
+#include "detect-file-data.h"
 
 /**
  * \brief Used to retrieve args from BM.
@@ -189,6 +191,63 @@ static void ByteVarsReadBy(const SigMatchData *smd, ByteVarSet *reads)
         default:
             break;
     }
+}
+
+/** \brief add the local ids an engine reads, in its transforms and keywords, to \a reads */
+static void ByteVarsReadByEngine(const DetectEngineAppInspectionEngine *e, ByteVarSet *reads)
+{
+    const DetectEngineTransforms *t = e->v2.transforms;
+    for (int x = 0; t != NULL && x < t->cnt; x++) {
+        uint8_t id;
+        if (SCDetectTransformByteVar(t->transforms[x].transform, t->transforms[x].options, &id))
+            ByteVarSetAdd(reads, id);
+    }
+    for (const SigMatchData *smd = e->smd; smd != NULL; smd++) {
+        ByteVarsReadBy(smd, reads);
+        if (smd->is_last)
+            break;
+    }
+}
+
+/**
+ * \brief mark the engines that read a byte variable set from a file buffer
+ *
+ * That includes a variable another buffer computes from one. When another file
+ * is inspected, what such an engine matched before no longer counts.
+ *
+ * Call once the signature's app-layer inspect engines are set up.
+ */
+void DetectByteVarsMarkFileReads(const Signature *s)
+{
+    if (s->byte_var_count == 0)
+        return;
+
+    ByteVarSet from_file = { { 0 } };
+    bool changed;
+    do {
+        changed = false;
+        for (DetectEngineAppInspectionEngine *e = s->app_inspect; e != NULL; e = e->next) {
+            if (!DetectEngineIsFileBuffer(e)) {
+                if (e->file_byte_var)
+                    continue;
+                ByteVarSet reads = { { 0 } };
+                ByteVarsReadByEngine(e, &reads);
+                for (uint32_t id = 0; id < s->byte_var_count && !e->file_byte_var; id++)
+                    e->file_byte_var = ByteVarSetHas(&reads, id) && ByteVarSetHas(&from_file, id);
+                if (!e->file_byte_var)
+                    continue;
+            }
+            for (const SigMatchData *smd = e->smd; smd != NULL; smd++) {
+                const int id = ByteVarSetBy(smd);
+                if (id >= 0 && !ByteVarSetHas(&from_file, (uint32_t)id)) {
+                    ByteVarSetAdd(&from_file, (uint32_t)id);
+                    changed = true;
+                }
+                if (smd->is_last)
+                    break;
+            }
+        }
+    } while (changed);
 }
 
 /** \brief whether engine \a e is inspected for transactions of \a alproto

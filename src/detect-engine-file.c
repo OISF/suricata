@@ -70,7 +70,9 @@ static uint8_t DetectFileInspect(DetectEngineThreadCtx *det_ctx, Flow *f, const 
 
     SCLogDebug("file inspection... %p", ffc);
 
-    for (File *file = ffc->head; file != NULL; file = file->next) {
+    int file_id;
+    for (File *file = DetectFileFirst(det_ctx, ffc, &file_id); file != NULL;
+            file = DetectFileNext(det_ctx, ffc, file)) {
         SCLogDebug("file");
 
         if (file->state == FILE_STATE_NONE) {

@@ -2244,6 +2244,7 @@ static int SigMatchPrepare(DetectEngineCtx *de_ctx)
         DetectEnginePktInspectionSetup(s);
         /* buffers are inspected in engine order, which can differ from rule order */
         DetectByteVarsCheckOrder(de_ctx, s);
+        DetectByteVarsMarkFileReads(s);
 
         if (rule_engine_analysis_set) {
             EngineAnalysisAddAllRulePatterns(de_ctx, s);
