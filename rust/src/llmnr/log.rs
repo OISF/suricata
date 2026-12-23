@@ -84,8 +84,8 @@ fn log_json(tx: &DNSTransaction, jb: &mut JsonBuilder) -> Result<(), JsonError> 
         jb.set_string("type", "response")?;
         response
     } else {
-        debug_validate_fail!("unreachable");
-        return Ok(());
+        // A rejected message without a readable header, nothing to log.
+        return Err(JsonError::InvalidState);
     };
 
     // The on the wire LLMNR transaction ID.
