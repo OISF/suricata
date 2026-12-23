@@ -122,11 +122,18 @@ static void AppendToUserDataList(RadixUserData *add, RadixUserData **list)
  * \param netmask The netmask value (cidr) that has to be added to the prefix.
  * \param user    The pointer to the user data corresponding to the above
  *                netmask.
+ *
+ * \retval true if the netmask was added
+ * \retval false if memory ran out; the node is unchanged
  */
-static void AddNetmaskUserDataToNode(RADIX_NODE_TYPE *node, uint8_t netmask, void *user)
+static bool AddNetmaskUserDataToNode(RADIX_NODE_TYPE *node, uint8_t netmask, void *user)
 {
     BUG_ON(!node);
-    AppendToUserDataList(AllocUserData(netmask, user), &node->user_data);
+    RadixUserData *user_data = AllocUserData(netmask, user);
+    if (user_data == NULL)
+        return false;
+    AppendToUserDataList(user_data, &node->user_data);
+    return true;
 }
 
 /**
@@ -452,7 +459,8 @@ static RADIX_NODE_TYPE *AddKey(RADIX_TREE_TYPE *tree, const RADIX_CONFIG_TYPE *c
                  * have an entry for this particular netmask value for this
                  * prefix.  For example, we have an entry for 192.168.0.0 and
                  * 192.168.0.0/16 and now we are trying to enter 192.168.0.0/20 */
-                AddNetmaskUserDataToNode(node, netmask, user);
+                if (!AddNetmaskUserDataToNode(node, netmask, user))
+                    return NULL;
 
                 /* if we are adding a netmask of 32 it indicates we are adding
                  * an exact host ip into the radix tree, in which case we don't
