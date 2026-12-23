@@ -243,6 +243,7 @@ Default Changes
   flow that reaches it by default. See :ref:`max-region-size <stream-reassembly-region-limit>`.
 - ``stream.reassembly.max-regions`` is capped at 256. ``0`` no longer means
   unlimited; it and any larger value are clamped to 256 with a startup warning.
+- running ``autofp`` with AF_PACKET capture mode defaults to AF_PACKET v2 mode.
 
 Other Changes
 ~~~~~~~~~~~~~
