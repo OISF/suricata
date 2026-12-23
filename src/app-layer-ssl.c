@@ -2552,7 +2552,7 @@ static struct SSLDecoderResult SSLv2Decode(uint8_t direction, SSLState *ssl_stat
 
         /* looks like we have another record after this */
         uint32_t diff = ssl_state->curr_connp->record_length +
-                ssl_state->curr_connp->record_lengths_length + -
+                ssl_state->curr_connp->record_lengths_length -
                 ssl_state->curr_connp->bytes_processed;
         input += diff;
         SSLParserReset(ssl_state);
