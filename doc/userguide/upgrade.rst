@@ -53,6 +53,9 @@ Major Changes
   (``max-rcpt-size``, ``max-rcpt``); recipients past either limit are not
   logged or matched. See :ref:`suricata-yaml-configure-smtp`.
 - LLMNR protocol parser, logger and sticky buffers are implemented.
+- In IPS mode, a malformed DNS or LLMNR message over TCP no longer drops the
+  flow by default. To keep dropping these, use drop rules on the
+  ``malformed_data`` and ``not_request`` app-layer events.
 - ERSPAN Type III (GRE protocol type ``0x22EB``) is now decoded. Only
   Ethernet frames are supported; other frame types set the
   ``erspan.unsupported_encapsulation`` decoder event.
