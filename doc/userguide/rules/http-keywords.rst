@@ -490,6 +490,11 @@ keywords.
 The ``http.uri`` keyword normalizes the URI buffer. For example, if a URI has two
 leading ``//``, Suricata will normalize the URI to a single leading ``/``.
 
+The normalized buffer also decodes percent-encoded octets in the path and removes
+dot segments. For example, ``/files/%2e%2e/etc/passwd`` is normalized to
+``/etc/passwd``. Use :ref:`http.uri.raw` when a rule needs to match the
+percent-encoded bytes as sent.
+
 Normalization Example::
 
   GET //index.html HTTP/1.1
