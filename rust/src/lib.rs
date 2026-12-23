@@ -136,6 +136,7 @@ pub mod rfb;
 pub mod sctp;
 pub mod sdp;
 pub mod sip;
+pub mod socks;
 pub mod ssh;
 pub mod telnet;
 pub mod tftp;

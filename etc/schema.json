@@ -6445,6 +6445,97 @@
                 }
             }
         },
+        "socks": {
+            "type": "object",
+            "optional": true,
+            "additionalProperties": false,
+            "description": "SOCKS5 handshake",
+            "properties": {
+                "auth_methods": {
+                    "type": "object",
+                    "optional": true,
+                    "additionalProperties": false,
+                    "description": "Method selection message pair",
+                    "properties": {
+                        "request": {
+                            "type": "array",
+                            "description": "Methods offered by the client, as RFC 1928 numbers: 0 none, 1 GSSAPI, 2 username/password, 0x80-0xFE private, 0xFF none acceptable",
+                            "items": {
+                                "type": "integer"
+                            }
+                        },
+                        "response": {
+                            "type": "integer",
+                            "optional": true,
+                            "description": "Method selected by the server, absent when no reply was seen"
+                        }
+                    }
+                },
+                "auth_userpass": {
+                    "type": "object",
+                    "optional": true,
+                    "additionalProperties": false,
+                    "description": "Username/password subnegotiation, RFC 1929",
+                    "properties": {
+                        "pass": {
+                            "type": "string",
+                            "optional": true,
+                            "description": "Password, only with the passwords option of the eve type enabled"
+                        },
+                        "password_redacted": {
+                            "type": "boolean",
+                            "optional": true,
+                            "description": "Set when a password was seen but not logged"
+                        },
+                        "response": {
+                            "type": "integer",
+                            "optional": true,
+                            "description": "Status of the subnegotiation: 0 for success, any non-zero value for failure, absent when no reply was seen; a non-zero status ends the exchange"
+                        },
+                        "subnegotiation_version": {
+                            "type": "integer",
+                            "description": "Version of the subnegotiation, 1 for RFC 1929"
+                        },
+                        "user": {
+                            "type": "string",
+                            "description": "User name as sent"
+                        }
+                    }
+                },
+                "connect": {
+                    "type": "object",
+                    "optional": true,
+                    "additionalProperties": false,
+                    "description": "CONNECT request to a target",
+                    "properties": {
+                        "domain": {
+                            "type": "string",
+                            "optional": true,
+                            "description": "Domain name target, address type 3"
+                        },
+                        "ipv4": {
+                            "type": "string",
+                            "optional": true,
+                            "description": "IPv4 address target, address type 1"
+                        },
+                        "ipv6": {
+                            "type": "string",
+                            "optional": true,
+                            "description": "IPv6 address target, address type 4"
+                        },
+                        "port": {
+                            "type": "integer",
+                            "description": "Target port"
+                        },
+                        "response": {
+                            "type": "integer",
+                            "optional": true,
+                            "description": "Reply status as the RFC 1928 section 6 numbers, absent when no reply was seen"
+                        }
+                    }
+                }
+            }
+        },
         "spi": {
             "type": "integer"
         },
@@ -6691,6 +6782,10 @@
                                     "description": "Errors encountered parsing SNMP",
                                     "$ref": "#/$defs/stats_applayer_error"
                                 },
+                                "socks": {
+                                    "description": "Errors encountered parsing SOCKS",
+                                    "$ref": "#/$defs/stats_applayer_error"
+                                },
                                 "ssh": {
                                     "description": "Errors encountered parsing SSH protocol",
                                     "$ref": "#/$defs/stats_applayer_error"
@@ -6882,6 +6977,10 @@
                                     "type": "integer",
                                     "description": "Number of flows for SNMP"
                                 },
+                                "socks": {
+                                    "type": "integer",
+                                    "description": "Number of flows for SOCKS"
+                                },
                                 "ssh": {
                                     "type": "integer",
                                     "description": "Number of flows for SSH protocol"
@@ -7060,6 +7159,10 @@
                                 "snmp": {
                                     "type": "integer",
                                     "description": "Number of transactions for SNMP"
+                                },
+                                "socks": {
+                                    "type": "integer",
+                                    "description": "Number of transactions for SOCKS"
                                 },
                                 "ssh": {
                                     "type": "integer",

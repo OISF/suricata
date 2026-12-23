@@ -42,6 +42,7 @@ Suricata Rules
    nfs-keywords
    smtp-keywords
    imap-keywords
+   socks-keywords
    websocket-keywords
    app-layer
    decode-layer

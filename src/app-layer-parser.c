@@ -2061,6 +2061,7 @@ void AppLayerParserRegisterProtocolParsers(void)
     SCRegisterLLMNRUdpParser();
     SCRegisterLLMNRTcpParser();
     SCRegisterImapParser();
+    SCRegisterSocksParser();
 
     for (size_t i = 0; i < preregistered_callbacks_nb; i++) {
         PreRegisteredCallbacks[i]();

@@ -891,7 +891,7 @@ static AppLayerResult HTPHandleResponseData(Flow *f, void *htp_state, AppLayerPa
                             break;
                         }
                         hstate->slice = NULL;
-                        if (!AppLayerRequestProtocolChange(hstate->f, dp, ALPROTO_HTTP2)) {
+                        if (!SCAppLayerRequestProtocolChange(hstate->f, dp, ALPROTO_HTTP2)) {
                             HTPSetEvent(hstate, NULL, STREAM_TOCLIENT,
                                     HTTP_DECODER_EVENT_FAILED_PROTOCOL_CHANGE);
                         }
@@ -907,7 +907,7 @@ static AppLayerResult HTPHandleResponseData(Flow *f, void *htp_state, AppLayerPa
                             break;
                         }
                         hstate->slice = NULL;
-                        if (!AppLayerRequestProtocolChange(hstate->f, dp, ALPROTO_WEBSOCKET)) {
+                        if (!SCAppLayerRequestProtocolChange(hstate->f, dp, ALPROTO_WEBSOCKET)) {
                             HTPSetEvent(hstate, NULL, STREAM_TOCLIENT,
                                     HTTP_DECODER_EVENT_FAILED_PROTOCOL_CHANGE);
                         }
@@ -1823,7 +1823,7 @@ static int HTPCallbackResponseComplete(const htp_connp_t *connp, htp_tx_t *tx)
                 dp = (uint16_t)htp_tx_request_port_number(tx);
             }
             // both ALPROTO_HTTP1 and ALPROTO_TLS are normal options
-            if (!AppLayerRequestProtocolChange(hstate->f, dp, ALPROTO_UNKNOWN)) {
+            if (!SCAppLayerRequestProtocolChange(hstate->f, dp, ALPROTO_UNKNOWN)) {
                 HTPSetEvent(
                         hstate, htud, STREAM_TOCLIENT, HTTP_DECODER_EVENT_FAILED_PROTOCOL_CHANGE);
             }

@@ -105,6 +105,7 @@ you can pick from. These are:
 * ldap
 * dhcp
 * ssh
+* socks
 * smtp
 * imap
 * pop3

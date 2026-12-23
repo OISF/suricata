@@ -1877,7 +1877,7 @@ void AppLayerProtoDetectRegisterAlias(const char *proto_name, const char *proto_
  *  \param expect_proto expected protocol. AppLayer event will be set if
  *                      detected protocol differs from this.
  */
-bool AppLayerRequestProtocolChange(Flow *f, uint16_t dp, AppProto expect_proto)
+bool SCAppLayerRequestProtocolChange(Flow *f, uint16_t dp, AppProto expect_proto)
 {
     if (FlowChangeProto(f)) {
         // If we are already changing protocols, from SMTP to TLS for instance,
@@ -1910,7 +1910,7 @@ bool AppLayerRequestProtocolChange(Flow *f, uint16_t dp, AppProto expect_proto)
  */
 bool SCAppLayerRequestProtocolTLSUpgrade(Flow *f)
 {
-    return AppLayerRequestProtocolChange(f, 443, ALPROTO_TLS);
+    return SCAppLayerRequestProtocolChange(f, 443, ALPROTO_TLS);
 }
 
 /** \brief Forces a flow app-layer protocol change.

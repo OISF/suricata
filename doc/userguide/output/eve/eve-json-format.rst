@@ -3362,6 +3362,78 @@ Example of POP3 logging:
       }
    }
 
+Event type: SOCKS
+-----------------
+
+Fields
+~~~~~~
+
+- "auth_methods" (optional): the method selection message pair
+   * "request" (array of integers): methods offered by the client
+   * "response" (integer, optional): method the server chose
+- "auth_userpass" (optional): username/password subnegotiation (RFC 1929)
+   * "subnegotiation_version" (integer): subnegotiation version
+   * "user" (string): username sent by the client
+   * "pass" (string): password sent by the client, only when the option
+     ``socks.passwords: yes`` is set on the eve type
+   * "password_redacted" (bool): set when a password was seen but not logged
+   * "response" (integer, optional): status of the subnegotiation, 0 for
+     success and any non-zero value for failure; a non-zero status ends the
+     exchange
+- "connect" (optional): the tunnel request
+   * "domain" (string): target, when it is a domain name
+   * "ipv4" (string): target, when it is an IPv4 address
+   * "ipv6" (string): target, when it is an IPv6 address
+   * "port" (integer): target port
+   * "response" (integer, optional): status of the request
+
+The method and status values are the numbers the protocol carries. RFC 1928
+lists them for the method selection: 0 (no authentication), 1 (GSSAPI),
+2 (username/password), 0x80 to 0xFE (private methods) and 0xFF (no acceptable
+methods). It also lists the reply status: 0 (succeeded), 1 (general failure),
+2 (not allowed by rule set), 3 (network unreachable), 4 (host unreachable),
+5 (connection refused), 6 (TTL expired), 7 (command not supported) and 8
+(address type not supported). RFC 1929 defines 0 as success and any non-zero
+value as failure; the server must close after a non-zero status.
+
+Responses are logged only when the server sent one, so a handshake cut short
+has no "response" field.
+
+The parser follows the method selection, the RFC 1929 username/password
+subnegotiation and CONNECT. A selection of GSSAPI, a private method or no
+acceptable method ends the parsing of the flow, and so does a BIND or
+UDP_ASSOCIATE request: these are valid messages that are not implemented, so
+nothing after them is logged and the flow is not read as a protocol error. The
+reason is logged as an app-layer event (``socks.unsupported_method``,
+``socks.invalid_data``, ``socks.request_not_found``, and
+``socks.too_many_transactions`` when the transaction limit is hit), which
+``rules/socks-events.rules`` can alert on. Hitting the transaction limit also
+stops parsing for the flow. Once a CONNECT is answered successfully, the
+stream belongs to the protocol inside the tunnel.
+
+Example of SOCKS logging:
+
+::
+
+  {
+    "timestamp":"2026-11-26T09:41:12.123456+0100",
+    "flow_id":1234567890123456,
+    "in_iface":"eth0",
+    "event_type":"socks",
+    "src_ip":"192.168.100.6",
+    "src_port":49163,
+    "dest_ip":"188.166.166.142",
+    "dest_port":9200,
+    "proto":"TCP",
+    "socks":{
+      "connect":{
+        "domain":"example.org",
+        "port":80,
+        "response":0
+      }
+    }
+  }
+
 Event type: Netflow
 -------------------
 

@@ -71,8 +71,9 @@ pub enum AppProtoEnum {
     ALPROTO_POP3 = 36,
     ALPROTO_MDNS = 37,
     ALPROTO_LLMNR = 38,
-    ALPROTO_HTTP = 39,
-    ALPROTO_MAX_STATIC = 40,
+    ALPROTO_SOCKS = 39,
+    ALPROTO_HTTP = 40,
+    ALPROTO_MAX_STATIC = 41,
 }
 pub type AppProto = u16;
 extern "C" {
@@ -1417,6 +1418,9 @@ extern "C" {
     pub fn SCAppLayerProtoDetectGetStreamDataSize(
         f: *const Flow, direction: u8, size: *mut u32,
     ) -> bool;
+}
+extern "C" {
+    pub fn SCAppLayerRequestProtocolChange(f: *mut Flow, dp: u16, expect_proto: AppProto) -> bool;
 }
 extern "C" {
     pub fn SCAppLayerRequestProtocolTLSUpgrade(f: *mut Flow) -> bool;

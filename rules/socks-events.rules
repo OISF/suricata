@@ -1,0 +1,8 @@
+# SOCKS app layer event rules
+#
+# SID's fall in the 2245000+ range.
+
+alert socks any any -> any any (msg:"SURICATA SOCKS too many transactions"; app-layer-event:socks.too_many_transactions; classtype:protocol-command-decode; sid:2245000; rev:1;)
+alert socks any any -> any any (msg:"SURICATA SOCKS invalid data"; app-layer-event:socks.invalid_data; classtype:protocol-command-decode; sid:2245001; rev:1;)
+alert socks any any -> any any (msg:"SURICATA SOCKS request not found"; app-layer-event:socks.request_not_found; classtype:protocol-command-decode; sid:2245002; rev:1;)
+alert socks any any -> any any (msg:"SURICATA SOCKS unsupported method or command"; app-layer-event:socks.unsupported_method; classtype:protocol-command-decode; sid:2245003; rev:1;)

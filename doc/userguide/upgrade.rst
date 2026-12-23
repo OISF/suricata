@@ -59,6 +59,10 @@ Major Changes
 - IMAP is now parsed and logged by default, with unlimited reassembly unless
   ``app-layer.protocols.imap.stream-depth`` is set. Configurations that keep
   ``enabled: detection-only`` are unchanged. See :ref:`suricata-yaml-configure-imap`.
+- SOCKS parsing is enabled by default, even when an existing configuration has
+  no ``app-layer.protocols.socks`` section. This changes protocol identification
+  (notably on TCP/1080) and enables parsing and logging of tunnelled protocols;
+  set ``enabled: no`` in that section to disable it.
 - ``pgsql`` is no longer enabled by default. Previously, if the
   ``app-layer.protocols.pgsql`` section was absent from suricata.yaml, the
   parser would be enabled. It's now disabled by default. Simply enabling its EVE
