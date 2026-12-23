@@ -606,17 +606,33 @@ impl DNSState {
         }
     }
 
+    /// Check for a valid DNS message that the parser rejects, as it doesn't
+    /// support it: DSO, and a query with just a cookie.
+    fn is_unsupported(
+        &self, input: &[u8], body: &[u8], header: &DNSHeader, direction: Direction,
+    ) -> bool {
+        if !self.variant.is_dns() {
+            return false;
+        }
+        // Both sides can send DSO requests.
+        parser::is_dso(body, header)
+            || (direction == Direction::ToServer && parser::is_cookie_query(body, input, header))
+    }
+
     /// Skip a TCP message that failed to parse. Its length is known, so
     /// parsing can go on with the next message.
     ///
     /// The event is set on a new transaction, so it can't affect a valid one.
-    /// It has only the message header, or nothing if that can't be read.
+    /// It has only the message header, or nothing if that can't be read. Valid
+    /// messages that are not supported yet get the transaction, but no event.
     fn skip_message(
         &mut self, input: &[u8], direction: Direction, err: DNSParseError, frame: Option<Frame>,
         flow: *const Flow,
     ) {
         let mut tx = DNSTransaction::new(direction);
-        if let Ok((_, header)) = parser::dns_parse_header(input) {
+        let mut unsupported = false;
+        if let Ok((body, header)) = parser::dns_parse_header(input) {
+            unsupported = self.is_unsupported(input, body, &header, direction);
             let message = DNSMessage {
                 header,
                 queries: Vec::new(),
@@ -633,10 +649,12 @@ impl DNSState {
                 self.apply_response_config(&mut tx);
             }
         }
-        tx.set_event(match err {
-            DNSParseError::NotRequest => DNSEvent::NotRequest,
-            _ => DNSEvent::MalformedData,
-        });
+        if !unsupported {
+            tx.set_event(match err {
+                DNSParseError::NotRequest => DNSEvent::NotRequest,
+                _ => DNSEvent::MalformedData,
+            });
+        }
         self.tx_id += 1;
         tx.id = self.tx_id;
         if let Some(frame) = frame {
@@ -1904,6 +1922,25 @@ mod tests {
         let slice = StreamSlice::from_slice(&buf, STREAM_TOSERVER, 0);
         assert_eq!(llmnr.parse_request_tcp(flow, slice), AppLayerResult::ok());
         assert_eq!(llmnr.transactions.len(), 2);
+    }
+
+    #[test]
+    fn test_dns_unsupported() {
+        let cookie: &[u8] = &[
+            0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 12, 0, 10, 0, 8,
+            1, 2, 3, 4, 5, 6, 7, 8,
+        ];
+        let dso: &[u8] = &[0, 2, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 1, 0];
+        let check = |variant, input, direction| {
+            let (body, header) = parser::dns_parse_header(input).unwrap();
+            DNSState::new_variant(variant).is_unsupported(input, body, &header, direction)
+        };
+        assert!(check(DnsVariant::Dns, cookie, Direction::ToServer));
+        assert!(!check(DnsVariant::Dns, cookie, Direction::ToClient));
+        assert!(check(DnsVariant::Dns, dso, Direction::ToServer));
+        assert!(check(DnsVariant::Dns, dso, Direction::ToClient));
+        assert!(!check(DnsVariant::Llmnr, cookie, Direction::ToServer));
+        assert!(!check(DnsVariant::Llmnr, dso, Direction::ToServer));
     }
 
     #[test]
