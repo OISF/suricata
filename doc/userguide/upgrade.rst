@@ -40,9 +40,16 @@ Upgrading to 9.0.0
 
 Major Changes
 ~~~~~~~~~~~~~
-- Encrypted quic traffic bypass is now independently controlled through
-  ``app-layer.protocols.quic.encryption-handling`` setting. The setting can either
-  be ``bypass``, ``track-only`` or ``full``.
+- The QUIC parser now tracks several connections per UDP flow. See
+  :ref:`suricata-yaml-configure-quic` for the new options and events.
+  ``track-only`` keeps checking later QUIC connections on the same UDP flow;
+  see :ref:`quic-encryption-handling` for the behavior of each mode.
+- Encrypted QUIC traffic bypass is now independently controlled through the
+  ``app-layer.protocols.quic.encryption-handling`` setting (``bypass``,
+  ``track-only`` or ``full``). See :ref:`quic-encryption-handling`.
+- Malformed QUIC datagrams no longer trigger ``app-layer.error-policy``
+  (including the default IPS flow drop); they raise QUIC parser events instead.
+  See :ref:`suricata-yaml-configure-quic`.
 - Default value for ``stream.reassembly.depth`` when the value is not specified in
   suricata.yaml is now 1 MiB instead of 0/unlimited.
 - Default value for ``app-layer.protocols.ftp.memcap`` when the value is not
