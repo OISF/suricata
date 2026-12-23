@@ -31,6 +31,7 @@
 #include "datasets-ipv6.h"
 #include "datasets-md5.h"
 #include "datasets-sha256.h"
+#include "datasets-cidr.h"
 #include "datasets-reputation.h"
 #include "datasets-context-json.h"
 #include "util-conf.h"
@@ -78,19 +79,33 @@ enum DatasetTypes DatasetGetTypeFromString(const char *s)
         return DATASET_TYPE_IPV4;
     if (strcasecmp("ip", s) == 0)
         return DATASET_TYPE_IPV6;
+    if (strcasecmp("cidr", s) == 0)
+        return DATASET_TYPE_CIDR;
     return DATASET_TYPE_NOTSET;
+}
+
+/** \brief Free a set and its data. The set must not be on the list. */
+static void DatasetFree(Dataset *set)
+{
+    if (set->type == DATASET_TYPE_CIDR) {
+        CIDRFree(set->cidr_data);
+    } else if (set->hash != NULL) {
+        THashShutdown(set->hash);
+    }
+    SCFree(set);
 }
 
 int DatasetAppendSet(Dataset *set)
 {
+    if (set->type != DATASET_TYPE_CIDR) {
+        if (set->hash == NULL) {
+            return -1;
+        }
 
-    if (set->hash == NULL) {
-        return -1;
-    }
-
-    if (SC_ATOMIC_GET(set->hash->memcap_reached)) {
-        SCLogError("dataset too large for set memcap");
-        return -1;
+        if (SC_ATOMIC_GET(set->hash->memcap_reached)) {
+            SCLogError("dataset too large for set memcap");
+            return -1;
+        }
     }
 
     SCLogDebug(
@@ -100,7 +115,8 @@ int DatasetAppendSet(Dataset *set)
     sets = set;
 
     /* hash size accounting */
-    DatasetUpdateHashsize(set->name, set->hash->config.hash_size);
+    if (set->type != DATASET_TYPE_CIDR)
+        DatasetUpdateHashsize(set->name, set->hash->config.hash_size);
     return 0;
 }
 
@@ -294,6 +310,38 @@ static int DatasetLoadString(Dataset *set)
     return 0;
 }
 
+static int DatasetLoadCIDR(Dataset *set, uint64_t memcap)
+{
+    CIDRType *cidr = CIDRNew(memcap);
+    if (cidr == NULL) {
+        SCLogError("Failed to allocate CIDR dataset");
+        return -1;
+    }
+    set->cidr_data = cidr;
+
+    if (strlen(set->load) == 0)
+        return 0;
+
+    SCLogConfig("dataset: %s loading from '%s'", set->name, set->load);
+
+    cidr->loading = true;
+    int retval = ParseDatasets(set, set->name, set->load, "r", DSCIDR);
+    cidr->loading = false;
+    if (retval == -2) {
+        FatalErrorOnInit("dataset %s could not be processed", set->name);
+    } else if (retval == -1) {
+        return -1;
+    }
+
+    /* like the hash-based types, refuse a load file that does not fit */
+    if (cidr->ipv4.mc.rejected > 0 || cidr->ipv6.mc.rejected > 0) {
+        SCLogError("dataset too large for set memcap");
+        return -1;
+    }
+
+    return 0;
+}
+
 extern bool g_system;
 
 enum DatasetGetPathType {
@@ -436,7 +484,8 @@ int DatasetGetOrCreate(const char *name, enum DatasetTypes type, const char *sav
         *memcap = default_memcap;
     }
 
-    if (!DatasetCheckHashsize(name, *hashsize)) {
+    /* a cidr set has no hash table */
+    if (type != DATASET_TYPE_CIDR && !DatasetCheckHashsize(name, *hashsize)) {
         goto out_err;
     }
 
@@ -527,6 +576,10 @@ Dataset *DatasetGet(const char *name, enum DatasetTypes type, const char *save, 
             if (DatasetLoadIPv6(set) < 0)
                 goto out_err;
             break;
+        case DATASET_TYPE_CIDR:
+            if (DatasetLoadCIDR(set, memcap) < 0)
+                goto out_err;
+            break;
     }
 
     if (DatasetAppendSet(set) < 0) {
@@ -537,10 +590,7 @@ Dataset *DatasetGet(const char *name, enum DatasetTypes type, const char *save, 
     DatasetUnlock();
     return set;
 out_err:
-    if (set->hash) {
-        THashShutdown(set->hash);
-    }
-    SCFree(set);
+    DatasetFree(set);
     DatasetUnlock();
     return NULL;
 }
@@ -569,7 +619,7 @@ void DatasetReload(void)
             continue;
         }
         set->hidden = true;
-        if (dataset_max_total_hashsize > 0) {
+        if (dataset_max_total_hashsize > 0 && set->type != DATASET_TYPE_CIDR) {
             DEBUG_VALIDATE_BUG_ON(set->hash->config.hash_size > dataset_used_hashsize);
             dataset_used_hashsize -= set->hash->config.hash_size;
         }
@@ -599,8 +649,7 @@ void DatasetPostReloadCleanup(void)
         } else {
             sets = next;
         }
-        THashShutdown(cur->hash);
-        SCFree(cur);
+        DatasetFree(cur);
         cur = next;
     }
     DatasetUnlock();
@@ -777,6 +826,23 @@ int DatasetsInit(void)
                 }
                 SCLogDebug("dataset %s: id %u type %s", set_name, dset->id, set_type->val);
                 dset->from_yaml = true;
+
+            } else if (strcmp(set_type->val, "cidr") == 0) {
+                /* CIDR sets can't be written to a file. DetectDatasetCheckCIDR
+                 * has the same check for rules. */
+                if (strlen(save) > 0) {
+                    FatalErrorOnInit("save/state is not supported for CIDR dataset '%s'", set_name);
+                    continue;
+                }
+                Dataset *dset = DatasetGet(set_name, DATASET_TYPE_CIDR, save, load,
+                        memcap > 0 ? memcap : default_memcap,
+                        hashsize > 0 ? hashsize : default_hashsize);
+                if (dset == NULL) {
+                    FatalErrorOnInit("failed to setup dataset for %s", set_name);
+                    continue;
+                }
+                SCLogDebug("dataset %s: id %u type %s", set_name, dset->id, set_type->val);
+                dset->from_yaml = true;
             }
 
             list_pos++;
@@ -794,8 +860,7 @@ void DatasetsDestroy(void)
     while (set) {
         SCLogDebug("destroying set %s", set->name);
         Dataset *next = set->next;
-        THashShutdown(set->hash);
-        SCFree(set);
+        DatasetFree(set);
         set = next;
     }
     sets = NULL;
@@ -804,6 +869,15 @@ void DatasetsDestroy(void)
     set_ids = 0;
     DatasetUnlock();
     SCLogDebug("destroying datasets done: %p", sets);
+}
+
+void DatasetClear(Dataset *set)
+{
+    if (set->type == DATASET_TYPE_CIDR) {
+        CIDRClear(set->cidr_data);
+    } else {
+        THashCleanup(set->hash);
+    }
 }
 
 static int SaveCallback(void *ctx, const uint8_t *data, const uint32_t data_len)
@@ -927,6 +1001,11 @@ void DatasetsSave(void)
                 break;
             case DATASET_TYPE_IPV6:
                 THashWalk(set->hash, IPv6AsAscii, SaveCallback, fp);
+                break;
+            case DATASET_TYPE_CIDR:
+                /* not reachable: rules and suricata.yaml both reject save and
+                 * state for CIDR sets */
+                DEBUG_VALIDATE_BUG_ON(1);
                 break;
         }
 
@@ -1140,6 +1219,15 @@ static DataRepResultType DatasetLookupSha256wRep(Dataset *set,
     return rrep;
 }
 
+static int DatasetLookupCIDR(Dataset *set, const uint8_t *data, const uint32_t data_len)
+{
+    if (data_len == 4)
+        return CIDRLookupIPv4(&set->cidr_data->ipv4, data) ? 1 : 0;
+    if (data_len == 16)
+        return CIDRLookupIPv6(&set->cidr_data->ipv6, data) ? 1 : 0;
+    return -1;
+}
+
 /**
  *  \brief see if \a data is part of the set
  *  \param set dataset
@@ -1165,6 +1253,8 @@ int DatasetLookup(Dataset *set, const uint8_t *data, const uint32_t data_len)
             return DatasetLookupIPv4(set, data, data_len);
         case DATASET_TYPE_IPV6:
             return DatasetLookupIPv6(set, data, data_len);
+        case DATASET_TYPE_CIDR:
+            return DatasetLookupCIDR(set, data, data_len);
     }
     return -1;
 }
@@ -1187,6 +1277,9 @@ DataRepResultType DatasetLookupwRep(Dataset *set, const uint8_t *data, const uin
             return DatasetLookupIPv4wRep(set, data, data_len, rep);
         case DATASET_TYPE_IPV6:
             return DatasetLookupIPv6wRep(set, data, data_len, rep);
+        case DATASET_TYPE_CIDR:
+            /* not reachable: DetectDatarepSetup rejects CIDR sets */
+            return rrep;
     }
     return rrep;
 }
@@ -1399,6 +1492,10 @@ int SCDatasetAdd(Dataset *set, const uint8_t *data, const uint32_t data_len)
             return DatasetAddIPv4(set, data, data_len);
         case DATASET_TYPE_IPV6:
             return DatasetAddIPv6(set, data, data_len);
+        case DATASET_TYPE_CIDR:
+            /* not reachable: DetectDatasetCheckCIDR rejects a rule's set, and
+             * the load file and unix socket use SCDatasetAddCIDRString */
+            return -1;
     }
     return -1;
 }
@@ -1420,15 +1517,20 @@ int SCDatasetAddwRep(
             return DatasetAddIPv4wRep(set, data, data_len, rep);
         case DATASET_TYPE_IPV6:
             return DatasetAddIPv6wRep(set, data, data_len, rep);
+        case DATASET_TYPE_CIDR:
+            SCLogError("datarep is not supported for CIDR datasets (set '%s')", set->name);
+            return -1;
     }
     return -1;
 }
 
 typedef int (*DatasetOpFunc)(Dataset *set, const uint8_t *data, const uint32_t data_len);
 
+typedef int (*DatasetOpCIDRFunc)(Dataset *set, const char *cidr_str);
+
 static int DatasetOpSerialized(Dataset *set, const char *string, DatasetOpFunc DatasetOpString,
         DatasetOpFunc DatasetOpMd5, DatasetOpFunc DatasetOpSha256, DatasetOpFunc DatasetOpIPv4,
-        DatasetOpFunc DatasetOpIPv6)
+        DatasetOpFunc DatasetOpIPv6, DatasetOpCIDRFunc DatasetOpCIDR)
 {
     if (set == NULL)
         return -1;
@@ -1467,6 +1569,8 @@ static int DatasetOpSerialized(Dataset *set, const char *string, DatasetOpFunc D
                 return -2;
             return DatasetOpSha256(set, hash, 32);
         }
+        case DATASET_TYPE_CIDR:
+            return DatasetOpCIDR(set, string);
         case DATASET_TYPE_IPV4: {
             struct in_addr in;
             if (inet_pton(AF_INET, string, &in) != 1)
@@ -1494,7 +1598,7 @@ static int DatasetOpSerialized(Dataset *set, const char *string, DatasetOpFunc D
 int DatasetAddSerialized(Dataset *set, const char *string)
 {
     return DatasetOpSerialized(set, string, DatasetAddString, DatasetAddMd5, DatasetAddSha256,
-            DatasetAddIPv4, DatasetAddIPv6);
+            DatasetAddIPv4, DatasetAddIPv6, SCDatasetAddCIDRString);
 }
 
 /** \brief add serialized data to set
@@ -1506,7 +1610,7 @@ int DatasetAddSerialized(Dataset *set, const char *string)
 int DatasetLookupSerialized(Dataset *set, const char *string)
 {
     return DatasetOpSerialized(set, string, DatasetLookupString, DatasetLookupMd5,
-            DatasetLookupSha256, DatasetLookupIPv4, DatasetLookupIPv6);
+            DatasetLookupSha256, DatasetLookupIPv4, DatasetLookupIPv6, DatasetLookupCIDRString);
 }
 
 /**
@@ -1583,7 +1687,7 @@ static int DatasetRemoveSha256(Dataset *set, const uint8_t *data, const uint32_t
 int DatasetRemoveSerialized(Dataset *set, const char *string)
 {
     return DatasetOpSerialized(set, string, DatasetRemoveString, DatasetRemoveMd5,
-            DatasetRemoveSha256, DatasetRemoveIPv4, DatasetRemoveIPv6);
+            DatasetRemoveSha256, DatasetRemoveIPv4, DatasetRemoveIPv6, DatasetRemoveCIDRString);
 }
 
 int DatasetRemove(Dataset *set, const uint8_t *data, const uint32_t data_len)
@@ -1602,6 +1706,10 @@ int DatasetRemove(Dataset *set, const uint8_t *data, const uint32_t data_len)
             return DatasetRemoveIPv4(set, data, data_len);
         case DATASET_TYPE_IPV6:
             return DatasetRemoveIPv6(set, data, data_len);
+        case DATASET_TYPE_CIDR:
+            /* not reachable: only a rule's unset calls this, and
+             * DetectDatasetCheckCIDR rejects that */
+            return -1;
     }
     return -1;
 }

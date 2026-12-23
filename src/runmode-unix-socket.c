@@ -1,4 +1,4 @@
-/* Copyright (C) 2012 Open Information Security Foundation
+/* Copyright (C) 2012-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -763,7 +763,7 @@ TmEcode UnixSocketDatasetClear(json_t *cmd, json_t *answer, void *data)
         return TM_ECODE_FAILED;
     }
 
-    THashCleanup(set->hash);
+    DatasetClear(set);
     DatasetCommandUnlock();
 
     json_object_set_new(answer, "message", json_string("dataset cleared"));

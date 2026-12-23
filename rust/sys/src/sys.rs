@@ -2140,6 +2140,11 @@ extern "C" {
         -> ::std::os::raw::c_int;
 }
 extern "C" {
+    pub fn SCDatasetAddCIDRString(
+        set: *mut Dataset, cidr_str: *const ::std::os::raw::c_char,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
     pub fn SCDatasetAddwRep(
         set: *mut Dataset, data: *const u8, data_len: u32, rep: *const DataRepType,
     ) -> ::std::os::raw::c_int;
