@@ -502,15 +502,13 @@ static OutputInitResult OutputFilestoreLogInitCtx(SCConfNode *conf)
                     stream_depth_str);
             exit(EXIT_FAILURE);
         }
-        if (stream_depth) {
-            if (stream_depth <= stream_config.reassembly_depth) {
-                SCLogWarning("file-store.stream-depth value %" PRIu32 " has "
-                             "no effect since it's less than stream.reassembly.depth "
-                             "value.",
-                        stream_depth);
-            } else {
-                FileReassemblyDepthEnable(stream_depth);
-            }
+        if (FileReassemblyDepthExceeds(stream_depth, stream_config.reassembly_depth)) {
+            FileReassemblyDepthEnable(stream_depth);
+        } else if (stream_depth != 0) {
+            SCLogWarning("file-store.stream-depth value %" PRIu32 " has "
+                         "no effect since it's less than stream.reassembly.depth "
+                         "value.",
+                    stream_depth);
         }
     }
 

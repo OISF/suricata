@@ -130,6 +130,13 @@ void FileReassemblyDepthEnable(uint32_t size)
     g_file_store_reassembly_depth = size;
 }
 
+/** \brief whether a file-store stream-depth goes beyond the reassembly depth,
+ *         0 being unlimited for both */
+bool FileReassemblyDepthExceeds(uint32_t size, uint32_t reassembly_depth)
+{
+    return reassembly_depth != 0 && (size == 0 || size > reassembly_depth);
+}
+
 uint32_t FileReassemblyDepth(void)
 {
     if (g_file_store_enable == 1)
@@ -1232,8 +1239,19 @@ static int FilePruneInspectWindowOverflowTest(void)
     PASS;
 }
 
+static int FileReassemblyDepthExceedsTest(void)
+{
+    FAIL_IF_NOT(FileReassemblyDepthExceeds(0, 1048576));
+    FAIL_IF_NOT(FileReassemblyDepthExceeds(2097152, 1048576));
+    FAIL_IF(FileReassemblyDepthExceeds(1048576, 1048576));
+    FAIL_IF(FileReassemblyDepthExceeds(0, 0));
+    FAIL_IF(FileReassemblyDepthExceeds(2097152, 0));
+    PASS;
+}
+
 void FileRegisterTests(void)
 {
     UtRegisterTest("FilePruneInspectWindowOverflowTest", FilePruneInspectWindowOverflowTest);
+    UtRegisterTest("FileReassemblyDepthExceedsTest", FileReassemblyDepthExceedsTest);
 }
 #endif /* UNITTESTS */

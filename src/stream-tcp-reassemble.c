@@ -823,29 +823,7 @@ static uint32_t StreamTcpReassembleCheckDepth(TcpSession *ssn, TcpStream *stream
     }
     SCLogDebug("NOT STREAMTCP_STREAM_FLAG_DEPTH_REACHED");
     SCLogDebug("%"PRIu64" <= %u", seg_depth, ssn->reassembly_depth);
-#if 0
-    SCLogDebug("full depth not yet reached: %"PRIu64" <= %"PRIu32,
-            (stream->base_seq_offset + stream->base_seq + size),
-            (stream->isn + ssn->reassembly_depth));
-#endif
-    if (SEQ_GEQ(seq, stream->isn) && SEQ_LT(seq, (stream->isn + ssn->reassembly_depth))) {
-        /* packet (partly?) fits the depth window */
-
-        if (SEQ_LEQ((seq + size),(stream->isn + 1 + ssn->reassembly_depth))) {
-            /* complete fit */
-            SCReturnUInt(size);
-        } else {
-            stream->flags |= STREAMTCP_STREAM_FLAG_DEPTH_REACHED;
-            /* partial fit, return only what fits */
-            uint32_t part = (stream->isn + 1 + ssn->reassembly_depth) - seq;
-            DEBUG_VALIDATE_BUG_ON(part > size);
-            if (part > size)
-                part = size;
-            SCReturnUInt(part);
-        }
-    }
-
-    SCReturnUInt(0);
+    SCReturnUInt(size);
 }
 
 uint32_t StreamDataAvailableForProtoDetect(TcpStream *stream)
@@ -4161,6 +4139,33 @@ static int StreamTcpReassembleTest51(void)
     PASS;
 }
 
+/** \test depth over 2 GiB, also with the depth window wrapping the sequence space */
+static int StreamTcpReassembleTest52(void)
+{
+    TcpReassemblyThreadCtx *ra_ctx = NULL;
+    ThreadVars tv;
+    TcpSession ssn;
+    memset(&tv, 0, sizeof(tv));
+
+    StreamTcpUTInit(&ra_ctx);
+    StreamTcpUTSetupSession(&ssn);
+    ssn.reassembly_depth = 3U << 30;
+    StreamTcpUTSetupStream(&ssn.client, 1);
+    StreamTcpUTSetupStream(&ssn.server, 0xF0000000);
+
+    FAIL_IF(StreamTcpUTAddPayload(&tv, ra_ctx, &ssn, &ssn.client, 2, (uint8_t *)"ABCD", 4) != 0);
+    FAIL_IF(StreamDataRightEdge(&ssn.client, true) != 4);
+    FAIL_IF(StreamTcpUTAddPayload(
+                    &tv, ra_ctx, &ssn, &ssn.server, 0xF0000001, (uint8_t *)"ABCD", 4) != 0);
+    FAIL_IF(StreamDataRightEdge(&ssn.server, true) != 4);
+    FAIL_IF(ssn.client.flags & STREAMTCP_STREAM_FLAG_DEPTH_REACHED);
+    FAIL_IF(ssn.server.flags & STREAMTCP_STREAM_FLAG_DEPTH_REACHED);
+
+    StreamTcpUTClearSession(&ssn);
+    StreamTcpUTDeinit(ra_ctx);
+    PASS;
+}
+
 /** \test 3 in order segments in inline reassembly */
 static void *StreamTcpReassembleUTFailCalloc(size_t n, size_t size)
 {
@@ -4718,6 +4723,7 @@ void StreamTcpReassembleRegisterTests(void)
             StreamTcpReassembleTest50);
     UtRegisterTest("StreamTcpReassembleTest51 -- raw reassembly block straddling last ACK",
             StreamTcpReassembleTest51);
+    UtRegisterTest("StreamTcpReassembleTest52 -- depth over 2 GiB", StreamTcpReassembleTest52);
 
     UtRegisterTest("StreamTcpReassembleInlineTest01 -- inline RAW ra",
                    StreamTcpReassembleInlineTest01);

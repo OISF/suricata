@@ -2180,6 +2180,25 @@ static int AppLayerParserStreamDepthKeptOnNoErrorTest(void)
     PASS;
 }
 
+/** \test a protocol depth only raises the session depth, 0 being unlimited */
+static int AppLayerParserStreamDepthOnlyRaisesTest(void)
+{
+    TcpSession ssn;
+    memset(&ssn, 0, sizeof(ssn));
+
+    TcpSessionSetReassemblyDepth(&ssn, 20480);
+    FAIL_IF(ssn.reassembly_depth != 0);
+
+    ssn.reassembly_depth = 20480;
+    TcpSessionSetReassemblyDepth(&ssn, 10240);
+    FAIL_IF(ssn.reassembly_depth != 20480);
+    TcpSessionSetReassemblyDepth(&ssn, 40960);
+    FAIL_IF(ssn.reassembly_depth != 40960);
+    TcpSessionSetReassemblyDepth(&ssn, 0);
+    FAIL_IF(ssn.reassembly_depth != 0);
+    PASS;
+}
+
 void AppLayerParserRegisterProtocolUnittests(uint8_t ipproto, AppProto alproto,
                                   void (*RegisterUnittests)(void))
 {
@@ -2209,6 +2228,7 @@ void AppLayerParserRegisterUnittests(void)
             "AppLayerParserStreamDepthResetOnError", AppLayerParserStreamDepthResetOnErrorTest);
     UtRegisterTest(
             "AppLayerParserStreamDepthKeptOnNoError", AppLayerParserStreamDepthKeptOnNoErrorTest);
+    UtRegisterTest("AppLayerParserStreamDepthOnlyRaises", AppLayerParserStreamDepthOnlyRaisesTest);
 
     SCReturn;
 }

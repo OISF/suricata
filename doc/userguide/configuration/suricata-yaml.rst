@@ -1647,7 +1647,9 @@ detection-only support of earlier releases: IMAP flows are parsed, logged as
 
 With ``enabled: yes``, IMAP streams are reassembled completely
 (``stream-depth: 0``), regardless of ``stream.reassembly.depth``. Set
-``stream-depth`` to limit the reassembly.
+``stream-depth`` to limit the reassembly. A value below
+``stream.reassembly.depth`` is not used, nor is any value if that is
+unlimited (0).
 
 With ``enabled: detection-only``, the protocol is only detected: flows are not
 parsed or logged, and the global ``stream.reassembly.depth`` applies.

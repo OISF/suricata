@@ -232,6 +232,7 @@ void FileDisableStoringForTransaction(Flow *f, const uint8_t direction, void *tx
 void FileForceFilestoreEnable(void);
 int FileForceFilestore(void);
 void FileReassemblyDepthEnable(uint32_t size);
+bool FileReassemblyDepthExceeds(uint32_t size, uint32_t reassembly_depth);
 uint32_t FileReassemblyDepth(void);
 
 void FileForceMagicEnable(void);
