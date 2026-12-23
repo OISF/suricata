@@ -299,6 +299,8 @@ static int DetectDatasetParse(const char *str, char *cmd, int cmd_len, char *nam
                     *type = DATASET_TYPE_IPV6;
                 } else if (strcmp(val, "ip") == 0) {
                     *type = DATASET_TYPE_IPV6;
+                } else if (strcmp(val, "cidr") == 0) {
+                    *type = DATASET_TYPE_CIDR;
                 } else {
                     SCLogError("bad type %s", val);
                     return -1;
@@ -522,6 +524,34 @@ static int SetupSavePath(const DetectEngineCtx *de_ctx,
     return 0;
 }
 
+/**
+ * \brief Check the restrictions on a rule that uses a CIDR dataset.
+ *
+ * CIDR datasets accept only isset and isnotset from rules, have no save or
+ * state file, and take their address from the ip.src or ip.dst buffer.
+ *
+ * \retval 0 the rule is allowed
+ * \retval -1 the rule is rejected; an error has been logged
+ */
+static int DetectDatasetCheckCIDR(uint8_t cmd, const char *save, int list)
+{
+    if (cmd == DETECT_DATASET_CMD_SET || cmd == DETECT_DATASET_CMD_UNSET) {
+        SCLogError("'set'/'unset' is not supported for CIDR datasets; "
+                   "use the dataset-add and dataset-remove unix-socket commands");
+        return -1;
+    }
+    if (strlen(save) != 0) {
+        SCLogError("save/state is not supported for CIDR datasets");
+        return -1;
+    }
+    if (list != DetectBufferTypeGetByName("ip.src") &&
+            list != DetectBufferTypeGetByName("ip.dst")) {
+        SCLogError("CIDR datasets require the ip.src or ip.dst sticky buffer");
+        return -1;
+    }
+    return 0;
+}
+
 int DetectDatasetSetup (DetectEngineCtx *de_ctx, Signature *s, const char *rawstr)
 {
     DetectDatasetData *cd = NULL;
@@ -589,6 +619,10 @@ int DetectDatasetSetup (DetectEngineCtx *de_ctx, Signature *s, const char *rawst
         }
     }
 
+    if (type == DATASET_TYPE_CIDR && DetectDatasetCheckCIDR(cmd, save, list) < 0) {
+        return -1;
+    }
+
     if ((format == DATASET_FORMAT_JSON) || (format == DATASET_FORMAT_NDJSON)) {
         if (strlen(save) != 0) {
             SCLogError("json format is not supported with 'save' or 'state' option");
@@ -644,6 +678,12 @@ int DetectDatasetSetup (DetectEngineCtx *de_ctx, Signature *s, const char *rawst
     }
     if (set == NULL) {
         SCLogError("failed to set up dataset '%s'.", name);
+        return -1;
+    }
+    /* the rule may omit 'type' and still resolve to a CIDR set defined
+     * in suricata.yaml or by an earlier rule */
+    if (set->type == DATASET_TYPE_CIDR && type != DATASET_TYPE_CIDR &&
+            DetectDatasetCheckCIDR(cmd, save, list) < 0) {
         return -1;
     }
 

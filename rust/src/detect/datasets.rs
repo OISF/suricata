@@ -1,4 +1,4 @@
-/* Copyright (C) 2025 Open Information Security Foundation
+/* Copyright (C) 2025-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -37,9 +37,10 @@ pub enum DatasetType {
     DSSha256,
     DSIpv4,
     DSIpv6,
+    DSCIDR,
 }
 
-use suricata_sys::sys::{Dataset, SCDatasetAdd, SCDatasetAddwRep};
+use suricata_sys::sys::{Dataset, SCDatasetAdd, SCDatasetAddCIDRString, SCDatasetAddwRep};
 
 #[no_mangle]
 pub unsafe extern "C" fn ParseDatasets(
@@ -52,14 +53,20 @@ pub unsafe extern "C" fn ParseDatasets(
     let filename = Path::new(file_string);
     let mut no_rep = false;
     let mut with_rep = false;
+    let mut cidr_rep_warned = false;
     let lines = match read_or_create_file(filename, mode) {
         Ok(fp) => fp,
         Err(_) => return -1,
     };
     for line in lines.map_while(Result::ok) {
+        // Skip blank lines. split(',') on "" returns [""], so a blank line
+        // would be handled as an entry with an empty value.
+        if line.trim().is_empty() {
+            continue;
+        }
         let v: Vec<&str> = line.split(',').collect();
-        // Ignore empty and invalid lines in dataset/rep file
-        if v.is_empty() || v.len() > 2 {
+        // Ignore invalid lines in dataset/rep file
+        if v.len() > 2 || v[0].is_empty() {
             continue;
         }
 
@@ -110,6 +117,20 @@ pub unsafe extern "C" fn ParseDatasets(
             DatasetType::DSIpv6 => {
                 if process_ipv6_set(set, v, set_name, filename, no_rep) == -1 {
                     continue;
+                }
+            }
+            DatasetType::DSCIDR => {
+                if !no_rep && !cidr_rep_warned {
+                    SCLogWarning!(
+                        "Reputation values not supported for CIDR dataset {} in {}, ignoring",
+                        set_name,
+                        filename.display()
+                    );
+                    cidr_rep_warned = true;
+                }
+                // over the memcap: DatasetLoadCIDR reports it
+                if process_cidr_set(set, v, set_name, filename) == -2 {
+                    break;
                 }
             }
         }
@@ -272,6 +293,33 @@ unsafe fn process_ipv6_set(
         return -1;
     }
     0
+}
+
+unsafe fn process_cidr_set(
+    set: &mut Dataset, v: Vec<&str>, set_name: &str, filename: &Path,
+) -> i32 {
+    // Add one CIDR entry to the radix tree. Format: "192.168.1.0/24" or
+    // "2001:db8::/32" or a bare host address. Reputation values are dropped
+    // here; the caller emits a single warning per (set, file) if any of the
+    // lines in the file carried a reputation column.
+    let cidr_str = v[0];
+    let c_str = match std::ffi::CString::new(cidr_str) {
+        Ok(s) => s,
+        Err(_) => {
+            SCLogError!("Failed to convert CIDR string to C string: {}", cidr_str);
+            return -1;
+        }
+    };
+    let r = SCDatasetAddCIDRString(set, c_str.as_ptr());
+    if r == -1 {
+        SCFatalErrorOnInit!(
+            "invalid CIDR value '{}' in dataset {} from {}",
+            cidr_str,
+            set_name,
+            filename.display()
+        );
+    }
+    r
 }
 
 fn read_or_create_file<P>(filename: P, fmode: &str) -> io::Result<io::Lines<io::BufReader<File>>>
