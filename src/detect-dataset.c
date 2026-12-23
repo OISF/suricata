@@ -689,6 +689,8 @@ void DetectDatasetFree (DetectEngineCtx *de_ctx, void *ptr)
 #ifdef UNITTESTS
 #include "util-unittest.h"
 #include "conf-yaml-loader.h"
+#include "runmode-unix-socket.h"
+#include "tm-threads.h"
 
 typedef struct DetectDatasetTestResult_ {
     uint64_t memcap;
@@ -1164,8 +1166,91 @@ static int DetectDatasetTestStateReloadKeepsMemcap(void)
     PASS;
 }
 
+#ifdef BUILD_UNIX_SOCKET
+typedef struct DetectDatasetTestCommand {
+    TmEcode (*func)(json_t *cmd, json_t *answer, void *data); /* NULL: reload cleanup */
+    const char *set_name;
+    const char *expect;
+    SC_ATOMIC_DECLARE(int, state); /* 1: started, 2: finished */
+    bool as_expected;
+} DetectDatasetTestCommand;
+
+static void *DetectDatasetTestCommandThread(void *arg)
+{
+    DetectDatasetTestCommand *t = arg;
+    SC_ATOMIC_SET(t->state, 1);
+    if (t->func == NULL) {
+        DatasetPostReloadCleanup();
+        t->as_expected = true;
+    } else {
+        json_t *cmd = json_pack("{s:s,s:s,s:s,s:s}", "setname", t->set_name, "settype", "string",
+                "datavalue", "YWFh", "datajson", "{");
+        json_t *answer = json_object();
+        t->func(cmd, answer, NULL);
+        const char *msg = json_string_value(json_object_get(answer, "message"));
+        t->as_expected = msg != NULL && strcmp(msg, t->expect) == 0;
+        json_decref(cmd);
+        json_decref(answer);
+    }
+    SC_ATOMIC_SET(t->state, 2);
+    return NULL;
+}
+
+/** \test unix-socket commands on a set, and the cleanup that frees sets after
+ *        a rule reload, wait for each other */
+static int DetectDatasetTestCommandLock(void)
+{
+#define UT_MISSING "set not found or wrong type"
+    DetectDatasetTestCommand tests[] = {
+        { .func = UnixSocketDatasetAdd, .set_name = "ut-command", .expect = "data added" },
+        { .func = UnixSocketDatasetLookup,
+                .set_name = "ut-command",
+                .expect = "item found in set" },
+        { .func = UnixSocketDatasetRemove, .set_name = "ut-command", .expect = "data removed" },
+        { .func = UnixSocketDatasetClear, .set_name = "ut-command", .expect = "dataset cleared" },
+        /* the JSON value is malformed */
+        { .func = UnixSocketDatajsonAdd, .set_name = "ut-command", .expect = "failed to add data" },
+        { .func = UnixSocketDatasetAdd, .set_name = "ut-missing", .expect = UT_MISSING },
+        { .func = UnixSocketDatasetLookup, .set_name = "ut-missing", .expect = UT_MISSING },
+        { .func = UnixSocketDatasetRemove, .set_name = "ut-missing", .expect = UT_MISSING },
+        { .func = UnixSocketDatasetClear, .set_name = "ut-missing", .expect = UT_MISSING },
+        { .func = UnixSocketDatajsonAdd, .set_name = "ut-missing", .expect = UT_MISSING },
+        { .func = NULL },
+    };
+#undef UT_MISSING
+    char path[PATH_MAX] = "";
+    FAIL_IF_NOT(DetectDatasetTestWriteFile(path, sizeof(path), ut_string_file));
+    Dataset *set = DatasetGet("ut-command", DATASET_TYPE_STRING, "", path, 0, 0);
+    unlink(path);
+    FAIL_IF_NULL(set);
+
+    for (size_t i = 0; i < ARRAY_SIZE(tests); i++) {
+        DetectDatasetTestCommand *t = &tests[i];
+        SC_ATOMIC_INIT(t->state);
+        if (t->func == NULL)
+            DatasetReload();
+        DatasetCommandLock();
+        pthread_t thread;
+        FAIL_IF_NOT(pthread_create(&thread, NULL, DetectDatasetTestCommandThread, t) == 0);
+        while (SC_ATOMIC_GET(t->state) == 0)
+            SleepUsec(100);
+        SleepMsec(20);
+        const int state = SC_ATOMIC_GET(t->state);
+        DatasetCommandUnlock();
+        pthread_join(thread, NULL);
+        FAIL_IF_NOT(state == 1);
+        FAIL_IF_NOT(t->as_expected);
+    }
+    DatasetsDestroy();
+    PASS;
+}
+#endif /* BUILD_UNIX_SOCKET */
+
 static void DetectDatasetRegisterTests(void)
 {
+#ifdef BUILD_UNIX_SOCKET
+    UtRegisterTest("DetectDatasetTestCommandLock", DetectDatasetTestCommandLock);
+#endif
     UtRegisterTest("DetectDatasetTestSetNoMemcap", DetectDatasetTestSetNoMemcap);
     UtRegisterTest("DetectDatasetTestSaveNoMemcap", DetectDatasetTestSaveNoMemcap);
     UtRegisterTest("DetectDatasetTestDatarepNoMemcap", DetectDatasetTestDatarepNoMemcap);

@@ -644,13 +644,16 @@ TmEcode UnixSocketDatasetAdd(json_t *cmd, json_t* answer, void *data)
         return TM_ECODE_FAILED;
     }
 
+    DatasetCommandLock();
     Dataset *set = DatasetFind(set_name, t);
     if (set == NULL) {
+        DatasetCommandUnlock();
         json_object_set_new(answer, "message", json_string("set not found or wrong type"));
         return TM_ECODE_FAILED;
     }
 
     int r = DatasetAddSerialized(set, value);
+    DatasetCommandUnlock();
     if (r == 1) {
         json_object_set_new(answer, "message", json_string("data added"));
         return TM_ECODE_OK;
@@ -697,13 +700,16 @@ TmEcode UnixSocketDatasetRemove(json_t *cmd, json_t* answer, void *data)
         return TM_ECODE_FAILED;
     }
 
+    DatasetCommandLock();
     Dataset *set = DatasetFind(set_name, t);
     if (set == NULL) {
+        DatasetCommandUnlock();
         json_object_set_new(answer, "message", json_string("set not found or wrong type"));
         return TM_ECODE_FAILED;
     }
 
     int r = DatasetRemoveSerialized(set, value);
+    DatasetCommandUnlock();
     if (r == 1) {
         json_object_set_new(answer, "message", json_string("data removed"));
         return TM_ECODE_OK;
@@ -749,13 +755,16 @@ TmEcode UnixSocketDatasetClear(json_t *cmd, json_t *answer, void *data)
         return TM_ECODE_FAILED;
     }
 
+    DatasetCommandLock();
     Dataset *set = DatasetFind(set_name, t);
     if (set == NULL) {
+        DatasetCommandUnlock();
         json_object_set_new(answer, "message", json_string("set not found or wrong type"));
         return TM_ECODE_FAILED;
     }
 
     THashCleanup(set->hash);
+    DatasetCommandUnlock();
 
     json_object_set_new(answer, "message", json_string("dataset cleared"));
     return TM_ECODE_OK;
@@ -795,13 +804,17 @@ TmEcode UnixSocketDatasetLookup(json_t *cmd, json_t *answer, void *data)
         return TM_ECODE_FAILED;
     }
 
+    DatasetCommandLock();
     Dataset *set = DatasetFind(set_name, t);
     if (set == NULL) {
+        DatasetCommandUnlock();
         json_object_set_new(answer, "message", json_string("set not found or wrong type"));
         return TM_ECODE_FAILED;
     }
 
-    if (DatasetLookupSerialized(set, value) > 0) {
+    int r = DatasetLookupSerialized(set, value);
+    DatasetCommandUnlock();
+    if (r > 0) {
         json_object_set_new(answer, "message", json_string("item found in set"));
         return TM_ECODE_OK;
     } else {
@@ -859,13 +872,16 @@ TmEcode UnixSocketDatajsonAdd(json_t *cmd, json_t *answer, void *data)
         return TM_ECODE_FAILED;
     }
 
+    DatasetCommandLock();
     Dataset *set = DatasetFind(set_name, t);
     if (set == NULL) {
+        DatasetCommandUnlock();
         json_object_set_new(answer, "message", json_string("set not found or wrong type"));
         return TM_ECODE_FAILED;
     }
 
     int r = DatajsonAddSerialized(set, value, json);
+    DatasetCommandUnlock();
     if (r == 1) {
         json_object_set_new(answer, "message", json_string("data added"));
         return TM_ECODE_OK;

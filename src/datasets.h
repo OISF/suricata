@@ -73,6 +73,8 @@ int DatasetAppendSet(Dataset *set);
 Dataset *DatasetAlloc(const char *name);
 void DatasetLock(void);
 void DatasetUnlock(void);
+void DatasetCommandLock(void);
+void DatasetCommandUnlock(void);
 Dataset *DatasetSearchByName(const char *name);
 Dataset *DatasetFind(const char *name, enum DatasetTypes type);
 Dataset *DatasetGet(const char *name, enum DatasetTypes type, const char *save, const char *load,

@@ -44,6 +44,11 @@
 #include "util-landlock.h"
 
 SCMutex sets_lock = SCMUTEX_INITIALIZER;
+/* Held by a unix-socket command while it uses a set, and by the cleanup
+ * after a rule reload while it frees sets. Lua scripts take sets_lock on
+ * packet threads, so a command that runs for long must not hold that one.
+ * Take this lock before sets_lock. */
+static SCMutex command_lock = SCMUTEX_INITIALIZER;
 static Dataset *sets = NULL;
 static uint32_t set_ids = 0;
 
@@ -107,6 +112,18 @@ void DatasetLock(void)
 void DatasetUnlock(void)
 {
     SCMutexUnlock(&sets_lock);
+}
+
+/** \brief Keep sets from being freed until DatasetCommandUnlock. Call this
+ *         before looking up the set. */
+void DatasetCommandLock(void)
+{
+    SCMutexLock(&command_lock);
+}
+
+void DatasetCommandUnlock(void)
+{
+    SCMutexUnlock(&command_lock);
 }
 
 Dataset *DatasetAlloc(const char *name)
@@ -564,6 +581,7 @@ void DatasetReload(void)
 
 void DatasetPostReloadCleanup(void)
 {
+    DatasetCommandLock();
     DatasetLock();
     SCLogDebug("Post Reload Cleanup starting.. Hidden sets will be removed");
     Dataset *cur = sets;
@@ -586,6 +604,7 @@ void DatasetPostReloadCleanup(void)
         cur = next;
     }
     DatasetUnlock();
+    DatasetCommandUnlock();
 }
 
 /* Value reflects THASH_DEFAULT_HASHSIZE which is what the default was earlier,
