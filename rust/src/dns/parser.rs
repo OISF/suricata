@@ -433,6 +433,64 @@ pub fn dns_parse_header(i: &[u8]) -> IResult<&[u8], DNSHeader> {
     ))
 }
 
+/// RFC 7873 section 5.4 allows a QUERY with no questions and a COOKIE
+/// option in the additional section.
+pub(super) fn is_cookie_query(body: &[u8], message: &[u8], header: &DNSHeader) -> bool {
+    if header.flags & 0xf800 != 0 // QR or non-QUERY opcode
+        || header.questions != 0
+        || header.answer_rr != 0
+        || header.authority_rr != 0
+        || header.additional_rr != 1
+        || body.first() != Some(&0)
+    // OPT owner must be the root
+    {
+        return false;
+    }
+
+    let Ok(([], records)) = dns_parse_answer(body, message, 1, &mut DNSNameFlags::default()) else {
+        return false;
+    };
+    let DNSRData::OPT(options) = &records[0].data else {
+        return false;
+    };
+    // Only the first COOKIE option counts (RFC 7873 section 5.2).
+    options
+        .iter()
+        .find(|opt| opt.code == 10)
+        .is_some_and(|opt| matches!(opt.data.len(), 8 | 16..=40))
+}
+
+/// Check for a DNS Stateful Operations message (RFC 8490): opcode 6, no
+/// records, and TLVs that end where the message ends. The TLVs themselves are
+/// not parsed.
+pub(super) fn is_dso(body: &[u8], header: &DNSHeader) -> bool {
+    if (header.flags >> 11) & 0xf != 6
+        || header.questions != 0
+        || header.answer_rr != 0
+        || header.authority_rr != 0
+        || header.additional_rr != 0
+    {
+        return false;
+    }
+    // Only a response can do without a TLV.
+    if body.is_empty() {
+        return header.flags & 0x8000 != 0;
+    }
+    let mut rem = body;
+    while !rem.is_empty() {
+        let Ok((next, _)) = dns_parse_dso_tlv(rem) else {
+            return false;
+        };
+        rem = next;
+    }
+    true
+}
+
+fn dns_parse_dso_tlv(i: &[u8]) -> IResult<&[u8], &[u8]> {
+    let (i, _type) = be_u16(i)?;
+    length_data(be_u16).parse(i)
+}
+
 pub fn dns_parse_body<'a>(
     i: &'a [u8], message: &'a [u8], header: DNSHeader,
 ) -> IResult<&'a [u8], (DNSMessage, DNSNameFlags)> {
@@ -637,6 +695,85 @@ mod tests {
                 }
             ))
         );
+    }
+
+    #[test]
+    fn test_dns_cookie_query() {
+        for (code, length, valid) in [
+            (10, 7, false),
+            (10, 8, true),
+            (10, 9, false),
+            (10, 16, true),
+            (10, 40, true),
+            (10, 41, false),
+            (12, 8, false), // Padding instead of COOKIE
+        ] {
+            let mut query = vec![
+                0,
+                1,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1, // empty question, one additional
+                0,
+                0,
+                41,
+                4,
+                208,
+                0,
+                0,
+                0,
+                0,
+                0,
+                length + 4, // OPT
+                0,
+                code,
+                0,
+                length,
+            ];
+            query.resize(query.len() + length as usize, 1);
+            let (body, header) = dns_parse_header(&query).unwrap();
+            assert_eq!(
+                is_cookie_query(body, &query, &header),
+                valid,
+                "{code} {length}"
+            );
+            assert!(!is_cookie_query(&body[..body.len() - 1], &query, &header));
+        }
+    }
+
+    #[test]
+    fn test_dns_dso() {
+        let tlv: &[u8] = &[0, 1, 0, 2, 9, 9];
+        let empty_tlv: &[u8] = &[0, 3, 0, 0];
+        let two = [tlv, empty_tlv].concat();
+        for (flags, count, body, valid) in [
+            (0x3000, 0, tlv, true),
+            (0xb000, 0, tlv, true),
+            (0x3000, 0, &two[..], true),
+            (0xb000, 0, &[], true),
+            (0x3000, 0, &[], false),       // request without a TLV
+            (0x3000, 0, &tlv[..5], false), // TLV too long
+            (0x3000, 0, &two[..8], false), // incomplete second TLV
+            (0x3000, 1, tlv, false),       // has records
+            (0x2800, 0, tlv, false),       // another opcode
+        ] {
+            let header = DNSHeader {
+                tx_id: 1,
+                flags,
+                questions: 0,
+                answer_rr: 0,
+                authority_rr: 0,
+                additional_rr: count,
+            };
+            assert_eq!(is_dso(body, &header), valid, "{flags:x} {count} {body:?}");
+        }
     }
 
     #[test]

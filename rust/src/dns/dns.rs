@@ -598,6 +598,71 @@ impl DNSState {
         tx.tx_data.set_event(event as u8);
     }
 
+    fn apply_response_config(&mut self, tx: &mut DNSTransaction) {
+        if let (Some(tracker), Some(response)) = (&mut self.config, &tx.response) {
+            if let Some(config) = tracker.remove(&response.header.tx_id) {
+                tx.tx_data.0.config = config;
+            }
+        }
+    }
+
+    /// Check for a valid DNS message that the parser rejects, as it doesn't
+    /// support it: DSO, and a query with just a cookie.
+    fn is_unsupported(
+        &self, input: &[u8], body: &[u8], header: &DNSHeader, direction: Direction,
+    ) -> bool {
+        if !self.variant.is_dns() {
+            return false;
+        }
+        // Both sides can send DSO requests.
+        parser::is_dso(body, header)
+            || (direction == Direction::ToServer && parser::is_cookie_query(body, input, header))
+    }
+
+    /// Skip a TCP message that failed to parse. Its length is known, so
+    /// parsing can go on with the next message.
+    ///
+    /// The event is set on a new transaction, so it can't affect a valid one.
+    /// It has only the message header, or nothing if that can't be read. Valid
+    /// messages that are not supported yet get the transaction, but no event.
+    fn skip_message(
+        &mut self, input: &[u8], direction: Direction, err: DNSParseError, frame: Option<Frame>,
+        flow: *const Flow,
+    ) {
+        let mut tx = DNSTransaction::new(direction);
+        let mut unsupported = false;
+        if let Ok((body, header)) = parser::dns_parse_header(input) {
+            unsupported = self.is_unsupported(input, body, &header, direction);
+            let message = DNSMessage {
+                header,
+                queries: Vec::new(),
+                answers: Vec::new(),
+                authorities: Vec::new(),
+                invalid_authorities: false,
+                additionals: Vec::new(),
+                invalid_additionals: false,
+            };
+            if direction == Direction::ToServer {
+                tx.request = Some(message);
+            } else {
+                tx.response = Some(message);
+                self.apply_response_config(&mut tx);
+            }
+        }
+        if !unsupported {
+            tx.set_event(match err {
+                DNSParseError::NotRequest => DNSEvent::NotRequest,
+                _ => DNSEvent::MalformedData,
+            });
+        }
+        self.tx_id += 1;
+        tx.id = self.tx_id;
+        if let Some(frame) = frame {
+            frame.set_tx(flow, tx.id);
+        }
+        self.transactions.push_back(tx);
+    }
+
     fn parse_request(
         &mut self, input: &[u8], is_tcp: bool, frame: Option<Frame>, flow: *const Flow,
     ) -> bool {
@@ -609,6 +674,10 @@ impl DNSState {
                     frame.set_tx(flow, tx.id);
                 }
                 self.transactions.push_back(tx);
+                return true;
+            }
+            Err(e) if is_tcp => {
+                self.skip_message(input, Direction::ToServer, e, frame, flow);
                 return true;
             }
             Err(e) => match e {
@@ -664,17 +733,15 @@ impl DNSState {
             Ok(mut tx) => {
                 self.tx_id += 1;
                 tx.id = self.tx_id;
-                if let Some(ref mut config) = &mut self.config {
-                    if let Some(response) = &tx.response {
-                        if let Some(config) = config.remove(&response.header.tx_id) {
-                            tx.tx_data.0.config = config;
-                        }
-                    }
-                }
+                self.apply_response_config(&mut tx);
                 if let Some(frame) = frame {
                     frame.set_tx(flow, tx.id);
                 }
                 self.transactions.push_back(tx);
+                return true;
+            }
+            Err(e) if is_tcp => {
+                self.skip_message(input, Direction::ToClient, e, frame, flow);
                 return true;
             }
             Err(e) => match e {
@@ -1803,6 +1870,162 @@ mod tests {
             AppLayerResult::ok(),
             state.parse_request_tcp(flow, StreamSlice::from_slice(buf3, STREAM_TOSERVER, 0))
         );
+    }
+
+    #[test]
+    fn test_dns_tcp_rejected_requests() {
+        // Cookie-only query (RFC 7873 section 5.4), then a message with QR
+        // set and a normal question, then a regular query in the same buffer.
+        let cookie: &[u8] = &[
+            0, 35, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 12, 0, 10,
+            0, 8, 1, 2, 3, 4, 5, 6, 7, 8,
+        ];
+        let qr: &[u8] = &[
+            0, 19, 0, 2, 0x81, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1,
+        ];
+        let query: &[u8] = &[
+            0, 19, 0, 3, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'b', 0, 0, 1, 0, 1,
+        ];
+        let mut state = DNSState::new();
+        let flow = std::ptr::null_mut();
+        let buf = [cookie, qr, query].concat();
+        assert_eq!(
+            state.parse_request_tcp(flow, StreamSlice::from_slice(&buf, STREAM_TOSERVER, 0)),
+            AppLayerResult::ok()
+        );
+        assert_eq!(state.transactions.len(), 3);
+        for (index, wire) in [cookie, qr].into_iter().enumerate() {
+            let tx = &state.transactions[index];
+            let request = tx.request.as_ref().unwrap();
+            assert_eq!(
+                request.header,
+                parser::dns_parse_header(&wire[2..]).unwrap().1
+            );
+            assert!(request.queries.is_empty());
+            assert!(request.additionals.is_empty());
+            assert!(tx.response.is_none());
+            assert!(tx.tx_data.0.updated_ts && !tx.tx_data.0.updated_tc);
+        }
+        let next = state.transactions[2].request.as_ref().unwrap();
+        assert_eq!(next.header.tx_id, 3);
+        assert_eq!(next.queries[0].name.value, b"b");
+
+        // UDP still skips a header-validation failure without a transaction.
+        let mut udp = DNSState::new();
+        let slice = StreamSlice::from_slice(&cookie[2..], STREAM_TOSERVER, 0);
+        assert!(udp.parse_request_udp(flow, slice));
+        assert!(udp.transactions.is_empty());
+
+        // LLMNR over TCP has the same length prefix, and skips them too.
+        let mut llmnr = DNSState::new_variant(DnsVariant::Llmnr);
+        let buf = [cookie, query].concat();
+        let slice = StreamSlice::from_slice(&buf, STREAM_TOSERVER, 0);
+        assert_eq!(llmnr.parse_request_tcp(flow, slice), AppLayerResult::ok());
+        assert_eq!(llmnr.transactions.len(), 2);
+    }
+
+    #[test]
+    fn test_dns_unsupported() {
+        let cookie: &[u8] = &[
+            0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 12, 0, 10, 0, 8,
+            1, 2, 3, 4, 5, 6, 7, 8,
+        ];
+        let dso: &[u8] = &[0, 2, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 1, 0];
+        let check = |variant, input, direction| {
+            let (body, header) = parser::dns_parse_header(input).unwrap();
+            DNSState::new_variant(variant).is_unsupported(input, body, &header, direction)
+        };
+        assert!(check(DnsVariant::Dns, cookie, Direction::ToServer));
+        assert!(!check(DnsVariant::Dns, cookie, Direction::ToClient));
+        assert!(check(DnsVariant::Dns, dso, Direction::ToServer));
+        assert!(check(DnsVariant::Dns, dso, Direction::ToClient));
+        assert!(!check(DnsVariant::Llmnr, cookie, Direction::ToServer));
+        assert!(!check(DnsVariant::Llmnr, dso, Direction::ToServer));
+    }
+
+    #[test]
+    fn test_dns_tcp_rejected_response_config() {
+        // A short header must not consume the config for ID zero. The first
+        // response with that ID is rejected, and the next one reuses it.
+        let short: &[u8] = &[0, 1, 0];
+        let rejected: &[u8] = &[0, 12, 0, 0, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+        let response: &[u8] = &[0, 12, 0, 0, 0x80, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let buf = [short, rejected, response].concat();
+        let mut state = DNSState::new();
+        let config = AppLayerTxConfig { log_flags: 1 };
+        let mut tracker = ConfigTracker::new();
+        tracker.add(0, config);
+        state.config = Some(tracker);
+
+        let slice = StreamSlice::from_slice(&buf, STREAM_TOCLIENT, 0);
+        assert_eq!(
+            state.parse_response_tcp(std::ptr::null_mut(), slice),
+            AppLayerResult::ok()
+        );
+        assert_eq!(state.transactions.len(), 3);
+        assert_eq!(state.transactions[0].tx_data.0.config.log_flags, 0);
+        assert_eq!(state.transactions[1].tx_data.0.config, config);
+        assert_eq!(state.transactions[2].tx_data.0.config.log_flags, 0);
+    }
+
+    #[test]
+    fn test_dns_tcp_rejected_response_then_partial() {
+        // The first frame is complete, but its advertised question is absent.
+        let rejected: &[u8] = &[0, 12, 0, 1, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+        let response: &[u8] = &[
+            0, 19, 0, 2, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1,
+        ];
+        let flow = std::ptr::null_mut();
+        for (split, needed) in [(1, 2), (5, response.len())] {
+            let mut state = DNSState::new();
+            let buf = [rejected, &response[..split]].concat();
+            assert_eq!(
+                state.parse_response_tcp(flow, StreamSlice::from_slice(&buf, STREAM_TOCLIENT, 0)),
+                AppLayerResult::incomplete(rejected.len() as u32, needed as u32)
+            );
+            assert_eq!(state.transactions.len(), 1);
+            let tx = &state.transactions[0];
+            assert!(tx.request.is_none());
+            assert!(tx.tx_data.0.updated_tc && !tx.tx_data.0.updated_ts);
+            let msg = tx.response.as_ref().unwrap();
+            assert_eq!(msg.header.questions, 1);
+            assert!(msg.queries.is_empty());
+            let slice = StreamSlice::from_slice(response, STREAM_TOCLIENT, rejected.len() as u64);
+            assert_eq!(state.parse_response_tcp(flow, slice), AppLayerResult::ok());
+            assert_eq!(state.transactions.len(), 2);
+            assert_eq!(state.transactions[1].tx_id(), 2);
+            assert_eq!(
+                state.transactions[1]
+                    .response
+                    .as_ref()
+                    .unwrap()
+                    .queries
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn test_dns_tcp_short_header() {
+        // A frame too short for a header gets its own empty transaction, not
+        // the previous one. Zero-length frames stay ignored.
+        let short: &[u8] = &[0, 1, 0, 0, 0];
+        let response: &[u8] = &[0, 12, 0, 1, 0x80, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let buf = [short, response, short, response].concat();
+        let mut state = DNSState::new();
+        let slice = StreamSlice::from_slice(&buf, STREAM_TOCLIENT, 0);
+        assert_eq!(
+            state.parse_response_tcp(std::ptr::null_mut(), slice),
+            AppLayerResult::ok()
+        );
+        let empty: Vec<bool> = state
+            .transactions
+            .iter()
+            .map(|tx| tx.response.is_none())
+            .collect();
+        assert_eq!(empty, [true, false, true, false]);
+        assert!(state.transactions.iter().all(|tx| tx.request.is_none()));
     }
 
     #[test]
