@@ -1724,6 +1724,9 @@ static int SSLv3ParseHandshakeType(SSLState *ssl_state, const uint8_t *input,
             rc = TLSDecodeHandshakeHello(ssl_state, input, input_len);
             if (rc < 0)
                 return rc;
+            if (ssl_state->curr_connp == &ssl_state->server_connp &&
+                    !ssl_state->curr_connp->phase_suppressed)
+                ssl_state->server_evidence = true;
             break;
 
         case SSLV3_HS_SERVER_KEY_EXCHANGE:
@@ -2051,10 +2054,16 @@ static int SSLv3ParseAlertProtocol(
         uint8_t level = input[0];
         // uint8_t desc = input[1];
 
-        /* if level Fatal, we consider the tx finished */
+        /* if level Fatal, we consider the tx finished: only the track that
+         * carried the alert. The peer track is not ours to advance, and a
+         * client must not be able to close the server side from its own
+         * stream (direction 1 is toclient, 0 is toserver) */
         if (level == 2) {
-            UpdateClientState(ssl_state, TLS_STATE_CLIENT_FINISHED);
-            UpdateServerState(ssl_state, TLS_STATE_SERVER_FINISHED);
+            if (direction) {
+                UpdateServerState(ssl_state, TLS_STATE_SERVER_FINISHED);
+            } else {
+                UpdateClientState(ssl_state, TLS_STATE_CLIENT_FINISHED);
+            }
         }
     }
     return 0;
@@ -2526,9 +2535,16 @@ static struct SSLDecoderResult SSLv2Decode(uint8_t direction, SSLState *ssl_stat
             break;
 
         case SSLV2_MT_SERVER_HELLO:
+            /* parsed from either stream; only the server's own may raise the
+             * server state and the SERVER_HS flag the encrypted path reads */
+            if (direction == 0) {
+                SCLogDebug("SSLv2 server_hello in the toserver direction");
+                break;
+            }
             ssl_state->current_flags = SSL_AL_FLAG_STATE_SERVER_HELLO;
             ssl_state->current_flags |= SSL_AL_FLAG_SSL_SERVER_HS;
             ssl_state->curr_connp->hello_decoded = true;
+            ssl_state->server_evidence = true;
             UpdateServerState(ssl_state, TLS_STATE_SERVER_HELLO);
 
             break;
@@ -2724,13 +2740,14 @@ static struct SSLDecoderResult SSLv3Decode(uint8_t direction, SSLState *ssl_stat
             break;
         }
         case SSLV3_APPLICATION_PROTOCOL:
-            /* In TLSv1.3 early data (0-RTT) could be sent before the
-               handshake is complete (rfc8446, section 2.3). We should
-               therefore not mark the handshake as done before we have
-               seen the ServerHello record. */
-            if ((ssl_state->flags & SSL_AL_FLAG_EARLY_DATA) &&
-                    ((ssl_state->flags & SSL_AL_FLAG_STATE_SERVER_HELLO) == 0))
+            /* client app data ends the handshake only behind server evidence,
+             * which the client cannot supply. TLS 1.3 early data precedes the
+             * ServerHello, so it stays inspected as before. */
+            if (direction == 0 && !ssl_state->server_evidence) {
+                SCLogDebug("client application data with no server evidence: not ending the "
+                           "handshake");
                 break;
+            }
 
             /* if we see (encrypted) application data, then this means the
                handshake must be done */
@@ -2738,6 +2755,7 @@ static struct SSLDecoderResult SSLv3Decode(uint8_t direction, SSLState *ssl_stat
                 UpdateClientState(ssl_state, TLS_STATE_CLIENT_DATA);
             } else {
                 UpdateServerState(ssl_state, TLS_STATE_SERVER_DATA);
+                ssl_state->server_evidence = true;
             }
 
             if (ssl_config.encrypt_mode != SSL_CNF_ENC_HANDLE_FULL) {
@@ -4020,6 +4038,233 @@ static int TLSPhaseWrongDirectionKeyxTest(void)
     PASS;
 }
 
+/* drive one direction's records through the parser the way the stream layer
+ * does; SSLDecode returns a struct, so the ok test is its status */
+static bool SSLDecodeRecords(Flow *f, SSLState *ssl_state, AppLayerParserState *pstate,
+        uint8_t direction, const uint8_t *input, uint32_t input_len)
+{
+    StreamSlice slice = { .input = input, .input_len = input_len };
+    AppLayerResult res = SSLDecode(f, direction, ssl_state, pstate, slice);
+    return res.status == 0;
+}
+
+/* app data ends the handshake only behind server evidence: pins the
+ * no-flight bypass and the TLS1.3 flight the guard must not break */
+static int TLSAppDataHandshakeProofTest(void)
+{
+    AppLayerParserState *pstate = AppLayerParserStateAlloc();
+    FAIL_IF(pstate == NULL);
+    /* the frames are not the subject here, and under unit tests a TCP flow
+     * without a session does not create them */
+    Flow f = { .proto = IPPROTO_TCP, .alproto = ALPROTO_TLS };
+    f.alparser = pstate;
+
+    /* a ClientHello with no session id, one cipher suite, one compression
+     * method and no extensions */
+    uint8_t client_hello[] = { 0x16, 0x03, 0x01, 0x00, 0x2f, /* record */
+        0x01, 0x00, 0x00, 0x2b,                              /* handshake hdr */
+        0x03, 0x03,                                          /* client_version */
+        0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5,
+        0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5,
+        0xa5, 0xa5,             /* random */
+        0x00,                   /* session id length */
+        0x00, 0x02, 0x13, 0x01, /* cipher suites */
+        0x01, 0x00,             /* compression */
+        0x00, 0x00 };           /* extensions */
+    /* a ServerHello: version, random, one byte session id, selected cipher,
+     * compression, no extensions */
+    const uint8_t server_hello[] = { 0x16, 0x03, 0x03, 0x00, 0x2b, /* record */
+        0x02, 0x00, 0x00, 0x27,                                    /* handshake hdr */
+        0x03, 0x03,                                                /* version */
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+        0x1e, 0x1f, /* random */
+        0x01, 0xaa, /* session id */
+        0x13, 0x01, /* selected cipher suite */
+        0x00 };     /* compression */
+    const uint8_t app_data[] = { 0x17, 0x03, 0x03, 0x00, 0x08, 'M', 'A', 'R', 'K', 'E', 'R', '1',
+        '!' };
+    /* a fatal alert record: level 2, description 2 (decode_error) */
+    const uint8_t fatal_alert[] = { 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x02 };
+    /* SSLv2 server_hello record (type 4, taken from either stream); called
+     * directly - the SSLv2 path's framing leaves a byte for SSLDecode */
+    const uint8_t sslv2_server_hello[] = { 0x80, 0x01, 0x04, 0x00 };
+
+    SSLState *ssl_state = SSLStateAlloc(NULL, ALPROTO_TLS);
+    FAIL_IF(ssl_state == NULL);
+    ssl_state->f = &f;
+
+    FAIL_IF(!SSLDecodeRecords(&f, ssl_state, pstate, 0, client_hello, sizeof(client_hello)));
+    /* a complete hello hands the track to the certificate phase */
+    FAIL_IF(ssl_state->client_state != TLS_STATE_CLIENT_CERT);
+    FAIL_IF(ssl_state->server_state != TLS_STATE_SERVER_STARTED);
+
+    /* the evasion: client app data with no server flight - the handshake
+     * stays open and the payload stays under inspection */
+    FAIL_IF(!SSLDecodeRecords(&f, ssl_state, pstate, 0, app_data, sizeof(app_data)));
+    FAIL_IF(ssl_state->client_state != TLS_STATE_CLIENT_CERT);
+    FAIL_IF(SCAppLayerParserStateIssetFlag(pstate, APP_LAYER_PARSER_NO_INSPECTION_PAYLOAD));
+
+    /* control: after the server's flight the same record type must end the
+     * handshake and stop inspection */
+    FAIL_IF(!SSLDecodeRecords(&f, ssl_state, pstate, 1, server_hello, sizeof(server_hello)));
+    FAIL_IF(ssl_state->server_state < TLS_STATE_SERVER_HELLO);
+    FAIL_IF(!SSLDecodeRecords(&f, ssl_state, pstate, 1, app_data, sizeof(app_data)));
+    FAIL_IF(ssl_state->server_state != TLS_STATE_SERVER_DATA);
+    FAIL_IF(!SCAppLayerParserStateIssetFlag(pstate, APP_LAYER_PARSER_NO_INSPECTION_PAYLOAD));
+
+    /* and now that the server has spoken, the client's own encrypted
+     * records end its side of the handshake too */
+    FAIL_IF(!SSLDecodeRecords(&f, ssl_state, pstate, 0, app_data, sizeof(app_data)));
+    FAIL_IF(ssl_state->client_state != TLS_STATE_CLIENT_DATA);
+    SSLStateFree(ssl_state);
+
+    /* a client-sent fatal alert closes the client track only: the server
+     * track still has no evidence, so the client's application data that
+     * follows is not handshake proof */
+    AppLayerParserState *pstate2 = AppLayerParserStateAlloc();
+    FAIL_IF(pstate2 == NULL);
+    Flow f2 = { .proto = IPPROTO_TCP, .alproto = ALPROTO_TLS };
+    f2.alparser = pstate2;
+    SSLState *ts_alert = SSLStateAlloc(NULL, ALPROTO_TLS);
+    FAIL_IF(ts_alert == NULL);
+    ts_alert->f = &f2;
+
+    FAIL_IF(!SSLDecodeRecords(&f2, ts_alert, pstate2, 0, client_hello, sizeof(client_hello)));
+    FAIL_IF(!SSLDecodeRecords(&f2, ts_alert, pstate2, 0, fatal_alert, sizeof(fatal_alert)));
+    /* direction convention: 0 is toserver, so only the client track moved */
+    FAIL_IF(ts_alert->client_state != TLS_STATE_CLIENT_FINISHED);
+    FAIL_IF(ts_alert->server_state != TLS_STATE_SERVER_STARTED);
+    FAIL_IF(!SSLDecodeRecords(&f2, ts_alert, pstate2, 0, app_data, sizeof(app_data)));
+    FAIL_IF(SCAppLayerParserStateIssetFlag(pstate2, APP_LAYER_PARSER_NO_INSPECTION_PAYLOAD));
+    SSLStateFree(ts_alert);
+    AppLayerParserStateFree(pstate2);
+
+    /* the mirror: the same record on the toclient track closes that track and
+     * leaves the client track where its own records put it */
+    AppLayerParserState *pstate3 = AppLayerParserStateAlloc();
+    FAIL_IF(pstate3 == NULL);
+    Flow f3 = { .proto = IPPROTO_TCP, .alproto = ALPROTO_TLS };
+    f3.alparser = pstate3;
+    SSLState *tc_alert = SSLStateAlloc(NULL, ALPROTO_TLS);
+    FAIL_IF(tc_alert == NULL);
+    tc_alert->f = &f3;
+
+    FAIL_IF(!SSLDecodeRecords(&f3, tc_alert, pstate3, 0, client_hello, sizeof(client_hello)));
+    FAIL_IF(!SSLDecodeRecords(&f3, tc_alert, pstate3, 1, fatal_alert, sizeof(fatal_alert)));
+    FAIL_IF(tc_alert->server_state != TLS_STATE_SERVER_FINISHED);
+    FAIL_IF(tc_alert->client_state != TLS_STATE_CLIENT_CERT);
+    SSLStateFree(tc_alert);
+    AppLayerParserStateFree(pstate3);
+
+    /* no server traffic at all, no alert either: the bypass the guard
+     * closes, pinned on a fresh state (a client record alone never ends the
+     * handshake) */
+    AppLayerParserState *pstate4 = AppLayerParserStateAlloc();
+    FAIL_IF(pstate4 == NULL);
+    Flow f4 = { .proto = IPPROTO_TCP, .alproto = ALPROTO_TLS };
+    f4.alparser = pstate4;
+    SSLState *silent = SSLStateAlloc(NULL, ALPROTO_TLS);
+    FAIL_IF(silent == NULL);
+    silent->f = &f4;
+
+    FAIL_IF(!SSLDecodeRecords(&f4, silent, pstate4, 0, client_hello, sizeof(client_hello)));
+    FAIL_IF(!SSLDecodeRecords(&f4, silent, pstate4, 0, app_data, sizeof(app_data)));
+    FAIL_IF(silent->client_state != TLS_STATE_CLIENT_CERT);
+    FAIL_IF(SCAppLayerParserStateIssetFlag(pstate4, APP_LAYER_PARSER_NO_INSPECTION_PAYLOAD));
+    SSLStateFree(silent);
+    AppLayerParserStateFree(pstate4);
+
+    /* the server speaks for its own track: its app data ends the handshake
+     * with no ServerHello on record, as on a mid-stream pickup */
+    AppLayerParserState *pstate5 = AppLayerParserStateAlloc();
+    FAIL_IF(pstate5 == NULL);
+    Flow f5 = { .proto = IPPROTO_TCP, .alproto = ALPROTO_TLS };
+    f5.alparser = pstate5;
+    SSLState *srv = SSLStateAlloc(NULL, ALPROTO_TLS);
+    FAIL_IF(srv == NULL);
+    srv->f = &f5;
+
+    FAIL_IF(!SSLDecodeRecords(&f5, srv, pstate5, 0, client_hello, sizeof(client_hello)));
+    FAIL_IF(!SSLDecodeRecords(&f5, srv, pstate5, 1, app_data, sizeof(app_data)));
+    FAIL_IF(srv->server_state != TLS_STATE_SERVER_DATA);
+    FAIL_IF(!SCAppLayerParserStateIssetFlag(pstate5, APP_LAYER_PARSER_NO_INSPECTION_PAYLOAD));
+    /* and is evidence for the client's records that follow */
+    FAIL_IF(!SSLDecodeRecords(&f5, srv, pstate5, 0, app_data, sizeof(app_data)));
+    FAIL_IF(srv->client_state != TLS_STATE_CLIENT_DATA);
+    SSLStateFree(srv);
+    AppLayerParserStateFree(pstate5);
+
+    /* the server phase is not evidence: a ServerHello header with its body
+     * still to come, a ServerHello that fails to decode and a server end of
+     * stream each advance it, and client app data behind them stays inspected */
+    const uint8_t sh_header_only[] = { 0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x27 };
+    const uint8_t sh_undecodable[] = { 0x16, 0x03, 0x03, 0x00, 0x06, 0x02, 0x00, 0x00, 0x02, 0x03,
+        0x03 };
+    for (int i = 0; i < 3; i++) {
+        AppLayerParserState *ps = AppLayerParserStateAlloc();
+        FAIL_IF(ps == NULL);
+        Flow fp = { .proto = IPPROTO_TCP, .alproto = ALPROTO_TLS };
+        fp.alparser = ps;
+        SSLState *st = SSLStateAlloc(NULL, ALPROTO_TLS);
+        FAIL_IF(st == NULL);
+        st->f = &fp;
+
+        FAIL_IF(!SSLDecodeRecords(&fp, st, ps, 0, client_hello, sizeof(client_hello)));
+        if (i == 0) {
+            FAIL_IF(!SSLDecodeRecords(&fp, st, ps, 1, sh_header_only, sizeof(sh_header_only)));
+            FAIL_IF(st->server_state != TLS_STATE_SERVER_HELLO);
+        } else if (i == 1) {
+            FAIL_IF(!SSLDecodeRecords(&fp, st, ps, 1, sh_undecodable, sizeof(sh_undecodable)));
+            FAIL_IF(!st->server_connp.phase_suppressed);
+            FAIL_IF(st->server_state != TLS_STATE_SERVER_HELLO);
+        } else {
+            SCAppLayerParserStateSetFlag(ps, APP_LAYER_PARSER_EOF_TC);
+            FAIL_IF(!SSLDecodeRecords(&fp, st, ps, 1, NULL, 0));
+            FAIL_IF(st->server_state != TLS_STATE_SERVER_FINISHED);
+        }
+        FAIL_IF(!SSLDecodeRecords(&fp, st, ps, 0, app_data, sizeof(app_data)));
+        FAIL_IF(st->client_state != TLS_STATE_CLIENT_CERT);
+        FAIL_IF(SCAppLayerParserStateIssetFlag(ps, APP_LAYER_PARSER_NO_INSPECTION_PAYLOAD));
+        SSLStateFree(st);
+        AppLayerParserStateFree(ps);
+    }
+
+    /* control: a decoded ServerHello alone is evidence */
+    AppLayerParserState *pstate6 = AppLayerParserStateAlloc();
+    FAIL_IF(pstate6 == NULL);
+    Flow f6 = { .proto = IPPROTO_TCP, .alproto = ALPROTO_TLS };
+    f6.alparser = pstate6;
+    SSLState *hello = SSLStateAlloc(NULL, ALPROTO_TLS);
+    FAIL_IF(hello == NULL);
+    hello->f = &f6;
+
+    FAIL_IF(!SSLDecodeRecords(&f6, hello, pstate6, 0, client_hello, sizeof(client_hello)));
+    FAIL_IF(!SSLDecodeRecords(&f6, hello, pstate6, 1, server_hello, sizeof(server_hello)));
+    FAIL_IF(!SSLDecodeRecords(&f6, hello, pstate6, 0, app_data, sizeof(app_data)));
+    FAIL_IF(hello->client_state != TLS_STATE_CLIENT_DATA);
+    FAIL_IF(!SCAppLayerParserStateIssetFlag(pstate6, APP_LAYER_PARSER_NO_INSPECTION_PAYLOAD));
+    SSLStateFree(hello);
+    AppLayerParserStateFree(pstate6);
+
+    /* an SSLv2 server_hello on the client stream must not supply server
+     * evidence: neither the track nor the SSLv2 server handshake flag */
+    SSLState *v2 = SSLStateAlloc(NULL, ALPROTO_TLS);
+    FAIL_IF(v2 == NULL);
+    v2->f = &f;
+    v2->curr_connp = &v2->client_connp;
+    StreamSlice slice = { .input = sslv2_server_hello, .input_len = sizeof(sslv2_server_hello) };
+    struct SSLDecoderResult r =
+            SSLv2Decode(0, v2, pstate, sslv2_server_hello, sizeof(sslv2_server_hello), slice);
+    FAIL_IF(r.retval < 0);
+    FAIL_IF(v2->server_state != TLS_STATE_SERVER_STARTED);
+    FAIL_IF(v2->flags & (SSL_AL_FLAG_SSL_SERVER_HS | SSL_AL_FLAG_STATE_SERVER_HELLO));
+    SSLStateFree(v2);
+
+    AppLayerParserStateFree(pstate);
+    PASS;
+}
+
 void SSLStateParserRegisterTests(void)
 {
     UtRegisterTest("TLSPhaseStateTestClient", TLSPhaseStateTestClient);
@@ -4029,5 +4274,6 @@ void SSLStateParserRegisterTests(void)
     UtRegisterTest("TLSPhaseSuppressionTest", TLSPhaseSuppressionTest);
     UtRegisterTest("TLSPhaseCertChainSkipTest", TLSPhaseCertChainSkipTest);
     UtRegisterTest("TLSPhaseWrongDirectionKeyxTest", TLSPhaseWrongDirectionKeyxTest);
+    UtRegisterTest("TLSAppDataHandshakeProofTest", TLSAppDataHandshakeProofTest);
 }
 #endif /* UNITTESTS */

@@ -63,6 +63,9 @@ Major Changes
   ``app-layer.protocols.pgsql`` section was absent from suricata.yaml, the
   parser would be enabled. It's now disabled by default. Simply enabling its EVE
   output will no longer suffice, either.
+- Client TLS application data no longer ends the handshake until the server
+  has sent a ServerHello or application data of its own, so flows with
+  neither stay under payload inspection and are not bypassed.
 - The TLS state names used in firewall rules (``accept:hook
   tls:<state>``, ``alert tls:<state>``) and in the
   ``firewall.policies.app.tls`` config keys changed from completion
