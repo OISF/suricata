@@ -169,6 +169,11 @@ Logging Changes
   ``src_ip``/``src_port`` where 8.x logged the packet's addresses. Filters
   that matched responses on ``src_port 2049`` need ``dest_port 2049`` now.
 
+- Modbus codes that have no name are now logged with their value, as
+  ``unknown-<value>``, in ``function_code``, ``exception.code``,
+  ``diagnostic.code`` and ``mei.code``. They were logged as ``Unknown``, or
+  as ``Reserved`` in ``diagnostic.code``.
+
 Removals
 ~~~~~~~~
 

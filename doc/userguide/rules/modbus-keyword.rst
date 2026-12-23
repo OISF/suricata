@@ -197,9 +197,9 @@ negated with ``!``.
    but never an error response. Match those by value, with
    ``modbus.function:>127;`` or the raised code.
 
-   ``Unknown`` is logged in ``function_code`` for every code that has no
-   name, so it does not identify one value and is not accepted here. The
-   codes it covers are still matched by value.
+   A code that has no name is logged in ``function_code`` as
+   ``unknown-<value>``, also without that bit. This is not accepted here,
+   match the value logged in ``function_raw`` instead.
 
 modbus.function uses an :ref:`unsigned 8-bits integer <rules-integer-keywords>`.
 
@@ -255,9 +255,9 @@ insensitive and can be negated with ``!``.
 
 .. note::
 
-   ``Reserved`` is logged in ``diagnostic.code`` for every subfunction
-   that has no name, so it does not identify one value and is not
-   accepted here. Those subfunctions are still matched by value.
+   A subfunction that has no name is logged in ``diagnostic.code`` as
+   ``unknown-<value>``. This is not accepted here, match the value
+   instead.
 
 modbus.subfunction uses an
 :ref:`unsigned 16-bits integer <rules-integer-keywords>`.
@@ -304,9 +304,9 @@ specified as the integer value or as the exception name logged in
 
 .. note::
 
-   ``Unknown`` is logged in ``exception.code`` for every exception code
-   that has no name, so it does not identify one value and is not
-   accepted here. Those codes are still matched by value.
+   An exception code that has no name is logged in ``exception.code`` as
+   ``unknown-<value>``. This is not accepted here, match the value
+   instead.
 
 modbus.exception_code uses an
 :ref:`unsigned 8-bits integer <rules-integer-keywords>`.

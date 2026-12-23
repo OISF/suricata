@@ -3076,7 +3076,8 @@ Request/Response fields
 * "protocol_id": The modbus version
 * "unit_id": ID of the remote server to interact with
 * "function_raw": Raw value of the function code byte
-* "function_code": Associated name of the raw function value
+* "function_code": Associated name of the raw function value without its error bit,
+  or ``unknown-<value>`` if it has no name
 * "access_type": Type of access requested by the function
 * "category": The function code's category
 * "error_flags": Errors found in the data while parsing
@@ -3085,20 +3086,20 @@ Exception fields
 ~~~~~~~~~~~~~~~~
 
 * "raw": Raw value of the exception code byte
-* "code": Associated name of the raw exception value
+* "code": Associated name of the raw exception value, or ``unknown-<value>`` if it has no name
 
 Diagnostic fields
 ~~~~~~~~~~~~~~~~~
 
 * "raw": Raw value of the subfunction code bytes
-* "code": Associated name of the raw subfunction value
+* "code": Associated name of the raw subfunction value, or ``unknown-<value>`` if it has no name
 * "data": Bytes following the subfunction code
 
 MEI fields
 ~~~~~~~~~~
 
 * "raw": Raw value of the mei function code bytes
-* "code": Associated name of the raw mei function value
+* "code": Associated name of the raw mei function value, or ``unknown-<value>`` if it has no name
 * "data": Bytes following the mei function code
 
 Read Request fields
