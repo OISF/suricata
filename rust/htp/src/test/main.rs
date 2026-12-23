@@ -1933,6 +1933,44 @@ fn CompressedResponseMultiple() {
 }
 
 #[test]
+fn CompressedResponseMultipleBrotli() {
+    let mut t = Test::new(TestConfig());
+
+    assert!(t.run_file("125-compressed-response-gzip-br.t").is_ok());
+
+    let tx = t.connp.tx(0).unwrap();
+    assert!(tx.is_complete());
+    assert_eq!(84, tx.response_message_len);
+    assert_eq!(116, tx.response_entity_len);
+}
+
+#[test]
+fn CompressedResponseMultipleZstd() {
+    let mut t = Test::new(TestConfig());
+
+    assert!(t.run_file("126-compressed-response-zstd-gzip.t").is_ok());
+
+    let tx = t.connp.tx(0).unwrap();
+    assert!(tx.is_complete());
+    assert_eq!(94, tx.response_message_len);
+    assert_eq!(116, tx.response_entity_len);
+}
+
+#[test]
+fn CompressedResponseTabSeparated() {
+    let mut t = Test::new(TestConfig());
+
+    assert!(t
+        .run_file("128-compressed-response-tab-separated.t")
+        .is_ok());
+
+    let tx = t.connp.tx(0).unwrap();
+    assert!(tx.is_complete());
+    assert_eq!(84, tx.response_message_len);
+    assert_eq!(116, tx.response_entity_len);
+}
+
+#[test]
 fn CompressedResponseBombLimitOkay() {
     let mut cfg = TestConfig();
     cfg.compression_options.set_bomb_limit(0);
@@ -2347,6 +2385,36 @@ fn RequestCompression() {
 
     assert_eq!(1355, tx.request_message_len);
     assert_eq!(2614, tx.request_entity_len);
+}
+
+#[test]
+fn RequestCompressionMultipleBrotli() {
+    let mut cfg = TestConfig();
+    cfg.set_request_decompression(true);
+    let mut t = Test::new(cfg);
+
+    assert!(t.run_file("127-request-compression-gzip-br.t").is_ok());
+
+    let tx = t.connp.tx(0).unwrap();
+    assert!(tx.is_complete());
+    assert_eq!(84, tx.request_message_len);
+    assert_eq!(116, tx.request_entity_len);
+}
+
+#[test]
+fn RequestCompressionTabSeparated() {
+    let mut cfg = TestConfig();
+    cfg.set_request_decompression(true);
+    let mut t = Test::new(cfg);
+
+    assert!(t
+        .run_file("129-request-compression-tab-separated.t")
+        .is_ok());
+
+    let tx = t.connp.tx(0).unwrap();
+    assert!(tx.is_complete());
+    assert_eq!(84, tx.request_message_len);
+    assert_eq!(116, tx.request_entity_len);
 }
 
 #[test]

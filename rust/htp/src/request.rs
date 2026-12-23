@@ -1173,7 +1173,7 @@ impl ConnectionParser {
                 if slow_path {
                     if let Some(ce) = &ce {
                         let mut layers = 0;
-                        for encoding in ce.split(|c| *c == b',' || *c == b' ') {
+                        for encoding in ce.split(|c| *c == b',' || *c == b' ' || *c == b'\t') {
                             if encoding.is_empty() {
                                 continue;
                             }
@@ -1214,6 +1214,10 @@ impl ConnectionParser {
                                     );
                                 }
                                 HtpContentEncoding::Deflate
+                            } else if encoding.cmp_nocase(b"br") {
+                                HtpContentEncoding::Brotli
+                            } else if encoding.cmp_nocase(b"zstd") {
+                                HtpContentEncoding::Zstd
                             } else if encoding.cmp_slice(b"lzma") == Ordering::Equal {
                                 if let Some(limit) = compression_options.get_lzma_layers() {
                                     // LZMA decompression layer depth check
