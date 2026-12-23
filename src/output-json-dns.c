@@ -286,9 +286,13 @@ static int JsonDoh2Logger(ThreadVars *tv, void *thread_data, const Packet *p, Fl
     LogDnsLogThread *td = (LogDnsLogThread *)thread_data;
     LogDnsFileCtx *dnslog_ctx = td->dnslog_ctx;
 
-    void *tx_dns = DetectGetInnerTx(txptr, ALPROTO_DOH2, ALPROTO_DOH2, STREAM_TOCLIENT);
+    /* the response includes the query: prefer it, unless responses are not logged */
+    const bool answers = (dnslog_ctx->flags & LOG_ANSWERS) != 0;
+    void *tx_dns = DetectGetInnerTx(
+            txptr, ALPROTO_DOH2, ALPROTO_DOH2, answers ? STREAM_TOCLIENT : STREAM_TOSERVER);
     if (tx_dns == NULL) {
-        tx_dns = DetectGetInnerTx(txptr, ALPROTO_DOH2, ALPROTO_DOH2, STREAM_TOSERVER);
+        tx_dns = DetectGetInnerTx(
+                txptr, ALPROTO_DOH2, ALPROTO_DOH2, answers ? STREAM_TOSERVER : STREAM_TOCLIENT);
     }
 
     /* DOH2 is always logged in flow direction, as its driven by the scope of an
@@ -695,7 +699,7 @@ void JsonDoh2LogRegister(void)
 {
     OutputRegisterTxSubModuleWithProgressSubState(LOGGER_JSON_TX, "eve-log", "JsonDoH2Log::stream",
             "eve-log.doh2", JsonDnsLogInitCtxSub, ALPROTO_DOH2, HTTP2TxTypeStream, JsonDoh2Logger,
-            HTTP2ProgData, HTTP2ProgData, LogDnsLogThreadInit, LogDnsLogThreadDeinit);
+            HTTP2ProgClosed, HTTP2ProgClosed, LogDnsLogThreadInit, LogDnsLogThreadDeinit);
     OutputRegisterTxSubModuleWithProgressSubState(LOGGER_JSON_TX, "eve-log", "LogDoh2Log::global",
             "eve-log.doh2", JsonDnsLogInitCtxSub, ALPROTO_DOH2, HTTP2TxTypeGlobal, JsonDoh2Logger,
             HTTP2ProgGlobalComplete, HTTP2ProgGlobalComplete, LogDnsLogThreadInit,
