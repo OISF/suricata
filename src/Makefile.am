@@ -47,6 +47,7 @@ noinst_HEADERS = \
 	app-layer-smtp.h \
 	app-layer-ssh.h \
 	app-layer-ssl.h \
+	app-layer-telnet.h \
 	app-layer-tftp.h \
 	app-layer.h \
 	bindgen.h \
@@ -271,6 +272,7 @@ noinst_HEADERS = \
 	detect-ssl-version.h \
 	detect-stream_size.h \
 	detect-tag.h \
+	detect-telnet.h \
 	detect-target.h \
 	detect-tcp-ack.h \
 	detect-tcp-flags.h \
@@ -624,6 +626,7 @@ libsuricata_c_a_SOURCES = \
 	app-layer-smtp.c \
 	app-layer-ssh.c \
 	app-layer-ssl.c \
+	app-layer-telnet.c \
 	app-layer-tftp.c \
 	app-layer.c \
 	capture-hooks.c \
@@ -845,6 +848,7 @@ libsuricata_c_a_SOURCES = \
 	detect-ssl-version.c \
 	detect-stream_size.c \
 	detect-tag.c \
+	detect-telnet.c \
 	detect-target.c \
 	detect-tcp-ack.c \
 	detect-tcp-flags.c \

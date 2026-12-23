@@ -2253,7 +2253,7 @@ payloads in alert events.
 Maximum transactions
 ~~~~~~~~~~~~~~~~~~~~
 
-SMTP, IMAP, MQTT, FTP, PGSQL, SMB, DCERPC, HTTP1, ENIP and NFS have each a `max-tx`
+SMTP, IMAP, MQTT, FTP, PGSQL, SMB, DCERPC, HTTP1, ENIP, NFS and Telnet have each a `max-tx`
 parameter that can be customized.
 `max-tx` refers to the maximum number of live transactions for each flow.
 An app-layer event `protocol.too_many_transactions` is triggered when this value is reached.
@@ -2263,6 +2263,13 @@ and the resource consumption.
 When this threshold is reached, a new transaction will not be allocated,
 and the flow will be put in error state, as it would become too expensive
 in terms of CPU for Suricata to continue processing it.
+
+.. note:: For Telnet, reaching the limit instead completes the open
+   transactions with the ``telnet.too_many_transactions`` event and
+   parsing goes on; the flow is not put in an error state. The limit
+   counts open transactions: completed ones are freed as detection
+   consumes them, so a burst of finished commands does not consume
+   it. Retained transactions have a separate fixed ceiling of 4096.
 
 .. note:: For IMAP, MQTT and PGSQL, reaching the threshold completes the oldest
    open transaction instead, with the `too_many_transactions` event, and parsing

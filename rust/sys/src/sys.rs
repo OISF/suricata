@@ -1653,9 +1653,10 @@ extern "C" {
     pub fn SCAppLayerParserRegisterLogger(ipproto: u8, alproto: AppProto);
 }
 extern "C" {
-    #[doc = " \\brief register state<>name funcs for a substate"]
+    #[doc = " \\brief register a substate: its name, per-direction completion and\n         state<>name funcs\n\n  The completion values must match what the parser puts in each tx's\n  tx_type_eop_ts/tc for this sub state.\n\n  Tx loggers are selected by sub state: a parser that sets tx_type must\n  register its logger once per sub state (see http2), a logger\n  registered at sub state 0 writes nothing for those txs."]
     pub fn SCAppLayerParserRegisterGetTxSubStateFuncs(
-        alproto: AppProto, sub_state: u8, GetIdByNameFunc: AppLayerParserGetStateIdByNameFn,
+        alproto: AppProto, sub_state: u8, name: *const ::std::os::raw::c_char, complete_ts: u8,
+        complete_tc: u8, GetIdByNameFunc: AppLayerParserGetStateIdByNameFn,
         GetNameByIdFunc: AppLayerParserGetStateNameByIdFn,
     );
 }

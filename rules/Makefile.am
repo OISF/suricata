@@ -32,5 +32,6 @@ smtp-events.rules \
 snmp-events.rules \
 ssh-events.rules \
 stream-events.rules \
+telnet-events.rules \
 tls-events.rules \
 websocket-events.rules

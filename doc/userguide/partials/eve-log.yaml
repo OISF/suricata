@@ -238,6 +238,7 @@ outputs:
         - krb5
         - bittorrent-dht
         - ssh
+        - telnet
         - arp:
             enabled: no
         - ntp:

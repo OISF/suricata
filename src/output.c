@@ -79,6 +79,7 @@
 #include "output-json-dcerpc.h"
 #include "output-json-frame.h"
 #include "app-layer-parser.h"
+#include "app-layer-telnet.h"
 #include "output-filestore.h"
 #include "output-json-arp.h"
 #include "output-json-llmnr.h"
@@ -985,6 +986,7 @@ void OutputRegisterRootLoggers(void)
     RegisterSimpleJsonApplayerLogger(
             ALPROTO_TEMPLATE, (EveJsonSimpleTxLogFunc)SCTemplateLoggerLog, NULL);
     RegisterSimpleJsonApplayerLogger(ALPROTO_RDP, (EveJsonSimpleTxLogFunc)SCRdpToJson, NULL);
+    RegisterSimpleJsonApplayerLogger(ALPROTO_TELNET, (EveJsonSimpleTxLogFunc)SCTelnetLogJson, NULL);
     // special case : http2 is logged in http object
     RegisterSimpleJsonApplayerLogger(ALPROTO_HTTP2, (EveJsonSimpleTxLogFunc)SCHttp2LogJson, "http");
     // underscore instead of dash for bittorrent_dht
@@ -1124,6 +1126,18 @@ void OutputRegisterLoggers(void)
             JsonLogThreadDeinit);
 
     SCLogDebug("modbus json logger registered.");
+
+    /* telnet json logger: one module per tx type, as the loggers are
+     * selected by sub state */
+    OutputRegisterTxSubModuleWithProgressSubState(LOGGER_JSON_TX, "eve-log", "JsonTelnetLog::login",
+            "eve-log.telnet", OutputJsonLogInitSub, ALPROTO_TELNET, TELNET_TX_TYPE_LOGIN,
+            JsonGenericDirFlowLogger, TELNET_LOGIN_COMPLETE_TC, TELNET_LOGIN_COMPLETE_TS,
+            JsonLogThreadInit, JsonLogThreadDeinit);
+    OutputRegisterTxSubModuleWithProgressSubState(LOGGER_JSON_TX, "eve-log",
+            "JsonTelnetLog::command", "eve-log.telnet", OutputJsonLogInitSub, ALPROTO_TELNET,
+            TELNET_TX_TYPE_COMMAND, JsonGenericDirFlowLogger, TELNET_COMMAND_COMPLETE_TC,
+            TELNET_COMMAND_COMPLETE_TS, JsonLogThreadInit, JsonLogThreadDeinit);
+    SCLogDebug("telnet json logger registered.");
     /* tcp streaming data */
     LogTcpDataLogRegister();
     /* log stats */

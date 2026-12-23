@@ -1303,8 +1303,10 @@ void DetectRegisterAppLayerHookLists(void)
             uint8_t max_sub_state = AppLayerParserGetMaxSubState(a);
             SCLogDebug("%s: max sub state for %u is %u", alproto_name, a, max_sub_state);
             for (uint8_t s = 1; s <= max_sub_state; s++) {
-                const uint8_t max_state = AppLayerParserGetSubStateCompletion(
-                        a, s); // TODO allow different completion per direction?
+                const uint8_t complete_ts =
+                        AppLayerParserGetSubStateCompletionDir(a, s, STREAM_TOSERVER);
+                const uint8_t complete_tc =
+                        AppLayerParserGetSubStateCompletionDir(a, s, STREAM_TOCLIENT);
                 const char *sub_state_name = AppLayerParserGetSubStateName(a, s);
                 if (sub_state_name == NULL)
                     continue;
@@ -1325,16 +1327,16 @@ void DetectRegisterAppLayerHookLists(void)
                 snprintf(ts_tx_complete, sizeof(ts_tx_complete), "%s:%s:request_complete:generic",
                         alproto_name, sub_state_name);
                 DetectAppLayerInspectEngineRegisterSubState(ts_tx_complete, a, SIG_FLAG_TOSERVER, s,
-                        max_state, DetectEngineInspectGenericList, NULL);
+                        complete_ts, DetectEngineInspectGenericList, NULL);
 
                 char tc_tx_complete[64];
                 snprintf(tc_tx_complete, sizeof(tc_tx_complete), "%s:%s:response_complete:generic",
                         alproto_name, sub_state_name);
                 DetectAppLayerInspectEngineRegisterSubState(tc_tx_complete, a, SIG_FLAG_TOCLIENT, s,
-                        max_state, DetectEngineInspectGenericList, NULL);
+                        complete_tc, DetectEngineInspectGenericList, NULL);
 
                 /* to_server */
-                for (uint8_t state = 0; state <= max_state; state++) {
+                for (uint8_t state = 0; state <= complete_ts; state++) {
                     const char *state_name =
                             AppLayerParserGetSubStateProgressName(a, s, state, STREAM_TOSERVER);
                     BUG_ON(state_name == NULL);
@@ -1348,7 +1350,7 @@ void DetectRegisterAppLayerHookLists(void)
                     }
                 }
                 /* to_client */
-                for (uint8_t state = 0; state <= max_state; state++) {
+                for (uint8_t state = 0; state <= complete_tc; state++) {
                     const char *state_name =
                             AppLayerParserGetSubStateProgressName(a, s, state, STREAM_TOCLIENT);
                     BUG_ON(state_name == NULL);
@@ -1549,19 +1551,26 @@ static int SigParseProtoHookApp(
             SCLogError("invalid tx type specification '%s'", hook);
             return -1;
         }
-        if (strcmp(p, "http2") == 0 || strcmp(p, "doh2") == 0) {
-            if (strcmp(t, "stream") == 0) {
-                sub_state = HTTP2TxTypeStream;
-            } else if (strcmp(t, "global") == 0) {
-                sub_state = HTTP2TxTypeGlobal;
-            } else {
-                SCLogError("unknown %s tx type specification '%s': valid values are 'stream' "
-                           "and 'global'",
-                        p, hook);
-                return -1;
+        const uint8_t max_sub_state = AppLayerParserGetMaxSubState(s->alproto);
+        for (uint8_t ss = 1; ss <= max_sub_state; ss++) {
+            const char *sub_name = AppLayerParserGetSubStateName(s->alproto, ss);
+            if (sub_name != NULL && strcmp(sub_name, t) == 0) {
+                sub_state = ss;
+                break;
             }
-        } else {
-            SCLogError("sub states currently only supported for http2 and doh2");
+        }
+        if (sub_state == 0) {
+            char names[256] = "";
+            for (uint8_t ss = 1; ss <= max_sub_state; ss++) {
+                const char *n = AppLayerParserGetSubStateName(s->alproto, ss);
+                if (n == NULL)
+                    continue;
+                if (names[0] != '\0')
+                    strlcat(names, ", ", sizeof(names));
+                strlcat(names, n, sizeof(names));
+            }
+            SCLogError(
+                    "unknown %s sub-state specification '%s': valid values are %s", p, hook, names);
             return -1;
         }
         /* FW hook LTE mode: the lower bound form is firewall only */
@@ -1576,8 +1585,10 @@ static int SigParseProtoHookApp(
             SCLogDebug("hook and prior hooks: '%s'", h);
             s->flags |= SIG_FLAG_FW_HOOK_LTE;
         }
-        const uint8_t max_state = AppLayerParserGetSubStateCompletion(
-                s->alproto, sub_state); // TODO allow different completion per direction?
+        const uint8_t complete_ts =
+                AppLayerParserGetSubStateCompletionDir(s->alproto, sub_state, STREAM_TOSERVER);
+        const uint8_t complete_tc =
+                AppLayerParserGetSubStateCompletionDir(s->alproto, sub_state, STREAM_TOCLIENT);
         if (strcmp(h, "request_started") == 0) {
             s->flags |= SIG_FLAG_TOSERVER;
             s->init_data->hook = SetAppHook(s->alproto, sub_state,
@@ -1588,10 +1599,10 @@ static int SigParseProtoHookApp(
                     0); // state 0 should be the starting state in each protocol.
         } else if (strcmp(h, "request_complete") == 0) {
             s->flags |= SIG_FLAG_TOSERVER;
-            s->init_data->hook = SetAppHook(s->alproto, sub_state, max_state);
+            s->init_data->hook = SetAppHook(s->alproto, sub_state, complete_ts);
         } else if (strcmp(h, "response_complete") == 0) {
             s->flags |= SIG_FLAG_TOCLIENT;
-            s->init_data->hook = SetAppHook(s->alproto, sub_state, max_state);
+            s->init_data->hook = SetAppHook(s->alproto, sub_state, complete_tc);
         } else {
             const int8_t progress_ts =
                     AppLayerParserGetSubStateProgressId(s->alproto, sub_state, h, STREAM_TOSERVER);
@@ -4773,8 +4784,8 @@ static bool FwPolicyStateKeyIsKnown(AppProto a, const char *sub_state_name, cons
         if (sub_name == NULL || strcmp(sub_name, sub_state_name) != 0) {
             continue;
         }
-        const uint8_t max_state = AppLayerParserGetSubStateCompletion(a, s);
         for (size_t d = 0; d < 2; d++) {
+            const uint8_t max_state = AppLayerParserGetSubStateCompletionDir(a, s, dirs[d]);
             for (uint8_t state = 0; state <= max_state; state++) {
                 const char *name = AppLayerParserGetSubStateProgressName(a, s, state, dirs[d]);
                 if (name == NULL) {
@@ -4978,10 +4989,12 @@ int DetectFirewallLoadDefaultPolicies(DetectEngineCtx *de_ctx)
                     continue;
 
                 // iterate the states belonging to the sub state
-                const uint8_t max_state = AppLayerParserGetSubStateCompletion(
-                        a, s); // TODO allow different completion per direction?
+                const uint8_t max_state_ts =
+                        AppLayerParserGetSubStateCompletionDir(a, s, STREAM_TOSERVER);
+                const uint8_t max_state_tc =
+                        AppLayerParserGetSubStateCompletionDir(a, s, STREAM_TOCLIENT);
                 /* to_server */
-                for (uint8_t state = 0; state <= max_state; state++) {
+                for (uint8_t state = 0; state <= max_state_ts; state++) {
                     SCLogDebug("protocol %s: sub state:%s state:%u", AppProtoToString(a),
                             sub_state_name, state);
                     const char *state_name =
@@ -4989,12 +5002,12 @@ int DetectFirewallLoadDefaultPolicies(DetectEngineCtx *de_ctx)
                     BUG_ON(state_name == NULL);
                     SCLogDebug("protocol %s: sub state:%s state:%s", AppProtoToString(a),
                             sub_state_name, state_name);
-                    if (DoParseAppPolicy(prefix, a, s, sub_state_name, state_name, state, max_state,
-                                STREAM_TOSERVER, fw_policies) < 0)
+                    if (DoParseAppPolicy(prefix, a, s, sub_state_name, state_name, state,
+                                max_state_ts, STREAM_TOSERVER, fw_policies) < 0)
                         return -1;
                 }
                 /* to_client */
-                for (uint8_t state = 0; state <= max_state; state++) {
+                for (uint8_t state = 0; state <= max_state_tc; state++) {
                     SCLogDebug("protocol %s: to_client: sub state:%s state:%u", AppProtoToString(a),
                             sub_state_name, state);
                     const char *state_name =
@@ -5002,8 +5015,8 @@ int DetectFirewallLoadDefaultPolicies(DetectEngineCtx *de_ctx)
                     BUG_ON(state_name == NULL);
                     SCLogDebug("protocol %s: to_client: sub state:%s state:%s", AppProtoToString(a),
                             sub_state_name, state_name);
-                    if (DoParseAppPolicy(prefix, a, s, sub_state_name, state_name, state, max_state,
-                                STREAM_TOCLIENT, fw_policies) < 0)
+                    if (DoParseAppPolicy(prefix, a, s, sub_state_name, state_name, state,
+                                max_state_tc, STREAM_TOCLIENT, fw_policies) < 0)
                         return -1;
                 }
 

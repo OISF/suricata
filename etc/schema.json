@@ -9457,6 +9457,53 @@
                 }
             }
         },
+        "telnet": {
+            "type": "object",
+            "description": "Telnet transaction: one record per login exchange and one per post-auth command line",
+            "additionalProperties": false,
+            "properties": {
+                "auth_result": {
+                    "type": "string",
+                    "description": "Login result: success, failure, or pending",
+                    "suricata": {
+                        "keywords": [
+                            "telnet.auth_result"
+                        ]
+                    }
+                },
+                "login": {
+                    "type": "string",
+                    "description": "Login name, when a login prompt preceded the line; a name rejected by the server is still recorded, with auth_result failure"
+                },
+                "password_redacted": {
+                    "type": "boolean",
+                    "description": "A password line was seen and redacted from the request lines (passwords logging disabled)"
+                },
+                "request": {
+                    "type": "array",
+                    "description": "Client-side lines of the exchange, line ends stripped. Password lines - incl. a line sent before any prompt the parser recognised - are replaced by a redaction marker unless app-layer.protocols.telnet.passwords is enabled",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "response": {
+                    "type": "array",
+                    "description": "Server-side lines of the exchange (prompts, banner and result lines); a login exchange also carries the server lines up to the first client line after the result line; for a command transaction an excerpt, logged only when app-layer.protocols.telnet.log-command-output is enabled. Line ends stripped",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "response_len": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Command response bytes seen so far, ctl bytes included; command transactions only"
+                },
+                "truncated": {
+                    "type": "boolean",
+                    "description": "A line buffer reached the size cap or a line was clipped at app-layer.protocols.telnet.max-line-length; the line is cut and the rest of it dropped up to the next line end"
+                }
+            }
+        },
         "template": {
             "type": "object",
             "additionalProperties": false,

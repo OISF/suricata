@@ -1,0 +1,8 @@
+# Telnet app-layer event rules
+#
+# These SIDs fall in the telnet block. See rules/README.md
+#
+# These sigs fire at most once per connection.
+#
+
+alert telnet any any -> any any (msg:"SURICATA Telnet too many transactions"; app-layer-event:telnet.too_many_transactions; classtype:protocol-command-decode; sid:2246000; rev:1;)
