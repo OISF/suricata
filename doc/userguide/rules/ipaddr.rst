@@ -10,7 +10,7 @@ ip.src
 ------
 
 The `ip.src` keyword is a sticky buffer to match on source IP address. It matches on the binary representation
-and is compatible with datasets of types `ip` and `ipv4`.
+and is compatible with datasets of types `ip`, `ipv4` and `cidr`.
 
 Example:
 
@@ -22,7 +22,7 @@ ip.dst
 ------
 
 The `ip.dst` keyword is a sticky buffer to match on destination IP address. It matches on the binary representation
-and is compatible with the dataset of type `ip` and `ipv4`.
+and is compatible with datasets of types `ip`, `ipv4` and `cidr`.
 
 Example:
 

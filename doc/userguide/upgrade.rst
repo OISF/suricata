@@ -204,6 +204,11 @@ Keyword Changes
   See :doc:`rules/ssh-keywords` for the full state and failure
   semantics.
 
+- ``dataset`` and ``datarep`` rules with an invalid option now fail to load.
+  Before, a rule such as ``dataset:isset,x,type ip4`` or one that gave
+  ``save`` twice logged an error and could still load, using the options
+  before the invalid one. Run ``suricata -T`` with the new version to find
+  such rules.
 - ``flowint`` addition and subtraction no longer wrap around; results
   are capped at 4294967295 and floored at 0. See :ref:`flowint`.
 
