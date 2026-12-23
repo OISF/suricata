@@ -324,16 +324,21 @@ static int SRepSplitLine(SRepCIDRTree *cidr_ctx, char *line, Address *ip, uint8_
 
 #define SREP_SHORTNAME_LEN 32
 static char srep_cat_table[SREP_MAX_CATS][SREP_SHORTNAME_LEN];
+/** a rule reload can replace the categories while a tenant's rules are parsed */
+static SCMutex srep_cat_table_lock = SCMUTEX_INITIALIZER;
 
 uint8_t SCSRepCatGetByShortname(const char *shortname)
 {
-    uint8_t cat;
-    for (cat = 0; cat < SREP_MAX_CATS; cat++) {
-        if (strcmp(srep_cat_table[cat], shortname) == 0)
-            return cat;
+    uint8_t found = 0;
+    SCMutexLock(&srep_cat_table_lock);
+    for (uint8_t cat = 0; cat < SREP_MAX_CATS; cat++) {
+        if (strcmp(srep_cat_table[cat], shortname) == 0) {
+            found = cat;
+            break;
+        }
     }
-
-    return 0;
+    SCMutexUnlock(&srep_cat_table_lock);
+    return found;
 }
 
 static int SRepLoadCatFile(const char *filename)
@@ -364,15 +369,20 @@ static inline size_t GetEffectiveLineLen(const char *line)
     return len;
 }
 
+/** \brief load the categories, replacing those loaded before
+ *
+ *  The categories are only used to parse rules, which store the category
+ *  number, so a running detect engine is not affected by a reload of
+ *  the categories for a new one.
+ *
+ *  \retval 0 ok
+ *  \retval -1 read error, the categories loaded before are kept
+ */
 int SRepLoadCatFileFromFD(FILE *fp)
 {
     char line[8192] = "";
-    Address a;
-    memset(&a, 0x00, sizeof(a));
-    a.family = AF_INET;
-    memset(&srep_cat_table, 0x00, sizeof(srep_cat_table));
-
-    BUG_ON(SRepGetVersion() > 0);
+    char table[SREP_MAX_CATS][SREP_SHORTNAME_LEN];
+    memset(&table, 0x00, sizeof(table));
 
     while(fgets(line, (int)sizeof(line), fp) != NULL) {
         size_t len = GetEffectiveLineLen(line);
@@ -387,11 +397,18 @@ int SRepLoadCatFileFromFD(FILE *fp)
         uint8_t cat = 0;
         char shortname[SREP_SHORTNAME_LEN];
         if (SRepCatSplitLine(line, &cat, shortname, sizeof(shortname)) == 0) {
-            strlcpy(srep_cat_table[cat], shortname, SREP_SHORTNAME_LEN);
+            strlcpy(table[cat], shortname, SREP_SHORTNAME_LEN);
         } else {
             SCLogError("bad line \"%s\"", line);
         }
     }
+    if (ferror(fp)) {
+        SCLogError("failed to read the reputation categories");
+        return -1;
+    }
+    SCMutexLock(&srep_cat_table_lock);
+    memcpy(&srep_cat_table, &table, sizeof(srep_cat_table));
+    SCMutexUnlock(&srep_cat_table_lock);
 
     SCLogDebug("IP Rep categories:");
     int i;
@@ -503,18 +520,49 @@ int SRepLoadFileFromFD(SRepCIDRTree *cidr_ctx, FILE *fp)
 }
 
 /**
- *  \brief Create the path if default-rule-path was specified
- *  \param sig_file The name of the file
- *  \retval str Pointer to the string path + sig_file
+ *  \brief Get a reputation setting for a detect engine
+ *
+ *  A detect engine set up by a rule reload uses the setting under its
+ *  config prefix. If the prefix doesn't have it, the global setting is
+ *  used.
+ *
+ *  Tenants always use the global settings: the reputation of a host is
+ *  in the host table and the categories are global, so neither can
+ *  differ between tenants.
+ *
+ *  \param de_ctx detect engine
+ *  \param name setting name
+ *  \retval node config node, or NULL if not set
  */
-static char *SRepCompleteFilePath(char *file)
+static SCConfNode *SRepConfGetNode(const DetectEngineCtx *de_ctx, const char *name)
+{
+    if (de_ctx->tenant_id == 0 && strlen(de_ctx->config_prefix) > 0) {
+        char varname[256];
+        snprintf(varname, sizeof(varname), "%s.%s", de_ctx->config_prefix, name);
+        SCConfNode *node = SCConfGetNode(varname);
+        if (node != NULL) {
+            return node;
+        }
+    }
+    return SCConfGetNode(name);
+}
+
+/**
+ *  \brief Create the path if default-reputation-path was specified
+ *  \param de_ctx detect engine
+ *  \param file The name of the file
+ *  \retval str Pointer to the string path + file
+ */
+static char *SRepCompleteFilePath(const DetectEngineCtx *de_ctx, char *file)
 {
     const char *defaultpath = NULL;
     char *path = NULL;
 
     /* Path not specified */
     if (PathIsRelative(file)) {
-        if (SCConfGetNonNull("default-reputation-path", &defaultpath) == 1) {
+        SCConfNode *node = SRepConfGetNode(de_ctx, "default-reputation-path");
+        if (node != NULL && node->val != NULL) {
+            defaultpath = node->val;
             SCLogDebug("Default path: %s", defaultpath);
             size_t path_len = sizeof(char) * (strlen(defaultpath) +
                           strlen(file) + 2);
@@ -550,8 +598,9 @@ static char *SRepCompleteFilePath(char *file)
  *  \retval 0 ok
  *  \retval -1 error
  *
- *  If this function is called more than once, the category file
- *  is not reloaded.
+ *  The categories file is loaded at startup and on every rule reload, but
+ *  not again for each tenant. If that fails on a reload, the categories
+ *  loaded before are kept.
  */
 int SRepInit(DetectEngineCtx *de_ctx)
 {
@@ -577,8 +626,11 @@ int SRepInit(DetectEngineCtx *de_ctx)
     }
 
     /* if both settings are missing, we assume the user doesn't want ip rep */
-    (void)SCConfGet("reputation-categories-file", &filename);
-    files = SCConfGetNode("reputation-files");
+    SCConfNode *node = SRepConfGetNode(de_ctx, "reputation-categories-file");
+    if (node != NULL) {
+        filename = node->val;
+    }
+    files = SRepConfGetNode(de_ctx, "reputation-files");
     if (filename == NULL && files == NULL) {
         SCLogConfig("IP reputation disabled");
         return 0;
@@ -589,20 +641,23 @@ int SRepInit(DetectEngineCtx *de_ctx)
         return -1;
     }
 
-    if (init) {
-        if (filename == NULL) {
+    if (filename == NULL) {
+        if (init) {
             SCLogError("\"reputation-categories-file\" not set");
             return -1;
         }
-
-        /* init even if we have reputation files, so that when we
-         * have a live reload, we have inited the cats */
-        if (SRepLoadCatFile(filename) < 0) {
+    } else if ((init || de_ctx->tenant_id == 0) && SRepLoadCatFile(filename) < 0) {
+        if (init) {
             SCLogError("failed to load reputation "
                        "categories file %s",
                     filename);
             return -1;
         }
+        /* don't leave the new detect engine without reputation data
+         * because of the categories */
+        SCLogWarning("failed to load reputation categories file %s, "
+                     "keeping the categories loaded before",
+                filename);
     }
 
     de_ctx->srep_version = SRepIncrVersion();
@@ -611,7 +666,7 @@ int SRepInit(DetectEngineCtx *de_ctx)
     /* ok, let's load reputation files from the general config */
     if (files != NULL) {
         TAILQ_FOREACH(file, &files->head, next) {
-            char *sfile = SRepCompleteFilePath(file->val);
+            char *sfile = SRepCompleteFilePath(de_ctx, file->val);
             if (sfile) {
                 SCLogInfo("Loading reputation file: %s", sfile);
 
