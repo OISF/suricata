@@ -346,6 +346,11 @@ outputs:
         - ldap
         - pop3
         - llmnr
+        - socks:
+            #passwords: no           # enable output of RFC 1929 passwords.
+                                      # Disabled by default, in which case
+                                      # "password_redacted": true is logged
+                                      # when a password was seen
         #- modbus
         - imap
         - arp:

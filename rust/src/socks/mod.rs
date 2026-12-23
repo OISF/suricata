@@ -15,7 +15,8 @@
  * 02110-1301, USA.
  */
 
-//! Application layer socks parser module.
+//! Application layer socks parser and logger module.
 
+pub mod logger;
 mod parser;
 pub mod socks;
