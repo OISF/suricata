@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2011 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -23,6 +23,17 @@
 
 #ifndef SURICATA_DETECT_ENGINE_FILE_H
 #define SURICATA_DETECT_ENGINE_FILE_H
+
+/** \brief check if the current inspection of a rule leaves out this file */
+static inline bool DetectFileFiltered(const DetectEngineThreadCtx *det_ctx, const File *file)
+{
+    if (likely(det_ctx->file_filter == DETECT_FILE_FILTER_NONE))
+        return false;
+    if (det_ctx->file_filter == DETECT_FILE_FILTER_LAST)
+        return file->next != NULL;
+    const bool seen = (file->flags & FILE_DETECT_SEEN) != 0;
+    return seen != (det_ctx->file_filter == DETECT_FILE_FILTER_SEEN);
+}
 
 uint8_t DetectFileInspectGeneric(DetectEngineCtx *de_ctx, DetectEngineThreadCtx *det_ctx,
         const struct DetectEngineAppInspectionEngine_ *engine, const Signature *s, Flow *f,

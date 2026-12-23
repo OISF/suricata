@@ -73,6 +73,9 @@ static uint8_t DetectFileInspect(DetectEngineThreadCtx *det_ctx, Flow *f, const 
     for (File *file = ffc->head; file != NULL; file = file->next) {
         SCLogDebug("file");
 
+        if (DetectFileFiltered(det_ctx, file))
+            continue;
+
         if (file->state == FILE_STATE_NONE) {
             SCLogDebug("file state FILE_STATE_NONE");
             continue;

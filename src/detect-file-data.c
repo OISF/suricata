@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2022 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -515,6 +515,11 @@ uint8_t DetectEngineInspectFiledata(DetectEngineCtx *de_ctx, DetectEngineThreadC
     int local_file_id = 0;
     File *file = ffc->head;
     for (; file != NULL; file = file->next) {
+        if (DetectFileFiltered(det_ctx, file)) {
+            local_file_id++;
+            continue;
+        }
+
         InspectionBuffer *buffer = FiledataGetDataCallback(det_ctx, transforms, f, flags, file,
                 engine->sm_list, engine->sm_list_base, local_file_id, txv);
         if (buffer == NULL) {

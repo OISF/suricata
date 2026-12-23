@@ -1307,6 +1307,14 @@ typedef struct ByteVarSlot_ {
     const Signature *writer;
 } ByteVarSlot;
 
+/** \brief files a rule is inspected against */
+enum __attribute__((__packed__)) DetectFileFilter {
+    DETECT_FILE_FILTER_NONE = 0, /**< all files */
+    DETECT_FILE_FILTER_SEEN,     /**< only files with FILE_DETECT_SEEN */
+    DETECT_FILE_FILTER_NEW,      /**< only files without FILE_DETECT_SEEN */
+    DETECT_FILE_FILTER_LAST,     /**< only the last file */
+};
+
 /**
   * Detection engine thread data.
   */
@@ -1354,6 +1362,8 @@ typedef struct DetectEngineThreadCtx_ {
     uint8_t json_content_len;
     /* true if tx_id is set */
     bool tx_id_set;
+    /** files left out of the current inspection of a rule */
+    enum DetectFileFilter file_filter;
     /** true once byte_extract or byte_math wrote byte_values for the signature
      *  being inspected; tells DetectRunTxInspectRule the values need keeping */
     bool byte_vars_dirty;
