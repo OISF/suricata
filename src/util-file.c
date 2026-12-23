@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2020 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -610,6 +610,7 @@ void FileContainerAdd(FileContainer *ffc, File *ff)
 int FileStore(File *ff)
 {
     SCLogDebug("ff %p", ff);
+    ff->flags &= ~FILE_NOSTORE;
     ff->flags |= FILE_STORE;
     SCReturnInt(0);
 }
@@ -1232,8 +1233,33 @@ static int FilePruneInspectWindowOverflowTest(void)
     PASS;
 }
 
+/** \test a file opened with storing disabled is stored once a rule asks for it */
+static int FileStoreClearsNoStoreTest(void)
+{
+    const int detect_disabled = g_detect_disabled;
+    g_detect_disabled = 0;
+
+    StreamingBufferConfig sbcfg = STREAMING_BUFFER_CONFIG_INITIALIZER;
+    FileContainer *ffc = FileContainerAlloc();
+    FAIL_IF_NULL(ffc);
+
+    FAIL_IF(FileOpenFileWithId(ffc, &sbcfg, 7, (const uint8_t *)"f", 1, NULL, 0,
+                    FILE_NOSTORE | FILE_NOMAGIC | FILE_NOMD5 | FILE_NOSHA1 | FILE_NOSHA256) != 0);
+    FAIL_IF_NULL(ffc->tail);
+    FAIL_IF_NOT(ffc->tail->flags & FILE_NOSTORE);
+
+    FileStoreFileById(ffc, 7);
+    FAIL_IF_NOT(ffc->tail->flags & FILE_STORE);
+    FAIL_IF(ffc->tail->flags & FILE_NOSTORE);
+
+    FileContainerFree(ffc, &sbcfg);
+    g_detect_disabled = detect_disabled;
+    PASS;
+}
+
 void FileRegisterTests(void)
 {
+    UtRegisterTest("FileStoreClearsNoStoreTest", FileStoreClearsNoStoreTest);
     UtRegisterTest("FilePruneInspectWindowOverflowTest", FilePruneInspectWindowOverflowTest);
 }
 #endif /* UNITTESTS */
