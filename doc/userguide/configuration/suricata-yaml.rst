@@ -2193,7 +2193,7 @@ It is also possible to extract raw conversations as files with the
 key ``raw-extraction``. Note that in this case the whole conversation
 will be stored as a file, including SMTP headers and body content. The filename
 will be set to "rawmsg". Usual file-related signatures will match on the raw
-content of the email.
+content of the email. BDAT chunked messages are not stored by ``raw-extraction``.
 This configuration parameter has a ``false`` default value. It is
 incompatible with ``decode-mime``. If both are enabled,
 ``raw-extraction`` will be automatically disabled.
@@ -2227,8 +2227,31 @@ sooner.
 ::
 
       smtp:
+        max-bdat-chunk-len: 1 GB
         max-rcpt-size: 64KiB
         max-rcpt: 1000
+
+BDAT chunked messages
+^^^^^^^^^^^^^^^^^^^^^
+
+A chunked message is closed by a ``BDAT <n> LAST`` command. An accepted command
+that does not drop the message once a chunk has been delivered, or ending the
+connection there, raises ``smtp.bdat_last_missing``; ending it with a chunk only
+partly delivered raises ``smtp.bdat_incomplete_chunk``. ``RSET``, ``QUIT`` and a
+mid-session ``HELO`` or ``EHLO`` drop the message the way ``LAST`` ends it, so
+they raise nothing, and they do so only once the server accepts them: a rejected
+one leaves the message open for a later ``BDAT <n> LAST``. ``NOOP``, ``VRFY``,
+``EXPN`` and ``HELP`` leave it open.
+
+The ``max-bdat-chunk-len`` parameter limits the length a single ``BDAT`` command
+may declare; a larger value raises ``smtp.bdat_max_chunk_len_exceeded``. The
+octets behind such a command are still read as the chunk it declares, but they
+skip MIME decoding, file extraction and ``file_data`` inspection, and the open
+file is logged truncated, so lowering the parameter leaves oversized messages
+uninspected rather than rejecting them. Once a chunk exceeds the limit, every
+later chunk of that message skips inspection too, even when its declared length
+is within the limit. ``raw-extraction`` does not store chunked messages. The
+default is 1 GB; set it to 0 to disable the check.
 
 Configure WebSocket
 ~~~~~~~~~~~~~~~~~~~

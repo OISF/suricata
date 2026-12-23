@@ -44,4 +44,8 @@ alert smtp any any -> any any (msg:"SURICATA SMTP Mime max attachments kept"; fl
 # 64 KiB before it was processed: a boundary or filename past the cut is lost
 alert smtp any any -> any any (msg:"SURICATA SMTP Mime truncated header value"; flow:established,to_server; app-layer-event:smtp.mime_truncated_header_value; flowint:smtp.anomaly.count,+,1; classtype:protocol-command-decode; sid:2220029; rev:1;)
 
-# next sid 2220030
+alert smtp any any -> any any (msg:"SURICATA SMTP chunked message not ended by BDAT LAST"; flow:established,to_server; app-layer-event:smtp.bdat_last_missing; flowint:smtp.anomaly.count,+,1; classtype:protocol-command-decode; sid:2220030; rev:1;)
+alert smtp any any -> any any (msg:"SURICATA SMTP BDAT chunk shorter than declared"; flow:established,to_server; app-layer-event:smtp.bdat_incomplete_chunk; flowint:smtp.anomaly.count,+,1; classtype:protocol-command-decode; sid:2220031; rev:1;)
+alert smtp any any -> any any (msg:"SURICATA SMTP BDAT declares a chunk length above the configured limit"; flow:established,to_server; app-layer-event:smtp.bdat_max_chunk_len_exceeded; flowint:smtp.anomaly.count,+,1; classtype:protocol-command-decode; sid:2220032; rev:1;)
+
+# next sid 2220033

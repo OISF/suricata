@@ -70,6 +70,10 @@ enum {
     SMTP_DECODER_EVENT_MIME_MAX_BOUNDARIES,
     SMTP_DECODER_EVENT_MIME_MAX_ATTACHMENTS,
     SMTP_DECODER_EVENT_MIME_TRUNCATED_HEADER_VALUE,
+
+    SMTP_DECODER_EVENT_BDAT_LAST_MISSING,
+    SMTP_DECODER_EVENT_BDAT_INCOMPLETE_CHUNK,
+    SMTP_DECODER_EVENT_BDAT_MAX_CHUNK_LEN_EXCEEDED,
 };
 
 typedef struct SMTPString_ {
@@ -95,6 +99,9 @@ typedef struct SMTPTransaction_ {
     /** id of this tx, starting at 0 */
     uint64_t tx_id;
 
+    /** command queue slot that created this transaction */
+    uint16_t creation_cmd_idx;
+
     AppLayerTxData tx_data;
 
     /** to-server firewall progress state. */
@@ -109,6 +116,19 @@ typedef struct SMTPTransaction_ {
     bool rcpt_to_limit_reached;
     /** the mime decoding parser state */
     MimeStateSMTP *mime_state;
+    /** the mime parser belongs to a BDAT message, not to a DATA one */
+    bool bdat_mime;
+    /** BDAT body line under assembly: chunk octets are not line delimited, so a MIME
+     *  line can straddle a chunk or segment edge. Owned by the tx. */
+    uint8_t *bdat_line;
+    uint32_t bdat_line_len;
+    bool bdat_discard; /* rest of a line past SMTP_LINE_BUFFER_LIMIT, dropped to its LF */
+    /** whether the MIME parser has already seen a fragment of this logical line */
+    bool mime_line_continued;
+    /** a chunk of the current message declared more octets than max-bdat-chunk-len: its
+     *  octets are counted and skipped as data, but never MIME parsed nor file extracted.
+     *  Set for a command that parses, and ends with the message it was declared in. */
+    bool bdat_oversize;
 
     /* MAIL FROM parameters */
     uint8_t *mail_from;
@@ -135,6 +155,8 @@ typedef struct SMTPConfig {
     uint64_t max_tx;
     /** limit on the memory used by recipients of a flow's live transactions, 0 for no limit */
     uint32_t max_rcpt_size;
+    /** 0 means no limit on the octet count a BDAT command may declare */
+    uint32_t max_bdat_chunk_len;
 
     bool raw_extraction;
     /** limit on the number of recipients of a flow's live transactions, 0 for no limit */
@@ -166,6 +188,30 @@ typedef struct SMTPState_ {
     uint32_t bdat_chunk_idx;
     /** memory used by the recipients of all live transactions */
     uint32_t rcpt_to_size;
+    /** a chunked message is waiting for the "BDAT <n> LAST" that ends it. Not
+     * derived from current_command: a command that changes no mail transaction
+     * state (NOOP, VRFY, EXPN, HELP) overwrites that while leaving the message. */
+    bool bdat_message_open;
+    /** whether any chunk octet has arrived for the current message */
+    bool bdat_message_has_octets;
+    /** a command that drops the message (RSET, QUIT, HELO, EHLO) arrived after
+     * a fully delivered chunk: the server's reply to that command decides. The
+     * command ends the message once accepted; a rejected one leaves the
+     * transaction and the message intact, and a later "BDAT <n> LAST" can
+     * still complete it. */
+    bool bdat_verdict_pending;
+    /** queued command slot whose reply owns the pending verdict */
+    uint16_t bdat_verdict_cmd_idx;
+    /** transaction that owns the chunked message being decided */
+    uint64_t bdat_verdict_message_tx_id;
+    /** first new transaction created while that verdict is pending, if any */
+    uint64_t bdat_verdict_new_tx_id;
+    /** whether the pending command drops the message when accepted */
+    bool bdat_verdict_drop;
+    /** reset kind of the pending command: 1 = bare RSET, 2 = HELO/EHLO */
+    uint8_t bdat_verdict_reset_kind;
+    /** whether a MAIL FROM is among the commands waiting for the verdict */
+    bool bdat_verdict_mail_from;
 
     /* the request commands are store here and the reply handler uses these
      * stored command in the buffer to match the reply(ies) with the command */
@@ -173,6 +219,8 @@ typedef struct SMTPState_ {
     uint8_t *cmds;
     /** tx id for each stored command */
     uint64_t *cmds_tx_ids;
+    /** whether each stored command is a bare reset that can take over a verdict */
+    uint8_t *cmds_takeover;
     /** the buffer length */
     uint16_t cmds_buffer_len;
     /** no of commands stored in the above buffer */
