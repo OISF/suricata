@@ -18,7 +18,9 @@
 use super::modbus::ModbusTransaction;
 use crate::jsonbuilder::{JsonBuilder, JsonError};
 
-use sawp_modbus::{Data, Message, Read, Write};
+use sawp_modbus::{
+    Data, DiagnosticSubfunction, ExceptionCode, FunctionCode, MEIType, Message, Read, Write,
+};
 
 #[no_mangle]
 pub extern "C" fn SCModbusToJson(tx: &ModbusTransaction, js: &mut JsonBuilder) -> bool {
@@ -51,7 +53,13 @@ fn log_message(msg: &Message, js: &mut JsonBuilder) -> Result<(), JsonError> {
     js.set_uint("protocol_id", msg.protocol_id)?;
     js.set_uint("unit_id", msg.unit_id)?;
     js.set_uint("function_raw", msg.function.raw)?;
-    js.set_string("function_code", &msg.function.code.to_string())?;
+    if msg.function.code == FunctionCode::Unknown {
+        // without the error bit, like the codes that have a name
+        let code = msg.function.raw & 0x7f;
+        js.set_string("function_code", &format!("unknown-{}", code))?;
+    } else {
+        js.set_string("function_code", &msg.function.code.to_string())?;
+    }
     js.set_string("access_type", &msg.access_type.to_string())?;
     js.set_string("category", &msg.category.to_string())?;
     js.set_string("error_flags", &msg.error_flags.to_string())?;
@@ -60,20 +68,32 @@ fn log_message(msg: &Message, js: &mut JsonBuilder) -> Result<(), JsonError> {
         Data::Exception(exc) => {
             js.open_object("exception")?;
             js.set_uint("raw", exc.raw)?;
-            js.set_string("code", &exc.code.to_string())?;
+            if exc.code == ExceptionCode::Unknown {
+                js.set_string("code", &format!("unknown-{}", exc.raw))?;
+            } else {
+                js.set_string("code", &exc.code.to_string())?;
+            }
             js.close()?;
         }
         Data::Diagnostic { func, data } => {
             js.open_object("diagnostic")?;
             js.set_uint("raw", func.raw)?;
-            js.set_string("code", &func.code.to_string())?;
+            if func.code == DiagnosticSubfunction::Reserved {
+                js.set_string("code", &format!("unknown-{}", func.raw))?;
+            } else {
+                js.set_string("code", &func.code.to_string())?;
+            }
             js.set_string_from_bytes("data", data)?;
             js.close()?;
         }
         Data::MEI { mei_type, data } => {
             js.open_object("mei")?;
             js.set_uint("raw", mei_type.raw)?;
-            js.set_string("code", &mei_type.code.to_string())?;
+            if mei_type.code == MEIType::Unknown {
+                js.set_string("code", &format!("unknown-{}", mei_type.raw))?;
+            } else {
+                js.set_string("code", &mei_type.code.to_string())?;
+            }
             js.set_string_from_bytes("data", data)?;
             js.close()?;
         }
