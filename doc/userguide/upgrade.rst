@@ -212,6 +212,10 @@ Keyword Changes
 - HTTP keywords that are only to server (like http.accept) no longer accept
   an optional argument (they were never meant to).
 
+- Rules that read a ``byte_extract`` or ``byte_math`` variable in another
+  buffer may alert differently, and rules with duplicate variable names or
+  more than 256 variables no longer load. See :ref:`byte_extract`.
+
 Default Changes
 ~~~~~~~~~~~~~~~
 - ``dnp3`` has reduced the maximum number of open transactions from
@@ -300,6 +304,11 @@ Other Changes
   :ref:`landlock`.
 - Lua scripts used by the ``lua`` and ``luaxform`` rule keywords must now
   be Lua source. Precompiled Lua bytecode (``luac`` output) is now rejected.
+- A rule that combines ``file.data``, ``file.name`` or ``file.magic`` with a file
+  keyword such as ``filesize`` or ``filesha256`` only matches if all of them match
+  on the same file. For an HTTP upload or email with several files, it could
+  alert on a combination of two files before. It could also miss a later file
+  that matched, so expect more alerts and stored files from some rules.
 
 Changes for Library Users and Plugin Developers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

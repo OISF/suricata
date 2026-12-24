@@ -3620,8 +3620,9 @@ static TmEcode ThreadCtxDoInit (DetectEngineCtx *de_ctx, DetectEngineThreadCtx *
 
     /* byte_extract/byte_math slots (value + written marker + writing
      * signature); zeroed so an unwritten slot reads as unset */
+    /* twice the size: the second half is for DetectRunTxInspectFiles() */
     det_ctx->byte_values =
-            SCCalloc((de_ctx->byte_extract_max_local_id + 1), sizeof(*det_ctx->byte_values));
+            SCCalloc(2 * (de_ctx->byte_extract_max_local_id + 1), sizeof(*det_ctx->byte_values));
     if (det_ctx->byte_values == NULL) {
         return TM_ECODE_FAILED;
     }

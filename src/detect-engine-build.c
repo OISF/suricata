@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2025 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -20,6 +20,7 @@
 #include "detect-engine.h"
 #include "detect-parse.h"
 #include "detect-content.h"
+#include "detect-byte.h"
 
 #include "detect-engine-build.h"
 #include "detect-engine-address.h"
@@ -2241,6 +2242,9 @@ static int SigMatchPrepare(DetectEngineCtx *de_ctx)
         }
         /* set up the pkt inspection engines */
         DetectEnginePktInspectionSetup(s);
+        /* buffers are inspected in engine order, which can differ from rule order */
+        DetectByteVarsCheckOrder(de_ctx, s);
+        DetectByteVarsMarkFileReads(s);
 
         if (rule_engine_analysis_set) {
             EngineAnalysisAddAllRulePatterns(de_ctx, s);

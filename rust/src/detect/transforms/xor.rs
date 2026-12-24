@@ -230,6 +230,30 @@ unsafe extern "C" fn xor_setup(
     r
 }
 
+/// Report the byte variable a transform reads its key from.
+///
+/// Returns true and sets `local_id` for an `xor` transform with a
+/// `var <name>` key; returns false for any other transform.
+///
+/// # Safety
+///
+/// `options` must be null or the options of a transform with id `transform`,
+/// and `local_id` must be a valid pointer.
+#[no_mangle]
+pub unsafe extern "C" fn SCDetectTransformByteVar(
+    transform: c_int, options: *const c_void, local_id: *mut u8,
+) -> bool {
+    if transform != G_TRANSFORM_XOR_ID || options.is_null() {
+        return false;
+    }
+    let ctx = &*(options as *const DetectTransformXorData);
+    if let XorKeySource::ByteVar(key) = &ctx.key_source {
+        *local_id = key.local_id;
+        return true;
+    }
+    false
+}
+
 /// Apply XOR to `input[xor_offset..]`, copying `input[..xor_offset]` unchanged.
 /// The copy is required because the output is a freshly allocated buffer that
 /// must contain the complete result at the same length as input.

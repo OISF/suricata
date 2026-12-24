@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2013 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -34,7 +34,11 @@
 #ifndef SURICATA_DETECT_ENGINE_STATE_H
 #define SURICATA_DETECT_ENGINE_STATE_H
 
-// forward declaration for bindgen
+/* forward declarations */
+typedef struct DetectEngineThreadCtx_ DetectEngineThreadCtx;
+typedef struct Signature_ Signature;
+
+/* forward declaration for bindgen */
 #define SigIntId uint32_t
 
 #define DETECT_ENGINE_INSPECT_SIG_NO_MATCH 0
@@ -50,6 +54,10 @@
  *  indicate that one of the files matched, but that there are still
  *  more files that have ongoing inspection. */
 #define DETECT_ENGINE_INSPECT_SIG_MATCH_MORE_FILES 4
+/** the file inspection portion of a sig cannot decide yet: a file keyword
+ *  needs more of a file that is still open. The sig is kept in the tx state
+ *  so it is inspected again when more data arrives. */
+#define DETECT_ENGINE_INSPECT_SIG_NO_MATCH_MORE_DATA 5
 
 /** number of DeStateStoreItem's in one DeStateStore object */
 #define DE_STATE_CHUNK_SIZE             15
@@ -92,8 +100,16 @@ typedef struct DetectEngineStateDirection_ {
     /* coccinelle: DetectEngineStateDirection:flags:DETECT_ENGINE_STATE_FLAG_ */
 } DetectEngineStateDirection;
 
+/* byte_extract and byte_math values one signature produced on a transaction.
+ * Defined in detect-engine-state.c. */
+struct DeStateByteVars_;
+
 typedef struct DetectEngineState_ {
     DetectEngineStateDirection dir_state[2];
+
+    /** byte variable values, one entry per signature and direction that
+     *  produced any on this transaction. A '=>' signature has one entry. */
+    struct DeStateByteVars_ *byte_vars;
 } DetectEngineState;
 
 /**
@@ -109,6 +125,12 @@ DetectEngineState *DetectEngineStateAlloc(void);
  * \param state DetectEngineState instance to free.
  */
 void SCDetectEngineStateFree(DetectEngineState *state);
+
+void DetectEngineStateRestoreByteVars(DetectEngineThreadCtx *det_ctx,
+        const DetectEngineState *state, const Signature *s, const int direction);
+
+void DetectEngineStateSaveByteVars(const DetectEngineThreadCtx *det_ctx, DetectEngineState *state,
+        const Signature *s, const int direction);
 
 #endif /* SURICATA_DETECT_ENGINE_STATE_H */
 

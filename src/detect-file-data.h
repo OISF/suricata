@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2011 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -39,6 +39,15 @@ void DetectFileRegisterFileProtocols(DetectFileHandlerTableElmt *entry);
 
 /* File registration table */
 extern DetectFileHandlerTableElmt filehandler_table[DETECT_TBLSIZE_STATIC];
+
+/** \brief check if an engine inspects file.data, file.name or file.magic */
+static inline bool DetectEngineIsFileBuffer(const DetectEngineAppInspectionEngine *e)
+{
+    return e->v2.Callback != NULL &&
+           (e->v2.Callback == filehandler_table[DETECT_FILE_DATA].Callback ||
+                   e->v2.Callback == filehandler_table[DETECT_FILE_NAME].Callback ||
+                   e->v2.Callback == filehandler_table[DETECT_FILE_MAGIC].Callback);
+}
 
 uint8_t DetectEngineInspectFiledata(DetectEngineCtx *de_ctx, DetectEngineThreadCtx *det_ctx,
         const DetectEngineAppInspectionEngine *engine, const Signature *s, Flow *f, uint8_t flags,

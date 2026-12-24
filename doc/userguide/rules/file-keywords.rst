@@ -7,6 +7,15 @@ Suricata comes with several rule keywords to match on various file
 properties. They depend on properly configured
 :doc:`../file-extraction/file-extraction`.
 
+If a rule combines ``file.data``, ``file.name`` or ``file.magic`` with a file
+keyword such as ``filesize`` or ``filesha256``, all of them have to match on the
+same file. A rule that has only the sticky buffers can match them on different
+files of one HTTP upload or email.
+
+If such a rule sets a variable in ``file.data`` with ``byte_extract`` or
+``byte_math``, and several files match, the variable has the value of the first
+one.
+
 file.data
 ---------
 

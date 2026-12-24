@@ -1,4 +1,4 @@
-/* Copyright (C) 2020 Open Information Security Foundation
+/* Copyright (C) 2020-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -28,5 +28,7 @@
 typedef uint8_t DetectByteIndexType;
 
 bool DetectByteRetrieveSMVar(const char *, const Signature *, int sm_list, DetectByteIndexType *);
+void DetectByteVarsMarkFileReads(const Signature *s);
+uint32_t DetectByteVarsCheckOrder(const DetectEngineCtx *de_ctx, const Signature *s);
 
 #endif /* SURICATA_DETECT_BYTE_H */

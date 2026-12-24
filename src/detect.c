@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2025 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -56,6 +56,7 @@
 
 #include "detect-engine-payload.h"
 #include "detect-engine-event.h"
+#include "detect-file-data.h"
 
 #include "detect-filestore.h"
 #include "detect-flowvar.h"
@@ -1339,6 +1340,352 @@ void *DetectGetInnerTx(void *tx_ptr, AppProto alproto, AppProto engine_alproto, 
     return tx_ptr;
 }
 
+/** \brief load the byte values a signature produced on this tx earlier
+ *
+ *  det_ctx->byte_values is written by every signature and transaction on this
+ *  thread, and the signature's producer engines may be done and not run again.
+ *  Has to precede anything that reads a byte variable, packet matches included.
+ */
+static inline void DetectRunTxLoadByteVars(DetectEngineThreadCtx *det_ctx,
+        const DetectTransaction *tx, const Signature *s, const int direction)
+{
+    if (s->byte_var_count == 0)
+        return;
+    det_ctx->byte_vars_dirty = false;
+    DetectEngineStateRestoreByteVars(det_ctx, tx->tx_data_ptr->de_state, s, direction);
+}
+
+/** \brief keep the byte values a signature produced with its inspect state
+ *
+ *  Called where inspect state is stored for the signature: those are the
+ *  passes after which its completed engines, producers included, are skipped.
+ *  A pass that stores nothing starts over and produces the values again.
+ */
+static inline void DetectRunTxKeepByteVars(const DetectEngineThreadCtx *det_ctx,
+        DetectTransaction *tx, const Signature *s, const int direction)
+{
+    if (s->byte_var_count == 0 || !det_ctx->byte_vars_dirty)
+        return;
+    DetectEngineState *de_state = tx->tx_data_ptr->de_state;
+    if (de_state != NULL)
+        DetectEngineStateSaveByteVars(det_ctx, de_state, s, direction);
+}
+
+/** \brief files of one direction of a transaction, for the rule being inspected
+ *
+ *  The file.data, file.name and file.magic buffers and the file keywords of a
+ *  rule have to match on the same file, so they are inspected together, file by
+ *  file. The result then counts for all of these engines. */
+struct DetectTxRuleFiles {
+    uint32_t engines; /**< inspect flags of the file engines, 0 if there is nothing to inspect */
+    uint32_t stored;  /**< the ones that matched on the last file of the previous run */
+    uint32_t last;    /**< the ones that matched on the last file, if that is undecided */
+    uint32_t any;     /**< the ones that matched on any file */
+    bool done;        /**< result is set */
+    bool pending;     /**< the last file is undecided */
+    bool more;        /**< a file matched, and the last one is a later file that is open */
+    bool same;        /**< the file that matched or is undecided is the one of the previous run */
+    uint8_t result;   /**< DETECT_ENGINE_INSPECT_SIG_* */
+};
+
+/** \internal
+ *  \brief check if an engine inspects files, and applies to a transaction */
+static inline bool DetectIsTxFileEngine(const DetectEngineAppInspectionEngine *e, const Flow *f,
+        const DetectTransaction *tx, const uint8_t dir)
+{
+    if (e->alproto != ALPROTO_UNKNOWN && (e->dir != dir || e->sub_state != tx->tx_type ||
+                                                 !AppProtoEquals(e->alproto, f->alproto)))
+        return false;
+    return e->id == DE_STATE_ID_FILE_INSPECT || DetectEngineIsFileBuffer(e);
+}
+
+/** \internal
+ *  \brief get the file engines of a rule for one direction of a transaction
+ *  \retval their inspect flags, 0 if the rule has no file keyword there */
+static uint32_t DetectTxFileEngines(
+        const Signature *s, const Flow *f, const DetectTransaction *tx, const uint8_t dir)
+{
+    uint32_t engines = 0;
+    for (const DetectEngineAppInspectionEngine *e = s->app_inspect; e != NULL; e = e->next) {
+        if (DetectIsTxFileEngine(e, f, tx, dir))
+            engines |= BIT_U32(e->id);
+    }
+    return (engines & DE_STATE_FLAG_FILE_INSPECT) ? engines : 0;
+}
+
+/** \internal
+ *  \brief get the engines that read a byte variable set from a file buffer
+ *  \retval their inspect flags */
+static uint32_t DetectTxFileByteVarEngines(const Signature *s)
+{
+    uint32_t engines = 0;
+    for (const DetectEngineAppInspectionEngine *e = s->app_inspect;
+            s->byte_var_count > 0 && e != NULL; e = e->next) {
+        if (e->file_byte_var)
+            engines |= BIT_U32(e->id);
+    }
+    return engines;
+}
+
+/** \internal
+ *  \brief check for a '=>' rule that compares the response with a byte variable
+ *         of a file of the request
+ *
+ *  Only for a rule with a file keyword for the request, and none for the
+ *  response.
+ *
+ *  \retval inspect flags of the file engines that have to match before the
+ *          response is inspected, 0 if there are none */
+static uint32_t DetectTxFilesBeforeResponse(
+        const Signature *s, const Flow *f, const DetectTransaction *tx)
+{
+    if (likely((s->flags & SIG_FLAG_TXBOTHDIR) == 0 || s->byte_var_count == 0))
+        return 0;
+    for (const DetectEngineAppInspectionEngine *e = s->app_inspect; e != NULL; e = e->next) {
+        if (e->file_byte_var && e->dir != 0)
+            return DetectTxFileEngines(s, f, tx, 1) == 0 ? DetectTxFileEngines(s, f, tx, 0) : 0;
+    }
+    return 0;
+}
+
+static inline bool DetectTxHasFiles(const DetectTransaction *tx, const uint8_t dir)
+{
+    return AppLayerParserHasFilesInDir(
+            tx->tx_data_ptr, dir == 0 ? STREAM_TOSERVER : STREAM_TOCLIENT);
+}
+
+/** \internal
+ *  \brief inspect the file engines of a rule on one file
+ *
+ *  \param matched inspect flags of the engines that matched on this file
+ *
+ *  \retval DETECT_ENGINE_INSPECT_SIG_MATCH all engines matched
+ *  \retval DETECT_ENGINE_INSPECT_SIG_NO_MATCH a buffer didn't match
+ *  \retval DETECT_ENGINE_INSPECT_SIG_NO_MATCH_MORE_DATA a file keyword needs more data
+ *  \retval DETECT_ENGINE_INSPECT_SIG_CANT_MATCH_FILES the file can't match
+ */
+static uint8_t DetectRunTxInspectFile(DetectEngineCtx *de_ctx, DetectEngineThreadCtx *det_ctx,
+        Flow *f, const uint8_t flow_flags, void *alstate, const DetectTransaction *tx,
+        const Signature *s, const uint8_t dir, uint32_t *matched)
+{
+    const int direction = (flow_flags & STREAM_TOSERVER) ? 0 : 1;
+    const uint8_t engine_flags =
+            dir == direction ? flow_flags : flow_flags ^ (STREAM_TOCLIENT | STREAM_TOSERVER);
+
+    for (const DetectEngineAppInspectionEngine *e = s->app_inspect; e != NULL; e = e->next) {
+        if (!DetectIsTxFileEngine(e, f, tx, dir) || (*matched & BIT_U32(e->id)))
+            continue;
+        if (dir == direction && tx->tx_progress < e->progress)
+            return DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
+        void *tx_ptr = DetectGetInnerTx(tx->tx_ptr, f->alproto, e->alproto, engine_flags);
+        if (tx_ptr == NULL)
+            tx_ptr = tx->tx_ptr;
+        KEYWORD_PROFILING_SET_LIST(det_ctx, e->sm_list);
+        det_ctx->inspect.use_xdir = dir != direction;
+        const uint8_t match =
+                e->v2.Callback(de_ctx, det_ctx, e, s, f, engine_flags, alstate, tx_ptr, tx->tx_id);
+        det_ctx->inspect.use_xdir = false;
+        TRACE_SID_TXS(s->id, tx, "file engine %p match %d", e, match);
+        if (match != DETECT_ENGINE_INSPECT_SIG_MATCH) {
+            if (e->id == DE_STATE_ID_FILE_INSPECT ||
+                    match == DETECT_ENGINE_INSPECT_SIG_CANT_MATCH_FILES)
+                return match;
+            return DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
+        }
+        *matched |= BIT_U32(e->id);
+    }
+    return DETECT_ENGINE_INSPECT_SIG_MATCH;
+}
+
+/** \internal
+ *  \brief store a file that matched a filestore rule in an earlier run
+ *  \retval true the file matched the rule before */
+static bool DetectRunTxStoreMatchedFile(
+        DetectEngineThreadCtx *det_ctx, const Signature *s, const File *file)
+{
+    for (uint32_t i = 0; file->sid != NULL && i < file->sid_cnt; i++) {
+        if (file->sid[i] != s->id)
+            continue;
+        if (det_ctx->filestore_cnt < DETECT_FILESTORE_MAX) {
+            det_ctx->filestore[det_ctx->filestore_cnt].file_id = file->file_track_id;
+            det_ctx->filestore[det_ctx->filestore_cnt].tx_id = det_ctx->tx_id;
+            det_ctx->filestore_cnt++;
+        }
+        return true;
+    }
+    return false;
+}
+
+/** \internal
+ *  \brief inspect the file engines of a rule on the files of a transaction
+ *
+ *  Files that an earlier run decided are skipped. Stops at the first file that
+ *  matches, except for a filestore rule: that has to store each one.
+ *
+ *  \param first the rule has no stored state yet
+ *  \param files_done all files of earlier runs are decided
+ *  \param matched_before a file matched in an earlier run, and now the rest of
+ *                        the rule did
+ */
+static void DetectRunTxInspectFiles(DetectEngineCtx *de_ctx, DetectEngineThreadCtx *det_ctx,
+        Flow *f, const uint8_t flow_flags, void *alstate, const DetectTransaction *tx,
+        const Signature *s, const uint8_t dir, const bool first, const bool files_done,
+        const bool matched_before, struct DetectTxRuleFiles *files)
+{
+    files->done = true;
+    files->result = DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
+
+    const FileContainer *fc =
+            AppLayerParserGetTxFiles(f, tx->tx_ptr, dir == 0 ? STREAM_TOSERVER : STREAM_TOCLIENT)
+                    .fc;
+    if (fc == NULL || fc->head == NULL)
+        return;
+
+    /* second half of the array, see ThreadCtxDoInit() */
+    ByteVarSlot *saved_values = det_ctx->byte_values + de_ctx->byte_extract_max_local_id + 1;
+    const size_t values_size = s->byte_var_count * sizeof(ByteVarSlot);
+    bool matched_file = false;
+    int id = 0;
+    det_ctx->file_one.fc = fc;
+    for (File *file = fc->head; file != NULL; file = file->next, id++) {
+        uint32_t matched = 0;
+        bool same = false;
+        if (!first && (file->flags & FILE_DETECT_SEEN)) {
+            if (matched_before && DetectRunTxStoreMatchedFile(det_ctx, s, file))
+                continue;
+            const bool last_seen =
+                    file->next == NULL || (file->next->flags & FILE_DETECT_SEEN) == 0;
+            if (files_done || !last_seen)
+                continue;
+            matched = files->stored;
+            same = true;
+        }
+
+        const uint16_t filestore_cnt = det_ctx->filestore_cnt;
+        const uint32_t sid_cnt = file->sid_cnt;
+        det_ctx->file_one.file = file;
+        det_ctx->file_one.id = id;
+        /* keep the values captured from this file apart */
+        DetectVarList *varlist = det_ctx->varlist;
+        det_ctx->varlist = NULL;
+        const uint8_t r = DetectRunTxInspectFile(
+                de_ctx, det_ctx, f, flow_flags, alstate, tx, s, dir, &matched);
+        files->any |= matched;
+        files->pending = false;
+        files->last = 0;
+        if (r == DETECT_ENGINE_INSPECT_SIG_MATCH) {
+            DetectVarList **tail = &det_ctx->varlist;
+            while (*tail != NULL)
+                tail = &(*tail)->next;
+            *tail = varlist;
+            if (!matched_file) {
+                files->result = r;
+                files->same = same;
+                files->more = file != fc->tail && fc->tail->state < FILE_STATE_CLOSED;
+                /* the first file that matches sets the byte variables */
+                if (s->byte_var_count > 0)
+                    memcpy(saved_values, det_ctx->byte_values, values_size);
+            }
+            matched_file = true;
+            if ((s->flags & SIG_FLAG_FILESTORE) == 0)
+                break;
+            continue;
+        }
+        DetectVarProcessList(det_ctx, f, NULL);
+        det_ctx->varlist = varlist;
+        /* the file keywords can match before a buffer does */
+        det_ctx->filestore_cnt = filestore_cnt;
+        file->sid_cnt = MIN(file->sid_cnt, sid_cnt);
+        if (file->state < FILE_STATE_CLOSED) {
+            files->pending = true;
+            files->last = matched;
+            /* filestore has to run again when the file matches */
+            if (s->flags & SIG_FLAG_FILESTORE)
+                files->last &= ~DE_STATE_FLAG_FILE_INSPECT;
+        }
+        if (!matched_file) {
+            files->result = r;
+            files->same = same && files->pending;
+        }
+    }
+    /* the rest of the rule needs the byte values of the file that matched */
+    if (matched_file && (s->flags & SIG_FLAG_FILESTORE) && s->byte_var_count > 0)
+        memcpy(det_ctx->byte_values, saved_values, values_size);
+    det_ctx->file_one.fc = NULL;
+}
+
+/** \internal
+ *  \brief check if a file is left to inspect for a firewall rule that matched
+ *
+ *  The accept of such a rule stays, but it still has to store later files. */
+static bool DetectFirewallRuleFilePending(const Signature *s, const Flow *f,
+        const DetectTransaction *tx, const uint8_t flow_flags, const uint32_t flags)
+{
+    if ((s->flags & (SIG_FLAG_FIREWALL | SIG_FLAG_FILESTORE)) !=
+                    (SIG_FLAG_FIREWALL | SIG_FLAG_FILESTORE) ||
+            (flags & DE_STATE_FLAG_SIG_CANT_MATCH))
+        return false;
+    const uint8_t dir = (flow_flags & STREAM_TOSERVER) ? 0 : 1;
+    if (!DetectTxHasFiles(tx, dir))
+        return false;
+    const uint32_t engines = DetectTxFileEngines(s, f, tx, dir);
+    return (flags & engines) != engines;
+}
+
+/** \internal
+ *  \brief check for a firewall rule that is for one hook
+ *
+ *  Unlike a rule for a range of hooks ('<'), it should not accept packets while
+ *  its files are undecided. */
+static inline bool DetectIsFirewallHookRule(const Signature *s)
+{
+    return (s->flags & (SIG_FLAG_FIREWALL | SIG_FLAG_FW_HOOK_LTE)) == SIG_FLAG_FIREWALL;
+}
+
+/** \internal
+ *  \brief prepare the state of a rule for the inspection of a new file
+ *
+ *  Removes the result of the earlier files. If one of them matched and the rest
+ *  of the rule is pending, the state is kept.
+ *
+ *  \retval true the files of earlier runs are decided for this rule */
+static bool RuleStateResetFiles(const Signature *s, const Flow *f, const DetectTransaction *tx,
+        const uint8_t flow_flags, uint32_t *flags)
+{
+    const uint8_t dir = (flow_flags & STREAM_TOSERVER) ? 0 : 1;
+    const uint32_t engines = DetectTxFileEngines(s, f, tx, dir);
+    if (engines == 0) {
+        /* the result can be for the files of the other direction */
+        if ((s->flags & SIG_FLAG_TXBOTHDIR) && DetectTxFileEngines(s, f, tx, dir ^ 1) != 0)
+            return false;
+        /* a rule with file buffers only */
+        *flags &= ~(DE_STATE_FLAG_SIG_CANT_MATCH | DE_STATE_FLAG_FULL_INSPECT |
+                    DE_STATE_FLAG_FILE_INSPECT);
+        return false;
+    }
+
+    if (*flags & DE_STATE_FLAG_FULL_INSPECT) {
+        /* the accept of a firewall rule stays, whatever the new file holds */
+        if (s->flags & SIG_FLAG_FIREWALL) {
+            if (s->flags & SIG_FLAG_FILESTORE)
+                *flags &= ~(DE_STATE_FLAG_SIG_CANT_MATCH | engines);
+            return true;
+        }
+    } else if ((*flags & DE_STATE_FLAG_SIG_CANT_MATCH) == 0) {
+        if ((*flags & engines) != engines)
+            return false; /* the last file is undecided */
+        /* A file matched. A firewall rule for one hook starts over, or it would
+         * accept the packets of the new file until the rest of the rule is
+         * decided. One without a file buffer does too, see
+         * DetectRunTxInspectRule(). */
+        if ((s->flags & SIG_FLAG_FIREWALL) == 0 ||
+                (!DetectIsFirewallHookRule(s) && engines != DE_STATE_FLAG_FILE_INSPECT))
+            return true;
+    }
+    *flags &= ~(DE_STATE_FLAG_SIG_CANT_MATCH | DE_STATE_FLAG_FULL_INSPECT | engines);
+    return true;
+}
+
 /** \internal
  *  \brief mirror this direction's inspect_flags into the other direction's
  *         stored entry
@@ -1346,23 +1693,40 @@ void *DetectGetInnerTx(void *tx_ptr, AppProto alproto, AppProto engine_alproto, 
  *  For a '=>' rule, OR this direction's inspect_flags into the other
  *  direction's stored entry for the same sig, walking the other direction's
  *  whole stored list, so the stored flags are complete when the other half
- *  runs.
+ *  runs. The result for this direction's files replaces the one of an earlier
+ *  file. After a final no match, a new file must not bring the rule back.
  */
-static void DetectRunTxBothDirMirror(DetectTransaction *tx, const Signature *s, const int direction,
-        const uint32_t inspect_flags)
+static void DetectRunTxBothDirMirror(const Flow *f, DetectTransaction *tx, const Signature *s,
+        const int direction, const uint32_t file_engines, const uint32_t inspect_flags,
+        const bool final_no_match)
 {
     DetectEngineState *des = ((AppLayerTxData *)tx->tx_data_ptr)->de_state;
     if (des == NULL) {
         return;
     }
+    uint32_t other_engines = 0;
+    for (const DetectEngineAppInspectionEngine *e = s->app_inspect; file_engines != 0 && e != NULL;
+            e = e->next) {
+        if (e->dir != direction && AppProtoEquals(e->alproto, f->alproto) &&
+                e->id != DE_STATE_ID_FILE_INSPECT)
+            other_engines |= BIT_U32(e->id);
+    }
     DetectEngineStateDirection *ds = &des->dir_state[direction ^ 1];
     SigIntId cnt = 0;
     for (DeStateStore *st = ds->head; st != NULL && cnt < ds->cnt; st = st->next) {
         for (int i = 0; i < DE_STATE_CHUNK_SIZE && cnt < ds->cnt; i++, cnt++) {
-            if (st->store[i].sid == s->iid) {
-                st->store[i].flags |= inspect_flags;
-                return;
+            if (st->store[i].sid != s->iid)
+                continue;
+            if (file_engines != 0) {
+                st->store[i].flags &= ~file_engines;
+                /* if the other direction ran, its own result stays */
+                if ((st->store[i].flags & other_engines) == 0)
+                    st->store[i].flags &= ~DE_STATE_FLAG_SIG_CANT_MATCH;
             }
+            st->store[i].flags |= inspect_flags;
+            if (final_no_match)
+                st->store[i].flags &= ~DE_STATE_FLAG_FILE_INSPECT;
+            return;
         }
     }
 }
@@ -1379,6 +1743,7 @@ static void DetectRunTxBothDirMirror(DetectTransaction *tx, const Signature *s, 
  *
  *  \retval  1 sig matched
  *  \retval  0 partial incomplete match
+ *  \retval  2 a firewall rule that matched before doesn't match on a new file
  *  \retval -1 failed to match
  *  \retval -2 no match yet, but not final: the MPM engine will revisit the
  *              tx as it progresses. The caller must not apply a hook default
@@ -1396,6 +1761,8 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
     uint32_t inspect_flags = stored_flags ? *stored_flags : 0;
     int total_matches = 0;
     uint16_t file_no_match = 0;
+    bool file_need_more = false;
+    bool final_no_match = false;        // no match that a new file can't change?
     bool mpm_before_progress = false;   // is mpm engine before progress?
     bool mpm_in_progress = false;       // is mpm engine in a buffer we will revisit?
     bool other_dir_pending = false;     // engine of the other direction left to inspect?
@@ -1415,6 +1782,7 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
             TRACE_SID_TXS(s->id, tx, "skip packet-dependent signature on pseudo packet");
             return -1;
         }
+        DetectRunTxLoadByteVars(det_ctx, tx, s, direction);
         if (!DetectEnginePktInspectionRun(tv, det_ctx, s, f, p, NULL)) {
             TRACE_SID_TXS(s->id, tx, "DetectEnginePktInspectionRun no match");
             return -1;
@@ -1426,6 +1794,7 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
         }
     } else {
         TRACE_SID_TXS(s->id, tx, "continue, inspect_flags %x", inspect_flags);
+        DetectRunTxLoadByteVars(det_ctx, tx, s, direction);
     }
 
     /* '=>' rule on the toserver pass: once the toclient side of the tx is done
@@ -1433,6 +1802,25 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
      * toclient engines are inspected here, against the completed toclient side */
     const bool tc_done = (s->flags & SIG_FLAG_TXBOTHDIR) && direction == 0 &&
                          (tx->tx_data_ptr->flags & APP_LAYER_TX_INSPECTED_TC);
+
+    const uint16_t filestore_cnt = det_ctx->filestore_cnt;
+    struct DetectTxRuleFiles files[2] = { 0 };
+    for (uint8_t dir = 0; dir < 2; dir++) {
+        if ((dir != direction && (s->flags & SIG_FLAG_TXBOTHDIR) == 0) ||
+                likely(!DetectTxHasFiles(tx, dir)))
+            continue;
+        files[dir].engines = DetectTxFileEngines(s, f, tx, dir);
+        /* unless a file matched, the flags are for the last file only */
+        if ((inspect_flags & files[dir].engines) != files[dir].engines) {
+            files[dir].stored = inspect_flags & files[dir].engines;
+            inspect_flags &= ~files[dir].engines;
+        }
+    }
+    struct DetectTxRuleFiles *dir_files = &files[direction];
+    const uint32_t files_first = DetectTxFilesBeforeResponse(s, f, tx);
+    /* a firewall rule that matched is only inspected again to store files */
+    const bool fw_matched = (inspect_flags & DE_STATE_FLAG_FULL_INSPECT) != 0;
+    inspect_flags &= ~DE_STATE_FLAG_FULL_INSPECT;
 
     const DetectEngineAppInspectionEngine *engine = s->app_inspect;
     do {
@@ -1503,6 +1891,23 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
                         tx->tx_progress, engine->progress);
                 break;
             }
+            if (engine->file_byte_var && engine->dir != 0 &&
+                    (inspect_flags & files_first) != files_first) {
+                /* The response came first, and is compared with a variable of
+                 * a file that didn't match yet. Leave that to the toserver
+                 * pass, see tc_done. */
+                if (direction == 0 && files[0].engines != 0 && !files[0].done) {
+                    DetectRunTxInspectFiles(de_ctx, det_ctx, f, flow_flags, alstate, tx, s, 0,
+                            stored_flags == NULL, can->files_done, false, &files[0]);
+                    if (!files[0].same)
+                        inspect_flags &= ~DetectTxFileByteVarEngines(s);
+                }
+                if (files[0].result != DETECT_ENGINE_INSPECT_SIG_MATCH) {
+                    other_dir_pending = true;
+                    engine = engine->next;
+                    continue;
+                }
+            }
             if (engine->mpm && !run_tc_now) {
                 if (tx->tx_progress > engine->progress) {
                     TRACE_SID_TXS(s->id, tx,
@@ -1541,6 +1946,28 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
 
                 /* if progress > engine progress, track state to avoid additional matches */
                 match = DETECT_ENGINE_INSPECT_SIG_MATCH;
+            } else if (files[engine->dir].engines & BIT_U32(engine->id)) {
+                struct DetectTxRuleFiles *rf = &files[engine->dir];
+                if (!rf->done) {
+                    DetectRunTxInspectFiles(de_ctx, det_ctx, f, flow_flags, alstate, tx, s,
+                            engine->dir, stored_flags == NULL, can->files_done, false, rf);
+                    /* what used a byte variable of another file has to match again */
+                    if (!rf->same)
+                        inspect_flags &= ~DetectTxFileByteVarEngines(s);
+                }
+                match = rf->result;
+                /* a byte variable has to come from the file that is undecided,
+                 * and a firewall rule stops at a buffer that didn't match */
+                const uint32_t passed = s->byte_var_count > 0          ? rf->last
+                                        : s->flags & SIG_FLAG_FIREWALL ? rf->any
+                                                                       : UINT32_MAX;
+                if (match != DETECT_ENGINE_INSPECT_SIG_MATCH &&
+                        engine->id != DE_STATE_ID_FILE_INSPECT && (passed & BIT_U32(engine->id))) {
+                    /* inspect the buffers up to the file keyword: what they need
+                     * can be gone by the time a file matches */
+                    engine = engine->next;
+                    continue;
+                }
             } else {
                 KEYWORD_PROFILING_SET_LIST(det_ctx, engine->sm_list);
                 DEBUG_VALIDATE_BUG_ON(engine->v2.Callback == NULL);
@@ -1572,17 +1999,25 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
             } else if (match == DETECT_ENGINE_INSPECT_SIG_CANT_MATCH) {
                 inspect_flags |= DE_STATE_FLAG_SIG_CANT_MATCH;
                 inspect_flags |= BIT_U32(engine->id);
+                final_no_match = !(files[engine->dir].engines & BIT_U32(engine->id));
             } else if (match == DETECT_ENGINE_INSPECT_SIG_CANT_MATCH_FILES) {
                 /* The engine ran over all the files of the transaction without a
                  * match, but another file may still show up. */
                 inspect_flags |= DE_STATE_FLAG_SIG_CANT_MATCH | DE_STATE_FLAG_FILE_INSPECT;
                 file_no_match = 1;
                 break;
+            } else if (match == DETECT_ENGINE_INSPECT_SIG_NO_MATCH_MORE_DATA) {
+                file_need_more = true;
             }
-            /* implied DETECT_ENGINE_INSPECT_SIG_NO_MATCH */
-            if (engine->mpm && mpm_before_progress) {
+            /* implied DETECT_ENGINE_INSPECT_SIG_NO_MATCH. In the toclient pass
+             * the progress is not the one of a file of the request, so that can
+             * still be undecided. */
+            if (engine->mpm && mpm_before_progress &&
+                    !(files[engine->dir].pending &&
+                            (files[engine->dir].engines & BIT_U32(engine->id)))) {
                 inspect_flags |= DE_STATE_FLAG_SIG_CANT_MATCH;
                 inspect_flags |= BIT_U32(engine->id);
+                final_no_match = !(files[engine->dir].engines & BIT_U32(engine->id));
             }
             break;
         } else if (!(inspect_flags & BIT_U32(engine->id)) && s->flags & SIG_FLAG_TXBOTHDIR &&
@@ -1626,12 +2061,67 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
         full_match = true;
     }
 
+    bool file_pending = false; // file left to inspect after a full match?
+    if (dir_files->engines != 0) {
+        if (full_match) {
+            if (s->flags & SIG_FLAG_FILESTORE) {
+                if (!dir_files->done) {
+                    DetectRunTxInspectFiles(de_ctx, det_ctx, f, flow_flags, alstate, tx, s,
+                            (uint8_t)direction, stored_flags == NULL, can->files_done, true,
+                            dir_files);
+                }
+                file_pending = dir_files->pending;
+            }
+        } else if (!dir_files->done && s->byte_var_count == 0 &&
+                   (inspect_flags & dir_files->engines) != dir_files->engines &&
+                   (s->flags & SIG_FLAG_FIREWALL) == 0 &&
+                   (inspect_flags & DE_STATE_FLAG_SIG_CANT_MATCH) == 0) {
+            /* another buffer has yet to match. The files can be gone by then,
+             * so decide on them now. Not if a file buffer may need a byte
+             * variable of that other buffer, and not for a firewall rule, as
+             * it could change which packets that accepts. */
+            DetectRunTxInspectFiles(de_ctx, det_ctx, f, flow_flags, alstate, tx, s,
+                    (uint8_t)direction, stored_flags == NULL, can->files_done, false, dir_files);
+        }
+        /* the match counts for the file engines that were not reached too */
+        if (dir_files->done && dir_files->result == DETECT_ENGINE_INSPECT_SIG_MATCH)
+            inspect_flags |= dir_files->engines;
+        if (!full_match && dir_files->more && (s->flags & SIG_FLAG_FIREWALL) &&
+                dir_files->engines == DE_STATE_FLAG_FILE_INSPECT) {
+            /* what is kept makes a firewall rule accept the packet, so don't
+             * keep a match on a file while the next one is still open */
+            inspect_flags &= ~DE_STATE_FLAG_FILE_INSPECT;
+            file_need_more = true;
+        }
+        if (file_pending) {
+            /* the rule has to match again on the file that is still open */
+            inspect_flags &= ~dir_files->engines;
+            if ((s->flags & SIG_FLAG_FIREWALL) == 0)
+                inspect_flags &= ~DE_STATE_FLAG_FULL_INSPECT;
+        }
+        if ((inspect_flags & dir_files->engines) == 0)
+            inspect_flags |= dir_files->last;
+        if (fw_matched) /* the accept stays */
+            inspect_flags |= DE_STATE_FLAG_FULL_INSPECT;
+    }
+
+    if (final_no_match) {
+        /* a new file must not bring the rule back */
+        inspect_flags &= ~DE_STATE_FLAG_FILE_INSPECT;
+    }
+    if (!full_match) {
+        /* don't let another rule store the files */
+        det_ctx->filestore_cnt = filestore_cnt;
+    }
+
     if (stored_flags) {
         *stored_flags = inspect_flags;
         if (s->flags & SIG_FLAG_TXBOTHDIR) {
-            DetectRunTxBothDirMirror(tx, s, direction, inspect_flags);
+            DetectRunTxBothDirMirror(
+                    f, tx, s, direction, dir_files->engines, inspect_flags, final_no_match);
         }
         TRACE_SID_TXS(s->id, tx, "continue inspect flags %08x", inspect_flags);
+        DetectRunTxKeepByteVars(det_ctx, tx, s, direction);
     } else {
         // store... or? If tx is done we might not want to come back to this tx
 
@@ -1650,19 +2140,37 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
                  */
                 DetectRunStoreStateTx(scratch->sgh, f, tx->tx_ptr, tx->tx_id, s,
                         inspect_flags, flow_flags, file_no_match);
+                DetectRunTxKeepByteVars(det_ctx, tx, s, direction);
             }
         } else if ((inspect_flags & DE_STATE_FLAG_FULL_INSPECT) && mpm_before_progress) {
             TRACE_SID_TXS(s->id, tx, "no need to store match sig, "
                     "mpm won't trigger for it anymore");
 
-            if (inspect_flags & DE_STATE_FLAG_FILE_INSPECT) {
+            if ((inspect_flags & DE_STATE_FLAG_FILE_INSPECT) || file_pending) {
                 TRACE_SID_TXS(s->id, tx, "except that for new files, "
                         "we may have to revisit anyway");
                 DetectRunStoreStateTx(scratch->sgh, f, tx->tx_ptr, tx->tx_id, s,
                         inspect_flags, flow_flags, file_no_match);
+                DetectRunTxKeepByteVars(det_ctx, tx, s, direction);
             }
+        } else if (file_need_more || (full_match && file_pending)) {
+            /* a file keyword needs more data: keep the sig, as neither the
+             * mpm nor a prefilter may add it again. */
+            TRACE_SID_TXS(s->id, tx, "file needs more data: storing state");
+            DetectRunStoreStateTx(scratch->sgh, f, tx->tx_ptr, tx->tx_id, s, inspect_flags,
+                    flow_flags, file_no_match);
+            DetectRunTxKeepByteVars(det_ctx, tx, s, direction);
         } else if ((inspect_flags & DE_STATE_FLAG_FULL_INSPECT) == 0 && mpm_in_progress &&
                    !(other_dir_pending && total_matches)) {
+            if ((inspect_flags & dir_files->engines) != 0 && (s->flags & SIG_FLAG_FIREWALL) == 0) {
+                /* keep what matched on a file, as the file can be gone when the
+                 * mpm revisits the rule. Not for a firewall rule: a stored one
+                 * that is not done accepts the packet. */
+                DetectRunStoreStateTx(scratch->sgh, f, tx->tx_ptr, tx->tx_id, s, inspect_flags,
+                        flow_flags, file_no_match);
+                DetectRunTxKeepByteVars(det_ctx, tx, s, direction);
+                return -2;
+            }
             TRACE_SID_TXS(s->id, tx, "no need to store no-match sig, "
                     "mpm will revisit it");
             return -2; /* no match, but not final: mpm will revisit it */
@@ -1670,6 +2178,7 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
             TRACE_SID_TXS(s->id, tx, "storing state: flags %08x", inspect_flags);
             DetectRunStoreStateTx(scratch->sgh, f, tx->tx_ptr, tx->tx_id, s,
                     inspect_flags, flow_flags, file_no_match);
+            DetectRunTxKeepByteVars(det_ctx, tx, s, direction);
         } else {
             if (inspect_flags == 0) {
                 TRACE_SID_TXS(s->id, tx, "no match: inspect_flags %08x", inspect_flags);
@@ -1679,6 +2188,14 @@ static int DetectRunTxInspectRule(ThreadVars *tv, DetectEngineCtx *de_ctx,
     }
     if (full_match) {
         return 1;
+    } else if (fw_matched) {
+        return 2;
+    } else if (file_need_more && DetectIsFirewallHookRule(s)) {
+        /* only a firewall rule for a range of hooks ('<') accepts packets
+         * before it matches. Any other one is no match until the file
+         * decides, so the default policy of its hook applies and the threat
+         * detection rules run. */
+        return -1;
         /* can't be a partial match if we're at the end state */
     } else if ((inspect_flags & DE_STATE_FLAG_SIG_CANT_MATCH) == 0 &&
                tx->tx_progress < tx->tx_end_state) {
@@ -1843,12 +2360,155 @@ static inline void RuleMatchCandidateMergeStateRules(
         det_ctx->tx_candidates[k].id = s->iid;
         det_ctx->tx_candidates[k].fw_lte_counted = false;
         det_ctx->tx_candidates[k].fw_lte_header_ok = false;
+        det_ctx->tx_candidates[k].files_done = false;
         det_ctx->tx_candidates[k].flags = NULL;
         det_ctx->tx_candidates[k].stream_reset = 0;
     }
     // Even if k > 0 or j > 0, the loop is over. (Note that j == k now)
     // The remaining elements in tx_candidates up to k were already sorted
     // and come before any other element later in the list
+}
+
+static int DeStateStoreItemCompare(const void *a, const void *b)
+{
+    const DeStateStoreItem *i0 = a;
+    const DeStateStoreItem *i1 = b;
+    if (i0->sid == i1->sid)
+        return 0;
+    return i0->sid > i1->sid ? 1 : -1;
+}
+
+/** \internal
+ *  \brief sort the stored state items of a tx direction by signature id
+ *  \retval false if no memory was available to sort
+ */
+static bool DeStateSortItems(DetectEngineStateDirection *dir)
+{
+    DeStateStoreItem *items = SCMalloc(dir->cnt * sizeof(*items));
+    if (items == NULL)
+        return false;
+
+    SigIntId n = 0;
+    for (DeStateStore *st = dir->head; st != NULL && n < dir->cnt; st = st->next) {
+        for (uint32_t i = 0; i < DE_STATE_CHUNK_SIZE && n < dir->cnt; i++)
+            items[n++] = st->store[i];
+    }
+    qsort(items, n, sizeof(*items), DeStateStoreItemCompare);
+    n = 0;
+    for (DeStateStore *st = dir->head; st != NULL && n < dir->cnt; st = st->next) {
+        for (uint32_t i = 0; i < DE_STATE_CHUNK_SIZE && n < dir->cnt; i++)
+            st->store[i] = items[n++];
+    }
+    SCFree(items);
+    return true;
+}
+
+static inline void RuleMatchCandidateFromItem(const DetectEngineCtx *de_ctx,
+        RuleMatchCandidateTx *can, const Flow *f, const DetectTransaction *tx,
+        const uint8_t flow_flags, const bool new_file, DeStateStoreItem *item, bool *fw_lte)
+{
+    const Signature *s = de_ctx->sig_array[item->sid];
+    can->s = s;
+    can->id = item->sid;
+    can->flags = &item->flags;
+    can->files_done = new_file && (item->flags & DE_STATE_FLAG_FILE_INSPECT) &&
+                      RuleStateResetFiles(s, f, tx, flow_flags, &item->flags);
+    can->fw_lte_counted = false;
+    can->fw_lte_header_ok = false;
+    can->stream_reset = 0;
+    if (s->flags & SIG_FLAG_FW_HOOK_LTE) {
+        *fw_lte = true;
+    }
+}
+
+// Merge the rules of the tx's stored state into the candidates
+// updates array_idx on the way
+static void RuleMatchCandidateMergeStoredState(const DetectEngineCtx *de_ctx,
+        DetectEngineThreadCtx *det_ctx, const Flow *f, const DetectTransaction *tx,
+        const uint8_t flow_flags, uint32_t *array_idx, bool *fw_lte)
+{
+    DetectEngineStateDirection *dir = tx->de_state;
+
+    /* if dir->flags has 'new file' set and sig below has
+     * 'file inspected' flag, reset the file part of the state */
+    const bool have_new_file = (dir->flags & DETECT_ENGINE_STATE_FLAG_FILE_NEW);
+    if (have_new_file) {
+        SCLogDebug("destate: need to consider new file");
+        dir->flags &= ~DETECT_ENGINE_STATE_FLAG_FILE_NEW;
+    }
+
+    const uint32_t m = dir->cnt;
+    if (m == 0)
+        return;
+
+    bool sorted = true;
+    SigIntId prev = 0;
+    SigIntId cnt = 0;
+    for (DeStateStore *st = dir->head; st != NULL && cnt < m; st = st->next) {
+        for (uint32_t i = 0; i < DE_STATE_CHUNK_SIZE && cnt < m; i++, cnt++) {
+            DeStateStoreItem *item = &st->store[i];
+            SCLogDebug("rule id %u, inspect_flags %u", item->sid, item->flags);
+            if (cnt > 0 && item->sid < prev)
+                sorted = false;
+            prev = item->sid;
+        }
+    }
+
+    const uint32_t n = *array_idx;
+    if (!sorted && !DeStateSortItems(dir)) {
+        /* no memory to sort the items in place: append them and sort the
+         * whole list */
+        cnt = 0;
+        for (DeStateStore *st = dir->head; st != NULL && cnt < m; st = st->next) {
+            for (uint32_t i = 0; i < DE_STATE_CHUNK_SIZE && cnt < m; i++, cnt++)
+                RuleMatchCandidateFromItem(de_ctx, &det_ctx->tx_candidates[n + cnt], f, tx,
+                        flow_flags, have_new_file, &st->store[i], fw_lte);
+        }
+        *array_idx = n + m;
+        qsort(det_ctx->tx_candidates, *array_idx, sizeof(RuleMatchCandidateTx),
+                DetectRunTxSortHelper);
+        return;
+    }
+
+    /* Both lists are sorted by id now. Move the n candidates behind room for
+     * the m items, then merge forward: the write position stays behind the
+     * next candidate to read. An item goes before a candidate with the same
+     * id, as in DetectRunTxSortHelper. */
+    memmove(&det_ctx->tx_candidates[m], &det_ctx->tx_candidates[0],
+            n * sizeof(RuleMatchCandidateTx));
+    uint32_t c = m;
+    uint32_t k = 0;
+    cnt = 0;
+    for (DeStateStore *st = dir->head; st != NULL && cnt < m; st = st->next) {
+        for (uint32_t i = 0; i < DE_STATE_CHUNK_SIZE && cnt < m; i++, cnt++) {
+            DeStateStoreItem *item = &st->store[i];
+            while (c < m + n && det_ctx->tx_candidates[c].id < item->sid)
+                det_ctx->tx_candidates[k++] = det_ctx->tx_candidates[c++];
+            RuleMatchCandidateFromItem(de_ctx, &det_ctx->tx_candidates[k++], f, tx, flow_flags,
+                    have_new_file, item, fw_lte);
+        }
+    }
+    while (c < m + n)
+        det_ctx->tx_candidates[k++] = det_ctx->tx_candidates[c++];
+    *array_idx = m + n;
+}
+
+/** \internal
+ *  \brief mark the files of a transaction as seen by the rules it stored
+ */
+static void DetectRunTxMarkFilesSeen(Flow *f, const DetectTransaction *tx, const uint8_t flow_flags)
+{
+    const DetectEngineState *de_state = tx->tx_data_ptr->de_state;
+    if (de_state == NULL || !AppLayerParserHasFilesInDir(tx->tx_data_ptr, flow_flags) ||
+            de_state->dir_state[(flow_flags & STREAM_TOSERVER) ? 0 : 1].cnt == 0) {
+        return;
+    }
+    const AppLayerGetFileState files = AppLayerParserGetTxFiles(f, tx->tx_ptr, flow_flags);
+    if (files.fc == NULL)
+        return;
+    for (File *file = files.fc->head; file != NULL; file = file->next) {
+        file->flags |= FILE_DETECT_SEEN;
+    }
 }
 
 struct DetectFirewallAppTxState {
@@ -2744,7 +3404,6 @@ static void DetectRunTx(ThreadVars *tv,
         det_ctx->tx_data = tx.tx_data_ptr;
         det_ctx->p = p;
 
-        bool do_sort = false; // do we need to sort the tx candidate list?
         bool fw_lte_candidates = false; // does the list have a pending LTE rule?
         uint32_t array_idx = 0;
         uint32_t total_rules = det_ctx->match_array_cnt;
@@ -2772,6 +3431,7 @@ static void DetectRunTx(ThreadVars *tv,
                 det_ctx->tx_candidates[array_idx].flags = NULL;
                 det_ctx->tx_candidates[array_idx].fw_lte_counted = false;
                 det_ctx->tx_candidates[array_idx].fw_lte_header_ok = false;
+                det_ctx->tx_candidates[array_idx].files_done = false;
                 det_ctx->tx_candidates[array_idx].stream_reset = 0;
                 if (s->flags & SIG_FLAG_FW_HOOK_LTE) {
                     fw_lte_candidates = true;
@@ -2793,56 +3453,8 @@ static void DetectRunTx(ThreadVars *tv,
 
         /* merge stored state into results */
         if (tx.de_state != NULL) {
-            const uint32_t old = array_idx;
-
-            /* if tx.de_state->flags has 'new file' set and sig below has
-             * 'file inspected' flag, reset the file part of the state */
-            const bool have_new_file = (tx.de_state->flags & DETECT_ENGINE_STATE_FLAG_FILE_NEW);
-            if (have_new_file) {
-                SCLogDebug("%p/%"PRIu64" destate: need to consider new file",
-                        tx.tx_ptr, tx.tx_id);
-                tx.de_state->flags &= ~DETECT_ENGINE_STATE_FLAG_FILE_NEW;
-            }
-
-            SigIntId state_cnt = 0;
-            DeStateStore *tx_store = tx.de_state->head;
-            for (; tx_store != NULL; tx_store = tx_store->next) {
-                SCLogDebug("tx_store %p", tx_store);
-
-                SigIntId store_cnt = 0;
-                for (store_cnt = 0;
-                        store_cnt < DE_STATE_CHUNK_SIZE && state_cnt < tx.de_state->cnt;
-                        store_cnt++, state_cnt++)
-                {
-                    DeStateStoreItem *item = &tx_store->store[store_cnt];
-                    SCLogDebug("rule id %u, inspect_flags %u", item->sid, item->flags);
-                    if (have_new_file && (item->flags & DE_STATE_FLAG_FILE_INSPECT)) {
-                        /* remove part of the state. File inspect engine will now
-                         * be able to run again */
-                        item->flags &= ~(DE_STATE_FLAG_SIG_CANT_MATCH|DE_STATE_FLAG_FULL_INSPECT|DE_STATE_FLAG_FILE_INSPECT);
-                        SCLogDebug("rule id %u, post file reset inspect_flags %u", item->sid, item->flags);
-                    }
-
-                    const Signature *ss = de_ctx->sig_array[item->sid];
-                    det_ctx->tx_candidates[array_idx].s = ss;
-                    det_ctx->tx_candidates[array_idx].id = item->sid;
-                    det_ctx->tx_candidates[array_idx].flags = &item->flags;
-                    det_ctx->tx_candidates[array_idx].fw_lte_counted = false;
-                    det_ctx->tx_candidates[array_idx].fw_lte_header_ok = false;
-                    det_ctx->tx_candidates[array_idx].stream_reset = 0;
-                    if (ss->flags & SIG_FLAG_FW_HOOK_LTE) {
-                        fw_lte_candidates = true;
-                    }
-                    array_idx++;
-                }
-            }
-            do_sort |= (array_idx > old); // sort if continue list adds sids
-            SCLogDebug("%p/%" PRIu64 " rules added from 'continue' list: %u", tx.tx_ptr, tx.tx_id,
-                    array_idx - old);
-        }
-        if (do_sort) {
-            qsort(det_ctx->tx_candidates, array_idx, sizeof(RuleMatchCandidateTx),
-                    DetectRunTxSortHelper);
+            RuleMatchCandidateMergeStoredState(
+                    de_ctx, det_ctx, f, &tx, flow_flags, &array_idx, &fw_lte_candidates);
         }
 
 #ifdef PROFILING
@@ -2937,7 +3549,8 @@ static void DetectRunTx(ThreadVars *tv,
                     s->id, s->iid, inspect_flags ? *inspect_flags : 0);
 
             if (inspect_flags) {
-                if (*inspect_flags & DE_STATE_FLAG_FULL_INSPECT) {
+                if ((*inspect_flags & DE_STATE_FLAG_FULL_INSPECT) &&
+                        !DetectFirewallRuleFilePending(s, f, &tx, flow_flags, *inspect_flags)) {
                     SCLogDebug("%p/%" PRIu64
                                " inspecting: sid %u (%u), flags %08x DE_STATE_FLAG_FULL_INSPECT",
                             tx.tx_ptr, tx.tx_id, s->id, s->iid, *inspect_flags);
@@ -2982,8 +3595,8 @@ static void DetectRunTx(ThreadVars *tv,
 
             /* call individual rule inspection */
             RULE_PROFILING_START(p);
-            const int r = DetectRunTxInspectRule(tv, de_ctx, det_ctx, p, f, flow_flags,
-                    alstate, &tx, s, inspect_flags, can, scratch);
+            const int r = DetectRunTxInspectRule(tv, de_ctx, det_ctx, p, f, flow_flags, alstate,
+                    &tx, s, inspect_flags, can, scratch);
             SCLogDebug("s %u r %d", s->id, r);
             if (have_fw_rules && r == -1 && (s->flags & SIG_FLAG_FW_HOOK_LTE) &&
                     can->fw_lte_counted && tx.tx_progress >= s->app_progress_hook) {
@@ -3001,6 +3614,9 @@ static void DetectRunTx(ThreadVars *tv,
                 } else {
                     DetectRunTxFirewallRuleFullMatch(det_ctx, s, &tx, &fw_state, f, p, flow_flags);
                 }
+            } else if (r == 2) {
+                DetectRunTxFirewallRuleStatefulReApplyMatch(
+                        det_ctx, s, &tx, &fw_state, p, flow_flags);
             } else if (r == 0) {
                 SCLogDebug("sid %u partial match", s->id);
                 if (DetectRunTxFirewallRulePartialMatch(det_ctx, s, &tx, p) == 1) {
@@ -3040,6 +3656,7 @@ static void DetectRunTx(ThreadVars *tv,
                         det_ctx->tx_candidates[array_idx].id = id;
                         det_ctx->tx_candidates[array_idx].fw_lte_counted = false;
                         det_ctx->tx_candidates[array_idx].fw_lte_header_ok = false;
+                        det_ctx->tx_candidates[array_idx].files_done = false;
                         det_ctx->tx_candidates[array_idx].flags = NULL;
                         det_ctx->tx_candidates[array_idx].stream_reset = 0;
 
@@ -3065,6 +3682,8 @@ static void DetectRunTx(ThreadVars *tv,
                 PMQ_RESET(&det_ctx->pmq);
             }
         }
+
+        DetectRunTxMarkFilesSeen(f, &tx, flow_flags);
 
         /* see if we have any updated state to store in the tx */
 
@@ -3175,6 +3794,7 @@ static void DetectRunFrames(ThreadVars *tv, DetectEngineCtx *de_ctx, DetectEngin
                 det_ctx->tx_candidates[array_idx].flags = NULL;
                 det_ctx->tx_candidates[array_idx].fw_lte_counted = false;
                 det_ctx->tx_candidates[array_idx].fw_lte_header_ok = false;
+                det_ctx->tx_candidates[array_idx].files_done = false;
                 det_ctx->tx_candidates[array_idx].stream_reset = 0;
                 array_idx++;
             }
@@ -3191,6 +3811,7 @@ static void DetectRunFrames(ThreadVars *tv, DetectEngineCtx *de_ctx, DetectEngin
                 det_ctx->tx_candidates[array_idx].flags = NULL;
                 det_ctx->tx_candidates[array_idx].fw_lte_counted = false;
                 det_ctx->tx_candidates[array_idx].fw_lte_header_ok = false;
+                det_ctx->tx_candidates[array_idx].files_done = false;
                 det_ctx->tx_candidates[array_idx].stream_reset = 0;
                 array_idx++;
 

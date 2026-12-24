@@ -396,6 +396,8 @@ typedef struct DetectEngineAppInspectionEngine_ {
     bool stream;
     /** will match on a NULL buffer (so an absent buffer) */
     bool match_on_null;
+    /** reads a byte variable that depends on a file buffer of the rule */
+    bool file_byte_var;
     uint16_t sm_list;
     uint16_t sm_list_base; /**< base buffer being transformed */
     uint8_t progress;
@@ -651,6 +653,12 @@ typedef struct SignatureInitData_ {
     /* highest list/buffer id which holds a DETECT_CONTENT */
     uint32_t max_content_list_id;
 
+    /* next local_id to hand to a byte_extract or byte_math in this
+     * signature. Slots are unique per signature, across every buffer and
+     * both keyword types, so a value produced in one buffer is not
+     * overwritten by a producer in another. */
+    uint32_t byte_var_next_id;
+
     /* inter-signature state dependency */
     bool is_rule_state_dependant;
     uint32_t *rule_state_dependant_sids_array;
@@ -686,6 +694,9 @@ typedef struct Signature_ {
     /** inline -- action */
     uint8_t action;
     uint8_t file_flags;
+    /** number of byte_extract and byte_math variables in this signature; their
+     *  local_ids are 0 to byte_var_count - 1 */
+    uint16_t byte_var_count;
 
     /** rule protocol: can be NULL if the check can be skipped */
     DetectProto *proto;
@@ -1054,7 +1065,7 @@ typedef struct DetectEngineCtx_ {
     int32_t sgh_mpm_context_stream;
 
     /* the max local id used amongst all sigs */
-    int32_t byte_extract_max_local_id;
+    uint32_t byte_extract_max_local_id;
 
     /** version of the detect engine. The version is incremented on reloads */
     uint32_t version;
@@ -1249,6 +1260,7 @@ typedef struct RuleMatchCandidateTx {
     SigIntId id;           /**< internal signature id */
     bool fw_lte_counted;   /**< counted in the firewall LTE hook coverage */
     bool fw_lte_header_ok; /**< firewall LTE coverage already passed the rule header check */
+    bool files_done;       /**< the files of earlier runs are decided for the rule */
     uint32_t *flags;       /**< inspect flags ptr */
     union {
         struct {
@@ -1345,6 +1357,9 @@ typedef struct DetectEngineThreadCtx_ {
     uint8_t json_content_len;
     /* true if tx_id is set */
     bool tx_id_set;
+    /** true once byte_extract or byte_math wrote byte_values for the signature
+     *  being inspected; tells DetectRunTxInspectRule the values need keeping */
+    bool byte_vars_dirty;
 
     /* counter for the filestore array below -- up here for cache reasons. */
     uint16_t filestore_cnt;
@@ -1364,6 +1379,13 @@ typedef struct DetectEngineThreadCtx_ {
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
     uint64_t fuzzed_pcre_len;
 #endif
+
+    /** the only file of its container to inspect, if ::fc is set */
+    struct {
+        const FileContainer *fc;
+        File *file;
+        int id; /**< position in the container */
+    } file_one;
 
     struct {
         InspectionBuffer *buffers;
