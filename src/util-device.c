@@ -467,18 +467,9 @@ LiveDevice *LiveDeviceGetById(const int id)
 
 LiveDevice *LiveDeviceForEach(LiveDevice **ldev, LiveDevice **ndev)
 {
-    if (*ldev == NULL) {
-        *ldev = TAILQ_FIRST(&live_devices);
-        *ndev = TAILQ_NEXT(*ldev, next);
-        return *ldev;
-    } else {
-        *ldev = *ndev;
-        if (*ldev) {
-            *ndev = TAILQ_NEXT(*ldev, next);
-        }
-        return *ldev;
-    }
-    return NULL;
+    *ldev = (*ldev == NULL) ? TAILQ_FIRST(&live_devices) : *ndev;
+    *ndev = (*ldev != NULL) ? TAILQ_NEXT(*ldev, next) : NULL;
+    return *ldev;
 }
 
 static void LiveDeviceFinalizeBuildArray(void)
