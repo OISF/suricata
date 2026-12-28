@@ -499,7 +499,7 @@ Example:
 Pcap Field
 ~~~~~~~~~~
 
-If pcap log capture is active in `multi` mode, a `capture_file` key will be added to the event
+If pcap log capture is active in `normal` and `multi` mode, a `capture_file` key will be added to the event
 with value being the full path of the pcap file where the corresponding packets
 have been extracted.
 

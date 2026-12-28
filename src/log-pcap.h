@@ -32,6 +32,6 @@
 
 void PcapLogRegister(void);
 void PcapLogProfileSetup(void);
-char *PcapLogGetFilename(void);
+bool PcapLogGetFilename(char *buf, size_t buflen);
 
 #endif /* SURICATA_LOG_PCAP_H */
