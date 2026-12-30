@@ -343,6 +343,7 @@ int LiveDeviceListClean(void)
         DPDKCloseDevice(pd);
     }
     TAILQ_FOREACH_SAFE(pd, &live_devices, next, tpd) {
+        TAILQ_REMOVE(&live_devices, pd, next);
         if (live_devices_stats) {
             SCLogNotice("%s: packets: %" PRIu64 ", drops: %" PRIu64
                         " (%.2f%%), invalid chksum: %" PRIu64,
@@ -446,6 +447,7 @@ static void LiveDeviceFreeArray(void)
 {
     if (g_livedev_array)
         SCFree(g_livedev_array);
+    g_livedev_array = NULL;
     g_livedev_array_size = 0;
 }
 
@@ -512,6 +514,7 @@ void LiveDeviceFinalize(void)
     SCLogDebug("Finalize live device");
     /* Iter on devices and register them */
     TAILQ_FOREACH_SAFE(ld, &pre_live_devices, next, pld) {
+        TAILQ_REMOVE(&pre_live_devices, ld, next);
         if (ld->dev) {
             LiveRegisterDevice(ld->dev);
             SCFree(ld->dev);
