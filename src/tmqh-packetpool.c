@@ -440,6 +440,10 @@ void PacketPoolPostRunmodes(void)
     if (threads == 0)
         return;
 
+    /* start from the default, as with the unix socket this runs for each
+     * pcap job */
+    max_pending_return_packets = MAX_PENDING_RETURN_PACKETS;
+
     uint32_t packets = (pending_packets / threads) - 1;
     if (packets < max_pending_return_packets)
         max_pending_return_packets = packets;
