@@ -3052,7 +3052,13 @@ void SuricataMainLoop(SCInstance *suri)
         }
 
         if (sigusr2_count > 0) {
-            if (!(DetectEngineReloadIsStart())) {
+            if (suri->firewall_rule_file != NULL) {
+                /* a failure to load the exclusive firewall rules is fatal,
+                 * which a reload must not be */
+                SCLogWarning("Live rule reload not possible if "
+                             "--firewall-rules-exclusive option used at runtime.");
+                sigusr2_count--;
+            } else if (!(DetectEngineReloadIsStart())) {
                 DetectEngineReloadStart();
                 DetectEngineReload(suri);
                 DetectEngineReloadSetIdle();

@@ -5394,7 +5394,9 @@ int DetectEngineReload(const SCInstance *suri)
     }
 
     /* keep the exclusive firewall rule file from the commandline, or the new
-     * engine would load the firewall rules from the config instead */
+     * engine would load the firewall rules from the config instead. Live
+     * reloads are refused with this option, so this is for the initial
+     * load with delayed detect. */
     new_de_ctx->firewall_rule_file_exclusive = suri->firewall_rule_file;
 
     if (SigLoadSignatures(new_de_ctx,
