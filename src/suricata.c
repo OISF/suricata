@@ -2401,6 +2401,27 @@ void PreRunPostPrivsDropInit(const int runmode)
     StatsSetupPostConfigPostOutput();
 }
 
+/** \brief check if the unix socket runmode has a pcap job to shut down
+ *
+ *  This is the case if there are packet threads, and all of them completed
+ *  their initialization. If a thread failed to initialize, no packet was
+ *  processed and the threads can't be drained: they are just killed.
+ */
+static bool UnixSocketPcapJobActive(void)
+{
+    bool active = false;
+    SCMutexLock(&tv_root_lock);
+    for (ThreadVars *tv = tv_root[TVT_PPT]; tv != NULL; tv = tv->next) {
+        if (!TmThreadsCheckFlag(tv, THV_INIT_DONE)) {
+            active = false;
+            break;
+        }
+        active = true;
+    }
+    SCMutexUnlock(&tv_root_lock);
+    return active;
+}
+
 /** \brief clean up / shutdown code for packet modes
  *
  *  Shuts down packet modes, so regular packet runmodes and the
@@ -2409,7 +2430,7 @@ void PostRunDeinit(const int runmode, struct timeval *start_time)
 {
     /* An active socket pcap job still needs the normal queue drain before
      * any receive thread destroys its packet pool. Skip only idle mode. */
-    if (runmode == RUNMODE_UNIX_SOCKET && TmThreadCountThreadsByTmmFlags(TM_FLAG_RECEIVE_TM) == 0)
+    if (runmode == RUNMODE_UNIX_SOCKET && !UnixSocketPcapJobActive())
         return;
 
     TmThreadsUnsealThreads();

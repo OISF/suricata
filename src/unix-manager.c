@@ -375,6 +375,22 @@ static int UnixCommandAccept(UnixCommand *this)
     }
     SCLogDebug("Unix socket: client connection");
 
+    /* wait for the client version, but don't let a client that sends
+     * nothing block the shutdown of the engine */
+    while (1) {
+        fd_set read_set;
+        FD_ZERO(&read_set);
+        FD_SET(client, &read_set);
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 200 * 1000 };
+        int r = select(client + 1, &read_set, NULL, NULL, &tv);
+        if (r > 0)
+            break;
+        if ((r < 0 && errno != EINTR) || (suricata_ctl_flags & SURICATA_STOP)) {
+            close(client);
+            return 0;
+        }
+    }
+
     /* read client version */
     buffer[sizeof(buffer)-1] = 0;
     ret = recv(client, buffer, sizeof(buffer)-1, 0);
@@ -774,8 +790,15 @@ static TmEcode UnixManagerReloadRulesWrapper(json_t *cmd, json_t *server_msg, vo
     int r = DetectEngineReloadStart();
 
     if (r == 0 && do_wait) {
-        while (!DetectEngineReloadIsIdle())
+        while (!DetectEngineReloadIsIdle()) {
+            /* the reload is done by the main loop, which is gone when the
+             * engine is shutting down */
+            if (suricata_ctl_flags & SURICATA_STOP) {
+                json_object_set_new(server_msg, "message", json_string("Engine is shutting down"));
+                SCReturnInt(TM_ECODE_FAILED);
+            }
             usleep(100);
+        }
     } else {
         if (r == -1) {
             json_object_set_new(server_msg, "message", json_string("Reload already in progress"));
