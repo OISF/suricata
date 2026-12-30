@@ -45,6 +45,9 @@ static void PcapFileReleasePacket(Packet *p)
     PcapFileFileVars *pfv = p->pcap_v.pfv;
     if (pfv != NULL) {
         PcapFileFinalizePacket(pfv);
+        /* the reference is gone, don't leave the pointer for the next user
+         * of this packet */
+        p->pcap_v.pfv = NULL;
     }
 
     PacketFreeOrRelease(p);
@@ -60,6 +63,7 @@ void PcapFileReleasePseudoPacket(Packet *p)
         if (prev == 1 && pfv->cleanup_requested) {
             CleanupPcapFileFileVars(pfv);
         }
+        p->pcap_v.pfv = NULL;
     }
     PacketFreeOrRelease(p);
 }
