@@ -765,10 +765,10 @@ static TmEcode UnixManagerReloadRulesWrapper(json_t *cmd, json_t *server_msg, vo
     SCEnter();
 
     const SCInstance *suri = data;
-    if (suri->sig_file != NULL) {
+    if (suri->sig_file != NULL || suri->firewall_rule_file != NULL) {
         json_object_set_new(server_msg, "message",
-                            json_string("Live rule reload not possible if -s "
-                                        "or -S option used at runtime."));
+                json_string("Live rule reload not possible if -s, -S or "
+                            "--firewall-rules-exclusive option used at runtime."));
         SCReturnInt(TM_ECODE_FAILED);
     }
 

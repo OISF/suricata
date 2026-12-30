@@ -5393,6 +5393,10 @@ int DetectEngineReload(const SCInstance *suri)
         return -1;
     }
 
+    /* keep the exclusive firewall rule file from the commandline, or the new
+     * engine would load the firewall rules from the config instead */
+    new_de_ctx->firewall_rule_file_exclusive = suri->firewall_rule_file;
+
     if (SigLoadSignatures(new_de_ctx,
                           suri->sig_file, suri->sig_file_exclusive) != 0) {
         DetectEngineCtxFree(new_de_ctx);
