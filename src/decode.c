@@ -551,7 +551,7 @@ Packet *PacketDefragPktSetup(
     if (!p->ext_pkt) {
         p->ext_pkt = SCMalloc(MAX_PAYLOAD_SIZE);
         if (unlikely(p->ext_pkt == NULL)) {
-            PacketFreeOrRelease(NULL, p);
+            PacketFreeOrRelease(tv, p);
             return NULL;
         }
     }

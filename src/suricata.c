@@ -2407,7 +2407,9 @@ void PreRunPostPrivsDropInit(const int runmode)
  *  per pcap mode in the unix socket. */
 void PostRunDeinit(const int runmode, struct timeval *start_time)
 {
-    if (runmode == RUNMODE_UNIX_SOCKET)
+    /* An active socket pcap job still needs the normal queue drain before
+     * any receive thread destroys its packet pool. Skip only idle mode. */
+    if (runmode == RUNMODE_UNIX_SOCKET && TmThreadCountThreadsByTmmFlags(TM_FLAG_RECEIVE_TM) == 0)
         return;
 
     TmThreadsUnsealThreads();
