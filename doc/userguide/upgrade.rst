@@ -304,6 +304,11 @@ Other Changes
 Changes for Library Users and Plugin Developers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+- The release callback registered with ``SCPacketSetReleasePacket()`` now
+  takes ``ThreadVars *tv`` before ``Packet *p``. The callback must handle
+  a ``NULL`` value for ``tv``. Pass the current thread's ``ThreadVars *``
+  as the first argument to ``PacketFreeOrRelease()``,
+  ``PacketGetFromQueueOrAlloc()`` and ``PacketPoolWait()``.
 - The built-in library run-mode has been removed. If your application
   is relying on this run-mode, it should implement its own application
   specific run-mode. See the example, ``examples/lib/custom`` for an

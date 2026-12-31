@@ -54,6 +54,8 @@ typedef struct PcapFileThreadVars_
 {
     PcapFileBehaviorVar behavior;
     bool is_directory;
+    /** set once the receive loop is entered */
+    bool started;
 
     PcapFileSharedVars shared;
 } PcapFileThreadVars;
@@ -209,6 +211,7 @@ TmEcode ReceivePcapFileLoop(ThreadVars *tv, void *data, void *slot)
     PcapFileThreadVars *ptv = (PcapFileThreadVars *) data;
     TmSlot *s = (TmSlot *)slot;
 
+    ptv->started = true;
     ptv->shared.slot = s->slot_next;
     ptv->shared.cb_result = TM_ECODE_OK;
 
@@ -448,6 +451,11 @@ TmEcode ReceivePcapFileThreadDeinit(ThreadVars *tv, void *data)
     SCEnter();
     if(data != NULL) {
         PcapFileThreadVars *ptv = (PcapFileThreadVars *) data;
+
+        /* keep a file that was never read, as the run was not started */
+        if (!ptv->started) {
+            ptv->shared.delete_mode = PCAP_FILE_DELETE_NONE;
+        }
 
         if (!ptv->is_directory && ptv->behavior.file != NULL) {
             CleanupPcapFileFromThreadVars(ptv, ptv->behavior.file);

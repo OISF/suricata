@@ -436,7 +436,7 @@ static TmEcode UnixSocketAddPcapFileContinuous(json_t *cmd, json_t* answer, void
  * \param this a UnixCommand:: structure
  * \retval 0 in case of error, 1 in case of success
  */
-static TmEcode UnixSocketPcapFilesCheck(void *data)
+static TmEcode UnixSocketPcapFilesCheckLocked(void *data)
 {
     PcapCommand *this = (PcapCommand *) data;
     if (unix_manager_pcap_task_running == 1) {
@@ -545,14 +545,56 @@ static TmEcode UnixSocketPcapFilesCheck(void *data)
     PreRunPostPrivsDropInit(RUNMODE_PCAP_FILE);
     RunModeDispatch(RUNMODE_PCAP_FILE, NULL, NULL, NULL);
 
+    if (TmThreadWaitOnThreadInit() != TM_ECODE_OK) {
+        /* don't run the job, clean it up right away as its threads are
+         * left paused */
+        SCLogError("Failed to start run for '%s'", this->current_file->filename);
+        unix_manager_pcap_task_running = 0;
+        this->running = 0;
+        PostRunDeinit(RUNMODE_PCAP_FILE, NULL /* no ts */);
+        PcapFilesFree(this->current_file);
+        this->current_file = NULL;
+        return TM_ECODE_FAILED;
+    }
+
     /* Un-pause all the paused threads */
-    TmThreadWaitOnThreadInit();
     PacketPoolPostRunmodes();
     TmThreadContinueThreads();
 
     return TM_ECODE_OK;
 }
+
+/** protects the start and the cleanup of a pcap job by the unix manager
+ *  thread against the shutdown of the engine by the main thread */
+static SCMutex pcap_jobs_lock = SCMUTEX_INITIALIZER;
+static bool pcap_jobs_stopped = false;
+
+static TmEcode UnixSocketPcapFilesCheck(void *data)
+{
+    TmEcode r = TM_ECODE_OK;
+    SCMutexLock(&pcap_jobs_lock);
+    if (!pcap_jobs_stopped) {
+        r = UnixSocketPcapFilesCheckLocked(data);
+    }
+    SCMutexUnlock(&pcap_jobs_lock);
+    return r;
+}
 #endif
+
+/**
+ * \brief Stop the unix manager thread from starting or cleaning up pcap jobs
+ *
+ * Waits for a start or a cleanup that is in progress. After this the threads
+ * of a pcap job are only touched by the caller, which is to shut them down.
+ */
+void UnixSocketPcapJobsStop(void)
+{
+#ifdef BUILD_UNIX_SOCKET
+    SCMutexLock(&pcap_jobs_lock);
+    pcap_jobs_stopped = true;
+    SCMutexUnlock(&pcap_jobs_lock);
+#endif
+}
 
 void RunModeUnixSocketRegister(void)
 {

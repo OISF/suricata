@@ -143,7 +143,7 @@ PcapFileDeleteMode PcapFileParseDeleteMode(void);
 
 void PcapFileAddAlertCount(PcapFileFileVars *pfv, uint16_t alert_count);
 
-void PcapFileReleasePseudoPacket(Packet *p);
+void PcapFileReleasePseudoPacket(ThreadVars *tv, Packet *p);
 
 void PcapFileSetCurrentPfv(PcapFileFileVars *pfv);
 PcapFileFileVars *PcapFileGetCurrentPfv(void);

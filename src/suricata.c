@@ -87,6 +87,7 @@
 #include "runmode-af-xdp.h"
 #include "runmode-netmap.h"
 #include "runmode-unittests.h"
+#include "runmode-unix-socket.h"
 
 #include "source-nfq.h"
 #include "source-nfq-prototypes.h"
@@ -2401,32 +2402,61 @@ void PreRunPostPrivsDropInit(const int runmode)
     StatsSetupPostConfigPostOutput();
 }
 
+/** \brief check the state of the packet threads for the shutdown
+ *
+ *  \param drain set to false if a packet thread did not complete its
+ *               initialization. This is only possible for a pcap job of the
+ *               unix socket runmode, which is not started in this case. So
+ *               no packet was processed, and the threads can't be drained.
+ *
+ *  \retval true if there are packet threads
+ */
+static bool PostRunDeinitCheckPacketThreads(bool *drain)
+{
+    bool threads = false;
+    *drain = true;
+    SCMutexLock(&tv_root_lock);
+    for (ThreadVars *tv = tv_root[TVT_PPT]; tv != NULL; tv = tv->next) {
+        threads = true;
+        if (!TmThreadsCheckFlag(tv, THV_INIT_DONE)) {
+            *drain = false;
+            break;
+        }
+    }
+    SCMutexUnlock(&tv_root_lock);
+    return threads;
+}
+
 /** \brief clean up / shutdown code for packet modes
  *
  *  Shuts down packet modes, so regular packet runmodes and the
  *  per pcap mode in the unix socket. */
 void PostRunDeinit(const int runmode, struct timeval *start_time)
 {
-    if (runmode == RUNMODE_UNIX_SOCKET)
+    bool drain;
+    const bool threads = PostRunDeinitCheckPacketThreads(&drain);
+
+    /* A socket pcap job still needs the normal queue drain before any
+     * receive thread destroys its packet pool. Skip only idle mode. */
+    if (runmode == RUNMODE_UNIX_SOCKET && !threads)
         return;
 
     TmThreadsUnsealThreads();
 
-    /* needed by FlowWorkToDoCleanup */
-    PacketPoolInit();
-
     /* handle graceful shutdown of the flow engine, it's helper
      * threads and the packet threads */
     FlowDisableFlowManagerThread();
-    /* disable capture */
-    TmThreadDisableReceiveThreads();
-    /* tell relevant packet threads to enter flow timeout loop */
-    TmThreadDisablePacketThreads(
-            THV_REQ_FLOW_LOOP, THV_FLOW_LOOP, (TM_FLAG_RECEIVE_TM | TM_FLAG_FLOWWORKER_TM));
-    /* run cleanup on the flow hash */
-    FlowWorkToDoCleanup();
-    /* gracefully shut down all packet threads */
-    TmThreadDisablePacketThreads(THV_KILL, THV_RUNNING_DONE, TM_FLAG_PACKET_ALL);
+    if (drain) {
+        /* disable capture */
+        TmThreadDisableReceiveThreads();
+        /* tell relevant packet threads to enter flow timeout loop */
+        TmThreadDisablePacketThreads(
+                THV_REQ_FLOW_LOOP, THV_FLOW_LOOP, (TM_FLAG_RECEIVE_TM | TM_FLAG_FLOWWORKER_TM));
+        /* run cleanup on the flow hash */
+        FlowWorkToDoCleanup();
+        /* gracefully shut down all packet threads */
+        TmThreadDisablePacketThreads(THV_KILL, THV_RUNNING_DONE, TM_FLAG_PACKET_ALL);
+    }
     SCPrintElapsedTime(start_time);
     FlowDisableFlowRecyclerThread();
 
@@ -2437,8 +2467,6 @@ void PostRunDeinit(const int runmode, struct timeval *start_time)
     /* kill packet threads -- already in 'disabled' state */
     TmThreadKillThreadsFamily(TVT_PPT);
     TmThreadClearThreadsFamily(TVT_PPT);
-
-    PacketPoolDestroy();
 
     /* mgt and ppt threads killed, we can run non thread-safe
      * shutdown functions */
@@ -3239,6 +3267,9 @@ void SuricataShutdown(void)
     SC_ATOMIC_SET(engine_stage, SURICATA_DEINIT);
 
     UnixSocketKillSocketThread();
+    /* the unix manager thread may still be running, make sure it leaves
+     * the threads of a pcap job alone */
+    UnixSocketPcapJobsStop();
     PostRunDeinit(suricata.run_mode, &suricata.start_time);
     /* kill remaining threads */
     TmThreadKillThreads();
