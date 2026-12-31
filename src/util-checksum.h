@@ -35,4 +35,32 @@ int ChecksumAutoModeCheck(uint64_t thread_count,
 #define CHECKSUM_SAMPLE_COUNT 1000ULL
 #define CHECKSUM_INVALID_RATIO 10
 
+/**
+ *  \brief validate the TCP checksum of a packet
+ *
+ *  The calculated value is stored in the packet, so that it is calculated only
+ *  once per packet.
+ *
+ *  \param p packet with a TCP header
+ *  \retval true checksum is valid
+ */
+static inline bool TCPPacketChecksumIsValid(Packet *p)
+{
+    if (!p->l4.csum_set) {
+        const TCPHdr *tcph = PacketGetTCP(p);
+        if (PacketIsIPv4(p)) {
+            const IPV4Hdr *ip4h = PacketGetIPv4(p);
+            p->l4.csum = TCPChecksum(ip4h->s_ip_addrs, (uint16_t *)tcph,
+                    (p->payload_len + TCP_GET_RAW_HLEN(tcph)), tcph->th_sum);
+            p->l4.csum_set = true;
+        } else if (PacketIsIPv6(p)) {
+            const IPV6Hdr *ip6h = PacketGetIPv6(p);
+            p->l4.csum = TCPV6Checksum(ip6h->s_ip6_addrs, (uint16_t *)tcph,
+                    (p->payload_len + TCP_GET_RAW_HLEN(tcph)), tcph->th_sum);
+            p->l4.csum_set = true;
+        }
+    }
+    return p->l4.csum == 0;
+}
+
 #endif

@@ -37,7 +37,9 @@ typedef struct PcapFileGlobalVars_ {
     uint64_t cnt; /** packet counter */
     ChecksumValidationMode conf_checksum_mode;
     ChecksumValidationMode checksum_mode;
-    SC_ATOMIC_DECLARE(unsigned int, invalid_checksums);
+    /** TCP packets with an invalid checksum in the auto mode sample. Only used by
+     *  the thread that reads and decodes the file. */
+    uint64_t invalid_checksums;
     uint32_t read_buffer_size;
 } PcapFileGlobalVars;
 

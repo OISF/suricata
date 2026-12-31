@@ -27,8 +27,6 @@
 void TmModuleReceivePcapFileRegister (void);
 void TmModuleDecodePcapFileRegister (void);
 
-void PcapIncreaseInvalidChecksum(void);
-
 void PcapFileGlobalInit(void);
 
 #endif /* SURICATA_SOURCE_PCAP_FILE_H */
