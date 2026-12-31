@@ -75,7 +75,6 @@
 #include "util-random.h"
 #include "util-exception-policy.h"
 
-#include "source-pcap-file.h"
 #include "action-globals.h"
 
 //#define DEBUG
@@ -6256,8 +6255,6 @@ static inline int StreamTcpValidateChecksum(Packet *p)
         LiveDevice *dev = LiveDeviceGetById(p->livedev_id);
         if (dev) {
             (void)SC_ATOMIC_ADD(dev->invalid_checksums, 1);
-        } else if (PcapPacketCntGet(p)) {
-            PcapIncreaseInvalidChecksum();
         }
     }
 

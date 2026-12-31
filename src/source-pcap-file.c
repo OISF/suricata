@@ -147,7 +147,6 @@ void TmModuleDecodePcapFileRegister (void)
 void PcapFileGlobalInit(void)
 {
     memset(&pcap_g, 0x00, sizeof(pcap_g));
-    SC_ATOMIC_INIT(pcap_g.invalid_checksums);
 
     PcapFileInstallCaptureHooks();
 
@@ -425,9 +424,8 @@ void ReceivePcapFileThreadExitStats(ThreadVars *tv, void *data)
         PcapFileThreadVars *ptv = (PcapFileThreadVars *)data;
 
         if (pcap_g.conf_checksum_mode == CHECKSUM_VALIDATION_AUTO &&
-            pcap_g.cnt < CHECKSUM_SAMPLE_COUNT &&
-            SC_ATOMIC_GET(pcap_g.invalid_checksums)) {
-            uint64_t chrate = pcap_g.cnt / SC_ATOMIC_GET(pcap_g.invalid_checksums);
+                pcap_g.cnt < CHECKSUM_SAMPLE_COUNT && pcap_g.invalid_checksums) {
+            uint64_t chrate = pcap_g.cnt / pcap_g.invalid_checksums;
             if (chrate < CHECKSUM_INVALID_RATIO)
                 SCLogWarning("1/%" PRIu64 "th of packets have an invalid checksum,"
                              " consider setting pcap-file.checksum-checks variable to no"
@@ -458,6 +456,25 @@ TmEcode ReceivePcapFileThreadDeinit(ThreadVars *tv, void *data)
     SCReturnInt(TM_ECODE_OK);
 }
 
+/** \internal
+ *  \brief count invalid TCP checksums in the sample used by checksum-checks: auto
+ *
+ *  Decoding runs in the thread that reads the file, and that thread also takes
+ *  the auto mode decision. Counting here instead of in the stream engine makes
+ *  sure that all packets of the sample are included. The stream engine can run
+ *  in other threads and lag behind the reader.
+ */
+static void PcapFileSampleChecksum(Packet *p)
+{
+    if (pcap_g.checksum_mode != CHECKSUM_VALIDATION_AUTO || pcap_g.cnt >= CHECKSUM_SAMPLE_COUNT)
+        return;
+    if (!PacketIsTCP(p) || (p->flags & (PKT_IS_INVALID | PKT_IGNORE_CHECKSUM)))
+        return;
+
+    if (!TCPPacketChecksumIsValid(p))
+        pcap_g.invalid_checksums++;
+}
+
 static TmEcode DecodePcapFile(ThreadVars *tv, Packet *p, void *data)
 {
     SCEnter();
@@ -480,6 +497,8 @@ static TmEcode DecodePcapFile(ThreadVars *tv, Packet *p, void *data)
         DEBUG_VALIDATE_BUG_ON(p->proto != PacketGetIPProto(p));
 
         PacketDecodeFinalize(tv, dtv, p);
+
+        PcapFileSampleChecksum(p);
 
         SCReturnInt(TM_ECODE_OK);
     } else {
@@ -508,11 +527,6 @@ TmEcode DecodePcapFileThreadDeinit(ThreadVars *tv, void *data)
     if (data != NULL)
         DecodeThreadVarsFree(tv, data);
     SCReturnInt(TM_ECODE_OK);
-}
-
-void PcapIncreaseInvalidChecksum(void)
-{
-    (void) SC_ATOMIC_ADD(pcap_g.invalid_checksums, 1);
 }
 
 /* eof */
