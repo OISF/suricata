@@ -6251,22 +6251,7 @@ static inline int StreamTcpValidateChecksum(Packet *p)
     if (p->flags & PKT_IGNORE_CHECKSUM)
         return ret;
 
-    if (!p->l4.csum_set) {
-        const TCPHdr *tcph = PacketGetTCP(p);
-        if (PacketIsIPv4(p)) {
-            const IPV4Hdr *ip4h = PacketGetIPv4(p);
-            p->l4.csum = TCPChecksum(ip4h->s_ip_addrs, (uint16_t *)tcph,
-                    (p->payload_len + TCP_GET_RAW_HLEN(tcph)), tcph->th_sum);
-            p->l4.csum_set = true;
-        } else if (PacketIsIPv6(p)) {
-            const IPV6Hdr *ip6h = PacketGetIPv6(p);
-            p->l4.csum = TCPV6Checksum(ip6h->s_ip6_addrs, (uint16_t *)tcph,
-                    (p->payload_len + TCP_GET_RAW_HLEN(tcph)), tcph->th_sum);
-            p->l4.csum_set = true;
-        }
-    }
-
-    if (p->l4.csum != 0) {
+    if (!TCPPacketChecksumIsValid(p)) {
         ret = 0;
         LiveDevice *dev = LiveDeviceGetById(p->livedev_id);
         if (dev) {
