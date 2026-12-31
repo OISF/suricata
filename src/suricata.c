@@ -87,6 +87,7 @@
 #include "runmode-af-xdp.h"
 #include "runmode-netmap.h"
 #include "runmode-unittests.h"
+#include "runmode-unix-socket.h"
 
 #include "source-nfq.h"
 #include "source-nfq-prototypes.h"
@@ -3257,6 +3258,9 @@ void SuricataShutdown(void)
     SC_ATOMIC_SET(engine_stage, SURICATA_DEINIT);
 
     UnixSocketKillSocketThread();
+    /* the unix manager thread may still be running, make sure it leaves
+     * the threads of a pcap job alone */
+    UnixSocketPcapJobsStop();
     PostRunDeinit(suricata.run_mode, &suricata.start_time);
     /* kill remaining threads */
     TmThreadKillThreads();

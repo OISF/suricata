@@ -1320,9 +1320,6 @@ void UnixManagerThreadSpawnNonRunmode(const bool unix_socket)
 /**
  * \brief Used to kill unix manager thread(s).
  *
- * Returns once the thread has shut down, so the caller cannot race with a
- * background task, like the cleanup of a finished pcap job.
- *
  * \todo Kinda hackish since it uses the tv name to identify unix manager
  *       thread.  We need an all weather identification scheme.
  */
@@ -1337,7 +1334,7 @@ again:
     tv = tv_root[TVT_CMD];
 
     while (tv != NULL) {
-        if (strcmp(tv->name, thread_name_unix_socket) == 0) {
+        if (strcasecmp(tv->name, "UnixManagerThread") == 0) {
             /* If the thread dies during init it will have
              * THV_RUNNING_DONE set, so we can set the correct flag
              * and exit.
