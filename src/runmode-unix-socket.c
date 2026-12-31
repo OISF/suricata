@@ -545,8 +545,16 @@ static TmEcode UnixSocketPcapFilesCheckLocked(void *data)
     PreRunPostPrivsDropInit(RUNMODE_PCAP_FILE);
     RunModeDispatch(RUNMODE_PCAP_FILE, NULL, NULL, NULL);
 
+    if (TmThreadWaitOnThreadInit() != TM_ECODE_OK) {
+        /* don't run the job. The threads are left paused, and are cleaned
+         * up by the next call. */
+        SCLogError("Failed to start run for '%s'", this->current_file->filename);
+        unix_manager_pcap_task_running = 0;
+        unix_manager_pcap_task_failed = 1;
+        return TM_ECODE_FAILED;
+    }
+
     /* Un-pause all the paused threads */
-    TmThreadWaitOnThreadInit();
     PacketPoolPostRunmodes();
     TmThreadContinueThreads();
 
