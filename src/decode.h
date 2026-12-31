@@ -1107,6 +1107,13 @@ typedef struct DecodeThreadVars_
     StatsCounterId counter_flow_get_used_eval_reject;
     StatsCounterId counter_flow_get_used_eval_busy;
     StatsCounterId counter_flow_get_used_failed;
+#ifdef CAPTURE_OFFLOAD
+    /** capture method counters read when a flow is downgraded to local bypass */
+    StatsCounterId counter_flow_bypassed_pkts;
+    StatsCounterId counter_flow_bypassed_bytes;
+    /** capture-bypassed flows downgraded to local bypass */
+    StatsCounterId counter_flow_bypassed_downgraded;
+#endif
 
     StatsCounterId counter_flow_spare_sync;
     StatsCounterId counter_flow_spare_sync_empty;

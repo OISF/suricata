@@ -26,12 +26,20 @@
 #include "flow.h"
 #include "flow-bypass.h"
 #include "flow-private.h"
+#include "util-byte.h"
 #include "util-ebpf.h"
 #include "runmodes.h"
 
 #ifdef CAPTURE_OFFLOAD_MANAGER
 
-#define FLOW_BYPASS_DELAY       10
+/* The BypassManager sleeps flow.bypass.delay rounds of FLOW_BYPASS_SLEEP
+ * microseconds between calls to BypassedCheckFunc(). With 'auto',
+ * the delay is FLOW_BYPASS_DELAY_DEFAULT, unless a capture method asks
+ * for different default frequency with BypassedFlowManagerSetAutoDelay(). */
+#define FLOW_BYPASS_SLEEP_US      100
+#define FLOW_BYPASS_DELAY_DEFAULT 100000
+
+static int g_bypass_delay_auto = FLOW_BYPASS_DELAY_DEFAULT;
 
 #ifndef TIMEVAL_TO_TIMESPEC
 #define TIMEVAL_TO_TIMESPEC(tv, ts) {                               \
@@ -44,6 +52,7 @@ typedef struct BypassedFlowManagerThreadData_ {
     StatsCounterId flow_bypassed_cnt_clo;
     StatsCounterId flow_bypassed_pkts;
     StatsCounterId flow_bypassed_bytes;
+    int flow_bypass_delay;
 } BypassedFlowManagerThreadData;
 
 #define BYPASSFUNCMAX   4
@@ -64,6 +73,34 @@ typedef struct BypassedUpdateFuncItem_ {
 
 int g_bypassed_update_max_index = 0;
 BypassedUpdateFuncItem updatefunclist[BYPASSFUNCMAX];
+
+/**
+ * \brief Get configuration for the BypassedFlowManager.
+ *
+ * \param root_node 'flow.bypass' node in suricata.yaml
+ * \param cfg_str configuration string to look for
+ * \param def default value, used when the value is missing, 'auto' or invalid
+ * \return int value from suricata.yaml, or def
+ */
+static int BypassedFlowManagerGetConf(SCConfNode *root_node, const char *cfg_str, int def)
+{
+    SCEnter();
+
+    int cfg = def;
+    const char *entry_str = NULL;
+    int ret = SCConfGetChildValue(root_node, cfg_str, &entry_str);
+    /* Set to default if value is "auto" or missing */
+    if (ret == 1 && strcmp(entry_str, "auto") != 0) {
+        if (StringParseInt32(&cfg, 10, 0, entry_str) < 0 || cfg <= 0) {
+            SCLogWarning("flow.bypass.%s must be 'auto' or a number greater than 0, "
+                         "got \"%s\": using 'auto'",
+                    cfg_str, entry_str);
+            cfg = def;
+        }
+    }
+    SCLogConfig("FlowBypassedManager %s set to %d", cfg_str, cfg);
+    SCReturnInt(cfg);
+}
 
 static TmEcode BypassedFlowManager(ThreadVars *th_v, void *thread_data)
 {
@@ -119,13 +156,13 @@ static TmEcode BypassedFlowManager(ThreadVars *th_v, void *thread_data)
             StatsSyncCounters(&th_v->stats);
             return TM_ECODE_OK;
         }
-        for (i = 0; i < FLOW_BYPASS_DELAY * 100; i++) {
+        for (i = 0; i < ftd->flow_bypass_delay; i++) {
             if (TmThreadsCheckFlag(th_v, THV_KILL)) {
                 StatsSyncCounters(&th_v->stats);
                 return TM_ECODE_OK;
             }
             StatsSyncCountersIfSignalled(&th_v->stats);
-            SleepMsec(10);
+            SleepUsec(FLOW_BYPASS_SLEEP_US);
         }
     }
     return TM_ECODE_OK;
@@ -142,6 +179,8 @@ static TmEcode BypassedFlowManagerThreadInit(ThreadVars *t, const void *initdata
     ftd->flow_bypassed_cnt_clo = StatsRegisterCounter("flow_bypassed.closed", &t->stats);
     ftd->flow_bypassed_pkts = StatsRegisterCounter("flow_bypassed.pkts", &t->stats);
     ftd->flow_bypassed_bytes = StatsRegisterCounter("flow_bypassed.bytes", &t->stats);
+    SCConfNode *root_node = SCConfGetNode("flow.bypass");
+    ftd->flow_bypass_delay = BypassedFlowManagerGetConf(root_node, "delay", g_bypass_delay_auto);
 
     return TM_ECODE_OK;
 }
@@ -151,6 +190,18 @@ static TmEcode BypassedFlowManagerThreadDeinit(ThreadVars *t, void *data)
     if (data)
         SCFree(data);
     return TM_ECODE_OK;
+}
+
+/**
+ * \brief Lower the delay used when flow.bypass.delay is 'auto'.
+ *
+ * \param rounds number of FLOW_BYPASS_SLEEP_US (100 us) sleeps between BypassedCheckFunc calls
+ */
+void BypassedFlowManagerSetAutoDelay(int rounds)
+{
+    if (rounds > 0 && rounds < g_bypass_delay_auto) {
+        g_bypass_delay_auto = rounds;
+    }
 }
 
 int BypassedFlowManagerRegisterCheckFunc(BypassedCheckFunc CheckFunc,

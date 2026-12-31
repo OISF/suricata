@@ -91,10 +91,12 @@ struct rte_flow_action_rss DPDKInitRSSAction(struct rte_eth_rss_conf rss_conf, i
  * \param port_id The port identifier of the Ethernet device
  * \param port_name The port name of the Ethernet device
  * \param rss_conf RSS configuration
+ * \param group rte_flow group to create the rule in
+ * \param priority rte_flow rule priority
  * \return int 0 on success, a negative errno value otherwise
  */
-int DPDKCreateRSSFlowGeneric(
-        int port_id, const char *port_name, struct rte_flow_action_rss rss_conf)
+int DPDKCreateRSSFlowGeneric(int port_id, const char *port_name,
+        struct rte_flow_action_rss rss_conf, uint32_t group, uint32_t priority)
 {
     struct rte_flow_attr attr = { 0 };
     struct rte_flow_action action[] = { { 0 }, { 0 } };
@@ -104,6 +106,9 @@ int DPDKCreateRSSFlowGeneric(
     rss_conf.types = RTE_ETH_RSS_IPV4 | RTE_ETH_RSS_IPV6;
 
     attr.ingress = 1;
+    attr.priority = priority;
+    attr.group = group;
+
     action[0].type = RTE_FLOW_ACTION_TYPE_RSS;
     action[0].conf = &rss_conf;
     action[1].type = RTE_FLOW_ACTION_TYPE_END;
@@ -113,10 +118,14 @@ int DPDKCreateRSSFlowGeneric(
 
     struct rte_flow *flow = rte_flow_create(port_id, &attr, pattern, action, &flow_error);
     if (flow == NULL) {
-        SCLogError("%s: rte_flow rule creation error: %s", port_name, flow_error.message);
-        int ret = rte_flow_validate(port_id, &attr, pattern, action, &flow_error);
-        SCLogError("%s: rte_flow rule validation error: %s, errmsg: %s", port_name,
+        int ret = rte_errno != 0 ? -rte_errno : -EINVAL;
+        SCLogError("%s: rte_flow rule creation error: %s, errmsg: %s", port_name,
                 rte_strerror(-ret), flow_error.message);
+        int vret = rte_flow_validate(port_id, &attr, pattern, action, &flow_error);
+        if (vret != 0) {
+            SCLogError("%s: rte_flow rule validation error: %s, errmsg: %s", port_name,
+                    rte_strerror(-vret), flow_error.message);
+        }
         return ret;
     } else {
         SCLogDebug("%s: rte_flow rule created", port_name);
@@ -154,10 +163,14 @@ int DPDKCreateRSSFlow(int port_id, const char *port_name, struct rte_flow_action
 
     struct rte_flow *flow = rte_flow_create(port_id, &attr, pattern, action, &flow_error);
     if (flow == NULL) {
-        SCLogError("%s: rte_flow rule creation error: %s", port_name, flow_error.message);
-        int ret = rte_flow_validate(port_id, &attr, pattern, action, &flow_error);
-        SCLogError("%s: rte_flow rule validation error: %s, errmsg: %s", port_name,
+        int ret = rte_errno != 0 ? -rte_errno : -EINVAL;
+        SCLogError("%s: rte_flow rule creation error: %s, errmsg: %s", port_name,
                 rte_strerror(-ret), flow_error.message);
+        int vret = rte_flow_validate(port_id, &attr, pattern, action, &flow_error);
+        if (vret != 0) {
+            SCLogError("%s: rte_flow rule validation error: %s, errmsg: %s", port_name,
+                    rte_strerror(-vret), flow_error.message);
+        }
         return ret;
     } else {
         SCLogDebug("%s: rte_flow rule created", port_name);
@@ -194,10 +207,14 @@ int DPDKSetRSSFlowQueues(int port_id, const char *port_name, struct rte_flow_act
 
     struct rte_flow *flow = rte_flow_create(port_id, &attr, pattern, action, &flow_error);
     if (flow == NULL) {
-        SCLogError("%s: rte_flow rule creation error: %s", port_name, flow_error.message);
-        int ret = rte_flow_validate(port_id, &attr, pattern, action, &flow_error);
-        SCLogError("%s: rte_flow rule validation error: %s, errmsg: %s", port_name,
+        int ret = rte_errno != 0 ? -rte_errno : -EINVAL;
+        SCLogError("%s: rte_flow rule creation error: %s, errmsg: %s", port_name,
                 rte_strerror(-ret), flow_error.message);
+        int vret = rte_flow_validate(port_id, &attr, pattern, action, &flow_error);
+        if (vret != 0) {
+            SCLogError("%s: rte_flow rule validation error: %s, errmsg: %s", port_name,
+                    rte_strerror(-vret), flow_error.message);
+        }
         return ret;
     } else {
         SCLogDebug("%s: rte_flow rule created", port_name);

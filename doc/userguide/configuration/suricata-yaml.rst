@@ -1195,6 +1195,36 @@ completed).
 
   emergency-recovery: 30                  #Percentage of 10000 prealloc'd flows.
 
+.. _suricata-yaml-flow-bypass-delay:
+
+Flow bypass delay
+^^^^^^^^^^^^^^^^^
+
+Some capture methods offload bypassed flows using a separate
+BypassManager thread. ``flow.bypass.delay`` sets how often
+this thread does its periodic work, in rounds of a 100-microsecond sleep:
+``delay: N`` means one round of work every ``N x 100`` microseconds.
+
+::
+
+  flow:
+    bypass:
+      delay: auto
+
+Currently only the DPDK runmode uses this option, when ``capture-bypass`` is
+enabled on at least one DPDK interface (see
+:ref:`DPDK dynamic bypass <dpdk-dynamic-bypass>`).
+With ``auto`` the delay is ``1`` (100 microseconds) in case of DPDK bypass
+and ``100000`` (10 seconds) otherwise. A lower value offloads flows sooner but
+uses more CPU.
+
+Other capture methods ignore the option. With AF_PACKET eBPF/XDP bypass, the
+worker threads add bypassed flows to the eBPF maps directly and the flow
+manager checks them for activity.
+
+An invalid value (not ``auto`` and not a number greater than 0) is ignored
+with a warning, and ``auto`` is used.
+
 Flow Time-Outs
 ~~~~~~~~~~~~~~
 
