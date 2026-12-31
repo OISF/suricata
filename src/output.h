@@ -48,7 +48,7 @@ typedef struct OutputInitResult_ {
     bool ok;
 } OutputInitResult;
 
-typedef OutputInitResult (*OutputInitFunc)(SCConfNode *);
+typedef OutputInitResult (*OutputInitFunc)(const SCInstance *, SCConfNode *);
 typedef OutputInitResult (*OutputInitSubFunc)(SCConfNode *, OutputCtx *);
 typedef TmEcode (*OutputLogFunc)(ThreadVars *, Packet *, void *);
 typedef uint32_t (*OutputGetActiveCountFunc)(void);

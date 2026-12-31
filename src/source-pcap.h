@@ -35,7 +35,6 @@ void PcapTranslateIPToDevice(char *pcap_dev, size_t len);
 
 /* per packet Pcap vars */
 typedef struct PcapPacketVars_ {
-    uint64_t pcap_cnt;
     uint32_t tenant_id;
     PcapFileFileVars *pfv;
 } PcapPacketVars;

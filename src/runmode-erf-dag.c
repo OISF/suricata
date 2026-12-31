@@ -63,7 +63,7 @@ void RunModeErfDagRegister(void)
             RunModeIdsErfDagWorkers, NULL);
 }
 
-int RunModeIdsErfDagSingle(void)
+int RunModeIdsErfDagSingle(SCInstance *suri)
 {
     int ret;
 
@@ -71,12 +71,8 @@ int RunModeIdsErfDagSingle(void)
 
     TimeModeSetLive();
 
-    ret = RunModeSetLiveCaptureSingle(ParseDagConfig,
-        DagConfigGetThreadCount,
-        "ReceiveErfDag",
-        "DecodeErfDag",
-        thread_name_single,
-        NULL);
+    ret = RunModeSetLiveCaptureSingle(suri, ParseDagConfig, DagConfigGetThreadCount,
+            "ReceiveErfDag", "DecodeErfDag", thread_name_single, NULL);
     if (ret != 0) {
         FatalError("DAG single runmode failed to start");
     }
@@ -86,7 +82,7 @@ int RunModeIdsErfDagSingle(void)
     SCReturnInt(0);
 }
 
-int RunModeIdsErfDagAutoFp(void)
+int RunModeIdsErfDagAutoFp(SCInstance *suri)
 {
     int ret;
 
@@ -94,8 +90,8 @@ int RunModeIdsErfDagAutoFp(void)
 
     TimeModeSetLive();
 
-    ret = RunModeSetLiveCaptureAutoFp(ParseDagConfig, DagConfigGetThreadCount, "ReceiveErfDag",
-            "DecodeErfDag", thread_name_autofp, NULL);
+    ret = RunModeSetLiveCaptureAutoFp(suri, ParseDagConfig, DagConfigGetThreadCount,
+            "ReceiveErfDag", "DecodeErfDag", thread_name_autofp, NULL);
     if (ret != 0) {
         FatalError("DAG autofp runmode failed to start");
     }
@@ -105,7 +101,7 @@ int RunModeIdsErfDagAutoFp(void)
     SCReturnInt(0);
 }
 
-int RunModeIdsErfDagWorkers(void)
+int RunModeIdsErfDagWorkers(SCInstance *suri)
 {
     int ret;
 
@@ -113,8 +109,8 @@ int RunModeIdsErfDagWorkers(void)
 
     TimeModeSetLive();
 
-    ret = RunModeSetLiveCaptureWorkers(ParseDagConfig, DagConfigGetThreadCount, "ReceiveErfDag",
-            "DecodeErfDag", thread_name_workers, NULL);
+    ret = RunModeSetLiveCaptureWorkers(suri, ParseDagConfig, DagConfigGetThreadCount,
+            "ReceiveErfDag", "DecodeErfDag", thread_name_workers, NULL);
     if (ret != 0) {
         FatalError("DAG workers runmode failed to start");
     }

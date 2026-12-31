@@ -1016,7 +1016,7 @@ static TmEcode FlowManager(ThreadVars *th_v, void *thread_data)
 }
 
 /** \brief spawn the flow manager thread */
-void FlowManagerThreadSpawn(void)
+void FlowManagerThreadSpawn(SCInstance *suri)
 {
     intmax_t setting = 1;
     (void)SCConfGetInt("flow.managers", &setting);
@@ -1033,8 +1033,7 @@ void FlowManagerThreadSpawn(void)
         char name[TM_THREAD_NAME_MAX];
         snprintf(name, sizeof(name), "%s#%02u", thread_name_flow_mgr, u+1);
 
-        ThreadVars *tv_flowmgr = TmThreadCreateMgmtThreadByName(name,
-                "FlowManager", 0);
+        ThreadVars *tv_flowmgr = TmThreadCreateMgmtThreadByName(suri, name, "FlowManager", 0);
         BUG_ON(tv_flowmgr == NULL);
 
         if (tv_flowmgr == NULL) {
@@ -1224,7 +1223,7 @@ static bool FlowRecyclerReadyToShutdown(void)
 }
 
 /** \brief spawn the flow recycler thread */
-void FlowRecyclerThreadSpawn(void)
+void FlowRecyclerThreadSpawn(SCInstance *suri)
 {
     intmax_t setting = 1;
     (void)SCConfGetInt("flow.recyclers", &setting);
@@ -1240,8 +1239,7 @@ void FlowRecyclerThreadSpawn(void)
         char name[TM_THREAD_NAME_MAX];
         snprintf(name, sizeof(name), "%s#%02u", thread_name_flow_rec, u+1);
 
-        ThreadVars *tv_flowrec = TmThreadCreateMgmtThreadByName(name,
-                "FlowRecycler", 0);
+        ThreadVars *tv_flowrec = TmThreadCreateMgmtThreadByName(suri, name, "FlowRecycler", 0);
 
         if (tv_flowrec == NULL) {
             FatalError("flow recycler thread creation failed");

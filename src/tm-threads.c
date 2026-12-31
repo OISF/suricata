@@ -957,6 +957,7 @@ TmEcode TmThreadSetupOptions(ThreadVars *tv)
 /**
  * \brief Creates and returns the TV instance for a new thread.
  *
+ * \param suri       Instance the thread is part of
  * \param name       Name of this TV instance
  * \param inq_name   Incoming queue name
  * \param inqh_name  Incoming queue handler name as set by TmqhSetup()
@@ -969,9 +970,9 @@ TmEcode TmThreadSetupOptions(ThreadVars *tv)
  *
  * \retval the newly created TV instance, or NULL on error
  */
-ThreadVars *TmThreadCreate(const char *name, const char *inq_name, const char *inqh_name,
-                           const char *outq_name, const char *outqh_name, const char *slots,
-                           void * (*fn_p)(void *), int mucond)
+ThreadVars *TmThreadCreate(SCInstance *suri, const char *name, const char *inq_name,
+        const char *inqh_name, const char *outq_name, const char *outqh_name, const char *slots,
+        void *(*fn_p)(void *), int mucond)
 {
     Tmq *tmq = NULL;
     Tmqh *tmqh = NULL;
@@ -984,6 +985,7 @@ ThreadVars *TmThreadCreate(const char *name, const char *inq_name, const char *i
 
     StatsThreadInit(&tv->stats);
 
+    tv->instance = suri;
     strlcpy(tv->name, name, sizeof(tv->name));
 
     /* default state for every newly created thread */
@@ -1095,14 +1097,12 @@ error:
  *
  * \retval the newly created TV instance, or NULL on error
  */
-ThreadVars *TmThreadCreatePacketHandler(const char *name, const char *inq_name,
-                                        const char *inqh_name, const char *outq_name,
-                                        const char *outqh_name, const char *slots)
+ThreadVars *TmThreadCreatePacketHandler(SCInstance *suri, const char *name, const char *inq_name,
+        const char *inqh_name, const char *outq_name, const char *outqh_name, const char *slots)
 {
     ThreadVars *tv = NULL;
 
-    tv = TmThreadCreate(name, inq_name, inqh_name, outq_name, outqh_name,
-                        slots, NULL, 0);
+    tv = TmThreadCreate(suri, name, inq_name, inqh_name, outq_name, outqh_name, slots, NULL, 0);
 
     if (tv != NULL) {
         tv->type = TVT_PPT;
@@ -1124,12 +1124,12 @@ ThreadVars *TmThreadCreatePacketHandler(const char *name, const char *inq_name,
  *
  * \retval the newly created TV instance, or NULL on error
  */
-ThreadVars *TmThreadCreateMgmtThread(const char *name, void *(fn_p)(void *),
-                                     int mucond)
+ThreadVars *TmThreadCreateMgmtThread(
+        SCInstance *suri, const char *name, void *(fn_p)(void *), int mucond)
 {
     ThreadVars *tv = NULL;
 
-    tv = TmThreadCreate(name, NULL, NULL, NULL, NULL, "custom", fn_p, mucond);
+    tv = TmThreadCreate(suri, name, NULL, NULL, NULL, NULL, "custom", fn_p, mucond);
 
     if (tv != NULL) {
         tv->type = TVT_MGMT;
@@ -1152,12 +1152,12 @@ ThreadVars *TmThreadCreateMgmtThread(const char *name, void *(fn_p)(void *),
  *
  * \retval the newly created TV instance, or NULL on error
  */
-ThreadVars *TmThreadCreateMgmtThreadByName(const char *name, const char *module,
-                                     int mucond)
+ThreadVars *TmThreadCreateMgmtThreadByName(
+        SCInstance *suri, const char *name, const char *module, int mucond)
 {
     ThreadVars *tv = NULL;
 
-    tv = TmThreadCreate(name, NULL, NULL, NULL, NULL, "management", NULL, mucond);
+    tv = TmThreadCreate(suri, name, NULL, NULL, NULL, NULL, "management", NULL, mucond);
 
     if (tv != NULL) {
         tv->type = TVT_MGMT;
@@ -1185,12 +1185,12 @@ ThreadVars *TmThreadCreateMgmtThreadByName(const char *name, const char *module,
  *
  * \retval the newly created TV instance, or NULL on error
  */
-ThreadVars *TmThreadCreateCmdThreadByName(const char *name, const char *module,
-                                     int mucond)
+ThreadVars *TmThreadCreateCmdThreadByName(
+        SCInstance *suri, const char *name, const char *module, int mucond)
 {
     ThreadVars *tv = NULL;
 
-    tv = TmThreadCreate(name, NULL, NULL, NULL, NULL, "command", NULL, mucond);
+    tv = TmThreadCreate(suri, name, NULL, NULL, NULL, NULL, "command", NULL, mucond);
 
     if (tv != NULL) {
         tv->type = TVT_CMD;

@@ -37,6 +37,6 @@ TmEcode ConfigCheckDataDirectory(const char *log_dir);
 
 SCConfNode *ConfFindDeviceConfig(SCConfNode *node, const char *iface);
 
-int ConfUnixSocketIsEnable(void);
+int ConfUnixSocketIsEnable(const SCInstance *suri);
 
 #endif /* SURICATA_UTIL_UTIL_CONF_H */

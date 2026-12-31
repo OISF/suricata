@@ -2063,7 +2063,7 @@ void RunModeDpdkRegister(void)
  * Start N threads with each thread doing all the work.
  *
  */
-int RunModeIdsDpdkWorkers(void)
+int RunModeIdsDpdkWorkers(SCInstance *suri)
 {
     SCEnter();
 #ifdef HAVE_DPDK
@@ -2072,8 +2072,8 @@ int RunModeIdsDpdkWorkers(void)
     TimeModeSetLive();
 
     InitEal();
-    ret = RunModeSetLiveCaptureWorkers(ParseDpdkConfigAndConfigureDevice, DPDKConfigGetThreadsCount,
-            "ReceiveDPDK", "DecodeDPDK", thread_name_workers, NULL);
+    ret = RunModeSetLiveCaptureWorkers(suri, ParseDpdkConfigAndConfigureDevice,
+            DPDKConfigGetThreadsCount, "ReceiveDPDK", "DecodeDPDK", thread_name_workers, NULL);
     if (ret != 0) {
         FatalError("Unable to start runmode");
     }

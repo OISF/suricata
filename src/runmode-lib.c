@@ -26,14 +26,14 @@
 #include "runmodes.h"
 #include "tm-threads.h"
 
-ThreadVars *SCRunModeLibCreateThreadVars(int worker_id)
+ThreadVars *SCRunModeLibCreateThreadVars(SCInstance *suri, int worker_id)
 {
     char tname[TM_THREAD_NAME_MAX];
     TmModule *tm_module = NULL;
     snprintf(tname, sizeof(tname), "%s#%02d", thread_name_workers, worker_id);
 
     ThreadVars *tv = TmThreadCreatePacketHandler(
-            tname, "packetpool", "packetpool", "packetpool", "packetpool", "lib");
+            suri, tname, "packetpool", "packetpool", "packetpool", "packetpool", "lib");
     if (tv == NULL) {
         SCLogError("TmThreadsCreate failed");
         return NULL;

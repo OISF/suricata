@@ -161,7 +161,7 @@ SCConfNode *ConfFindDeviceConfig(SCConfNode *node, const char *iface)
     return NULL;
 }
 
-int ConfUnixSocketIsEnable(void)
+int ConfUnixSocketIsEnable(const SCInstance *suri)
 {
     const char *value;
 
@@ -178,7 +178,7 @@ int ConfUnixSocketIsEnable(void)
 #ifdef OS_WIN32
         return 0;
 #else
-        if (!IsRunModeOffline(SCRunmodeGet())) {
+        if (!IsRunModeOffline(suri->run_mode)) {
             SCLogInfo("Running in live mode, activating unix socket");
             return 1;
         } else {

@@ -54,7 +54,7 @@ void RunModeIpsIPFWRegister(void)
             "Multi queue IPFW IPS mode with one thread per queue", RunModeIpsIPFWWorker, NULL);
 }
 
-int RunModeIpsIPFWAutoFp(void)
+int RunModeIpsIPFWAutoFp(SCInstance *suri)
 {
     SCEnter();
     int ret = 0;
@@ -66,15 +66,12 @@ int RunModeIpsIPFWAutoFp(void)
 
     IPFWInitConfig();
 
-    ret = RunModeSetIPSAutoFp(IPFWGetThread,
-            "ReceiveIPFW",
-            "VerdictIPFW",
-            "DecodeIPFW");
+    ret = RunModeSetIPSAutoFp(suri, IPFWGetThread, "ReceiveIPFW", "VerdictIPFW", "DecodeIPFW");
 #endif /* IPFW */
     return ret;
 }
 
-int RunModeIpsIPFWWorker(void)
+int RunModeIpsIPFWWorker(SCInstance *suri)
 {
     SCEnter();
     int ret = 0;
@@ -86,10 +83,7 @@ int RunModeIpsIPFWWorker(void)
 
     IPFWInitConfig();
 
-    ret = RunModeSetIPSWorker(IPFWGetThread,
-            "ReceiveIPFW",
-            "VerdictIPFW",
-            "DecodeIPFW");
+    ret = RunModeSetIPSWorker(suri, IPFWGetThread, "ReceiveIPFW", "VerdictIPFW", "DecodeIPFW");
 #endif /* IPFW */
     return ret;
 }

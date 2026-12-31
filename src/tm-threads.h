@@ -84,15 +84,15 @@ extern SCMutex tv_root_lock;
 
 void TmSlotSetFuncAppend(ThreadVars *, TmModule *, const void *);
 
-ThreadVars *TmThreadCreate(const char *, const char *, const char *, const char *, const char *, const char *,
-                           void *(fn_p)(void *), int);
-ThreadVars *TmThreadCreatePacketHandler(const char *, const char *, const char *, const char *, const char *,
-                                        const char *);
-ThreadVars *TmThreadCreateMgmtThread(const char *name, void *(fn_p)(void *), int);
-ThreadVars *TmThreadCreateMgmtThreadByName(const char *name, const char *module,
-                                     int mucond);
-ThreadVars *TmThreadCreateCmdThreadByName(const char *name, const char *module,
-                                     int mucond);
+ThreadVars *TmThreadCreate(SCInstance *suri, const char *, const char *, const char *, const char *,
+        const char *, const char *, void *(fn_p)(void *), int);
+ThreadVars *TmThreadCreatePacketHandler(SCInstance *suri, const char *, const char *, const char *,
+        const char *, const char *, const char *);
+ThreadVars *TmThreadCreateMgmtThread(SCInstance *suri, const char *name, void *(fn_p)(void *), int);
+ThreadVars *TmThreadCreateMgmtThreadByName(
+        SCInstance *suri, const char *name, const char *module, int mucond);
+ThreadVars *TmThreadCreateCmdThreadByName(
+        SCInstance *suri, const char *name, const char *module, int mucond);
 TmEcode TmThreadSpawn(ThreadVars *);
 TmEcode TmThreadLibSpawn(ThreadVars *);
 int TmThreadTimeoutLoop(ThreadVars *tv, TmSlot *s);

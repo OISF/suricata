@@ -31,8 +31,8 @@
 extern SCCtrlCondT unix_manager_ctrl_cond;
 extern SCCtrlMutex unix_manager_ctrl_mutex;
 
-int UnixManagerInit(void);
-void UnixManagerThreadSpawn(int mode);
+int UnixManagerInit(SCInstance *suri);
+void UnixManagerThreadSpawn(SCInstance *suri, int mode);
 void UnixSocketKillSocketThread(void);
 
 #ifdef BUILD_UNIX_SOCKET
@@ -46,6 +46,6 @@ void UnixManagerWakeup(void);
 #endif
 
 void TmModuleUnixManagerRegister(void);
-void UnixManagerThreadSpawnNonRunmode(const bool unix_socket_enabled);
+void UnixManagerThreadSpawnNonRunmode(SCInstance *suri, const bool unix_socket_enabled);
 
 #endif /* UNIX_MANAGER_H */

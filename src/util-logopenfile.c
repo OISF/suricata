@@ -561,8 +561,8 @@ error_exit:
  *  \retval 0 on success
  *  \retval -1 on error
  */
-int SCConfLogOpenGeneric(
-        SCConfNode *conf, LogFileCtx *log_ctx, const char *default_filename, int rotate)
+int SCConfLogOpenGeneric(const SCInstance *suri, SCConfNode *conf, LogFileCtx *log_ctx,
+        const char *default_filename, int rotate)
 {
     char log_path[PATH_MAX];
     const char *log_dir;
@@ -743,7 +743,7 @@ int SCConfLogOpenGeneric(
 
 #ifdef BUILD_WITH_UNIXSOCKET
     /* If a socket and running live, do non-blocking writes. */
-    if (log_ctx->is_sock && !IsRunModeOffline(SCRunmodeGet())) {
+    if (log_ctx->is_sock && !IsRunModeOffline(suri->run_mode)) {
         SCLogInfo("Setting logging socket of non-blocking in live mode.");
         log_ctx->send_flags |= MSG_DONTWAIT;
     }

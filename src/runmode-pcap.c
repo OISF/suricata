@@ -33,7 +33,7 @@ const char *RunModeIdsGetDefaultMode(void)
     return "autofp";
 }
 
-int RunModeIdsPcapWorkers(void);
+int RunModeIdsPcapWorkers(SCInstance *suri);
 
 void RunModeIdsPcapRegister(void)
 {
@@ -224,7 +224,7 @@ static uint16_t PcapConfigGeThreadsCount(void *conf)
 /**
  * \brief Single thread version of the Pcap live processing.
  */
-int RunModeIdsPcapSingle(void)
+int RunModeIdsPcapSingle(SCInstance *suri)
 {
     int ret;
     const char *live_dev = NULL;
@@ -235,11 +235,8 @@ int RunModeIdsPcapSingle(void)
 
     (void)SCConfGet("pcap.single-pcap-dev", &live_dev);
 
-    ret = RunModeSetLiveCaptureSingle(ParsePcapConfig,
-                                    PcapConfigGeThreadsCount,
-                                    "ReceivePcap",
-                                    "DecodePcap", thread_name_single,
-                                    live_dev);
+    ret = RunModeSetLiveCaptureSingle(suri, ParsePcapConfig, PcapConfigGeThreadsCount,
+            "ReceivePcap", "DecodePcap", thread_name_single, live_dev);
     if (ret != 0) {
         FatalError("Runmode start failed");
     }
@@ -264,7 +261,7 @@ int RunModeIdsPcapSingle(void)
  * \retval 0 If all goes well. (If any problem is detected the engine will
  *           exit()).
  */
-int RunModeIdsPcapAutoFp(void)
+int RunModeIdsPcapAutoFp(SCInstance *suri)
 {
     int ret;
     const char *live_dev = NULL;
@@ -274,8 +271,8 @@ int RunModeIdsPcapAutoFp(void)
 
     (void)SCConfGet("pcap.single-pcap-dev", &live_dev);
 
-    ret = RunModeSetLiveCaptureAutoFp(ParsePcapConfig, PcapConfigGeThreadsCount, "ReceivePcap",
-            "DecodePcap", thread_name_autofp, live_dev);
+    ret = RunModeSetLiveCaptureAutoFp(suri, ParsePcapConfig, PcapConfigGeThreadsCount,
+            "ReceivePcap", "DecodePcap", thread_name_autofp, live_dev);
     if (ret != 0) {
         FatalError("Runmode start failed");
     }
@@ -291,7 +288,7 @@ int RunModeIdsPcapAutoFp(void)
  * Start N threads with each thread doing all the work.
  *
  */
-int RunModeIdsPcapWorkers(void)
+int RunModeIdsPcapWorkers(SCInstance *suri)
 {
     int ret;
     const char *live_dev = NULL;
@@ -301,8 +298,8 @@ int RunModeIdsPcapWorkers(void)
 
     (void)SCConfGet("pcap.single-pcap-dev", &live_dev);
 
-    ret = RunModeSetLiveCaptureWorkers(ParsePcapConfig, PcapConfigGeThreadsCount, "ReceivePcap",
-            "DecodePcap", thread_name_workers, live_dev);
+    ret = RunModeSetLiveCaptureWorkers(suri, ParsePcapConfig, PcapConfigGeThreadsCount,
+            "ReceivePcap", "DecodePcap", thread_name_workers, live_dev);
     if (ret != 0) {
         FatalError("Unable to start runmode");
     }

@@ -370,7 +370,7 @@ static uint16_t NetmapConfigGeThreadsCount(void *conf)
 
 typedef enum { NETMAP_AUTOFP, NETMAP_WORKERS, NETMAP_SINGLE } NetmapRunMode_t;
 
-static int NetmapRunModeInit(NetmapRunMode_t runmode)
+static int NetmapRunModeInit(SCInstance *suri, NetmapRunMode_t runmode)
 {
     SCEnter();
 
@@ -384,17 +384,17 @@ static int NetmapRunModeInit(NetmapRunMode_t runmode)
     switch (runmode) {
         case NETMAP_AUTOFP:
             runmode_str = "autofp";
-            ret = RunModeSetLiveCaptureAutoFp(ParseNetmapConfig, NetmapConfigGeThreadsCount,
+            ret = RunModeSetLiveCaptureAutoFp(suri, ParseNetmapConfig, NetmapConfigGeThreadsCount,
                     "ReceiveNetmap", "DecodeNetmap", thread_name_autofp, live_dev);
             break;
         case NETMAP_WORKERS:
             runmode_str = "workers";
-            ret = RunModeSetLiveCaptureWorkers(ParseNetmapConfig, NetmapConfigGeThreadsCount,
+            ret = RunModeSetLiveCaptureWorkers(suri, ParseNetmapConfig, NetmapConfigGeThreadsCount,
                     "ReceiveNetmap", "DecodeNetmap", thread_name_workers, live_dev);
             break;
         case NETMAP_SINGLE:
             runmode_str = "single";
-            ret = RunModeSetLiveCaptureSingle(ParseNetmapConfig, NetmapConfigGeThreadsCount,
+            ret = RunModeSetLiveCaptureSingle(suri, ParseNetmapConfig, NetmapConfigGeThreadsCount,
                     "ReceiveNetmap", "DecodeNetmap", thread_name_single, live_dev);
             break;
     }
@@ -407,17 +407,17 @@ static int NetmapRunModeInit(NetmapRunMode_t runmode)
     SCReturnInt(0);
 }
 
-int RunModeIdsNetmapAutoFp(void)
+int RunModeIdsNetmapAutoFp(SCInstance *suri)
 {
-    return NetmapRunModeInit(NETMAP_AUTOFP);
+    return NetmapRunModeInit(suri, NETMAP_AUTOFP);
 }
 
 /**
 * \brief Single thread version of the netmap processing.
 */
-int RunModeIdsNetmapSingle(void)
+int RunModeIdsNetmapSingle(SCInstance *suri)
 {
-    return NetmapRunModeInit(NETMAP_SINGLE);
+    return NetmapRunModeInit(suri, NETMAP_SINGLE);
 }
 
 /**
@@ -426,12 +426,12 @@ int RunModeIdsNetmapSingle(void)
  * Start N threads with each thread doing all the work.
  *
  */
-int RunModeIdsNetmapWorkers(void)
+int RunModeIdsNetmapWorkers(SCInstance *suri)
 {
-    return NetmapRunModeInit(NETMAP_WORKERS);
+    return NetmapRunModeInit(suri, NETMAP_WORKERS);
 }
 #else
-int RunModeIdsNetmapAutoFp(void)
+int RunModeIdsNetmapAutoFp(SCInstance *suri)
 {
     SCEnter();
     FatalError("Netmap not configured");
@@ -441,7 +441,7 @@ int RunModeIdsNetmapAutoFp(void)
 /**
  * \brief Single thread version of the netmap processing.
  */
-int RunModeIdsNetmapSingle(void)
+int RunModeIdsNetmapSingle(SCInstance *suri)
 {
     SCEnter();
     FatalError("Netmap not configured");
@@ -454,7 +454,7 @@ int RunModeIdsNetmapSingle(void)
 * Start N threads with each thread doing all the work.
 *
 */
-int RunModeIdsNetmapWorkers(void)
+int RunModeIdsNetmapWorkers(SCInstance *suri)
 {
     SCEnter();
     FatalError("Netmap not configured");

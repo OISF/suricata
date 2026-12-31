@@ -43,7 +43,7 @@ typedef struct DPDKIfaceConfigAttributes_ {
     const char *copy_iface;
 } DPDKIfaceConfigAttributes;
 
-int RunModeIdsDpdkWorkers(void);
+int RunModeIdsDpdkWorkers(SCInstance *suri);
 void RunModeDpdkRegister(void);
 const char *RunModeDpdkGetDefaultMode(void);
 

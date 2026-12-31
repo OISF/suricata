@@ -28,6 +28,6 @@
 #include "output.h"
 
 void LogTcpDataLogRegister(void);
-OutputInitResult LogTcpDataLogInitCtx(SCConfNode *);
+OutputInitResult LogTcpDataLogInitCtx(const SCInstance *suri, SCConfNode *);
 
 #endif /* SURICATA_LOG_TCPDATALOG_H */

@@ -756,7 +756,7 @@ static TmEcode UnixManagerCaptureModeCommand(json_t *cmd,
                                       json_t *server_msg, void *data)
 {
     SCEnter();
-    json_object_set_new(server_msg, "message", json_string(RunModeGetMainMode()));
+    json_object_set_new(server_msg, "message", json_string(RunModeGetMainMode(data)));
     SCReturnInt(TM_ECODE_OK);
 }
 
@@ -764,7 +764,8 @@ static TmEcode UnixManagerReloadRulesWrapper(json_t *cmd, json_t *server_msg, vo
 {
     SCEnter();
 
-    if (SuriHasSigFile()) {
+    const SCInstance *suri = data;
+    if (suri->sig_file != NULL) {
         json_object_set_new(server_msg, "message",
                             json_string("Live rule reload not possible if -s "
                                         "or -S option used at runtime."));
@@ -1109,7 +1110,7 @@ TmEcode UnixManagerRegisterBackgroundTask(TmEcode (*Func)(void *),
     SCReturnInt(TM_ECODE_OK);
 }
 
-int UnixManagerInit(void)
+int UnixManagerInit(SCInstance *suri)
 {
     if (UnixNew(&command) == 0) {
         int failure_fatal = 0;
@@ -1131,12 +1132,13 @@ int UnixManagerInit(void)
     UnixManagerRegisterCommand("version", UnixManagerVersionCommand, &command, 0);
     UnixManagerRegisterCommand("uptime", UnixManagerUptimeCommand, &command, 0);
     UnixManagerRegisterCommand("running-mode", UnixManagerRunningModeCommand, &command, 0);
-    UnixManagerRegisterCommand("capture-mode", UnixManagerCaptureModeCommand, &command, 0);
+    UnixManagerRegisterCommand("capture-mode", UnixManagerCaptureModeCommand, suri, 0);
     UnixManagerRegisterCommand("conf-get", UnixManagerConfGetCommand, &command, UNIX_CMD_TAKE_ARGS);
     UnixManagerRegisterCommand("dump-counters", StatsOutputCounterSocket, NULL, 0);
-    UnixManagerRegisterCommand("reload-rules", UnixManagerReloadRules, NULL, 0);
-    UnixManagerRegisterCommand("ruleset-reload-rules", UnixManagerReloadRules, NULL, 0);
-    UnixManagerRegisterCommand("ruleset-reload-nonblocking", UnixManagerNonBlockingReloadRules, NULL, 0);
+    UnixManagerRegisterCommand("reload-rules", UnixManagerReloadRules, suri, 0);
+    UnixManagerRegisterCommand("ruleset-reload-rules", UnixManagerReloadRules, suri, 0);
+    UnixManagerRegisterCommand(
+            "ruleset-reload-nonblocking", UnixManagerNonBlockingReloadRules, suri, 0);
     UnixManagerRegisterCommand("ruleset-reload-time", UnixManagerReloadTimeCommand, NULL, 0);
     UnixManagerRegisterCommand("ruleset-stats", UnixManagerRulesetStatsCommand, NULL, 0);
     UnixManagerRegisterCommand("ruleset-failed-rules", UnixManagerShowFailedRules, NULL, 0);
@@ -1147,12 +1149,16 @@ int UnixManagerInit(void)
     UnixManagerRegisterCommand(
             "ruleset-profile-stop", UnixManagerRulesetProfileStopCommand, NULL, 0);
 #endif
-    UnixManagerRegisterCommand("register-tenant-handler", UnixSocketRegisterTenantHandler, &command, UNIX_CMD_TAKE_ARGS);
-    UnixManagerRegisterCommand("unregister-tenant-handler", UnixSocketUnregisterTenantHandler, &command, UNIX_CMD_TAKE_ARGS);
-    UnixManagerRegisterCommand("register-tenant", UnixSocketRegisterTenant, &command, UNIX_CMD_TAKE_ARGS);
-    UnixManagerRegisterCommand("reload-tenant", UnixSocketReloadTenant, &command, UNIX_CMD_TAKE_ARGS);
-    UnixManagerRegisterCommand("reload-tenants", UnixSocketReloadTenants, &command, 0);
-    UnixManagerRegisterCommand("unregister-tenant", UnixSocketUnregisterTenant, &command, UNIX_CMD_TAKE_ARGS);
+    UnixManagerRegisterCommand(
+            "register-tenant-handler", UnixSocketRegisterTenantHandler, suri, UNIX_CMD_TAKE_ARGS);
+    UnixManagerRegisterCommand("unregister-tenant-handler", UnixSocketUnregisterTenantHandler, suri,
+            UNIX_CMD_TAKE_ARGS);
+    UnixManagerRegisterCommand(
+            "register-tenant", UnixSocketRegisterTenant, suri, UNIX_CMD_TAKE_ARGS);
+    UnixManagerRegisterCommand("reload-tenant", UnixSocketReloadTenant, suri, UNIX_CMD_TAKE_ARGS);
+    UnixManagerRegisterCommand("reload-tenants", UnixSocketReloadTenants, suri, 0);
+    UnixManagerRegisterCommand(
+            "unregister-tenant", UnixSocketUnregisterTenant, suri, UNIX_CMD_TAKE_ARGS);
     UnixManagerRegisterCommand("add-hostbit", UnixSocketHostbitAdd, &command, UNIX_CMD_TAKE_ARGS);
     UnixManagerRegisterCommand("remove-hostbit", UnixSocketHostbitRemove, &command, UNIX_CMD_TAKE_ARGS);
     UnixManagerRegisterCommand("list-hostbit", UnixSocketHostbitList, &command, UNIX_CMD_TAKE_ARGS);
@@ -1252,15 +1258,14 @@ static TmEcode UnixManager(ThreadVars *th_v, void *thread_data)
  *
  * \param mode if set to 1, init failure cause suricata exit
  * */
-void UnixManagerThreadSpawn(int mode)
+void UnixManagerThreadSpawn(SCInstance *suri, int mode)
 {
     ThreadVars *tv_unixmgr = NULL;
 
     SCCtrlCondInit(&unix_manager_ctrl_cond, NULL);
     SCCtrlMutexInit(&unix_manager_ctrl_mutex, NULL);
 
-    tv_unixmgr = TmThreadCreateCmdThreadByName(thread_name_unix_socket,
-                                          "UnixManager", 0);
+    tv_unixmgr = TmThreadCreateCmdThreadByName(suri, thread_name_unix_socket, "UnixManager", 0);
 
     if (tv_unixmgr == NULL) {
         FatalError("TmThreadsCreate failed");
@@ -1276,11 +1281,11 @@ void UnixManagerThreadSpawn(int mode)
 }
 
 // TODO can't think of a good name
-void UnixManagerThreadSpawnNonRunmode(const bool unix_socket)
+void UnixManagerThreadSpawnNonRunmode(SCInstance *suri, const bool unix_socket)
 {
     /* Spawn the unix socket manager thread */
     if (unix_socket) {
-        if (UnixManagerInit() == 0) {
+        if (UnixManagerInit(suri) == 0) {
             UnixManagerRegisterCommand("iface-stat", LiveDeviceIfaceStat, NULL,
                     UNIX_CMD_TAKE_ARGS);
             UnixManagerRegisterCommand("iface-list", LiveDeviceIfaceList, NULL, 0);
@@ -1289,7 +1294,7 @@ void UnixManagerThreadSpawnNonRunmode(const bool unix_socket)
             /* For backward compatibility */
             UnixManagerRegisterCommand("ebpf-bypassed-stat",
                                        LiveDeviceGetBypassedStats, NULL, 0);
-            UnixManagerThreadSpawn(0);
+            UnixManagerThreadSpawn(suri, 0);
         }
     }
 }
@@ -1339,7 +1344,7 @@ again:
 
 #else /* BUILD_UNIX_SOCKET */
 
-void UnixManagerThreadSpawn(int mode)
+void UnixManagerThreadSpawn(SCInstance *suri, int mode)
 {
     SCLogError("Unix socket is not compiled");
 }
@@ -1348,7 +1353,7 @@ void UnixSocketKillSocketThread(void)
 {
 }
 
-void UnixManagerThreadSpawnNonRunmode(const bool unix_socket_enabled)
+void UnixManagerThreadSpawnNonRunmode(SCInstance *suri, const bool unix_socket_enabled)
 {
 }
 

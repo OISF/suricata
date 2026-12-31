@@ -22,6 +22,6 @@
  */
 #ifndef SURICATA_LOG_MAINTENANCE_H__
 #define SURICATA_LOG_MAINTENANCE_H__
-void LogMaintenanceThreadSpawn(void);
+void LogMaintenanceThreadSpawn(SCInstance *suri);
 int OutputFlushInterval(void);
 #endif /* SURICATA_LOG_MAINTENANCE_H__ */

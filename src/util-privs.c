@@ -48,14 +48,14 @@ extern bool sc_set_caps;
 /**
  * \brief   Drop the privileges of the main thread
  */
-void SCDropMainThreadCaps(uint32_t userid, uint32_t groupid)
+void SCDropMainThreadCaps(const int runmode, uint32_t userid, uint32_t groupid)
 {
     if (!sc_set_caps)
         return;
 
     capng_clear(CAPNG_SELECT_BOTH);
 
-    switch (SCRunmodeGet()) {
+    switch (runmode) {
         case RUNMODE_PCAP_DEV:
         case RUNMODE_AFP_DEV:
         case RUNMODE_AFXDP_DEV:

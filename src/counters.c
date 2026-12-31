@@ -319,7 +319,7 @@ static void StatsInitCtxPreOutput(void)
     SCReturn;
 }
 
-static void StatsInitCtxPostOutput(void)
+static void StatsInitCtxPostOutput(const SCInstance *suri)
 {
     SCEnter();
     /* Store the engine start time */
@@ -335,7 +335,7 @@ static void StatsInitCtxPostOutput(void)
 
         /* if the unix command socket is enabled we do the background
          * stats sync just in case someone runs 'dump-counters' */
-        if (!ConfUnixSocketIsEnable()) {
+        if (!ConfUnixSocketIsEnable(suri)) {
             SCLogWarning("stats are enabled but no loggers are active");
             stats_enabled = false;
             SCReturn;
@@ -974,9 +974,9 @@ void StatsSetupPostConfigPreOutput(void)
     StatsInitCtxPreOutput();
 }
 
-void StatsSetupPostConfigPostOutput(void)
+void StatsSetupPostConfigPostOutput(const SCInstance *suri)
 {
-    StatsInitCtxPostOutput();
+    StatsInitCtxPostOutput(suri);
 }
 
 
@@ -986,7 +986,7 @@ void StatsSetupPostConfigPostOutput(void)
  *  The threads use the condition variable in the thread vars to control
  *  their wait loops to make sure the main thread can quickly kill them.
  */
-void StatsSpawnThreads(void)
+void StatsSpawnThreads(SCInstance *suri)
 {
     SCEnter();
 
@@ -998,8 +998,7 @@ void StatsSpawnThreads(void)
     ThreadVars *tv_mgmt = NULL;
 
     /* spawn the stats wakeup thread */
-    tv_wakeup = TmThreadCreateMgmtThread(thread_name_counter_wakeup,
-                                         StatsWakeupThread, 1);
+    tv_wakeup = TmThreadCreateMgmtThread(suri, thread_name_counter_wakeup, StatsWakeupThread, 1);
     if (tv_wakeup == NULL) {
         FatalError("TmThreadCreateMgmtThread "
                    "failed");
@@ -1011,8 +1010,7 @@ void StatsSpawnThreads(void)
     }
 
     /* spawn the stats mgmt thread */
-    tv_mgmt = TmThreadCreateMgmtThread(thread_name_counter_stats,
-                                       StatsMgmtThread, 1);
+    tv_mgmt = TmThreadCreateMgmtThread(suri, thread_name_counter_stats, StatsMgmtThread, 1);
     if (tv_mgmt == NULL) {
         FatalError("TmThreadCreateMgmtThread failed");
     }

@@ -399,7 +399,7 @@ int SigLoadSignatures(DetectEngineCtx *de_ctx, char *sig_file, bool sig_file_exc
         snprintf(varname, sizeof(varname), "%s.rule-files", de_ctx->config_prefix);
     }
 
-    if (SCRunmodeGet() == RUNMODE_ENGINE_ANALYSIS) {
+    if (de_ctx->instance->run_mode == RUNMODE_ENGINE_ANALYSIS) {
         SetupEngineAnalysis(de_ctx, &fp_engine_analysis_set, &rule_engine_analysis_set);
     }
 
@@ -519,7 +519,7 @@ skip_regular_rules:
 
  end:
     gettimeofday(&de_ctx->last_reload, NULL);
-    if (SCRunmodeGet() == RUNMODE_ENGINE_ANALYSIS) {
+    if (de_ctx->instance->run_mode == RUNMODE_ENGINE_ANALYSIS) {
         CleanupEngineAnalysis(de_ctx);
     }
 
@@ -757,13 +757,13 @@ static TmEcode DetectLoader(ThreadVars *th_v, void *thread_data)
 }
 
 /** \brief spawn the detect loader manager thread */
-void DetectLoaderThreadSpawn(void)
+void DetectLoaderThreadSpawn(SCInstance *suri)
 {
     for (int i = 0; i < num_loaders; i++) {
         char name[TM_THREAD_NAME_MAX];
         snprintf(name, sizeof(name), "%s#%02d", thread_name_detect_loader, i+1);
 
-        ThreadVars *tv_loader = TmThreadCreateCmdThreadByName(name, "DetectLoader", 1);
+        ThreadVars *tv_loader = TmThreadCreateCmdThreadByName(suri, name, "DetectLoader", 1);
         if (tv_loader == NULL) {
             FatalError("failed to create thread %s", name);
         }

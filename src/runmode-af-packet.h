@@ -23,9 +23,9 @@
 #ifndef SURICATA_RUNMODE_AF_PACKET_H
 #define SURICATA_RUNMODE_AF_PACKET_H
 
-int RunModeIdsAFPSingle(void);
-int RunModeIdsAFPAutoFp(void);
-int RunModeIdsAFPWorkers(void);
+int RunModeIdsAFPSingle(SCInstance *suri);
+int RunModeIdsAFPAutoFp(SCInstance *suri);
+int RunModeIdsAFPWorkers(SCInstance *suri);
 void RunModeIdsAFPRegister(void);
 const char *RunModeAFPGetDefaultMode(void);
 

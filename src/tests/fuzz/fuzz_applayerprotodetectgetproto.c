@@ -32,7 +32,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (alpd_tctx == NULL) {
         //global init
         InitGlobal();
-        SCRunmodeSet(RUNMODE_UNITTEST);
         if (SCConfYamlLoadString(configNoChecksum, strlen(configNoChecksum)) != 0) {
             abort();
         }

@@ -82,16 +82,17 @@ extern const char *thread_name_heartbeat;
 char *RunmodeGetActive(void);
 bool RunmodeIsWorkers(void);
 bool RunmodeIsAutofp(void);
-const char *RunModeGetMainMode(void);
+const char *RunModeGetMainMode(const SCInstance *suri);
 
 void RunModeListRunmodes(void);
 int RunModeEngineIsIPS(int capture_mode, const char *runmode, const char *capture_plugin_name);
-void RunModeDispatch(int, const char *, const char *capture_plugin_name, const char *capture_plugin_args);
+void RunModeDispatch(SCInstance *suri, int, const char *, const char *capture_plugin_name,
+        const char *capture_plugin_args);
 void RunModeRegisterRunModes(void);
-void RunModeRegisterNewRunMode(SCRunMode, const char *, const char *, int (*RunModeFunc)(void),
-        int (*RunModeIsIPSEnabled)(void));
+void RunModeRegisterNewRunMode(SCRunMode, const char *, const char *,
+        int (*RunModeFunc)(SCInstance *), int (*RunModeIsIPSEnabled)(void));
 void RunModeInitializeThreadSettings(void);
-void RunModeInitializeOutputs(void);
+void RunModeInitializeOutputs(const SCInstance *suri);
 void RunModeShutDown(void);
 
 /* bool indicating if filedata logger is enabled */

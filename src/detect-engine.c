@@ -2773,11 +2773,13 @@ error:
 }
 
 static DetectEngineCtx *DetectEngineCtxInitReal(
-        enum DetectEngineType type, const char *prefix, uint32_t tenant_id)
+        const SCInstance *suri, enum DetectEngineType type, const char *prefix, uint32_t tenant_id)
 {
     DetectEngineCtx *de_ctx = SCCalloc(1, sizeof(DetectEngineCtx));
     if (unlikely(de_ctx == NULL))
         goto error;
+
+    de_ctx->instance = suri;
 
     memset(&de_ctx->sig_stat, 0, sizeof(SigFileLoaderStat));
     TAILQ_INIT(&de_ctx->sig_stat.failed_sigs);
@@ -2857,7 +2859,7 @@ static DetectEngineCtx *DetectEngineCtxInitReal(
 
     SCClassSCConfInit(de_ctx);
     if (!SCClassConfLoadClassificationConfigFile(de_ctx, NULL)) {
-        if (SCRunmodeGet() == RUNMODE_CONF_TEST)
+        if (suri->run_mode == RUNMODE_CONF_TEST)
             goto error;
     }
 
@@ -2866,7 +2868,7 @@ static DetectEngineCtx *DetectEngineCtxInitReal(
     }
     SCReferenceSCConfInit(de_ctx);
     if (SCRConfLoadReferenceConfigFile(de_ctx, NULL) < 0) {
-        if (SCRunmodeGet() == RUNMODE_CONF_TEST)
+        if (suri->run_mode == RUNMODE_CONF_TEST)
             goto error;
     }
 
@@ -2880,27 +2882,36 @@ error:
     return NULL;
 }
 
-DetectEngineCtx *DetectEngineCtxInitStubForMT(void)
+DetectEngineCtx *DetectEngineCtxInitStubForMT(const SCInstance *suri)
 {
-    return DetectEngineCtxInitReal(DETECT_ENGINE_TYPE_MT_STUB, NULL, 0);
+    return DetectEngineCtxInitReal(suri, DETECT_ENGINE_TYPE_MT_STUB, NULL, 0);
 }
 
-DetectEngineCtx *DetectEngineCtxInitStubForDD(void)
+DetectEngineCtx *DetectEngineCtxInitStubForDD(const SCInstance *suri)
 {
-    return DetectEngineCtxInitReal(DETECT_ENGINE_TYPE_DD_STUB, NULL, 0);
+    return DetectEngineCtxInitReal(suri, DETECT_ENGINE_TYPE_DD_STUB, NULL, 0);
 }
 
+DetectEngineCtx *DetectEngineCtxInitWithInstance(const SCInstance *suri)
+{
+    return DetectEngineCtxInitReal(suri, DETECT_ENGINE_TYPE_NORMAL, NULL, 0);
+}
+
+#ifdef UNITTESTS
+/** \brief create a detection engine for the instance the unit tests run in */
 DetectEngineCtx *DetectEngineCtxInit(void)
 {
-    return DetectEngineCtxInitReal(DETECT_ENGINE_TYPE_NORMAL, NULL, 0);
+    return DetectEngineCtxInitWithInstance(UtGetInstance());
 }
+#endif
 
-DetectEngineCtx *DetectEngineCtxInitWithPrefix(const char *prefix, uint32_t tenant_id)
+DetectEngineCtx *DetectEngineCtxInitWithPrefix(
+        const SCInstance *suri, const char *prefix, uint32_t tenant_id)
 {
     if (prefix == NULL || strlen(prefix) == 0)
-        return DetectEngineCtxInit();
+        return DetectEngineCtxInitWithInstance(suri);
     else
-        return DetectEngineCtxInitReal(DETECT_ENGINE_TYPE_NORMAL, prefix, tenant_id);
+        return DetectEngineCtxInitReal(suri, DETECT_ENGINE_TYPE_NORMAL, prefix, tenant_id);
 }
 
 static void DetectEngineCtxFreeThreadKeywordData(DetectEngineCtx *de_ctx)
@@ -4318,7 +4329,8 @@ bool DetectEngineMultiTenantEnabled(void)
  *  \retval 0 ok
  *  \retval -1 failed
  */
-static int DetectEngineMultiTenantLoadTenant(uint32_t tenant_id, const char *filename, int loader_id)
+static int DetectEngineMultiTenantLoadTenant(
+        const SCInstance *suri, uint32_t tenant_id, const char *filename, int loader_id)
 {
     DetectEngineCtx *de_ctx = NULL;
     char prefix[64];
@@ -4344,7 +4356,7 @@ static int DetectEngineMultiTenantLoadTenant(uint32_t tenant_id, const char *fil
         goto error;
     }
 
-    de_ctx = DetectEngineCtxInitWithPrefix(prefix, tenant_id);
+    de_ctx = DetectEngineCtxInitWithPrefix(suri, prefix, tenant_id);
     if (de_ctx == NULL) {
         SCLogError("initializing detection engine "
                    "context failed.");
@@ -4403,7 +4415,8 @@ static int DetectEngineMultiTenantReloadTenant(uint32_t tenant_id, const char *f
         goto error;
     }
 
-    DetectEngineCtx *new_de_ctx = DetectEngineCtxInitWithPrefix(prefix, tenant_id);
+    DetectEngineCtx *new_de_ctx =
+            DetectEngineCtxInitWithPrefix(old_de_ctx->instance, prefix, tenant_id);
     if (new_de_ctx == NULL) {
         SCLogError("initializing detection engine "
                    "context failed.");
@@ -4442,6 +4455,7 @@ error:
 
 
 typedef struct TenantLoaderCtx_ {
+    const SCInstance *instance;
     uint32_t tenant_id;
     int reload_cnt; /**< used by reload */
     char *yaml;     /**< heap alloc'd copy of file path for the yaml */
@@ -4461,18 +4475,20 @@ static int DetectLoaderFuncLoadTenant(void *vctx, int loader_id)
     TenantLoaderCtx *ctx = (TenantLoaderCtx *)vctx;
 
     SCLogDebug("loader %d", loader_id);
-    if (DetectEngineMultiTenantLoadTenant(ctx->tenant_id, ctx->yaml, loader_id) != 0) {
+    if (DetectEngineMultiTenantLoadTenant(ctx->instance, ctx->tenant_id, ctx->yaml, loader_id) !=
+            0) {
         return -1;
     }
     return 0;
 }
 
-static int DetectLoaderSetupLoadTenant(uint32_t tenant_id, const char *yaml)
+static int DetectLoaderSetupLoadTenant(const SCInstance *suri, uint32_t tenant_id, const char *yaml)
 {
     TenantLoaderCtx *t = SCCalloc(1, sizeof(*t));
     if (t == NULL)
         return -ENOMEM;
 
+    t->instance = suri;
     t->tenant_id = tenant_id;
     t->yaml = SCStrdup(yaml);
     if (t->yaml == NULL) {
@@ -4558,9 +4574,9 @@ static int DetectLoaderSetupReloadTenant(uint32_t tenant_id, const char *yaml, i
 
 /** \brief Load a tenant and wait for loading to complete
  */
-int DetectEngineLoadTenantBlocking(uint32_t tenant_id, const char *yaml)
+int DetectEngineLoadTenantBlocking(const SCInstance *suri, uint32_t tenant_id, const char *yaml)
 {
-    int r = DetectLoaderSetupLoadTenant(tenant_id, yaml);
+    int r = DetectLoaderSetupLoadTenant(suri, tenant_id, yaml);
     if (r < 0)
         return r;
 
@@ -4778,7 +4794,7 @@ error:
  *  Tenants and mappings are optional, and can also dynamically be added
  *  and removed from the unix socket.
  */
-int DetectEngineMultiTenantSetup(const bool unix_socket)
+int DetectEngineMultiTenantSetup(SCInstance *suri, const bool unix_socket)
 {
     enum DetectEngineTenantSelectors tenant_selector = TENANT_SELECTOR_UNKNOWN;
     DetectEngineMasterCtx *master = &g_master_de_ctx;
@@ -4790,7 +4806,7 @@ int DetectEngineMultiTenantSetup(const bool unix_socket)
     if (enabled == 1) {
         DetectLoadersInit();
         TmModuleDetectLoaderRegister();
-        DetectLoaderThreadSpawn();
+        DetectLoaderThreadSpawn(suri);
         TmThreadContinueDetectLoaderThreads();
 
         SCMutexLock(&master->lock);
@@ -4939,7 +4955,7 @@ int DetectEngineMultiTenantSetup(const bool unix_socket)
                     goto bad_tenant;
                 }
 
-                int r = DetectLoaderSetupLoadTenant(tenant_id, yaml_path);
+                int r = DetectLoaderSetupLoadTenant(suri, tenant_id, yaml_path);
                 if (r < 0) {
                     /* error logged already */
                     goto bad_tenant;
@@ -5369,7 +5385,7 @@ int DetectEngineReload(const SCInstance *suri)
     }
 
     /* get new detection engine */
-    new_de_ctx = DetectEngineCtxInitWithPrefix(prefix, old_de_ctx->tenant_id);
+    new_de_ctx = DetectEngineCtxInitWithPrefix(suri, prefix, old_de_ctx->tenant_id);
     if (new_de_ctx == NULL) {
         SCLogError("initializing detection engine "
                    "context failed.");
@@ -5448,7 +5464,7 @@ static void TenantIdFree(void *d)
     DetectEngineThreadCtxFree(d);
 }
 
-int DetectEngineMTApply(void)
+int DetectEngineMTApply(const SCInstance *suri)
 {
     DetectEngineMasterCtx *master = &g_master_de_ctx;
     SCMutexLock(&master->lock);
@@ -5473,7 +5489,7 @@ int DetectEngineMTApply(void)
         }
     }
     if (stub_de_ctx == NULL) {
-        stub_de_ctx = DetectEngineCtxInitStubForMT();
+        stub_de_ctx = DetectEngineCtxInitStubForMT(suri);
         if (stub_de_ctx == NULL) {
             SCMutexUnlock(&master->lock);
             return -1;

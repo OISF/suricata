@@ -56,7 +56,7 @@ typedef struct NapatechCurrentStats_ {
 #define MAX_ADAPTERS    8
 #define HB_HIGHWATER    2048 // 1982
 
-extern void NapatechStartStats(void);
+extern void NapatechStartStats(SCInstance *suri);
 
 #define NAPATECH_ERROR(status)                                                                     \
     {                                                                                              \

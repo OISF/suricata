@@ -84,7 +84,7 @@ typedef struct RunMode_ {
     const char *name;
     const char *description;
     /* runmode function */
-    int (*RunModeFunc)(void);
+    int (*RunModeFunc)(SCInstance *);
     int (*RunModeIsIPSEnabled)(void);
 } RunMode;
 
@@ -217,9 +217,9 @@ bool RunmodeIsAutofp(void)
  *
  * \return a string containing the current running mode
  */
-const char *RunModeGetMainMode(void)
+const char *RunModeGetMainMode(const SCInstance *suri)
 {
-    int mainmode = SCRunmodeGet();
+    int mainmode = suri->run_mode;
 
     return RunModeTranslateModeToName(mainmode);
 }
@@ -401,8 +401,8 @@ int RunModeEngineIsIPS(int capture_mode, const char *runmode, const char *captur
 
 /**
  */
-void RunModeDispatch(int runmode, const char *custom_mode, const char *capture_plugin_name,
-        const char *capture_plugin_args)
+void RunModeDispatch(SCInstance *suri, int runmode, const char *custom_mode,
+        const char *capture_plugin_name, const char *capture_plugin_args)
 {
     if (custom_mode == NULL) {
         custom_mode = RunModeGetConfOrDefault(runmode, capture_plugin_name);
@@ -432,20 +432,20 @@ void RunModeDispatch(int runmode, const char *custom_mode, const char *capture_p
         TmqhFlowPrintAutofpHandler();
     }
 
-    mode->RunModeFunc();
+    mode->RunModeFunc(suri);
 
     /* Check if the alloted queues have at least 1 reader and writer */
     TmValidateQueueState();
 
     if (runmode != RUNMODE_UNIX_SOCKET) {
         /* spawn management threads */
-        FlowManagerThreadSpawn();
-        FlowRecyclerThreadSpawn();
+        FlowManagerThreadSpawn(suri);
+        FlowRecyclerThreadSpawn(suri);
         if (RunModeNeedsBypassManager()) {
-            BypassedFlowManagerThreadSpawn();
+            BypassedFlowManagerThreadSpawn(suri);
         }
-        StatsSpawnThreads();
-        LogMaintenanceThreadSpawn();
+        StatsSpawnThreads(suri);
+        LogMaintenanceThreadSpawn(suri);
         TmThreadsSealThreads();
     }
 }
@@ -474,7 +474,7 @@ int RunModeNeedsBypassManager(void)
  * \param RunModeFunc The function to be run for this runmode.
  */
 void RunModeRegisterNewRunMode(enum SCRunModes runmode, const char *name, const char *description,
-        int (*RunModeFunc)(void), int (*RunModeIsIPSEnabled)(void))
+        int (*RunModeFunc)(SCInstance *), int (*RunModeIsIPSEnabled)(void))
 {
     if (RunModeGetCustomMode(runmode, name) != NULL) {
         FatalError("runmode '%s' has already "
@@ -765,7 +765,7 @@ extern bool g_filedata_logger_enabled;
 /**
  * Initialize the output modules.
  */
-void RunModeInitializeOutputs(void)
+void RunModeInitializeOutputs(const SCInstance *suri)
 {
     SCConfNode *outputs = SCConfGetNode("outputs");
     if (outputs == NULL) {
@@ -831,7 +831,7 @@ void RunModeInitializeOutputs(void)
 
             OutputCtx *output_ctx = NULL;
             if (module->InitFunc != NULL) {
-                OutputInitResult r = module->InitFunc(output_config);
+                OutputInitResult r = module->InitFunc(suri, output_config);
                 if (!r.ok) {
                     FatalErrorOnInit("output module \"%s\": setup failed", output->val);
                     continue;
@@ -888,7 +888,7 @@ void RunModeInitializeOutputs(void)
 
                 OutputCtx *output_ctx = NULL;
                 if (module->InitFunc != NULL) {
-                    OutputInitResult r = module->InitFunc(output_config);
+                    OutputInitResult r = module->InitFunc(suri, output_config);
                     if (!r.ok) {
                         FatalErrorOnInit("output module setup failed");
                         continue;

@@ -37,7 +37,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         InitGlobal();
         rule_engine_analysis_set = true;
         GlobalsInitPreConfig();
-        SCRunmodeSet(RUNMODE_ENGINE_ANALYSIS);
+        SCRunmodeSet(&surifuzz, RUNMODE_ENGINE_ANALYSIS);
         ConfigSetLogDirectory("/tmp/");
         // disables checksums validation for fuzzing
         if (SCConfYamlLoadString(configNoChecksum, strlen(configNoChecksum)) != 0) {
@@ -56,7 +56,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         initialized = 1;
     }
     if (de_ctx == NULL) {
-        de_ctx = DetectEngineCtxInit();
+        de_ctx = DetectEngineCtxInitWithInstance(&surifuzz);
         BUG_ON(de_ctx == NULL);
         de_ctx->rule_file = (char *)"fuzzer";
         SetupEngineAnalysis(de_ctx, &fp_engine_analysis_set, &rule_engine_analysis_set);

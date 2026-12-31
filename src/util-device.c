@@ -332,7 +332,7 @@ void LiveDeviceHasNoStats(void)
     live_devices_stats = 0;
 }
 
-int LiveDeviceListClean(void)
+int LiveDeviceListClean(const SCInstance *suri)
 {
     SCEnter();
     LiveDeviceFreeArray();
@@ -340,7 +340,7 @@ int LiveDeviceListClean(void)
 
     /* dpdk: need to close all devices before freeing them. */
     TAILQ_FOREACH (pd, &live_devices, next) {
-        DPDKCloseDevice(pd);
+        DPDKCloseDevice(suri, pd);
     }
     TAILQ_FOREACH_SAFE(pd, &live_devices, next, tpd) {
         if (live_devices_stats) {
@@ -354,7 +354,7 @@ int LiveDeviceListClean(void)
         }
 
         RestoreIfaceOffloading(pd);
-        DPDKFreeDevice(pd);
+        DPDKFreeDevice(suri, pd);
 
         if (pd->dev)
             SCFree(pd->dev);

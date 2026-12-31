@@ -27,14 +27,14 @@ const char *CiCaptureIdsGetDefaultRunMode(void)
     return "autofp";
 }
 
-static int RunModeSingle(void)
+static int RunModeSingle(SCInstance *suri)
 {
     SCLogNotice("...");
 
     char thread_name[TM_THREAD_NAME_MAX];
     snprintf(thread_name, sizeof(thread_name), "%s#01", thread_name_single);
-    ThreadVars *tv = TmThreadCreatePacketHandler(
-            thread_name, "packetpool", "packetpool", "packetpool", "packetpool", "pktacqloop");
+    ThreadVars *tv = TmThreadCreatePacketHandler(suri, thread_name, "packetpool", "packetpool",
+            "packetpool", "packetpool", "pktacqloop");
     if (tv == NULL) {
         SCLogError("TmThreadCreatePacketHandler failed");
         return -1;

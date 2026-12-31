@@ -21,7 +21,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         setenv("SC_LOG_FILE", "/dev/null", 0);
         //global init
         InitGlobal();
-        SCRunmodeSet(RUNMODE_UNITTEST);
         nalloc_init(NULL);
         // do not restrict nalloc
         initialized = 1;

@@ -70,7 +70,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         setenv("SC_LOG_FILE", "/dev/null", 0);
 
         InitGlobal();
-        SCRunmodeSet(RUNMODE_PCAP_FILE);
+        SCRunmodeSet(&surifuzz, RUNMODE_PCAP_FILE);
         GlobalsInitPreConfig();
 
         //redirect logs to /tmp

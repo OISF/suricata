@@ -83,7 +83,7 @@ void SCDropCaps(ThreadVars *tv);
     } \
 })
 */
-void SCDropMainThreadCaps(uint32_t , uint32_t );
+void SCDropMainThreadCaps(const int runmode, uint32_t, uint32_t);
 
 #else
 #define SCDropCaps(...)

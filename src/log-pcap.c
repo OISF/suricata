@@ -212,7 +212,7 @@ static int PcapLog(ThreadVars *, void *, const Packet *);
 static TmEcode PcapLogDataInit(ThreadVars *, const void *, void **);
 static TmEcode PcapLogDataDeinit(ThreadVars *, void *);
 static void PcapLogFileDeInitCtx(OutputCtx *);
-static OutputInitResult PcapLogInitCtx(SCConfNode *);
+static OutputInitResult PcapLogInitCtx(const SCInstance *suri, SCConfNode *);
 static void PcapLogProfilingDump(PcapLogData *);
 static bool PcapLogCondition(ThreadVars *, void *, const Packet *);
 
@@ -1140,7 +1140,7 @@ static TmEcode PcapLogDataInit(ThreadVars *t, const void *initdata, void **data)
 
     /* Don't early initialize output files if in a PCAP file (offline)
      * mode. */
-    if (!IsRunModeOffline(SCRunmodeGet())) {
+    if (!IsRunModeOffline(t->instance->run_mode)) {
         if (pl->mode == LOGMODE_MULTI) {
             PcapLogOpenFileCtx(td->pcap_log);
         } else {
@@ -1368,7 +1368,7 @@ error:
  *  \param conf The configuration node for this output.
  *  \retval output_ctx
  * */
-static OutputInitResult PcapLogInitCtx(SCConfNode *conf)
+static OutputInitResult PcapLogInitCtx(const SCInstance *suri, SCConfNode *conf)
 {
     OutputInitResult result = { NULL, false };
     int en;

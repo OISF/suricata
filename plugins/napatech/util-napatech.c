@@ -1179,11 +1179,11 @@ static void *NapatechBufMonitorLoop(void *arg)
     return NULL;
 }
 
-void NapatechStartStats(void)
+void NapatechStartStats(SCInstance *suri)
 {
     /* Creates the Statistic threads */
-    ThreadVars *stats_tv =
-            TmThreadCreate("NapatechStats", NULL, NULL, NULL, NULL, "custom", NapatechStatsLoop, 0);
+    ThreadVars *stats_tv = TmThreadCreate(
+            suri, "NapatechStats", NULL, NULL, NULL, NULL, "custom", NapatechStatsLoop, 0);
 
     if (stats_tv == NULL) {
         FatalError("Error creating a thread for NapatechStats - Killing engine.");
@@ -1199,8 +1199,8 @@ void NapatechStartStats(void)
     }
 #endif /* NAPATECH_ENABLE_BYPASS */
 
-    ThreadVars *buf_monitor_tv = TmThreadCreate(
-            "NapatechBufMonitor", NULL, NULL, NULL, NULL, "custom", NapatechBufMonitorLoop, 0);
+    ThreadVars *buf_monitor_tv = TmThreadCreate(suri, "NapatechBufMonitor", NULL, NULL, NULL, NULL,
+            "custom", NapatechBufMonitorLoop, 0);
 
     if (buf_monitor_tv == NULL) {
         FatalError("Error creating a thread for NapatechBufMonitor - Killing engine.");

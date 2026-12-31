@@ -455,7 +455,7 @@ static void LogTlsStoreLogDeInitCtx(OutputCtx *output_ctx)
  *  \param conf Pointer to ConfNode containing this loggers configuration.
  *  \return NULL if failure, LogFilestoreCtx* to the file_ctx if succesful
  * */
-static OutputInitResult LogTlsStoreLogInitCtx(SCConfNode *conf)
+static OutputInitResult LogTlsStoreLogInitCtx(const SCInstance *suri, SCConfNode *conf)
 {
     OutputInitResult result = { NULL, false };
     OutputCtx *output_ctx = SCCalloc(1, sizeof(OutputCtx));

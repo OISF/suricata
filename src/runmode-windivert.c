@@ -48,7 +48,7 @@ void RunModeIpsWinDivertRegister(void)
             NULL);
 }
 
-int RunModeIpsWinDivertAutoFp(void)
+int RunModeIpsWinDivertAutoFp(SCInstance *suri)
 {
     SCEnter();
     int ret = 0;
@@ -57,8 +57,8 @@ int RunModeIpsWinDivertAutoFp(void)
 
     LiveDeviceHasNoStats();
 
-    ret = RunModeSetIPSAutoFp(WinDivertGetThread, "ReceiveWinDivert",
-                              "VerdictWinDivert", "DecodeWinDivert");
+    ret = RunModeSetIPSAutoFp(
+            suri, WinDivertGetThread, "ReceiveWinDivert", "VerdictWinDivert", "DecodeWinDivert");
 #endif /* WINDIVERT */
     return ret;
 }

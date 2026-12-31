@@ -24,8 +24,8 @@
 #ifndef SURICATA_RUNMODE_AFXDP_H
 #define SURICATA_RUNMODE_AFXDP_H
 
-int RunModeIdsAFXDPSingle(void);
-int RunModeIdsAFXDPWorkers(void);
+int RunModeIdsAFXDPSingle(SCInstance *suri);
+int RunModeIdsAFXDPWorkers(SCInstance *suri);
 void RunModeIdsAFXDPRegister(void);
 const char *RunModeAFXDPGetDefaultMode(void);
 

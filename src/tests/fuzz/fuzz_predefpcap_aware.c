@@ -72,7 +72,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         InitGlobal();
 
         GlobalsInitPreConfig();
-        SCRunmodeSet(RUNMODE_PCAP_FILE);
+        SCRunmodeSet(&surifuzz, RUNMODE_PCAP_FILE);
         // redirect logs to /tmp
         ConfigSetLogDirectory("/tmp/");
         // disables checksums validation for fuzzing
@@ -88,7 +88,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         surifuzz.delayed_detect = 1;
 
         PostConfLoadedSetup(&surifuzz);
-        PreRunPostPrivsDropInit(SCRunmodeGet());
+        PreRunPostPrivsDropInit(&surifuzz, surifuzz.run_mode);
         PostConfLoadedDetectSetup(&surifuzz);
 
         tv = ThreadVarsAlloc();

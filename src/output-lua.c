@@ -777,7 +777,7 @@ static void LogLuaMasterFree(OutputCtx *oc)
  *  inspect, then fills the OutputCtx::submodules list with the
  *  proper Logger function for the data type the script needs.
  */
-static OutputInitResult OutputLuaLogInit(SCConfNode *conf)
+static OutputInitResult OutputLuaLogInit(const SCInstance *suri, SCConfNode *conf)
 {
     OutputInitResult result = { NULL, false };
     const char *dir = SCConfNodeLookupChildValue(conf, "scripts-dir");

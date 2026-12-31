@@ -23,8 +23,8 @@
 #ifndef SURICATA_RUNMODE_PCAP_FILE_H
 #define SURICATA_RUNMODE_PCAP_FILE_H
 
-int RunModeFilePcapSingle(void);
-int RunModeFilePcapAutoFp(void);
+int RunModeFilePcapSingle(SCInstance *suri);
+int RunModeFilePcapAutoFp(SCInstance *suri);
 void RunModeFilePcapRegister(void);
 const char *RunModeFilePcapGetDefaultMode(void);
 

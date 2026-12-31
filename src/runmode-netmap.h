@@ -23,9 +23,9 @@
 #ifndef SURICATA_RUNMODE_NETMAP_H
 #define SURICATA_RUNMODE_NETMAP_H
 
-int RunModeIdsNetmapSingle(void);
-int RunModeIdsNetmapAutoFp(void);
-int RunModeIdsNetmapWorkers(void);
+int RunModeIdsNetmapSingle(SCInstance *suri);
+int RunModeIdsNetmapAutoFp(SCInstance *suri);
+int RunModeIdsNetmapWorkers(SCInstance *suri);
 void RunModeIdsNetmapRegister(void);
 const char *RunModeNetmapGetDefaultMode(void);
 

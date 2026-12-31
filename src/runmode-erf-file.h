@@ -23,8 +23,8 @@
 #ifndef SURICATA_RUNMODE_ERF_FILE_H
 #define SURICATA_RUNMODE_ERF_FILE_H
 
-int RunModeErfFileSingle(void);
-int RunModeErfFileAutoFp(void);
+int RunModeErfFileSingle(SCInstance *suri);
+int RunModeErfFileAutoFp(SCInstance *suri);
 void RunModeErfFileRegister(void);
 const char *RunModeErfFileGetDefaultMode(void);
 

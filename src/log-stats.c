@@ -205,7 +205,7 @@ TmEcode LogStatsLogThreadDeinit(ThreadVars *t, void *data)
  *  \param conf Pointer to ConfNode containing this loggers configuration.
  *  \return NULL if failure, LogFileCtx* to the file_ctx if successful
  * */
-static OutputInitResult LogStatsLogInitCtx(SCConfNode *conf)
+static OutputInitResult LogStatsLogInitCtx(const SCInstance *suri, SCConfNode *conf)
 {
     OutputInitResult result = { NULL, false };
     LogFileCtx *file_ctx = LogFileNewCtx();
@@ -214,7 +214,7 @@ static OutputInitResult LogStatsLogInitCtx(SCConfNode *conf)
         return result;
     }
 
-    if (SCConfLogOpenGeneric(conf, file_ctx, DEFAULT_LOG_FILENAME, 1) < 0) {
+    if (SCConfLogOpenGeneric(suri, conf, file_ctx, DEFAULT_LOG_FILENAME, 1) < 0) {
         LogFileFreeCtx(file_ctx);
         return result;
     }

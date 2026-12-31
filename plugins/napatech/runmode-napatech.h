@@ -27,7 +27,7 @@
 
 #include <nt.h>
 
-int RunModeNapatechWorkers(void);
+int RunModeNapatechWorkers(SCInstance *suri);
 void RunModeNapatechRegister(int slot);
 const char *RunModeNapatechGetDefaultMode(void);
 

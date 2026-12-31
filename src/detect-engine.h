@@ -77,10 +77,14 @@ void DetectEngineBufferTypeSupportsMpm(DetectEngineCtx *de_ctx, const char *name
 void DetectEngineBufferTypeSupportsTransformations(DetectEngineCtx *de_ctx, const char *name);
 
 /* prototypes */
-DetectEngineCtx *DetectEngineCtxInitWithPrefix(const char *prefix, uint32_t tenant_id);
+DetectEngineCtx *DetectEngineCtxInitWithPrefix(
+        const SCInstance *suri, const char *prefix, uint32_t tenant_id);
+DetectEngineCtx *DetectEngineCtxInitWithInstance(const SCInstance *suri);
+DetectEngineCtx *DetectEngineCtxInitStubForDD(const SCInstance *suri);
+DetectEngineCtx *DetectEngineCtxInitStubForMT(const SCInstance *suri);
+#ifdef UNITTESTS
 DetectEngineCtx *DetectEngineCtxInit(void);
-DetectEngineCtx *DetectEngineCtxInitStubForDD(void);
-DetectEngineCtx *DetectEngineCtxInitStubForMT(void);
+#endif
 void DetectEngineCtxFree(DetectEngineCtx *);
 int DetectEngineThreadCtxGetJsonContext(DetectEngineThreadCtx *det_ctx);
 
@@ -107,16 +111,16 @@ DetectEngineCtx *DetectEngineReference(DetectEngineCtx *);
 void DetectEngineDeReference(DetectEngineCtx **de_ctx);
 int DetectEngineReload(const SCInstance *suri);
 int DetectEngineEnabled(void);
-int DetectEngineMTApply(void);
+int DetectEngineMTApply(const SCInstance *suri);
 bool DetectEngineMultiTenantEnabled(void);
-int DetectEngineMultiTenantSetup(const bool unix_socket);
+int DetectEngineMultiTenantSetup(SCInstance *suri, const bool unix_socket);
 
 int DetectEngineReloadStart(void);
 int DetectEngineReloadIsStart(void);
 void DetectEngineReloadSetIdle(void);
 int DetectEngineReloadIsIdle(void);
 
-int DetectEngineLoadTenantBlocking(uint32_t tenant_id, const char *yaml);
+int DetectEngineLoadTenantBlocking(const SCInstance *suri, uint32_t tenant_id, const char *yaml);
 int DetectEngineReloadTenantBlocking(uint32_t tenant_id, const char *yaml, int reload_cnt);
 int DetectEngineReloadTenantsBlocking(const int reload_cnt);
 

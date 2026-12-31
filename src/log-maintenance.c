@@ -135,10 +135,10 @@ static void *LogMaintenanceThread(void *arg)
     return NULL;
 }
 
-void LogMaintenanceThreadSpawn(void)
+void LogMaintenanceThreadSpawn(SCInstance *suri)
 {
     ThreadVars *tv_maintenance =
-            TmThreadCreateMgmtThread(thread_name_heartbeat, LogMaintenanceThread, 1);
+            TmThreadCreateMgmtThread(suri, thread_name_heartbeat, LogMaintenanceThread, 1);
     if (!tv_maintenance || (TmThreadSpawn(tv_maintenance) != 0)) {
         FatalError("Unable to create and start log maintenance thread");
     }

@@ -973,6 +973,9 @@ typedef uint8_t (*SCDetectRateFilterFunc)(const Packet *p, uint32_t sid, uint32_
 
 /** \brief main detection engine ctx */
 typedef struct DetectEngineCtx_ {
+    /** the instance this engine is part of */
+    const SCInstance *instance;
+
     bool failure_fatal;
     uint8_t flags;       /**< only DE_QUIET */
     uint8_t mpm_matcher; /**< mpm matcher this ctx uses */

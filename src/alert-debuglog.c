@@ -426,7 +426,7 @@ static void AlertDebugLogDeInitCtx(OutputCtx *output_ctx)
  *
  *  \return output_ctx if succesful, NULL otherwise
  */
-static OutputInitResult AlertDebugLogInitCtx(SCConfNode *conf)
+static OutputInitResult AlertDebugLogInitCtx(const SCInstance *suri, SCConfNode *conf)
 {
     OutputInitResult result = { NULL, false };
     LogFileCtx *file_ctx = NULL;
@@ -437,7 +437,7 @@ static OutputInitResult AlertDebugLogInitCtx(SCConfNode *conf)
         goto error;
     }
 
-    if (SCConfLogOpenGeneric(conf, file_ctx, DEFAULT_LOG_FILENAME, 1) < 0) {
+    if (SCConfLogOpenGeneric(suri, conf, file_ctx, DEFAULT_LOG_FILENAME, 1) < 0) {
         goto error;
     }
 
