@@ -3333,7 +3333,7 @@ jobs:
         with:
           name: prep
           path: prep
-      - uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3
+      - uses: vmactions/openbsd-vm@e134fcc94e49365caeaf8934e490b79381d4b1b4
         with:
           release: "7.9"
           arch: x86_64
