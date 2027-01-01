@@ -3311,7 +3311,7 @@ jobs:
         with:
           name: prep
           path: prep
-      - uses: vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc
+      - uses: vmactions/freebsd-vm@6039daf7922cbb2e6f15e364505b13e777a06c45
         with:
           release: "15.1"
           arch: x86_64
